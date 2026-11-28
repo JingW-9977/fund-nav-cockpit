@@ -86,7 +86,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
         </div>
       </div>
 
-      
+
       {methodHint ? (
         <div className="myret-notice">
           <p className="myret-notice-line" data-testid="holding-pnl-method">{methodHint}</p>
@@ -120,7 +120,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
               <span className={`tag ${statusCls}`} title={ex.reason}>{ex.statusLabel}</span>
               {briefStatus ? <span className="myret-hint" data-testid="daily-pnl-conclusion"> · {briefStatus}</span> : null}
             </Row>
-            
+
             {ex.estTime && ex.estTime === ex.officialNavDate ? null
               : <Row label="官方净值日期">{ex.officialNavDate ?? <span className="muted">—</span>}</Row>}
             {ex.estTime ? <Row label={meta.echo === 'official' ? '最近确认净值日' : meta.echo === 'estimate' ? '待披露净值日' : '盘中估值时间'}>

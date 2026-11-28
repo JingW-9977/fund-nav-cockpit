@@ -414,7 +414,7 @@ test.describe('Funds mobile', () => {
 
   test('mobile: first mrow snapshot', async ({ page }, testInfo) => {
     mobileOnly(testInfo, 'mobile-only')
-     
+
     // 非 linux 平台 Playwright 会去找不存在的 *-win32.png 报「基线缺失」→ 限定 linux 才跑,跨平台不再误红。
     linuxOnly('像素快照基线仅 linux/WSL 维护')
     // v1.6.46:estStampShort 同日只显时分/跨日只显日期 —— 固定时钟到 fixture est_time

@@ -9,7 +9,7 @@ import { maskMoney } from './MaskContext'
 import { Icon } from './icons'
 import InfoTip from './InfoTip'
 
- 
+
 // 这里只给「市场分布」(A股/海外两桶)+「我的分组」(手动分组卡)。
 // v1.9.46 起资产金额走势退出收益位置；收益曲线统一由顶部 PortfolioReturnsChart 展示。
 // v1.13.3 汇总页改版：市场卡带图标与「持仓占比」条，只写账户资产与持有收益；各市场今日金额与对组合贡献
@@ -32,7 +32,7 @@ export default function SummaryView({ rows, posMap, watchMeta, groups, marketGro
 
   // 市场卡(每个非空市场桶一张,复用 computeStat)。key 用 mkt: 前缀,点击经 onPick→setTab
   // 跳对应市场列表;取桶用 marketGroupOf(估值缺失回退 watchMeta)。
-   
+
   // 不再有「含自选」的混合计数;cleared_today 虚拟行同样不算持仓。
   const isHeldReal = (code: string) => { const p = posMap[code]; return !!p && !p.cleared_today }
   const marketStats = useMemo(

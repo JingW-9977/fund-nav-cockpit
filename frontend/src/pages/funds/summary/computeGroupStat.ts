@@ -11,7 +11,7 @@ export interface GroupStat {
   count: number
   up: number
   down: number
-   
+
 
 
   watchCount: number
@@ -127,7 +127,7 @@ export function computeStat(
   posMap: Record<string, Position>,
   // v1.9.20:今晚披露批次已开始入账(summary.booked_date == 北京今日,调用方用
   // isBookedToday 算一次传入)→ 卡片当日收益切行级 booked 求和,与头条主数同步换挡
-   
+
   // 默认 false 维持 v1.9.15 preview(白天)。
   bookedIsToday: boolean = false,
   portfolioTotalCost?: number | null,

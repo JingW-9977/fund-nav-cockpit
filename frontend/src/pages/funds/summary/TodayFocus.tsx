@@ -82,7 +82,7 @@ export default function TodayFocus({ summary, rows, posMap, watchMeta, mask, onP
         <strong className={dirClass(view.mainValue)}>{view.mainValue === null ? '—' : mm(signed(view.mainValue))}</strong>
         {rate !== null ? <span className={dirClass(rate)} title="占组合总成本">{fmtPct(rate)}</span> : null}
       </div>
-      
+
       {view.kind !== 'preview' && preview !== null ? (
         <p className="today-focus-ref" title={summary.booking_preview ? '已入账部分加尚待更新部分的预览；不能与入账金额相加' : '预估与入账口径不同，不相加'}>
           {summary.booking_preview ? '入账日参考' : '预估参考'} <span className={dirClass(preview)}>{mm(signed(preview))}</span>

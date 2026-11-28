@@ -23,7 +23,7 @@
 // out of scope(脚本无凭据,不在这里覆盖):
 //   - 真实后端 / 登录态 / API 数据 —— preview 只服静态 dist/,/api 会 404,
 //     这是预期。要验真实数据流走 e2e(playwright,对接 dev server + mock/proxy)
- 
+
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'

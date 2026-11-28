@@ -3,7 +3,7 @@ import { dashboardPayload, fund, mockApi } from './fixtures/funds'
 import { gotoSummary, gotoTab } from './fixtures/nav'
 import { mobileOnly } from './fixtures/project'
 
- 
+
 // (诊断抽屉窄屏两项随 v1.12.60 删除误差诊断一并移除。)
 
 async function routeDashboard(page: Page, patch: Record<string, unknown>) {

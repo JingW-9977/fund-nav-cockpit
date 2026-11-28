@@ -66,5 +66,5 @@ if (quick) {
   console.log('\n★ verify 全部通过 (tsc + vitest + e2e desktop + e2e mobile)')
 }
 // 测试全无头/mock,不替代 dist/ — uvicorn mount 的是 frontend/dist/ 而非源码,
- 
+
 console.log("提醒:浏览器/部署验证前仍须跑 `npm run build`(uvicorn mount 的是 dist/ 不是源码)")

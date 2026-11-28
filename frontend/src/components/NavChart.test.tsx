@@ -144,7 +144,7 @@ describe('NavChart 切 days 不闪(v1.6.37-C6)', () => {
     expect(container.querySelector('.chart-skel')).toBeNull()
   })
 
-   
+
   // 让每次切 days 都「图清掉 → skeleton → fetch → 再画」。修法:保留旧 payload,
   // 新数据来了再 setPayload 替换 —— skeleton 不出现,旧图无缝切到新图。
   it('切 days:新请求发出,旧 payload 保留 → 不显 skeleton(C6 核心)', async () => {

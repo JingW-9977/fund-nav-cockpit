@@ -148,7 +148,7 @@ function renderCellInner(k: DataColumn, f: FundsRow, pos: Position | undefined, 
       // v1.12.16 D02:清仓行主值为空但这笔卖出已按净值日计入今日预估时，金额下补一行说明。
       const clearedNote = isCleared ? clearedPreviewNote(pos) : null
       const errText = todayErrorText(pos, deps.mask)
-       
+
       // 最近确认 10-16),金额右缘随之参差；分行后各行金额右缘对齐，与涨跌幅、持有收益列的两行式一致。
       const statusTag = isCleared ? (
         <span className="tag tag-pnl-cleared" title={clearedTodayTitle(pos)}>{label}</span>
@@ -176,7 +176,7 @@ function renderCellInner(k: DataColumn, f: FundsRow, pos: Position | undefined, 
       return (
         <td key={k} className={`num ${td.value !== null ? dirClass(td.value) : ''}`}>
           {text}
-          
+
           {statusTag || errTag ? <span className="cell-pnl-tag-line">{statusTag}{errTag}</span> : null}
           {clearedNote ? (
             <small className="cell-cleared-preview" title={clearedPreviewTitle(clearedNote)}>{clearedPreviewText(clearedNote, mm)}</small>

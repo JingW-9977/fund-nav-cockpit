@@ -12,7 +12,7 @@ import { anyMarketTrading } from './useMarketIndexPrefs'
 import type { WatchMeta } from './types'
 import { storageRemove } from '../../storage'
 
- 
+
 
 
 

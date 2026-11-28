@@ -6,7 +6,7 @@ import { isMobileProject } from './fixtures/nav'
 // v1.6.41:修改密码入口 + 弹窗主路径 e2e。
 // 桌面:顶栏 UserMenu →「修改密码」menu-item;移动:底栏「设置」sheet →「修改密码」row。
 // API 经 mockApi 全量 mock;change-password 在本文件后注册 route 覆盖(后注册优先)。
- 
+
 // 跳转行为由 api/client.ts 401 兜底 + 人工验证守护)。
 
 test.describe('Change password modal', () => {

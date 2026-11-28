@@ -40,7 +40,7 @@ test('另一标签页切换账户后，本页收起旧数据并整页重载为�
   await expect(page.locator('.asset-bar')).toBeVisible()
   expect(documentRequests).toBe(1)
 
-   
+
   account = 'demo_user'
   await page.getByRole('button', { name: /^刷新/ }).click({ noWaitAfter: true })
   await expect.poll(() => noticeSeen).toBe(true)

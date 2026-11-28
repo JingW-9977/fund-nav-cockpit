@@ -111,7 +111,7 @@ export interface DailyPnlDisplay {
   label: string   // '确认' / '实时' / '锁定' / '最近确认' / '待披露' / '美股休市' / '—'
   date: string | null
   confidence: 'high' | 'medium' | 'low' | null
-   
+
 
 
 
@@ -207,7 +207,7 @@ export function pendingAddNote(kind: 'watch' | 'hold'): string {
   return kind === 'hold' ? '已加入持仓，正在计算估值与收益' : '已加入自选，正在计算估值'
 }
 
- 
+
 
 
 

@@ -263,4 +263,3 @@ def spa_catch_all(full_path: str, request: Request):
     if not is_logged_in(request):
         return RedirectResponse(url="/login", status_code=303)
     return _spa_index_or_503()
-

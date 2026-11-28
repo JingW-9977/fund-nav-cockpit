@@ -1,4 +1,4 @@
- 
+
 // 纯 node、跨平台、零第三方依赖;cwd 由 import.meta.url 推导,无论 npm 从哪起都指向 frontend/。
 // 必须先 `npm run build` 产出 dist/;否则报错退出 1。
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
@@ -55,7 +55,7 @@ if (cssRefsForCount.length === 0) {
 
 // ── b2. dist/assets/ 下每个 js/css 都必须被 index.html 引用(v1.6.29 新增断言二)──
 //   防 orphan:assets/ 里落了 .js/.css 却没被 index.html 引到 —— 多半是上一版
- 
+
 //   排查 / 撑大产物)。只检 .js|.css,忽略 icon.svg / manifest 等静态资源。
 //   注:仅扫 assets/ 顶层(Vite 默认把带 hash 的 chunk 全放这一层)。
 const assetsDirForOrphan = join(distDir, 'assets')

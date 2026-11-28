@@ -39,7 +39,7 @@ export function bjtTodayIso(todayIso?: string): string {
   return bjtNow().iso
 }
 
- 
+
 
 
 
@@ -47,7 +47,7 @@ export function bjtTodayIso(todayIso?: string): string {
 
 export const BOOKED_HEADLINE_FROM_MINUTES = 19 * 60 + 30
 
- 
+
 
 
 

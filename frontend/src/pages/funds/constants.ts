@@ -68,7 +68,7 @@ export const REFRESH_BOUNDARY_STALE_MS = 10_000
 export const REFRESH_BOUNDARY_RECHECK_MS = 3000
 // v1.9.2 轮询抗卡死:单次加载超时上限(ms)—— 自动 tick / 边界补刷改为「in-flight 就
 // 跳过」后,轮询恢复依赖在途请求必然终结;浏览器 fetch 无默认超时,hang 死连接会让
- 
+
 // 0.75~2.9s,8s 慢桩实验极值 + 单飞排队)并给弱网传输留余量;到点主动 abort 并显式
 // 报「刷新超时」,下一 tick 照常重试。
 export const LOAD_TIMEOUT_MS = 20_000
