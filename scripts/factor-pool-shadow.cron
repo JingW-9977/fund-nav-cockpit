@@ -1,0 +1,6 @@
+
+
+
+SHELL=/bin/sh
+# 分 时 日 月 周  用户  命令(北京 23:40,QDII 官净披露收尾后)
+40 23 * * * root cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh factor_pool_pipeline /var/log/fund-cockpit/factor_pool_shadow.log -- /bin/sh /opt/fund-cockpit/scripts/run_factor_pool_archive.sh

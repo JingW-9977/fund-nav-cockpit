@@ -1,0 +1,149 @@
+import type { Position } from '../../api/types'
+import { dirClass, estimateDateTime, fmtMD, fmtMoney, fmtNav, fmtNum, fmtPct } from '../../format'
+import { maskMoney, useMask } from '../MaskContext'
+import {
+  dailyPnlBigLabel, dailyPnlTagClass, dailyPnlTooltip, disclosureBasisText, displayDailyPnl, explainDailyPnl,
+  holdingPnlMethodHint,
+  holdingPnlRate, pnlAmount, signed,
+} from '../../pages/funds/utils'
+import { bjtTodayIso } from '../../pages/funds/summary/deriveSummaryDailyPnl'
+import { DetailGroup, Row } from './shared'
+
+/** 入账逐只:行级 booked_daily_pnl 对应 summary.booked_date 这一入账日。北京今日才叫「今日入账」,
+ *  白天 booked_date 仍停在上一入账日时如实标该日，避免把昨晚入账说成今日。 */
+function bookedRowLabel(bookedDate: string | null | undefined): string {
+  if (!bookedDate) return '最新入账'
+  return bookedDate === bjtTodayIso() ? '今日入账' : `${fmtMD(bookedDate)} 入账`
+}
+
+/** 手机折叠完整原因时，状态行仍保留分场在途与缺汇率这两项关键事实。 */
+function previewStatusFacts(position: Position): string | null {
+  const acc = position.preview_accumulation
+  if (!acc) return null
+  const facts: string[] = []
+  if (acc.includes_inflight) {
+    const count = acc.inflight_count ?? 0
+    const verb = acc.amount_available === false ? '有' : '含'
+    facts.push(count > 0 ? `${verb} ${count} 场盘中在途` : `${verb}盘中在途`)
+  }
+  if (acc.reference) facts.push(
+    acc.amount_available === false ? '缺汇率，金额待补齐' : '缺汇率，按汇率不变估算',
+  )
+  return facts.length ? facts.join(' · ') : null
+}
+
+/** 我的收益只展示持仓与收益要点；金额仍消费官方口径，异常原因和日期始终可见。
+ *  bookedDate = summary.booked_date(行级入账金额所属入账日;账本冷启动为 null、未传为 undefined)。 */
+export default function DailyPnlPanel({ position, bookedDate }: { position: Position | null; bookedDate?: string | null }) {
+  // v1.9.4 #2:金额脱敏接入(此前表格/卡片遮了、抽屉裸奔)。hook 在早退前调用(rules of hooks)。
+  const mm = maskMoney(useMask())
+  if (!position) {
+    return (
+      <p className="drawer-empty">
+        未持仓
+      </p>
+    )
+  }
+  // 与卡片/表格/组合共用官方净值持有收益真源；估值字段只属于右侧“今日预估”。
+  const pnl = pnlAmount(position)
+  // v1.6.0:meta = displayDailyPnl 锁住"official > estimated > null"优先级;
+  // v1.6.1:大字标题 + tooltip + 官方行三态文案全部走 utils helper,改文案只改一处。
+  const meta = displayDailyPnl(position)
+  const err = position.daily_pnl_error ?? null
+  // v1.9.40 UI-SEMANTICS:模型质量单列,且取 echo 覆盖**之前**的判断 ——
+  // echo_official 会把 pnl_est_confidence 拉到 high,拿它讲模型准不准会误导。
+  const modelConf = position.pnl_model_confidence ?? null
+  const statusFacts = previewStatusFacts(position)
+  const briefStatus = [modelConf === 'low' ? '模型低可信' : null, statusFacts].filter(Boolean).join(' · ')
+  // 正常计算方法不再占界面；成本／净值资料不足时保留后端回退原因。
+  const methodHint = position.pnl_fallback_reason ? holdingPnlMethodHint(position) : null
+  // 入账逐只:金额原样取后端行级值(零份额「今日已卖」行也按后端给的值),null/缺字段不显示。
+  const booked = typeof position.booked_daily_pnl === 'number' && Number.isFinite(position.booked_daily_pnl)
+    ? position.booked_daily_pnl : null
+  const bookedNavMDs = (position.booked_nav_dates ?? []).map((d) => fmtMD(d)).filter((d) => d !== '')
+  return (
+    <div className="myret">
+      <div className="myret-big">
+        <div>
+          <div className="myret-k">持有收益</div>
+          <div className={`myret-v ${dirClass(pnl)}`}>{mm(signed(pnl))} <span className="myret-pct">{fmtPct(holdingPnlRate(position))}</span></div>
+        </div>
+        <div>
+          <div className="myret-k">
+            {position.booking_preview ? '入账日预览' : dailyPnlBigLabel(meta.kind, meta.echo)}
+            {meta.kind ? (
+              <span className={`tag ${dailyPnlTagClass(meta)}`} title={dailyPnlTooltip(position)}>{meta.label}</span>
+            ) : null}
+          </div>
+          <div className={`myret-v ${meta.value !== null ? dirClass(meta.value) : ''}`}>
+            {mm(signed(meta.value))}
+            {/* v1.6.21(codex P2):休市时 est_rate 仍是 stale 拟合率(后端只归零 daily PnL,不动 est_rate),
+                隐藏百分比 —— 否则「今日休市」旁边露一个非零 stale %,误导。
+                v1.9.4 codex R2-P2:echo 态同隐 —— est_rate 是原始 monitor 行的**今日**拟合率,
+                与回显金额(历史确认日/待确认日)并排是跨日组合(「回显 +5.00 · 今日 9.99%」)。 */}
+            {!position.booking_preview && meta.kind !== 'closed' && !meta.echo ? <span className="myret-pct">{fmtPct(position.est_rate)}</span> : null}
+          </div>
+        </div>
+      </div>
+
+      
+      {methodHint ? (
+        <div className="myret-notice">
+          <p className="myret-notice-line" data-testid="holding-pnl-method">{methodHint}</p>
+        </div>
+      ) : null}
+
+      {/* v1.6.3:今日收益状态小块 —— 用户最关心"为什么没有数字"。
+          始终渲染(包括 missing 也展示原因)。explainDailyPnl helper 给出 4 字段:
+          status chip + 缺失原因 + 官方净值日期 + 盘中估值时间。 */}
+      {(() => {
+        if (position.booking_preview) {
+          const b = position.booking_preview
+          return <div className="myret-explain">
+            <Row label="对应净值日">{b.nav_dates.length ? b.nav_dates.map(fmtMD).join('、') : b.kind === 'closed' ? meta.label : '待确定'}</Row>
+            <Row label="更新节奏">{b.policy.status === 'identified'
+              ? b.policy.lag === 0 ? '通常当天更新' : '通常 T+' + b.policy.lag + ' 更新'
+              : b.policy.status === 'unstable' ? '更新时间不稳定' : '自动识别中'}
+              {disclosureBasisText(b.policy) ? ' · ' + disclosureBasisText(b.policy) : ''}</Row>
+            {!b.complete ? <Row label="状态">待确认，金额仅含已有部分</Row> : null}
+          </div>
+        }
+        const ex = explainDailyPnl(position)
+        const statusCls = ex.status === 'confirmed' ? 'tag-pnl-official'
+          : ex.status === 'estimated' ? dailyPnlTagClass(meta)
+          : ex.status === 'stale' ? 'tag-pnl-stale'
+          : ex.status === 'closed' ? 'tag-pnl-closed'
+          : 'tag-pnl-missing'
+        return (
+          <div className="myret-explain">
+            <Row label="状态">
+              <span className={`tag ${statusCls}`} title={ex.reason}>{ex.statusLabel}</span>
+              {briefStatus ? <span className="myret-hint" data-testid="daily-pnl-conclusion"> · {briefStatus}</span> : null}
+            </Row>
+            
+            {ex.estTime && ex.estTime === ex.officialNavDate ? null
+              : <Row label="官方净值日期">{ex.officialNavDate ?? <span className="muted">—</span>}</Row>}
+            {ex.estTime ? <Row label={meta.echo === 'official' ? '最近确认净值日' : meta.echo === 'estimate' ? '待披露净值日' : '盘中估值时间'}>
+              {meta.echo ? ex.estTime : estimateDateTime(ex.estTime) || ex.estTime}
+            </Row> : null}
+          </div>
+        )
+      })()}
+
+      {err !== null ? <Row label="收益误差（预估 − 官方）"><span className={dirClass(err)}>{mm(signed(err))} 元</span></Row> : null}
+      {booked !== null ? (
+        <Row label={bookedRowLabel(bookedDate)}>
+          <span className={dirClass(booked)} data-testid="booked-daily-pnl">{mm(signed(booked))}</span>
+          {bookedNavMDs.length > 0 ? `（${bookedNavMDs.join('、')} 官净）` : null}
+        </Row>
+      ) : null}
+
+      <Row label="持仓金额">{mm(fmtMoney(position.market_val))}</Row>
+      <Row label="持仓份额">{fmtNum(position.shares, 2)}</Row>
+      <DetailGroup title="持仓明细">
+        <Row label="持有天数">{position.holding_days == null ? '—' : `${position.holding_days} 天`}</Row>
+        <Row label="成本净值">{fmtNav(position.cost)}</Row>
+      </DetailGroup>
+    </div>
+  )
+}

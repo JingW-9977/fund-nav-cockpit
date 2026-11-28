@@ -1,0 +1,26 @@
+/* Fund Cockpit 全局样式入口。
+ *
+ * v1.6.11 P1:原 1412 行单文件按 selector 归属拆 7 模块,本文件只剩
+ * @import 聚合。Vite 内联 @import 后产物等价。
+ *
+ * 顺序很关键(cascade 由源序决定):
+ *   1. tokens   — :root 变量(深/浅主题)与共享视觉基元
+ *   2. layout   — 外壳 / nav / 工具栏 / 按钮 / 徽标 / 顶栏 / 用户菜单 / 骨架 / 空态 / Toast
+ *   3. funds-table — 表格 / cell / 排序表头 / 卡片 / vtabs / chip / 拖拽 / mrow / searchadd
+ *   4. funds-summary — 汇总卡 / 资产顶栏 / 市场指数 / 信任带 / err-topn / pnl-timeline
+ *   5. detail-drawer — 抽屉 / cand-table / 重仓表 / drawer-actions
+ *   6. modal      — modal / form / 收益日历 / 持仓操作田字格 / 导入弹窗
+ *   7. mobile     — 原有移动交互热区、弹层和 sheetUp keyframe
+ *   8. cockpit    — Demo2 组件布局及其响应式覆盖
+ *
+ * mobile.css 在基础模块后载入，cockpit.css 最后成套覆盖布局与断点。
+ */
+@import './tokens.css';
+@import './layout.css';
+@import './funds-table.css';
+@import './funds-summary.css';
+@import './detail-drawer.css';
+@import './modal.css';
+@import './mobile.css';
+/* Demo2 的组件布局与响应式规则成套维护，覆盖旧版外观，不改变原交互/弹层层级。 */
+@import './cockpit.css';

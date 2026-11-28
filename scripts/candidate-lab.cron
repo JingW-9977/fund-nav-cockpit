@@ -1,0 +1,15 @@
+
+
+
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+CRON_TZ=Asia/Shanghai
+
+5 15 * * 1-5 root set -a; [ -f /etc/fund-cockpit/candidate-lab.env ] && . /etc/fund-cockpit/candidate-lab.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh candidate_lab_capture_1505 /var/log/fund-cockpit/candidate_lab.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/candidate_lab.py capture --execute
+
+12 15 * * 1-5 root set -a; [ -f /etc/fund-cockpit/candidate-lab.env ] && . /etc/fund-cockpit/candidate-lab.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh candidate_lab_capture_1512 /var/log/fund-cockpit/candidate_lab.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/candidate_lab.py capture --execute
+
+20 15 * * 1-5 root set -a; [ -f /etc/fund-cockpit/candidate-lab.env ] && . /etc/fund-cockpit/candidate-lab.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh candidate_lab_capture_1520 /var/log/fund-cockpit/candidate_lab.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/candidate_lab.py capture --execute
+
+# 每晚 23:50:观察官方净值 → 配对 → 登记修订 / 过期 / 缺口 → 重学参数 → 发布参数快照。
+50 23 * * * root set -a; [ -f /etc/fund-cockpit/candidate-lab.env ] && . /etc/fund-cockpit/candidate-lab.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh candidate_lab_nightly /var/log/fund-cockpit/candidate_lab.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/candidate_lab.py nightly --execute

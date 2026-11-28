@@ -1,0 +1,61 @@
+
+
+
+# ── ruff:lint(只做 lint,不接管 formatter)───────────────────────────────
+[tool.ruff]
+# 目标解释器版本(requirements.txt 标 Python 3.10+;X | None 联合类型、match/case 等)
+target-version = "py310"
+# line-length 仅作文档性参考(下方 lint 未 select E501,所以它不构成门禁)。
+# 取 120 而非 ruff 默认 88 —— 本仓库长行多为中文注释 / 描述性字符串,88 不切实际。
+line-length = 120
+# 非源码目录一律排除:虚拟环境、前端、依赖、缓存、UI review 临时产物。
+exclude = [
+    ".venv",
+    "frontend",
+    "node_modules",
+    ".ruff_cache",
+    ".antigravitycli",
+    "ui-review-*",
+    "ui-verify-*",
+    "docs",
+    "data",
+]
+
+[tool.ruff.lint]
+# 保守可控规则集:
+#   E  pycodestyle 错误(缩进/语句/空白等结构性问题)
+#   F  pyflakes(未用 import、未定义名、重复 key 等 —— 真·bug 类,最有价值)
+#   W  pycodestyle 警告(行尾空白、文件末尾缺换行 W292 等机械问题)
+# 现状:E(除 E501)/ F / W 全部 0 违规,门禁干净通过(v1.6.30 扫描基线)。
+select = ["E", "F", "W"]
+# E501 line-too-long:本仓库有意保留长行(中文注释、描述性 docstring、内联字典),
+# 全库 360 处 >88 字符、最长 371 字符,均为有意为之 —— 机械折行无收益且引入噪音,
+# 故精确放行 E501。其余 E 规则照常生效。
+ignore = ["E501"]
+
+# ── 诚实标注:未启用的规则族(刻意不开,避免为过 lint 大改业务代码)──────────
+#   B  (flake8-bugbear)   :扫描时 ~10 处(B905/B904/B007 等),多为风格/现代化建议,
+#                           非确定性 bug,逐个改动面太大,留作未来收紧候选。
+#   UP (pyupgrade)        :~13 处(引号注解 UP037、utf8 声明 UP009 等),语法现代化偏好,
+#                           不影响正确性,暂不强制。
+#   SIM(flake8-simplify)  :~17 处(suppressible-exception、collapsible-if 等),可读性偏好。
+#   C4 (flake8-comprehensions):少量。
+# 以上均为「风格分歧」而非缺陷;若将来想分批收敛,在 select 里逐族加入并配套机械修复即可。
+
+# ── bandit:安全扫描(web/ core/ scripts/,见 verify_all.py)─────────────────────
+# 门禁口径:scripts/verify_all.py 用 `--severity-level medium` 调用 —— 仅当出现
+# Medium / High 严重度时失败(强于「只看 High」,能兜住未来 shell=True、硬编码口令等真风险)。
+# 当前 web/core/scripts 全扫 Medium / High 为 0；Low 主要是 assert、尽力而为异常处理、
+# shell=False 的固定参数 subprocess 与非密码常量，保留为信息级提示，不用全局 skips 掩盖。
+[tool.bandit]
+# 注意:bandit 只有显式 `-c pyproject.toml` 才读取本节;verify_all 与 CI 直接传 web core scripts,
+# 不读本节。这里的排除清单只在手动 `bandit -c pyproject.toml -r .` 全仓扫描时生效。
+exclude_dirs = [
+    ".venv",
+    "frontend",
+    "node_modules",
+    "tests",
+    "docs",
+    "data",
+    ".ruff_cache",
+]

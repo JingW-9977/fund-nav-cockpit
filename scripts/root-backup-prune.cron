@@ -1,0 +1,6 @@
+
+
+
+SHELL=/bin/sh
+# 分 时 日 月 周  用户  命令(每日 04:40,避开 04:02 / 05:02 刷新与 06:30 定投)
+40 4 * * * root /opt/fund-cockpit/scripts/cron_run.sh root_backup_prune /var/log/fund-cockpit/root_backup_prune.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/prune_root_backups.py --execute

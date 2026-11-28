@@ -1,0 +1,13 @@
+# Review /etc/cron.d/fund-cockpit-factorpool before enabling duplicate jobs.
+
+
+
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+CRON_TZ=Asia/Shanghai
+
+# 北京工作日 15:20：收盘且官净尚未公布时留下固定收益 pending，避免仅晚间运行永远缺样。
+20 15 * * 1-5 root set -a; source /etc/fund-cockpit/a1-shadow-v1.env; set +a; cd /opt/fund-cockpit && FC_A1_SHADOW_FACTOR=0 /opt/fund-cockpit/scripts/cron_run.sh a1_shadow_v1_fixed_1520 /var/log/fund-cockpit/a1_shadow_v1.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/a1_shadow_runner.py --execute --summary-json
+
+
+40 23 * * * root set -a; source /etc/fund-cockpit/a1-shadow-v1.env; set +a; cd /opt/fund-cockpit && FC_A1_SHADOW_FACTOR=0 /opt/fund-cockpit/scripts/cron_run.sh a1_shadow_v1_fixed_2340 /var/log/fund-cockpit/a1_shadow_v1.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/a1_shadow_runner.py --execute --summary-json

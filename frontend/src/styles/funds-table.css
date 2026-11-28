@@ -1,0 +1,635 @@
+/* —— 表格 —— */
+.table-wrap {
+  /* overflow:clip(非 hidden):保留圆角裁剪,但不建立滚动容器 → th 的 sticky 仍相对页面生效 */
+  border-radius: var(--radius); overflow: clip;
+}
+/* 全列或字体放大导致实际超宽时才横滚；正常视图继续使用页面级 sticky。 */
+.table-wrap.is-overflowing { overflow-x: auto; }
+.table-wrap.is-overflowing .fund-table th { top: 0; }
+.fund-table {
+  --number-market: 9ch; --number-cost: 9ch; --number-pnl: 9ch;
+  --number-today: 0ch; --number-today-label: 0em; --number-today-pad: 0px;
+  --number-today-label-single: 0em; --number-today-pad-single: 0px;
+  width: 100%; border-collapse: separate; border-spacing: 0; font-size: var(--fs-md);
+}
+/* v1.0.3:行高压缩,40+ 只时一屏更多有效行 */
+.fund-table th, .fund-table td {
+  padding: var(--space-unit) var(--space-4); text-align: left; border-bottom: 1px solid var(--border-soft);
+}
+.fund-table th {
+  font-size: var(--fs-sm); font-weight: 600; color: var(--text-dim); white-space: nowrap;
+  background: var(--th-bg);
+  /* v1.1.0 #7 重新 sticky:改 border-collapse:separate(见 .fund-table)规避旧 Chrome
+     「sticky + collapse 盖住第一行」bug;top:56px 贴在 app-header(高 56px)正下方。 */
+  position: sticky; top: 56px; z-index: 2;
+}
+.fund-table tbody tr:last-child td { border-bottom: none; }
+.fund-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+.col-date { width: 110px; white-space: nowrap; }
+.fund-row { cursor: pointer; outline: none; transition: background 0.12s; }
+.fund-row:hover, .fund-row:focus-visible { background: var(--bg-elev-2); }
+.col-name { max-width: 220px; }
+.fund-table.is-roomy .col-name { max-width: 360px; }
+/* 分组混排时未持仓行的持仓类列:不适用,弱化占位(区别于真实缺数) */
+.cell-na { color: var(--text-faint); }
+.cell-name { display: flex; align-items: center; gap: var(--space-1); font-weight: 500; min-width: 0; }
+.cell-name-tx { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.cell-code, .cell-identity { font-size: var(--fs-sm); color: var(--text-faint); margin-top: var(--space-half); }
+.cell-identity { display: flex; align-items: center; flex-wrap: wrap; gap: 2px var(--space-2); }
+.cell-identity .cell-code { margin: 0; }
+.cell-identity-tags { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
+.cell-identity .col-status { display: inline-flex; flex-wrap: wrap; gap: 2px var(--space-1); }
+
+.cell-pnl-tag-line {
+  display: flex; flex-direction: row-reverse; flex-wrap: wrap; justify-content: flex-start; align-items: center;
+  gap: 3px 4px; margin-top: 3px;
+}
+/* v1.12.16 D02:清仓行主值为空时「计入今日预估 ±金额 · 净值日」补充行(可换行，不撑宽当日收益列) */
+.cell-cleared-preview { display: block; margin-top: 2px; color: var(--text-faint); font-size: var(--fs-sm); font-weight: 400; white-space: normal; }
+/* v1.3 P0:估值来源 / 置信度 / 误差区间列 */
+.col-src { text-align: left; }
+.cell-src {
+  font-size: var(--fs-sm); color: var(--text-dim);
+  display: inline-block; width: 9em; white-space: normal; overflow-wrap: anywhere; vertical-align: middle;
+}
+.col-conf { text-align: center; white-space: nowrap; }
+.col-conf .badge { min-width: calc(6em + 18px); text-align: center; }   /* 最宽「无需模型评分」,同上定宽 */
+.col-band { white-space: nowrap; font-size: var(--fs-sm); color: var(--text-dim); }
+/* 区间的正负号、整数位与空值同样会改变自动列宽；内容盒固定，长值可悬停查看。 */
+.cell-band { display: inline-block; width: 18ch; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
+/* 金额保持完整单行；各金额列按完整持仓集合预留同一宽度，首屏换排序不再伸缩。 */
+.cell-number {
+  --number-label-padding: 7px;
+  display: inline-block; width: 9ch; white-space: nowrap; vertical-align: middle;
+}
+.col-market_val .cell-number { width: var(--number-market); }
+.col-total_cost .cell-number { width: var(--number-cost); }
+.col-pnl .cell-number { width: var(--number-pnl); }
+.col-est_rate .cell-number { width: max-content; min-width: 14ch; }
+/* 与真实日期同行同字体的隐藏标尺，覆盖 Windows 字体下 14ch 几乎没有余量的情况。 */
+.col-est_rate .cell-number::after {
+  content: '净值日 0000-00-00'; display: block; height: 0; visibility: hidden;
+  font-size: var(--fs-sm); font-weight: 400;
+}
+/* 金额与标签行分两行，列宽取两者较宽者(不再相加)；标签行可含状态 + 收益误差两枚，
+   --number-today-label 为最宽一行的文字估宽(已含两枚间距)，--number-today-pad 为该行标签内边距合计(px)。 */
+.col-today .cell-number {
+  width: max(9ch, var(--number-today), calc(var(--number-today-label) + var(--number-today-pad)));
+}
+/* ≤1100px 时按状态标签预留列宽，收益误差角标放不下就换行，金额仍完整显示。 */
+@media (max-width: 1100px) {
+  .col-today .cell-number {
+    width: max(9ch, var(--number-today), calc(var(--number-today-label-single) + var(--number-today-pad-single)));
+  }
+}
+.cell-pnl-tag-line > .tag { margin-left: 0; padding: 0 var(--number-label-padding); }
+.cell-number .cell-cleared-preview { overflow-wrap: anywhere; }
+/* 误差角标：紧凑列宽下长金额可折行，不能伸到相邻列。 */
+.cell-number .tag-est-error { max-width: 100%; margin-left: 0; padding: 0 var(--space-1); font-size: var(--fs-sm); white-space: normal; overflow-wrap: anywhere; }
+.tag-low { background: color-mix(in srgb, var(--state-risk) 14%, transparent); color: var(--state-risk); }
+.tag-qdii { background: rgba(90, 140, 255, 0.16); color: var(--qdii); }
+
+/* 桌面表格保留所有已选字段；超宽时由 .table-wrap 横滚，≤768px 切换紧凑列表。 */
+
+/* —— 可排序表头 —— */
+/* #7:可排序表头把 padding 从 th 移到内层 button,让按钮(=点击热区)铺满整格,
+   不留 th 的 padding 死区(否则点 7×12px 内边距环不触发排序)。 */
+.fund-table th.sortable { cursor: pointer; user-select: none; padding: 0; }
+.fund-table th.sortable:hover { color: var(--text); }
+/* #7 a11y:可点元素改用原生 <button>(键盘可聚焦 + Enter/Space)。
+   重置浏览器默认样式 → 视觉与原 <th> 文本一致:透明底/无边框/继承字体颜色;
+   display:block + width:100% + 承接 th 的 7×12px padding,让热区铺满整格
+   (继承 th 的 text-align,左/右/居中对齐都跟原来一样)。 */
+.fund-table th.sortable .sortable-btn {
+  display: block; width: 100%; padding: 7px var(--space-4); margin: 0; border: none; background: none;
+  font: inherit; color: inherit; text-align: inherit; cursor: pointer; user-select: none;
+}
+.fund-table th.sortable .sortable-btn:disabled { cursor: not-allowed; opacity: 0.55; }
+/* 桌面窄窗口优先收紧单元格留白，仍放不下时才横滚。 */
+@media (max-width: 1360px) {
+  /* 诊断列开启时给定宽数值盒留出空间，名称仍可悬停查看全称。 */
+  .fund-table:has(.col-est_band) .col-name { max-width: 170px; }
+  .fund-table th:not(.sortable), .fund-table td { padding-left: var(--space-2); padding-right: var(--space-2); }
+  .fund-table th.sortable .sortable-btn { padding-left: var(--space-2); padding-right: var(--space-2); }
+}
+
+/* v1.0.3:当前排序列表头高亮(底色 + 文本转亮),配合 ▲▼ 强化反馈 */
+.fund-table th.sortable[aria-sort="ascending"], .fund-table th.sortable[aria-sort="descending"] { color: var(--text); background: var(--bg-elev-2); }
+.sort-ind { color: var(--accent); margin-left: 3px; font-size: 10px; }
+
+/* —— 净值走势图 —— */
+.navchart-head { display: flex; flex-direction: column; align-items: stretch; gap: var(--space-2); margin-bottom: var(--space-2); }
+.navchart-head-state { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); min-width: 0; }
+.navchart-loading { font-size: var(--fs-sm); color: var(--accent-2-text); white-space: nowrap; }
+/* 固定最小宽 + 右对齐:hover 时日期/区间文本长度变化不挤动左侧时段切换(#3) */
+.navchart-range { width: 100%; font-size: var(--fs-sm); color: var(--text-faint); text-align: right; }
+.navchart-head .seg {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%;
+}
+.navchart-head .seg button { min-width: 0; padding: 5px var(--space-2); white-space: nowrap; }
+.navchart-head .seg button:nth-child(3n) { border-right: none; }
+.navchart-head .seg button:nth-child(-n+3) { border-bottom: 1px solid var(--border); }
+.seg {
+  display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden;
+}
+.seg button {
+  padding: 3px 9px; font-size: var(--fs-sm); background: none; color: var(--text-dim);
+  border: none; border-right: 1px solid var(--border); cursor: pointer;
+}
+.seg button:last-child { border-right: none; }
+.seg button.on { background: var(--selected-bg); color: var(--text); }
+.seg button:disabled { cursor: wait; opacity: 0.68; }
+/* 固定高度(不依赖 height:auto):hover 时宽度/滚动条变化不再反算高度 → 杜绝上下抖动(#2)。
+   preserveAspectRatio="none" 已在元素上,viewBox 会被拉伸填满 100%×150,相对收益图无失真顾虑。 */
+.navchart svg { display: block; width: 100%; height: 150px; cursor: crosshair; }
+/* 触屏/粗指针无稳定 hover,去掉十字线光标暗示;pointermove 已在 JS 层对 touch 早退(#6) */
+@media (pointer: coarse) { .navchart svg { cursor: default; } }
+.navchart-foot { display: flex; justify-content: space-between; gap: var(--space-2); font-size: var(--fs-sm); color: var(--text-faint); margin-top: 4px; }
+
+/* 走势图:图例 + 十字线 plot + 历史净值表 */
+.navchart-legend {
+  display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-6);
+  font-size: var(--fs-sm); color: var(--text-dim); margin-bottom: var(--space-1);
+}
+/* 数值固定最小宽 + 右对齐 + 等宽数字:hover 切换百分比时图例宽度不变,不左右跳(#3) */
+.navchart-legend b { display: inline-block; min-width: 56px; text-align: right; font-variant-numeric: tabular-nums; }
+.lg-line { display: inline-block; width: 13px; border-top: 2px solid currentColor; vertical-align: middle; margin-right: 5px; color: var(--flat); }
+.lg-bench { border-top-style: dashed; color: var(--text-faint); }
+.navchart-plot { position: relative; height: 150px; }
+.navchart-plot svg { touch-action: pan-y; }
+.navchart-summary {
+  display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); margin-top: var(--space-2);
+  padding: 7px 9px; font-size: var(--fs-sm); color: var(--text-dim);
+  background: var(--bg-elev-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+.navchart-summary b { margin-left: 3px; font-variant-numeric: tabular-nums; }
+.navchart-note { margin: var(--space-2) 0 0; font-size: var(--fs-sm); color: var(--text-faint); }
+.navtable { margin-top: var(--space-4); }
+.navtable td:first-child, .navtable th:first-child { text-align: left; }
+.navtable-more {
+  width: 100%; margin-top: var(--space-2); padding: 7px; font-size: var(--fs-sm);
+  background: var(--bg-elev-2); color: var(--text-dim);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+.navtable-more:hover { color: var(--text); border-color: var(--accent); }
+
+/* 详情 tab(业绩走势 / 前十重仓 / 我的收益) */
+.dt-tabs { display: flex; gap: var(--space-1); margin-bottom: var(--space-5); }
+.dt-tab {
+  flex: 1; padding: 7px 0; font-size: var(--fs-md); cursor: pointer; transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+  background: var(--bg-elev-2); color: var(--text-dim);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+.dt-tab.on { background: var(--selected-bg); color: var(--text); border-color: var(--accent); }
+.dt-panel { margin-bottom: 18px; }
+/* v1.6.14 P0 #5:估值解释默认折叠(<details>)—— 技术内容不首屏压顶 */
+.dt-explain { margin-bottom: 18px; border-top: 1px dashed var(--border-soft); padding-top: var(--space-2); }
+.dt-explain-sum { cursor: pointer; font-size: var(--fs-sm); font-weight: 600; color: var(--text-dim); padding: 4px 0; list-style: none; user-select: none; }
+.dt-explain-sum::-webkit-details-marker { display: none; }
+.dt-explain-sum::before { content: '▸ '; color: var(--text-faint); }
+.dt-explain[open] .dt-explain-sum::before { content: '▾ '; }
+.dt-explain-sum:hover { color: var(--text); }
+
+/* 我的收益面板 */
+.myret-big { display: flex; gap: var(--space-4); margin-bottom: var(--space-4); }
+.myret-big > div { flex: 1; padding: var(--space-3) var(--space-4); background: var(--bg-elev-2); border-radius: var(--radius-sm); }
+.myret-k { font-size: var(--fs-sm); color: var(--text-faint); }
+.myret-v { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 3px; }
+.myret-pct { font-size: var(--fs-sm); font-weight: 500; margin-left: 4px; }
+/* 持有收益方法提示通栏(双卡下方):只在成本 / 净值资料不足、后端回退时出现,只陈述、不是警示红。 */
+.myret-notice {
+  display: flex; flex-direction: column; gap: var(--space-half); margin: calc(-1 * var(--space-2)) 0 var(--space-4);
+  padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); background: var(--bg-elev-2);
+  font-size: var(--fs-sm); line-height: 1.5; color: var(--text-dim);
+}
+.myret-notice-line { margin: 0; }
+/* —— 基金卡片视图 —— */
+/* codex P0 #1 / v1.6.40 #3:卡内联展开已废 + 底部「走势/重仓」按钮已删 → 同行卡片等高
+   (align-items:stretch 默认),卡片 flex 列布局,卡高稳定;整卡可点打开详情(.fc-cardlink overlay)。 */
+.fund-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: var(--space-4); }
+.fund-card {
+  position: relative;
+  display: flex; flex-direction: column;
+  background: var(--bg-solid);
+  border: 1px solid var(--border); border-radius: var(--radius);
+  padding: var(--space-5) var(--space-6);
+  transition: border-color 0.12s ease;
+}
+/* v1.6.40 #3:整卡可点打开详情 —— 透明全覆盖按钮 .fc-cardlink(stretched-link)承载点击/键盘/焦点。
+   定位元素 paint 在非定位内容之上,故卡内任意处点击都进详情;PnL 标签等内部可交互元素抬 z-index 到其上。 */
+.fund-card:hover { border-color: var(--text-faint); }
+.fc-cardlink {
+  /* 不写 z-index:定位元素(absolute, z-index:auto)本就 paint 在非定位卡内容之上 → 覆盖整卡可点;
+     PnL 标签 .fc-hold-grid .tag-btn 用 z-index:1 仍叠在其上独立可点。等价于 z-index:0 且过样式门禁。 */
+  position: absolute; inset: 0;
+  background: transparent; border: 0; padding: 0; margin: 0;
+  cursor: pointer; border-radius: var(--radius);
+}
+.fc-cardlink:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* 当日收益/误差标签抬到 overlay 之上,可独立点击进「我的收益」tab(详情 overlay 不吞它们的点击) */
+.fc-hold-grid .tag-btn { position: relative; z-index: 1; }
+
+/* v1.6.40 #5:加载更多按钮(卡片/列表共用,居中弱化,不抢主操作焦点) */
+.load-more-bar { display: flex; justify-content: center; margin: var(--space-4) 0 var(--space-2); }
+.load-more-btn {
+  font-size: var(--fs-sm); color: var(--text-dim);
+  background: var(--bg-elev); border: 1px solid var(--border-soft); border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-5); cursor: pointer;
+  transition: border-color 0.15s, color 0.15s;
+}
+.load-more-btn:hover { border-color: var(--accent); color: var(--text); }
+.load-more-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.fc-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-2); }
+/* 右上角:仅置信度徽标(v1.6.40 #3 删「详情」按钮,整卡可点) */
+.fc-head-right { display: inline-flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; }
+/* 标题区等高：名称固定占两行高度(超出省略，全名见悬停与详情)，标签不折行，同排卡片的涨跌幅与持仓指标对齐。 */
+.fc-title { display: flex; align-items: flex-start; gap: var(--space-1); flex: 1 1 auto; flex-wrap: nowrap; min-width: 0; font-weight: 600; }
+.fc-title > .tag { flex: none; margin-top: 2px; }
+/* #5(v1.1.0):长名称最多两行 + 省略,稳住卡片高度;全名走 title tooltip / 详情抽屉。
+   flex:1 1 auto + min-width:0 让它在 .fc-title(name + 持仓/定 标签)里可收缩换行。 */
+.fc-name {
+  font-size: 15px; font-weight: 700; line-height: 1.45; min-height: calc(2 * 1.45em); flex: 1 1 auto; min-width: 0;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
+}
+.fc-code { font-size: var(--fs-sm); color: var(--text-faint); margin-top: 2px; }
+/* v1.3 P0:估值主视区(估值涨跌大字 + 区间 + 来源/时间)
+   优先级:估值涨跌 / 估值来源 / 置信度 / 误差区间 / 估值时间 = 卡片主视觉。 */
+.fc-est { margin: var(--space-4) 0 var(--space-1); }
+.fc-est-main { display: flex; align-items: baseline; gap: var(--space-4); flex-wrap: wrap; }
+.fc-est-rate { font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.1; }
+.fc-est-band { font-size: var(--fs-sm); color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.fc-est-meta { display: flex; gap: var(--space-1); margin-top: 4px; font-size: var(--fs-sm); color: var(--text-faint); flex-wrap: wrap; }
+.fc-est-src { color: var(--text-dim); }
+.fc-est-date { font-variant-numeric: tabular-nums; }
+/* 估值更新时间与所属净值日分开标注，靠右弱化。 */
+.fc-est-time { margin-left: auto; font-variant-numeric: tabular-nums; }
+.fc-est-rate.up { color: var(--up); }
+.fc-est-rate.down { color: var(--down); }
+
+/* 持仓三联格(卡片上,持仓基金才有):金额 / 持有收益 / 当日收益
+   auto-fit 让窄卡片自动从 3 列退化到 2 列再到 1 列。 */
+.fc-hold-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(90px, 1fr)); gap: var(--space-1) var(--space-5);
+  margin: 2px 0 var(--space-3); padding-top: var(--space-2); border-top: 1px dashed var(--border-soft);
+}
+.fc-hcell { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; min-width: 0; font-size: var(--fs-sm); gap: var(--space-2); }
+.fc-hk { color: var(--text-faint); white-space: nowrap; }
+.fc-hv { display: inline-flex; align-items: baseline; justify-content: flex-end; flex: 1 1 auto; flex-wrap: wrap; min-width: 0; gap: 4px; font-variant-numeric: tabular-nums; font-weight: 500; }
+.fc-hv > .tag { flex: 0 0 auto; }
+/* 补充行占满整行：auto-fit 网格里跨全部列的元素会撑开本该收起的空列、把两格挤窄，故有补充行时固定两列 */
+.fc-hold-grid-noted { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.fc-cleared-preview { grid-column: 1 / -1; color: var(--text-faint); font-size: var(--fs-sm); font-weight: 400; text-align: right; }
+
+/* 视图切换段控件(卡片/列表) */
+.view-toggle { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
+.view-toggle button {
+  display: inline-flex; align-items: center; height: 32px;   /* 组含边框 34px,与 ⚙ 图标钮齐 */
+  padding: 0 11px; font-size: var(--fs-base); line-height: 1; background: none; color: var(--text-dim);
+  border: none; border-right: 1px solid var(--border); cursor: pointer;
+}
+.view-toggle button:last-child { border-right: none; }
+.view-toggle button.on { background: var(--selected-bg); color: var(--text); }
+/* v1.0.3:工具栏紧凑图标组(视图切换 + 显示设置 ⚙ + 刷新 ↻);刷新态点叠在右上角 */
+/* #4(v1.1.0):拆「视图组 / 系统组」两个 .tgroup,组间细分隔线 + 间距,降同行竞争 */
+.toolbar-icons { display: inline-flex; align-items: center; gap: var(--space-4); }
+.tgroup { display: inline-flex; align-items: center; gap: var(--space-1); }
+.tgroup + .tgroup { padding-left: var(--space-4); border-left: 1px solid var(--border-soft); }
+.fc-refresh { position: relative; }
+.fc-refresh .live-dot { position: absolute; top: 5px; right: 5px; margin: 0; }
+
+/* 卡片标签 + 定投徽标 */
+.fc-tags { display: flex; gap: 4px; flex-wrap: wrap; margin-top: var(--space-2); }
+.tag-flat { background: var(--bg-elev-2); color: var(--text-dim); }
+.tag-dca { background: color-mix(in srgb, var(--state-flow) 14%, transparent); color: var(--state-flow); }
+/* 分组 tab + 标签筛选 */
+.vtabs { display: flex; gap: var(--space-1); overflow-x: auto; margin-bottom: var(--space-4); scrollbar-width: none; }
+.vtabs::-webkit-scrollbar { display: none; }
+.vtab {
+  padding: 5px 13px; font-size: var(--fs-md); white-space: nowrap;
+  background: var(--bg-elev-2); color: var(--text-dim);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer;
+}
+.vtab.on { background: var(--selected-bg); color: var(--text); border-color: var(--accent); }
+/* v1.8.12 #3:市场视图(mkt:*)时「汇总」的软高亮 —— 描边非实底,表达「从汇总进来的子视图,
+   × 即回汇总」,不谎称当前就在汇总页(实底 .on 语义保留给真命中)。 */
+.vtab.on-soft { border-color: var(--accent); color: var(--accent); background: var(--bg-elev-2); }
+/* v1.8.3:市场不再占导航 tab(去 .vtab-sep / .vtab-mkt)—— 改走汇总页市场卡 + 列表顶部 .mkt-sumbar 上下文条。 */
+/* v1.6.40 #4:.tagfilter / .tagchip(独占一行的标签筛选条)已删 —— 标签筛选移入「筛选(N)」popover(.fpchip)。 */
+
+/* —— 排序 chips(替代下拉,对齐参考) —— */
+.sortchips { display: inline-flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
+.sortchip {
+  padding: 5px 11px; font-size: var(--fs-sm); white-space: nowrap; cursor: pointer; transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+  background: var(--bg-elev-2); color: var(--text-dim);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+.sortchip:hover { border-color: var(--accent); }
+.sortchip.on { background: var(--selected-bg); color: var(--text); border-color: var(--accent); }
+
+/* —— 列设置面板 —— codex P0 #5:从整行插入(推布局 79px)改 ⚙ 下锚定 popover(.settings-wrap 已 relative)。 */
+.sort-cfg {
+  position: fixed; z-index: calc(var(--z-dropdown) + 1); width: min(330px, calc(100vw - 24px));   /* 列配置压同级 settings-pop */
+  display: flex; flex-direction: column; align-items: stretch; gap: var(--space-3);
+  overflow: hidden;
+  padding: var(--space-3) var(--space-4); font-size: var(--fs-md);
+  background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-overlay);
+  box-shadow: var(--shadow);
+}
+.sort-cfg-head { flex: 0 0 auto; font-weight: 650; color: var(--text); }
+.sort-cfg-body { min-height: 0; overflow-y: auto; padding-right: 2px; }
+.sort-cfg-note { color: var(--text-faint); font-size: var(--fs-sm); line-height: 1.5; }
+.sort-cfg-group { min-width: 0; margin: 0; padding: var(--space-2) 0 0; border: 0; border-top: 1px solid var(--border-soft); }
+.sort-cfg-group legend { padding: 0 var(--space-2) 0 0; color: var(--text-dim); font-size: var(--fs-sm); font-weight: 600; }
+.sort-cfg-items { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2) var(--space-3); margin-top: var(--space-2); }
+.sort-cfg-item { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+
+/* —— 列表勾选 / 批量 / 拖拽 —— */
+.col-sel { width: 52px; white-space: nowrap; }
+.col-sel input { cursor: pointer; vertical-align: middle; }
+.drag-h { color: var(--text-faint); cursor: grab; margin-left: var(--space-1); user-select: none; }
+.fund-row[draggable="true"] { cursor: grab; }
+/* 刚加入的占位行:页面数据还在后台重建,只展示名称与「计算中」,不可点开、不可操作 */
+.tag-pending-add { margin-left: 6px; font-weight: 500; color: var(--accent-2-text); background: color-mix(in srgb, var(--accent-2) 14%, transparent); }
+.fund-row.is-pending-add { cursor: default; }
+.fund-row.is-pending-add:hover { background: none; }
+.fund-row.is-pending-add:hover td.col-act { background: var(--bg-solid); }
+.fund-row.is-pending-add td.pending-add-note { color: var(--text-dim); font-size: var(--fs-md); text-align: left; }
+.fund-card.is-pending-add { border-style: dashed; }
+.fc-pending-note { margin-top: var(--space-2); color: var(--text-dim); font-size: var(--fs-md); }
+.bulk-bar {
+  display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap;
+  margin-bottom: var(--space-4); padding: var(--space-2) var(--space-5); font-size: var(--fs-md);
+  background: var(--bg-elev-2); border: 1px solid var(--accent); border-radius: var(--radius-sm);
+}
+/* v1.6.2:刷新按钮旁的"最后刷新 HH:mm:ss"小字(桌面专用) */
+.sort-cfg-more { margin-top: var(--space-3); }
+.sort-cfg-more > summary { cursor: pointer; color: var(--text-dim); font-weight: 600; }
+.sort-cfg-more[open] > .sort-cfg-group { margin-top: var(--space-2); }
+.sort-cfg-reset {
+  flex: 0 0 auto; align-self: flex-end; padding: 4px var(--space-3); font-size: var(--fs-sm);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-elev); color: var(--text-dim); cursor: pointer;
+}
+.sort-cfg-reset:hover { color: var(--accent); border-color: var(--accent); }
+/* ===== v1.0.x 对齐基估宝:添加基金 / 持仓操作 / 减仓 / 设置持仓 ===== */
+
+/* —— 常驻添加基金搜索条 —— */
+/* —— v1.0.2 统一搜索 / 添加条(合并原列表搜索 + 添加搜索)—— */
+/* v1.0.2 round6:搜索框 + ＋添加 合成一个控件 — 共享边框/底色,中间细分隔线,聚焦态由外层容器接管 */
+.searchadd { position: relative; display: flex; align-items: stretch; margin-bottom: var(--space-5); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-solid); transition: border-color 0.15s, box-shadow 0.15s; }
+.searchadd:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+.searchadd-field { position: relative; display: flex; align-items: center; flex: 1 1 auto; }
+/* v1.9.5:🔍 emoji → 内联 SVG;inline-flex + line-height:0 消 svg 基线缝,垂直居中由容器 flex 管 */
+.searchadd-icon { position: absolute; left: 11px; display: inline-flex; line-height: 0; opacity: 0.6; pointer-events: none; }
+.searchadd-field .input { flex: 1 1 auto; border: none; background: none; border-radius: 0; padding-left: 32px; padding-right: 32px; }
+.searchadd-field .input:focus { box-shadow: none; }
+.searchadd-plus { flex: 0 0 auto; white-space: nowrap; padding: 0 var(--space-6); border: none; border-left: 1px solid var(--border-soft); border-radius: 0 var(--radius-sm) var(--radius-sm) 0; background: none; color: var(--text-dim); font-weight: 500; }
+.searchadd-plus:hover { background: var(--bg-elev-2); color: var(--accent); }
+.searchadd-clear { position: absolute; right: 8px; width: 22px; height: 22px; border: none; background: none; color: var(--text-faint); font-size: 18px; line-height: 1; cursor: pointer; border-radius: var(--radius-sm); }
+.searchadd-clear:hover { color: var(--text); background: var(--bg-elev-2); }
+/* 下拉挂在整条控件(.searchadd)下,与输入框 + 「＋ 添加」同宽;手机上即整行宽,名称有空间单行显示。
+   结果行带「加自选 / 加持仓」两个按钮,行高比旧版高,上限按视口收:少盖主内容又至少露出 4~5 行。 */
+.searchadd-dd {
+  position: absolute; top: calc(100% + 4px); left: -1px; right: -1px; z-index: var(--z-dropdown);
+  max-height: min(340px, 55vh); overflow-y: auto; margin: 0; padding: 4px; list-style: none;
+  background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-overlay);
+  box-shadow: var(--shadow);
+}
+/* 分区标头(已在列表 / 可添加):sticky 置顶,滚动时仍可见(不透明底避免下方项透出) */
+.searchadd-dd-hint { position: sticky; top: 0; z-index: 1; padding: var(--space-1) var(--space-3); font-size: var(--fs-sm); color: var(--text-dim); background: var(--bg-solid); border-radius: var(--radius-sm); }
+.searchadd-dd-empty {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-3);
+  padding: var(--space-2) var(--space-3); font-size: var(--fs-md); color: var(--text-dim);
+}
+.searchadd-dd-empty .btn-sm { margin-left: 0; flex: 0 0 auto; }
+/* 搜索结果行(搜索框下拉与添加面板共用):名称 + 代码 · 类型单行省略,右侧加入按钮 / 状态标 */
+.fund-search-row { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); }
+.fund-search-row:hover, .fund-search-row.active { background: var(--bg-elev-2); }
+.fund-search-row.is-tracked { cursor: pointer; }
+.fund-search-row.is-static { cursor: default; }
+.fund-search-main { display: flex; flex: 1 1 auto; flex-direction: column; gap: 1px; min-width: 0; }
+.fund-search-main .search-name, .fund-search-main .search-code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fund-search-actions { display: inline-flex; flex: 0 0 auto; align-items: center; gap: var(--space-2); }
+/* 下拉里「已在列表」行压成单行(名称 + 代码),少占高度,把可添加的结果留在可视区 */
+.searchadd-dd .fund-search-row.is-tracked .fund-search-main { flex-direction: row; align-items: baseline; gap: var(--space-2); }
+.searchadd-dd .fund-search-row.is-tracked .search-code { flex: 0 0 auto; }
+.searchadd-dd-more { padding: 0 var(--space-3) var(--space-1); font-size: var(--fs-sm); color: var(--text-faint); }
+.fund-search-actions .btn-sm { margin-left: 0; }
+/* #4 复审:搜索结果区上下文条 — 说明下方卡片是「你列表中的匹配」,与搜索框下拉「可添加新基金」分清 */
+.search-context { margin: -2px 0 var(--space-4); padding: var(--space-2) var(--space-4); font-size: var(--fs-md); color: var(--text-dim); background: var(--bg-elev); border: 1px solid var(--border-soft); border-radius: var(--radius-sm); }
+
+/* —— v1.0.2 显示设置弹层(脱敏 / 收益 / 自动刷新 / 列)—— */
+.settings-wrap { position: relative; }
+.settings-pop {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: var(--z-dropdown); min-width: 220px;
+  display: flex; flex-direction: column; gap: 2px; padding: var(--space-1);
+  background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-overlay);
+  box-shadow: var(--shadow);
+}
+.settings-row {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-4);
+  width: 100%; padding: var(--space-2) var(--space-3); border: none; background: none; color: var(--text);
+  font-size: var(--fs-md); font-family: inherit; text-align: left; cursor: pointer; border-radius: var(--radius-sm);
+}
+.settings-row:hover { background: var(--bg-elev-2); }
+/* v1.9.40 UI-COPY:移动设置面里的外链行(反馈 / GitHub)复用同一行样式,去掉 <a> 默认下划线 */
+a.settings-row { text-decoration: none; }
+.settings-act { color: var(--text-dim); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+.settings-row .ctl { font-size: var(--fs-sm); }
+
+/* 菜单行样式(.sortsheet-head / .sortsheet-row*):桌面 .rowpop(行操作)与移动底部 sheet 共用。
+   codex P0 #4:桌面 RowActionSheet 已改 .rowpop 锚定 popover、桌面排序用 sortchips,
+   故 .sortsheet / .sortsheet-scrim 容器只在移动端出现(完整样式见 mobile.css @media),
+   桌面居中基线已删(原 v1.6.11 review fix 给的那版,现无桌面消费方)。 */
+.sortsheet-head { padding: var(--space-3) var(--space-3) var(--space-2); font-size: var(--fs-md); font-weight: 600; color: var(--text-dim); }
+.sortsheet-head-sort { display: flex; align-items: center; justify-content: space-between; }
+.sortsheet-handle { display: none; }
+.sortsheet-close { border: 0; background: none; color: var(--text-dim); font: inherit; cursor: pointer; }
+.sortsheet-group { margin: 0; padding: var(--space-1) 0 0; }
+.sortsheet-group-label, .sortmore-group-label {
+  padding: var(--space-2) var(--space-3) var(--space-1); color: var(--text-faint);
+  font-size: var(--fs-sm); font-weight: 600; letter-spacing: 0.04em;
+}
+.sortsheet-row {
+  display: block; width: 100%; padding: var(--space-3) var(--space-4);
+  border: none; background: none; color: var(--text);
+  font: inherit; font-size: var(--fs-base); text-align: left;
+  border-radius: var(--radius-sm); cursor: pointer;
+}
+.sortsheet-row:hover, .sortsheet-row:active { background: var(--bg-elev-2); }
+.sortsheet-row.on { background: var(--bg-elev-2); color: var(--accent); font-weight: 600; }
+.sortsheet-row:disabled { opacity: 0.4; cursor: not-allowed; }
+.sortsheet-note { display: block; margin-top: 2px; font-size: var(--fs-sm); font-weight: 400; color: var(--text-dim); }
+.sortsheet-row-danger { color: var(--lo); }
+.sortsheet-row-danger:hover, .sortsheet-row-danger:active { background: rgba(255, 93, 93, 0.08); }
+
+/* codex P0 #4:桌面行操作 = 锚定 ⋯ 下方的小 popover(移动端仍底部 sheet,见上 sortsheet)。
+   透明全屏 scrim 仅承担点外关闭;.rowpop position:fixed + 视口坐标 + portal 到 body。 */
+.rowpop-scrim { position: fixed; inset: 0; z-index: var(--z-popover); }
+.rowpop {
+  position: fixed; z-index: calc(var(--z-popover) + 1); min-width: 168px;   /* 菜单压自己 scrim */
+  max-height: calc(100vh - 16px); overflow-y: auto;   /* v1.6.47 fold:极矮视口上下都放不下时滚动兜底,不裁剪菜单项 */
+  display: flex; flex-direction: column; gap: 2px; padding: var(--space-1);
+  background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-overlay);
+  box-shadow: var(--shadow-lg);
+}
+.rowpop .sortsheet-head { padding: var(--space-1) var(--space-4) var(--space-1); }
+.rowpop .sortsheet-row { font-size: var(--fs-md); padding: var(--space-2) var(--space-4); }
+
+/* 搜索结果状态标(SearchAddBar / AddFundModal 共用):已持仓(流程蓝灰)/ 自选(蓝)/ 可添加(青) */
+.addbar-tag { flex: 0 0 auto; font-size: var(--fs-sm); font-weight: 600; padding: 1px 7px; border-radius: var(--radius-sm); line-height: 1.6; }
+.addbar-tag-held { color: var(--state-flow); background: color-mix(in srgb, var(--state-flow) 14%, transparent); }
+.addbar-tag-watch { color: var(--qdii); background: rgba(90, 140, 255, 0.14); }
+/* —— 减仓快捷份额 chips —— */
+.chip-row { display: flex; gap: var(--space-1); margin-bottom: var(--space-2); }
+.frac-chip { font-size: var(--fs-sm); padding: 4px var(--space-4); border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--bg-elev-2); color: var(--text-dim); cursor: pointer; transition: background-color 0.15s, border-color 0.15s, color 0.15s; }
+.frac-chip:hover:not(:disabled) { color: var(--text); border-color: var(--accent); }
+.frac-chip.on { background: var(--selected-bg); color: var(--text); border-color: var(--accent); }
+.frac-chip:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* —— 设置持仓:日期模式标签行 + 小号 seg —— */
+.form-label-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin-bottom: 4px; }
+.form-label-row .form-label { margin-bottom: 0; }
+.seg-sm button { padding: 3px var(--space-3); font-size: var(--fs-sm); }
+.form-label-row .btn-sm { margin-left: 0; }
+/* 调整持仓「当前 / 保存后」对照:数字右对齐等宽;保存后没变的格子淡化,变了的加粗 */
+.setpos-compare { width: 100%; margin: var(--space-2) 0 var(--space-5); border-collapse: collapse; font-size: var(--fs-md); font-variant-numeric: tabular-nums; }
+.setpos-compare th, .setpos-compare td { padding: 5px var(--space-2); border-bottom: 1px solid var(--border-soft); white-space: nowrap; }
+.setpos-compare thead th { font-size: var(--fs-sm); font-weight: 500; color: var(--text-faint); text-align: right; }
+.setpos-compare tbody th { padding-left: 0; font-weight: 400; color: var(--text-dim); text-align: left; }
+.setpos-compare td { text-align: right; }
+.setpos-compare td.same { color: var(--text-faint); }
+.setpos-compare td.chg { font-weight: 700; }
+
+/* —— 列表"操作"列 + 超小按钮 —— */
+/* v1.1.0 复审#2 操作列固定右侧:
+   - 按钮始终可见(去掉原 hover 才显的 opacity:0 → 直接解决「按钮不突出」)
+   - sticky right:0 贴右缘成「操作轨」,表格横滚时也不丢
+   - 不透明底 --bg-solid + 左分隔线,与其余透明单元格区分,读作独立列
+   - 表头角格 z-index 最高,压过 sticky 表头(z2)与 sticky 列(z1) */
+.fund-table .col-act { text-align: center; white-space: nowrap; position: sticky; right: 0; border-left: 1px solid var(--border-soft); }
+.fund-table td.col-act { z-index: 1; background: var(--bg-solid); }
+.fund-table th.col-act { z-index: 3; }   /* th 已 sticky top:56px;此处叠加 right:0 成双向角格 */
+.fund-row:hover td.col-act, .fund-row:focus-within td.col-act { background: var(--bg-elev-2); }
+/* v1.6.10 P1:桌面行操作 ⋯ 按钮(替代 v1.6.2 的 3 个文本按钮)。
+   只显示 ⋯ 让估值列保持干净。 */
+.row-more {
+  min-width: 28px; height: 24px; padding: 0 var(--space-2);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-elev); color: var(--text-dim);
+  font-size: 16px; line-height: 1; cursor: pointer;
+}
+.row-more:hover { background: var(--bg-elev-2); color: var(--text); }
+/* 移动行的交互与文字基础样式；Demo2 网格、密度与分隔线由 cockpit.css 统一覆盖。 */
+.mrow { padding: 6px var(--space-4); line-height: 1.4; border-radius: var(--radius-sm); background: var(--bg-elev); border: 1px solid var(--border-soft); cursor: pointer; outline: none; }
+.mrow:focus-visible { border-color: var(--accent); }
+.mrow-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; font-size: var(--fs-base); }
+.mrow-rate { flex: 0 0 auto; font-variant-numeric: tabular-nums; font-weight: 600; font-size: var(--fs-base); }
+.mrow-src { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mrow-time { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+.mrow-money { flex: 1 1 auto; min-width: 0; }
+.mrow-today { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+.mrow-cleared-preview { display: block; max-width: 100%; color: var(--text-faint); font-size: var(--fs-sm); font-weight: 400; line-height: 1.25; overflow-wrap: anywhere; }
+/* QDII alpha 风险标签:橙边 + 高对比度,与普通 QDII 蓝色标签视觉区分 */
+.tag-qdii-alpha {
+  background: rgba(255, 152, 0, 0.18) !important;
+  color: var(--state-risk) !important;
+  border: 1px solid rgba(255, 152, 0, 0.5);
+}
+
+/* —— v1.0.2 工具栏密度:实时/缓存状态点 + 更多排序菜单 —— */
+.live-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: var(--space-1); vertical-align: middle; }
+.live-dot.is-live { background: var(--accent-2); }
+.live-dot.is-cache { background: var(--text-faint); }
+.sortmore-wrap { position: relative; display: inline-flex; }
+.sortmore-pop {
+  position: fixed; z-index: var(--z-dropdown); min-width: 190px;
+  max-width: calc(100vw - 24px); overflow-y: auto;
+  display: flex; flex-direction: column; gap: 2px; padding: 5px;
+  background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-overlay);
+  box-shadow: var(--shadow);
+}
+.sortmore-group { display: flex; flex-direction: column; padding-top: var(--space-1); border-top: 1px solid var(--border-soft); }
+.sortmore-group:first-of-type { margin-top: var(--space-1); }
+.sortmore-row { padding: 7px var(--space-3); border: none; background: none; color: var(--text); font-size: var(--fs-md); font-family: inherit; text-align: left; cursor: pointer; border-radius: var(--radius-sm); white-space: nowrap; }
+.sortmore-row:hover { background: var(--bg-elev-2); }
+.sortmore-row.on { color: var(--accent); }
+.sortmore-row:disabled { cursor: not-allowed; opacity: 0.5; }
+
+/* v1.6.40 #4:「筛选(N)」合并 popover(风险 / 收益质量 / 标签)—— 复用 settings-pop 锚定模式 */
+.filter-wrap { position: relative; }
+.filter-btn {
+  display: inline-flex; align-items: center; min-height: var(--tap-sm);   /* 与排序组 / 图标钮同高 34px */
+  font-size: var(--fs-sm); color: var(--text-dim); white-space: nowrap; cursor: pointer;
+  background: var(--bg-elev-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 0 var(--space-3); transition: border-color 0.15s, color 0.15s;
+}
+.filter-btn:hover { border-color: var(--accent); color: var(--text); }
+.filter-btn.on { color: var(--accent); border-color: var(--accent); }
+.filter-pop {
+  position: absolute; top: calc(100% + 6px); left: 0; z-index: var(--z-dropdown);
+  min-width: 240px; max-width: 320px;
+  display: flex; flex-direction: column; gap: var(--space-3);
+  padding: var(--space-4); border-radius: var(--radius-overlay);
+  background: var(--bg-elev); border: 1px solid var(--border);
+  box-shadow: var(--shadow-lg);
+}
+.filter-group { display: flex; flex-direction: column; gap: var(--space-2); }
+.filter-group-label { font-size: var(--fs-sm); font-weight: 600; color: var(--text-faint); }
+.filter-chips { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.fpchip {
+  font-size: var(--fs-sm); color: var(--text-dim); cursor: pointer; min-height: var(--tap-sm);
+  background: var(--bg-elev-2); border: 1px solid var(--border-soft); border-radius: var(--radius-sm);
+  padding: var(--space-1) var(--space-3); transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+.fpchip:hover { border-color: var(--accent); color: var(--text); }
+.fpchip.on { background: var(--selected-bg); border-color: var(--accent); color: var(--text); }
+.filter-clear { font-size: var(--fs-sm); color: var(--text-dim); background: none; border: 0; cursor: pointer; padding: var(--space-1) 0; text-align: left; }
+.filter-clear:hover { color: var(--accent); }
+/* v1.6.40 #3:卡片底部「走势/重仓」按钮(.fc-actions/.fc-act-btn)已删 —— 整卡点开详情后由抽屉内 tab 切换。 */
+
+/* 工具栏图标按钮"激活态"(卡片重仓开关点亮) */
+.icon-btn.on { color: var(--accent-2-text); border-color: var(--accent-2-text); background: var(--bg-elev-2); }
+
+/* ===== v1.1.0 #7 收益色克制(借鉴基估宝:满屏红绿降躁)=====
+   次要"涨跌幅"(卡片最新/估值涨跌、列表估值/最新列、移动行估值)用降饱和 --up-soft/--down-soft;
+   关键"收益"(持有收益/当日收益/资产总额)与抽屉 hero 仍走 --up/--down 全饱和高亮,不在此列。
+   特异性 0,2,0 盖过 .up/.down(0,1,0),不影响未加 .cell-rate/.mrow-rate 的关键数字。 */
+.cell-rate.up, .mrow-rate.up { color: var(--up-soft); }
+.cell-rate.down, .mrow-rate.down { color: var(--down-soft); }
+/* v1.6.4:刷新按钮 loading 时 ↻ 旋转动画 —— 用户能立刻看到"我点了,在转",
+   避免反复点击。aria-busy 让 a11y 也能读出 loading 状态。 */
+.fc-refresh-arrow { display: inline-block; transition: transform 0.15s; }
+.fc-refresh.is-loading .fc-refresh-arrow {
+  animation: fc-spin 0.9s linear infinite;
+}
+@keyframes fc-spin { to { transform: rotate(360deg); } }
+/* v1.6.13:自动刷新倒计时进度环 —— 覆盖在按钮外圈,12 点起逆消减(rotate -90 起点在顶)。
+   stroke-dashoffset 由 RefreshButton 按剩余比例算;transition 让每个 250ms tick 平滑过渡。 */
+.fc-refresh-ring { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); pointer-events: none; }
+.fc-refresh-ring-track { fill: none; stroke: var(--border-soft); stroke-width: 2; }
+.fc-refresh-ring-arc { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; transition: stroke-dashoffset 0.25s linear; }
+@media (prefers-reduced-motion: reduce) {
+  .fc-refresh-ring-arc { transition: none; }
+}
+/* 刷新状态文字(刷新中 / 已更新 · 截至 HH:MM:SS / 数据未变 / 后台更新中 / 失败)悬浮在按钮左侧、不占布局:
+   按钮始终紧贴主题切换 / 用户菜单,文字出现与消失都不推挤顶栏;向左溢出不会撑出文档横向滚动。
+   (v1.12.9 曾改为固定 190px 占位列,按钮被空白挤离右上角,v1.12.10 改回紧贴并悬浮。) */
+.fc-refresh-wrap { position: relative; display: inline-flex; align-items: center; flex: none; }
+.fc-refresh-status {
+  position: absolute; right: calc(100% + 6px); top: 50%; transform: translateY(-50%);
+  max-width: 240px; overflow: hidden; text-overflow: ellipsis;
+  font-size: var(--fs-sm); color: var(--text-faint); white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.fc-refresh-status.is-ok { color: var(--accent); }
+.fc-refresh-status.is-cache { color: var(--state-wait); }
+.fc-refresh-status.is-error { color: var(--state-risk); }
+.fc-refresh.is-error { border-color: color-mix(in srgb, var(--state-risk) 50%, var(--border)); }
+
+/* 估值所属净值日固定跟随主数，列配置或窄屏不再隐藏日期。 */
+.cell-valuation-date { display: block; color: var(--text-faint); font-size: var(--fs-sm); font-weight: 400; white-space: nowrap; }
+
+@media (max-width: 640px) {
+  /* 手机顶栏只给短文案(RefreshButton compact),再以宽度上限兜底,不盖到左侧品牌。 */
+  .fc-refresh-status { max-width: 96px; }
+}

@@ -1,0 +1,12 @@
+# Fund Cockpit 内存看门狗日志轮转 —— 装到 /etc/logrotate.d/fund-cockpit-mem-watchdog。
+# 每天轮转、保留 30 天、压缩旧日志(比项目惯例的 14 天长:每 10 分钟一行读数,当内存流水回看用)。
+# copytruncate:cron 每次新进程追加写,无需 reload/重开 fd。
+/var/log/fund-cockpit/mem_watchdog.log {
+    daily
+    rotate 30
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

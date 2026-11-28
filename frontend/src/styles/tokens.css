@@ -1,0 +1,217 @@
+:root {
+  /* Demo2：蓝灰页面底与实体面板，层级主要靠边框和留白。 */
+  --bg: #0b1220;
+  --bg-elev: #151e2e;
+  --bg-elev-2: #1b2638;
+  --bg-elev-3: #26354c;
+  --bg-solid: #151e2e;
+  --border: rgba(255, 255, 255, 0.10);
+  --border-soft: rgba(255, 255, 255, 0.06);
+  --text: #edf2fa;
+  --text-strong: #ffffff;
+  --text-dim: #a5b3c6;
+  /* v1.6.47 codex fold #3:#6b7484(3.61:1)→ #848da0 —— 卡片底 #141c2e 上 5.1:1、
+     玻璃合成底 ~#1a2233 上 4.77:1,辅助小字过 WCAG AA(4.5:1);与 --text-dim 保持层级距离。
+     日期 / 说明小字再提亮一档 #848da0 → #8f99ad:卡片底 5.83:1、次级面板底 5.31:1,仍低于 --text-dim(7.85:1)。 */
+  --text-faint: #8f99ad;
+  --returns-date: #9aa6ba;
+  /* 中国习惯:涨红跌绿(不抄参考项目的美式绿涨红跌) */
+  --up: #ff7e86;
+  --down: #42d3a4;
+  --flat: #9aa4b2;
+  /* v1.1.0 #7 收益色克制:次要"涨跌幅"(估值/最新涨幅)走降饱和变体,
+     关键"收益"(持有收益/当日收益/资产总额)仍走 --up/--down 全饱和高亮 */
+  --up-soft: #e98b93;
+  --down-soft: #71bea3;
+  /* v1.9.42 语义状态色与涨跌红绿彻底分流：等待=黄、低可信/风险=橙、
+     锁定/确认/普通流程=蓝灰；红绿只承担数值方向与明确成功/错误。 */
+  --state-wait: #d6a43a;
+  --state-risk: #e9823b;
+  --state-flow: #7d9bc4;
+  /* 正常等待(待披露 / 在途)用弱化的等待色，橙黄留给低可信、缺失与异常。
+     引用同元素上的主题变量，亮色主题覆盖 --state-wait / --text-dim 后随之变化。 */
+  --state-wait-soft: color-mix(in srgb, var(--state-wait) 72%, var(--text-dim));
+  --confirm: var(--state-flow);
+  --warn: var(--state-wait);
+  --qdii: #5a8cff;
+  --ok: #4caf50;
+  --err: #f44336;
+  /* 主色：蓝色操作、青色预估线；实底按钮使用配套前景。 */
+  --accent: #72a0ff;
+  --accent-on: #0b172e;
+  /* 主色文字落在主色淡底标签上(盘中实时等)单独成 token:暗色与主色一致,亮色加深守住 AA。 */
+  --accent-text: var(--accent);
+  --selected-bg: color-mix(in srgb, var(--accent) 14%, var(--bg-elev-2));
+  --accent-2: #22d3ee;
+  /* 青色前景与同源描边单独成 token：暗色与品牌青一致；亮色需加深以守住小字 AA。 */
+  --accent-2-text: var(--accent-2);
+  --lo: #ff5d5d;
+  /* 视觉尺寸真源：卡片 6、控件 4、弹层 8；旧变量保留为兼容别名。 */
+  --radius-card: 6px;
+  --radius-control: 4px;
+  --radius-overlay: 8px;
+  /* v1.13.3 首页改版：汇总页大面板(今日预估 / 总资产 / 市场分布等)用更大的圆角与轻投影，其余页面仍用卡片 6px。 */
+  --radius-panel: 12px;
+  --shadow-panel: none;
+  --radius: var(--radius-card);
+  --radius-sm: var(--radius-control);
+  --shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
+  --shadow-lg: 0 4px 12px rgba(0, 0, 0, 0.18);
+  /* v1.9.42:8px 基础间距体系(半档 4px；常用 8/12/16/24px)。--space-N 是旧消费方
+     的兼容别名，收敛掉 6/10/14px 三个近似档，避免组件各自微调。 */
+  --space-half: 4px;
+  --space-unit: 8px;
+  --space-md: 12px;
+  --space-lg: 16px;
+  --space-xl: 24px;
+  --space-1: var(--space-half);
+  --space-2: var(--space-unit);
+  --space-3: var(--space-md);
+  --space-4: var(--space-md);
+  --space-5: var(--space-lg);
+  --space-6: var(--space-lg);
+  /* v1.6.29:字号阶梯 —— 收口 12/13/14 三档散落字号(body 基准仍是 14px/1.5)。
+     语义档:sm(辅助/角标 12)/ md(次级正文 13)/ base(基准正文 14,= body font-size)。
+     同样与主题无关,无 light override;本轮只定义,旧值后续渐进迁移。
+     日期、说明与状态文字以 sm 为下限,不再另设更小一档。 */
+  --fs-sm: 12px;
+  --fs-md: 13px;
+  --fs-base: 14px;
+  --fs-title: 17px;
+  --fs-display: 24px;
+  --motion-fast: 160ms;
+  --motion-panel: 180ms;
+  /* v1.6.25:移动端触控热区档位(仅 mobile.css @media ≤640px 引用,桌面不放大)。
+     原先 38/34/30/40 这些尺寸散落在 mobile.css 各处当 magic number,收拢成 4 档 token:
+       --tap-lg  详情主操作与弹层关闭 ×、行内 ⋯ 的扩展热区,WCAG 2.5.5 / Material 48dp 方向的舒适档
+       --tap     标准交互控件:btn / ctl / tab / icon-btn
+       --tap-sm  紧凑控件:次级按钮 / 筛选 chip / 配置图标按钮(齿轮/刷新/排序▲▼)
+       --tap-icon 最小图标点击热区:搜索清除 ×
+     与触控热区无关的纯视觉尺寸(padding/font)不在此列;改这里即统一调整全站移动触控档。 */
+  --tap-lg: 44px;   /* v1.6.47 fold #4:40→44(--tap 升 40 后保持档距) */
+  --tap: 40px;      /* v1.6.47 fold #4:38→40 —— 标准交互控件热区上调(WCAG 2.5.5 方向) */
+  --tap-sm: 34px;
+  --tap-icon: 30px;
+  /* v1.6.27:z-index 分层 token — 收口散落的 10/15/20/21/28/29/30/40/41/200 magic number。
+     同层「面板压自己 scrim」用 calc(+1) 保持(drawer 21 / rowpop 29 / sort-cfg 41),
+     overlay-zindex.spec.ts 守的叠放不等式(12 条相对断言 + 7 层高于 app-header 的循环)靠这点不破。
+     两条 popover 带不可合并:--z-popover(28,子模态 rowpop/sortsheet,必须 < modal)
+     vs --z-dropdown(40,工具栏锚定下拉,在 modal 之上、不与 modal 共存)——
+     合并会把 sortsheet 顶到 modal 之上,违反 spec 第 60 行 sortsheet-scrim < modal-scrim 断言。
+     表格内 sticky 1/2/3(th / col-act 角)是局部 flow,不在分层范围,保留原值不动。 */
+  --z-header: 10;
+  --z-mobilebar: 15;
+  --z-drawer: 20;
+  --z-popover: 28;
+  --z-modal: 30;
+  --z-dropdown: 40;
+  --z-toast: 200;
+  /* 页面与 sticky 表头使用实体底色。 */
+  --app-bg: var(--bg);
+  --th-bg: var(--bg-elev);
+  /* 骨架屏:底色 + 扫光带 */
+  --skel-base: rgba(255, 255, 255, 0.05);
+  --skel-hi: rgba(255, 255, 255, 0.13);
+}
+
+/* —— 亮色主题：跟随系统或手动切换时 <html data-theme=light> —— */
+:root[data-theme="light"] {
+  --bg: #f3f6fb;
+  --bg-elev: #ffffff;
+  --bg-elev-2: #f6f8fc;
+  --bg-elev-3: #e2e8f1;
+  --bg-solid: #ffffff;
+  --border: rgba(15, 23, 42, 0.12);
+  --border-soft: rgba(15, 23, 42, 0.07);
+  --text: #16243a;
+  --text-strong: #020617;
+  --text-dim: #475569;
+  /* v1.6.47 codex fold #3:#94a3b8(2.56:1)→ #5f6e85 —— 白卡 5.18:1、页面底
+     #eef2f7(页脚等透明区)4.61:1,两类实际背景都过 AA(首版 #64748b 页面底仅
+     4.23 被 review 点出);仍亮于 --text-dim(#475569)保层级。 */
+  --text-faint: #5f6e85;
+  --returns-date: var(--text-faint);
+  /* 涨跌色在浅底下略加深更清晰(仍是中式红涨绿跌) */
+  --up: #d33141;
+  --down: #087e62;
+  --flat: #64748b;
+  --up-soft: #b84e57;
+  --down-soft: #35785f;
+  /* 语义状态色浅底加深变体：纯文字与 14% 同色标签底均守住 4.5:1。 */
+  --state-wait: #82540a;
+  --state-risk: #9b440f;
+  --state-flow: #445d84;
+  --confirm: var(--state-flow);
+  --warn: var(--state-wait);
+  --qdii: #3a6fe0;
+  --ok: #2e9e3f;
+  --err: #d32f2f;
+  --accent: #2563eb;
+  --accent-on: #ffffff;
+  /* #1d4ed8 在主色 16% 淡底上 5.67:1(#2563eb 仅 4.07)。 */
+  --accent-text: #1d4ed8;
+  --accent-2: #0891b2;
+  /* #0b6b83 在页面底上 5.42:1，在品牌青 14% 标签底上仍 ≥4.63:1。 */
+  --accent-2-text: #0b6b83;
+  --shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+  --shadow-lg: 0 4px 12px rgba(15, 23, 42, 0.10);
+  --shadow-panel: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 20px rgba(15, 23, 42, 0.05);
+  --app-bg: var(--bg);
+  --th-bg: var(--bg-elev);
+  --skel-base: rgba(15, 23, 42, 0.07);
+  --skel-hi: rgba(15, 23, 42, 0.13);
+}
+
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; margin: 0; }
+/* 常驻滚动条槽:首载骨架屏比正文矮,滚动条出现 / 消失会改版心宽,顶栏右侧随之左右跳;覆盖型滚动条平台无影响。 */
+html { scrollbar-gutter: stable; }
+body {
+  background: var(--app-bg);
+  color: var(--text);
+  font: 14px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", Roboto, Arial, sans-serif;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  transition: background-color var(--motion-panel) ease, color var(--motion-panel) ease;
+}
+
+/* —— 共享实体面板与描边(各 block 再补独有属性) —— */
+.app-header,
+.table-wrap,
+.modal,
+.drawer,
+.search-results {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+}
+/* —— 视觉打磨 —— */
+/* 键盘焦点环(鼠标点击不显示);低特异性 :where 便于个别覆盖 */
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+/* 鼠标点击不残留浏览器默认焦点框；输入控件仍保留自身 :focus 边框。 */
+:where(button, a, [tabindex]):focus:not(:focus-visible) { outline: none; }
+::selection { background: rgba(76, 141, 255, 0.32); color: #fff; }
+
+/* 滚动条(明暗跟随变量) */
+* { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+*::-webkit-scrollbar { width: 9px; height: 9px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb {
+  background: var(--border); border-radius: 6px;
+  border: 2px solid transparent; background-clip: padding-box;
+}
+*::-webkit-scrollbar-thumb:hover { background: var(--text-faint); }
+
+/* 只过渡可见状态，不改变控件尺寸与位置。 */
+.vtab, .seg button, .view-toggle button, .ctl, .menu-item {
+  transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease, color var(--motion-fast) ease;
+}
+
+/* 尊重系统"减少动效"偏好 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important; animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important; scroll-behavior: auto !important;
+  }
+}

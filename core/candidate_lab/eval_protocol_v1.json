@@ -1,0 +1,83 @@
+{
+  "protocol": "candidate_lab_eval_v1",
+  "unit": "percentage_points",
+  "reference_implementation": "core/candidate_lab/scoring.py",
+  "sample": {
+    "eligible_only": true,
+    "exclude": ["diagnostic", "backfill", "revised_label", "excluded_candidate"],
+    "label": "error_history.official of the same nav_date (production pairing chain)",
+    "candidate_error": "prediction.rate - official, raw, no bias correction",
+    "baseline_error": "error_history.diff_display of the same nav_date",
+    "common_dates_only": true
+  },
+  "scoring_window": {
+    "length": 20,
+    "unit": "most recent eligible common paired samples, in nav_date order",
+    "warmup_rows": 0,
+    "compare": "raw candidate error vs displayed baseline error",
+    "stale_max_lag_days": 7,
+    "stale_rule": "calendar days between the evaluation date and the latest nav_date in the window"
+  },
+  "statistics": {
+    "mae": "arithmetic mean of absolute errors over the window",
+    "bias": "arithmetic mean of signed errors over the window",
+    "p90": "nearest rank: sort absolute errors ascending and take the element at 1-based rank max(1, ceil(0.9 * n))",
+    "halves": "the first n // 2 samples and the remaining samples, in nav_date order",
+    "relative_gain": "(baseline_mae - candidate_mae) / baseline_mae; 0 when baseline_mae <= 1e-12",
+    "tolerance": 1e-12
+  },
+  "promotion": {
+    "min_samples": 20,
+    "min_absolute_gain_pp": 0.03,
+    "min_relative_gain": 0.08,
+    "p90_max_degradation": 0.05,
+    "value": "baseline_mae - candidate_mae >= 0.03 or relative_gain >= 0.08",
+    "bias": "abs(candidate_bias) <= abs(baseline_bias) + tolerance",
+    "p90": "candidate_p90 <= baseline_p90 * 1.05 + tolerance",
+    "stability": "mean(abs baseline_error - abs candidate_error) >= -tolerance on each half"
+  },
+  "batch_control": {
+    "family": "every (fund, challenger) pair evaluated in the weekly batch, promoted or not, roll-back tests included",
+    "evaluated": "a pair is evaluated when it has at least min_samples eligible common samples, the fund is not in cooldown, the challenger is not barred and still has retry budget",
+    "test": "one-sided paired t-test on d = abs(baseline_error) - abs(candidate_error) over the scoring window, H1: mean(d) > 0, n - 1 degrees of freedom; when the sample standard deviation of d is 0 the p-value is 0 if mean(d) > 0 and 1 otherwise",
+    "method": "benjamini_hochberg",
+    "q": 0.10,
+    "procedure": "sort the m adjusted p-values ascending; k is the largest 1-based rank with p_(k) <= k / m * q; the pairs ranked 1..k pass; no pair passes when no such k exists",
+    "per_fund": "at most one challenger promoted per fund per batch; variants of one fund never count as separate confirmations",
+    "winner": "among a fund's challengers that pass every promotion gate and the batch control: the largest absolute MAE gain; ties go to the lower candidate MAE, then to the earlier position in contract.CANDIDATES",
+    "retry": {
+      "unit": "attempts are counted per (fund, challenger) by evaluation date over the trailing 60 CN trading days, the current attempt included",
+      "min_new_samples_between_attempts": 5,
+      "max_attempts_per_60_trading_days": 3,
+      "p_value_adjustment": "p multiplied by the attempt number within the window, capped at 1"
+    }
+  },
+  "cadence": {
+    "evaluation": "weekly, on the first CN trading day of the week, using samples paired before that day",
+    "max_switches_per_fund_per_week": 1,
+    "cooldown_trading_days_after_switch": 20,
+    "cooldown_scope": "neither a promotion nor a roll-back happens for the fund while it is in cooldown"
+  },
+  "rollback": {
+    "standard": "a roll-back is a promotion of the previous champion over the current one: same sample rules, scoring window, promotion gates and batch control, evaluated on common samples dated after the switch",
+    "old_champion": "keeps being recorded and scored after a switch",
+    "bar_trading_days_after_rollback": 40,
+    "bar_scope": "the rolled-back challenger is not evaluated for the fund during the bar"
+  },
+  "false_promotion_trial": {
+    "when": "before the first display switch; changing this protocol after the trial restarts forward validation from the change date",
+    "equal_skill": {
+      "purpose": "false promotion rate when the challenger is exactly as accurate as the baseline",
+      "method": "split the calendar into consecutive blocks of 5 CN trading days; for every block draw one fair coin and, on heads, swap candidate_error and baseline_error for all funds on all dates of the block; run the full pipeline (windows, gates, batch control, retry, cooldown) on the swapped data",
+      "replications": 200,
+      "seed": 20261117,
+      "report": "share of evaluated (fund, challenger) pairs promoted, averaged over replications, and the mean number of promotions per weekly batch",
+      "acceptance": "average promoted share <= 0.05"
+    },
+    "clearly_worse": {
+      "purpose": "sanity check that a challenger carrying no information is not promoted",
+      "method": "replace the challenger's predictions by its own predictions from another date (lag 1 to 5 CN trading days), keeping the calendar and the cross-fund structure; run the full pipeline",
+      "acceptance": "promoted share <= 0.01"
+    }
+  }
+}

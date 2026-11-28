@@ -1,0 +1,63 @@
+# Fund Cockpit Web 依赖
+# Python 3.10+（需要 X | None 联合类型、match/case、zoneinfo 标准库）
+# 版本范围按当前已验证版本锁定下限，主版本上限避免破坏性升级
+
+# Web 服务
+fastapi>=0.135,<1.0
+uvicorn[standard]>=0.44,<1.0
+python-multipart>=0.0.26,<1.0
+# fastapi 间接拽 pydantic;显式列出避免版本失控
+pydantic>=2.0,<3.0
+
+# 数据处理(numpy 2.0 ABI 兼容矩阵:pandas 2.2.2+ / scipy 1.13+ / sklearn 1.5+)
+pandas>=2.2.2,<3.1
+numpy>=2.0,<3.0
+
+# 网络请求
+requests>=2.32,<3.0
+urllib3>=2.0,<3.0
+
+# 终端输出
+rich>=13.0,<15.0
+
+# 科学计算与机器学习(scipy 1.13 / sklearn 1.5 起完整支持 NumPy 2.0 ABI)
+scipy>=1.13,<2.0
+scikit-learn>=1.5,<2.0
+
+# A 股交易日历(v1.6.36 SellModal「15:00 前/后」radio 算下一交易日)。仅借库的「政府节假日」
+# 数据,交易日口径由 core/trading_calendar 自判:交易所交易日 = 周一~周五 − 交易所独有休市日 −
+# 政府节假日 —— 调休补班周末是政府工作日但沪深休市,被排除(codex v1.6.53 P1,不直接用库 find_workday)。
+# 数据来源:维护者每年初更新国务院节假日通知 → 库内置静态数据,无运行时网络请求;上游未发版的
+#   年份可由 core/cn_calendar_overlay 覆盖层补(Plan B,随代码 Review + Gate 发布)。
+# floor >=1.11 是覆盖当前年(2026)的最低版,作为永久下限(codex v1.6.53 P2:防全新装到缺
+#   当前年数据的旧版)。★ 2026-09 起 CI 与 prod 按 requirements.lock 精确安装(版本钉在
+#   requirements.prod-pins.txt),prod 不再自动升级:
+#   - deploy.sh 与每周 cron 只跑 `refresh_calendar.py --check`(覆盖年限 = 上游 + 覆盖层;当前年缺失、
+#     覆盖层不合法即失败,不升级不重启)
+#   - 年度维护:上游发布次年数据后改 pins 的 chinese-calendar 版本 → 重编 lock → Review + Gate 发布;
+#     上游未发版而 gov.cn 已发布通知时可先录入覆盖层
+#   - verify_all:当前年缺失、覆盖层不合法或探测失败硬失败;12 月起次年缺失也硬失败,11 月及以前仅 WARN
+# 详见 docs/DEPLOY.md「日历数据维护」。
+chinese-calendar>=1.11,<2.0
+
+# 密码哈希
+bcrypt>=4.0,<5.0
+
+# 配置:本地 .env 环境变量加载(prod 用 systemd Environment=,load_dotenv override=False 让其优先)
+python-dotenv>=1.0,<2.0
+
+# Linux 生产环境性能
+uvloop>=0.19,<1.0
+gunicorn>=22.0,<24.0
+
+# 测试
+httpx>=0.28,<1.0
+pytest>=8.0,<10.0
+# 后端全量测试多进程并行(verify_all / Release Gate 用 -n auto;单测调试照旧串行)
+pytest-xdist>=3.6,<4.0
+
+# Lint / 安全扫描(配置见 pyproject.toml):verify_all 任何跑后端的模式都跑 ruff;bandit 在
+# --release 与 --lint 跑;CI 后端 job 两者都跑。
+# ruff   — Python lint(E/F/W,忽略 E501);bandit — web/core/scripts 安全扫描(Medium+ 门禁)
+ruff>=0.15,<1.0
+bandit>=1.9,<2.0

@@ -1,0 +1,12 @@
+# Fund Cockpit 候选记账台日志轮转 —— 装到 /etc/logrotate.d/fund-cockpit-candidate-lab。
+# 默认策略(对齐项目惯例):每天轮转、保留 14 天、压缩旧日志。
+# copytruncate:cron 每次新进程追加写,无需 reload/重开 fd。
+/var/log/fund-cockpit/candidate_lab.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

@@ -1,0 +1,728 @@
+import { useCallback, useEffect, useId, useMemo, useState } from 'react'
+import { ApiError, api } from '../api/client'
+import type { NavHistoryPayload, Position } from '../api/types'
+import { dirClass, fmtMoney, fmtNav, fmtPct, toNum } from '../format'
+import { bjtDateDaysAgo } from '../businessDate'
+import { holdingPnlRate, pnlAmount, signed } from '../pages/funds/utils'
+import Modal from './Modal'
+
+// 设置持仓(加入 / 录入 / 调整):总成本是持久化真源,保存一律提交 份额 + 总成本。两种填法 ——
+//   份额 + 成本价(调整默认,对应招商银行等 App 的「持有份额 · 成本单价」):总成本 = 份额 × 成本价;
+//   金额 + 收益(新录入默认):按最新官方净值折算份额,成本 = 金额 − 收益,
+//     与支付宝 / 天天基金「持有金额 · 持有收益」的展示口径一致。
+// 调整已有持仓时两种填法都先回填当前值,并列出「当前 / 保存后」对照;没动过的字段按原始精度保留,
+// 不因显示取整悄悄改写成本(成本价只显示 4 位,真源总成本 8 位)。
+// create = 基金尚未加入(从搜索「加持仓」进入):一次 POST 建行并写入份额 / 成本,不经过先加自选再改。
+// v1.12.59 已收现金分红(录入 / 调整的「份额 + 成本价」):照招商填 份额 + 成本价(摊薄)+ 分红记录里的现金分红合计,
+//   总成本(原始投入)= 份额 × 成本价 + 已收现金分红,截至今天;持有收益 = 市值 + 已收现金分红 − 原始投入,
+//   收益率分母为原始投入,截至日及之前的分红不再按官方记录加回,从入口避免分红算两次。
+interface Props {
+  code: string
+  name: string
+  position?: Position | null // 调整时回填份额/成本
+  /** 基金尚未加入:保存时 POST /api/funds 建行;否则 PUT 更新已有行。 */
+  create?: boolean
+  /** create 时同时加入的分组(从自定义分组页添加)。 */
+  group?: string
+  /** 已知的最新官方单位净值(搜索结果 / 页面数据自带);有则直接用,没有再取净值走势。 */
+  officialNav?: { nav: string; date: string } | null
+  onClose: () => void
+  /** info.groupFailed:create 时基金已加入、但分组没设上(不回滚,只提示)。 */
+  onDone: (summary?: string, info?: { groupFailed?: boolean }) => void
+}
+
+/** 后端判定「折算依据已过期」时 409 文案的开头(`fund_service._HOLDING_CHANGED_DETAIL`)。 */
+const HOLDING_CHANGED_PREFIX = '持仓已在别处变化'
+
+type Mode = 'unit' | 'value'
+type Dec = { digits: bigint; scale: number }
+/** dividend:保存后的已收现金分红(十进制文本,null = 不填 / 清除),计入 totalCost;
+ *  dividendAsOf:它的截至日(null = 用户新填的值，提交时取北京今天)。 */
+type Target = { shares: string; totalCost: string; dividend: string | null; dividendAsOf: string | null }
+
+const MODES: { mode: Mode; label: string }[] = [
+  { mode: 'unit', label: '份额 + 成本价' },
+  { mode: 'value', label: '金额 + 收益' },
+]
+
+/** 十进制文本 → 定点整数(可选允许负号);不接受科学计数 / Infinity。 */
+function parseDecimal(raw: string, allowNegative = false): Dec | null {
+  const s = raw.trim()
+  if (!(allowNegative ? /^-?(?:\d+(?:\.\d*)?|\.\d+)$/ : /^(?:\d+(?:\.\d*)?|\.\d+)$/).test(s)) return null
+  const negative = s.startsWith('-')
+  const [whole = '0', fraction = ''] = (negative ? s.slice(1) : s).split('.')
+  const digits = BigInt(`${whole || '0'}${fraction}`)
+  return { digits: negative ? -digits : digits, scale: fraction.length }
+}
+
+function formatDecimal({ digits, scale }: Dec): string {
+  const negative = digits < 0n
+  const raw = (negative ? -digits : digits).toString().padStart(scale + 1, '0')
+  const text = scale === 0 ? raw : `${raw.slice(0, -scale)}.${raw.slice(-scale)}`
+  return negative ? `-${text}` : text
+}
+
+function subtractDecimal(a: Dec, b: Dec): Dec {
+  const scale = Math.max(a.scale, b.scale)
+  return {
+    digits: a.digits * 10n ** BigInt(scale - a.scale) - b.digits * 10n ** BigInt(scale - b.scale),
+    scale,
+  }
+}
+
+function addDecimal(a: Dec, b: Dec): Dec {
+  return subtractDecimal(a, { digits: -b.digits, scale: b.scale })
+}
+
+/** 摊薄成本 + 已收现金分红 = 原始投入(摊薄成本可为零或负:分红超过投入时招商也这样显示)。
+ *  原始投入须大于 0;任一不可解析返回 null。 */
+function addDividend(base: Dec, dividendText: string | null): Dec | null {
+  if (dividendText === null) return base
+  const dividend = parseDecimal(dividendText)
+  return dividend ? addDecimal(base, dividend) : null
+}
+
+function multiplyDecimal(a: Dec, b: Dec): Dec {
+  return { digits: a.digits * b.digits, scale: a.scale + b.scale }
+}
+
+/** 两个十进制文本数值相等(忽略末尾 0 等写法差异);任一不可解析按不等。 */
+function sameDecimalText(a: string, b: string, allowNegative = false): boolean {
+  const x = parseDecimal(a, allowNegative)
+  const y = parseDecimal(b, allowNegative)
+  return !!x && !!y && subtractDecimal(x, y).digits === 0n
+}
+
+/** 比较输入与回填值时忽略数值末尾多余的零。 */
+function sameEntry(text: string, prefill: string, allowNegative = false): boolean {
+  return text.trim() === prefill || sameDecimalText(text, prefill, allowNegative)
+}
+
+/** 定点舍入到 places 位,与 Python Decimal.quantize 默认 ROUND_HALF_EVEN 对齐。 */
+function roundDecimal(d: Dec, places: number): Dec {
+  if (d.scale <= places) return { digits: d.digits * 10n ** BigInt(places - d.scale), scale: places }
+  const factor = 10n ** BigInt(d.scale - places)
+  const negative = d.digits < 0n
+  const abs = negative ? -d.digits : d.digits
+  let q = abs / factor
+  const remainder = abs % factor
+  if (remainder * 2n > factor || (remainder * 2n === factor && q % 2n === 1n)) q += 1n
+  return { digits: negative ? -q : q, scale: places }
+}
+
+function decimalDivideToFixed(numeratorText: string, denominatorText: string, places: number): string | null {
+  const numerator = parseDecimal(numeratorText)
+  const denominator = parseDecimal(denominatorText)
+  if (!numerator || !denominator || numerator.digits <= 0n || denominator.digits <= 0n) return null
+  const top = numerator.digits * 10n ** BigInt(denominator.scale + places)
+  const bottom = denominator.digits * 10n ** BigInt(numerator.scale)
+  let q = top / bottom
+  const remainder = top % bottom
+  // 与 Python Decimal.quantize 默认 ROUND_HALF_EVEN 对齐。
+  if (remainder * 2n > bottom || (remainder * 2n === bottom && q % 2n === 1n)) q += 1n
+  return formatDecimal({ digits: q, scale: places })
+}
+
+/** 分子可为零或负、分母为正的定点除法(摊薄成本价);舍入同 decimalDivideToFixed,按绝对值对称。 */
+function signedDivideToFixed(numeratorText: string, denominatorText: string, places: number): string | null {
+  const numerator = parseDecimal(numeratorText, true)
+  if (!numerator) return null
+  if (numerator.digits === 0n) {
+    const denominator = parseDecimal(denominatorText)
+    return denominator && denominator.digits > 0n ? formatDecimal({ digits: 0n, scale: places }) : null
+  }
+  const negative = numerator.digits < 0n
+  const q = decimalDivideToFixed(formatDecimal({ digits: negative ? -numerator.digits : numerator.digits, scale: numerator.scale }), denominatorText, places)
+  return q === null ? null : negative && /[1-9]/.test(q) ? `-${q}` : q
+}
+
+/** 份额按后端精度(2 位)取整;非正数或不可解析返回 null。 */
+function roundShares(text: string): string | null {
+  const parsed = parseDecimal(text)
+  if (!parsed) return null
+  const rounded = roundDecimal(parsed, 2)
+  return rounded.digits > 0n ? formatDecimal(rounded) : null
+}
+
+/** 科学计数写法 → 数值相等的普通十进制文本(`1e-7` → `0.0000001`，`1.5e+21` → `1500000000000000000000`)。
+ *  只挪小数点、不做任何舍入;不是科学计数写法的原样返回(是否合法由后面的 parseDecimal 判)。 */
+export function expandExponent(text: string): string {
+  const m = /^([+-]?)(\d+)(?:\.(\d*))?[eE]([+-]?\d+)$/.exec(text)
+  if (!m) return text
+  const [, sign, whole, fraction = '', exponentText] = m
+  const exponent = Number(exponentText)
+  if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 400) return text   // 超出 JS 数字范围的写法不展开
+  const digits = whole + fraction
+  const point = whole.length + exponent      // 小数点落在 digits 的第几位之后
+  const plain = point <= 0 ? `0.${'0'.repeat(-point)}${digits}`
+    : point >= digits.length ? digits + '0'.repeat(point - digits.length)
+      : `${digits.slice(0, point)}.${digits.slice(point)}`
+  return (sign === '-' ? '-' : '') + plain.replace(/^0+(?=\d)/, '')
+}
+
+/** 页面数值(JSON number / 十进制串)→ 十进制文本;无效时 null。
+ *  接口把很小 / 很大的合法数值按 JSON 数字下发，JS 里的最短写法是科学计数(总成本 0.0000001 → `1e-7`)，这里先展开成
+ *  普通写法。v1.15.5(第三轮 Review P2):此前科学计数一律当成读不出，这类持仓的写入前提就成了「总成本读不出」
+ *  或「没有持仓」，后端认为原值有效 → 没有任何并发修改也永远 409。 */
+function decimalText(v: unknown): string | null {
+  if (toNum(v) === null) return null
+  const text = expandExponent(String(v).trim())
+  return parseDecimal(text) ? text : null
+}
+
+/** 按持有金额折算:份额 = 金额 ÷ 最新官方净值(2 位,与后端份额精度一致),成本 = 金额 − 收益。
+ *  收益是成本口径(不含持有期分红):分红修正依赖保存后按新份额重建的买入基线,前端不预估、不参与落盘。 */
+export function convertHoldingValue(amountText: string, profitText: string, navText: string, dividendText: string | null = null):
+  { shares: string; totalCost: string } | { error: string } {
+  const amount = parseDecimal(amountText)
+  if (!amount || amount.digits <= 0n) return { error: '持有金额需为大于 0 的数字' }
+  const profit = parseDecimal(profitText.trim() || '0', true)
+  if (!profit) return { error: '持有收益需为数字(亏损填负数)' }
+  // 有已收现金分红时，金额 − 收益是摊薄成本(可为零或负),加回分红后的原始投入须大于 0。
+  const cost = addDividend(subtractDecimal(amount, profit), dividendText)
+  if (!cost) return { error: '已收现金分红需为 ≥ 0 的数字,没有可留空' }
+  if (cost.digits <= 0n) {
+    return { error: dividendText === null ? '持有金额减去持有收益后的成本需大于 0' : '持有金额 − 持有收益 + 已收现金分红需大于 0' }
+  }
+  const shares = decimalDivideToFixed(amountText, navText, 2)
+  if (!shares || !(Number(shares) > 0)) return { error: '持有金额折算后的份额过小' }
+  return { shares, totalCost: formatDecimal(cost) }
+}
+
+/** 按成本价折算:份额取 2 位,总成本 = 份额 × 成本价(8 位,与后端总成本真源精度一致)。
+ *  dividendText(已收现金分红)非空时成本价是摊薄成本价，可为零或负，总成本 = 份额 × 成本价 + 分红须大于 0。 */
+export function convertUnitCost(sharesText: string, unitText: string, dividendText: string | null = null): { shares: string; totalCost: string } | { error: string } {
+  const shares = roundShares(sharesText)
+  if (!shares) return { error: '持仓份额需为大于 0 的数字' }
+  const unit = parseDecimal(unitText, dividendText !== null)
+  if (!unit || (dividendText === null && unit.digits <= 0n)) return { error: '成本价需为大于 0 的数字' }
+  const sharesDec = parseDecimal(shares)
+  const base = sharesDec ? roundDecimal(multiplyDecimal(sharesDec, unit), 8) : null
+  const total = base ? addDividend(base, dividendText) : null
+  if (!total) return { error: '已收现金分红需为 ≥ 0 的数字,没有可留空' }
+  if (total.digits <= 0n) {
+    return { error: dividendText === null ? '份额乘成本价后的持仓成本过小' : '份额 × 成本价 + 已收现金分红需大于 0' }
+  }
+  return { shares, totalCost: formatDecimal(total) }
+}
+
+/** 「按天数」上限(约 100 年),远超后端最早可填日期,只防换算溢出。 */
+const MAX_HOLDING_DAYS = 36500
+
+/** 要提交的首次买入日期:收起或留空不传(新加入按今天,已有记录沿用原日期)。
+ *  v1.6.17:填了天数就必须合法 —— 旧实现对非法值(NaN/负)静默丢弃、按今天建仓,用户填了却被无声忽略。 */
+function resolveCreated(open: boolean, mode: 'date' | 'days', date: string, days: string): { created?: string; error?: string } {
+  if (!open) return {}
+  if (mode === 'date') return { created: date || undefined }
+  if (!days.trim()) return {}
+  const n = Number(days)
+  if (!Number.isInteger(n) || n < 0) return { error: '持有天数需为 ≥ 0 的整数,或留空' }
+  // 渲染时也会换算:超出日期可表示范围(toISOString 抛错)先拦下;更早的日期交给后端按下限校验。
+  if (n > MAX_HOLDING_DAYS) return { error: `持有天数不能超过 ${MAX_HOLDING_DAYS}` }
+  return { created: bjtDateDaysAgo(n) }
+}
+
+/** 调整前的持仓:原始精度 + 各填法的回填文本 + 与详情同源的持有收益。 */
+interface Current {
+  shares: string
+  totalCost: string
+  /** 已存的已收现金分红(原始精度,未填 null)。 */
+  dividend: string | null
+  /** 本次持有收益实际计入的分红合计(已存值 + 截至日后官方记录,后端 cash_dividend_counted);
+   *  成本价与「金额 + 收益」的收益都按 总成本 − 它(摊薄)回填，改动保存时按它截至今天重存，
+   *  截至日后的分红不会在保存后又按记录加一次。 */
+  counted: string | null
+  /** counted 覆盖到的日期(后端 cash_dividend_counted_date):官方记录已核到的官净日，否则为已存截至日。
+   *  自动合并沿用它 —— 写北京今天会把官净日之后才公布的分红排除在外(Review R2 P1)。 */
+  countedAsOf: string | null
+  /** 已存的截至日。 */
+  storedAsOf: string | null
+  dividendText: string
+  /** 摊薄成本 = 总成本 − 计入的分红合计(未填即总成本),可为零或负。 */
+  baseTotal: string
+  sharesText: string
+  unitText: string
+  valueText: string
+  profitText: string
+  pnl: number | null
+  /** 每份对应的「官方净值 + 持有期分红」:份额不变时分红基线不变,保存后的收益按它估算。 */
+  perShareValue: number | null
+  /** 持有收益走分红修正:「金额 + 收益」的收益按成本口径回填,标签注明不含分红。 */
+  dividendAdjusted: boolean
+}
+
+function currentHolding(position: Position | null | undefined, navText: string | null): Current | null {
+  const shares = decimalText(position?.shares)
+  const totalCost = decimalText(position?.total_cost)
+  const sharesDec = shares ? parseDecimal(shares) : null
+  const totalDec = totalCost ? parseDecimal(totalCost) : null
+  if (!position || !shares || !totalCost || !sharesDec || !totalDec || sharesDec.digits <= 0n || totalDec.digits <= 0n) return null
+  // 持有收益与详情 / 列表同一真源(官方净值 pnl_rate × 总成本);后端算不出时不冒充 0。
+  const pnl = position.pnl_method === 'unavailable' ? null : pnlAmount(position)
+  const dividendAdjusted = position.pnl_method === 'dividend_adjusted' && pnl !== null
+  const stored = decimalText(position.cash_dividend)
+  const dividend = stored && parseDecimal(stored) ? stored : null
+  const counted = dividend === null ? null : decimalText(position.cash_dividend_counted) ?? dividend
+  const countedAsOf = dividend === null ? null : position.cash_dividend_counted_date ?? position.cash_dividend_date ?? null
+  const countedDec = counted ? parseDecimal(counted) : null
+  const baseDec = countedDec ? subtractDecimal(totalDec, countedDec) : totalDec
+  const baseTotal = formatDecimal(baseDec)
+  const navDec = navText ? parseDecimal(navText) : null
+  const value = navDec ? roundDecimal(multiplyDecimal(sharesDec, navDec), 2) : null
+  return {
+    shares,
+    totalCost,
+    dividend,
+    counted,
+    countedAsOf,
+    storedAsOf: dividend === null ? null : position.cash_dividend_date ?? null,
+    dividendText: countedDec ? formatDecimal(roundDecimal(countedDec, 2)) : '',
+    baseTotal,
+    sharesText: formatDecimal(roundDecimal(sharesDec, 2)),
+    unitText: signedDivideToFixed(baseTotal, shares, 4) ?? '',
+    valueText: value ? formatDecimal(value) : '',
+    // 与「成本 = 金额 − 收益」同口径回填(持有金额 − 摊薄成本),原样保存即原成本;分红修正基金与详情显示的收益不同。
+    profitText: value ? formatDecimal(roundDecimal(subtractDecimal(value, baseDec), 2)) : '',
+    pnl,
+    perShareValue: (dividendAdjusted || dividend !== null) && pnl !== null
+      ? (pnl + Number(totalCost)) / Number(shares) : navDec ? Number(navText) : null,
+    dividendAdjusted,
+  }
+}
+
+/** 对照表的一列(展示用):份额 / 成本价(摊薄)/ 已收分红 / 持仓成本 / 持有金额 / 持有收益 / 收益率。
+ *  profit 不传时按 份额 × 每份价值 − 总成本 估算保存后的持有收益。 */
+function holdingView(sharesText: string, totalText: string, dividendText: string | null, navText: string | null,
+  perShareValue: number | null, profit?: number | null, rate?: number | null) {
+  const shares = Number(sharesText)
+  const total = Number(totalText)
+  const dividend = dividendText !== null ? Number(dividendText) : null
+  const nav = navText ? Number(navText) : null
+  const pnl = profit !== undefined ? profit : perShareValue !== null ? shares * perShareValue - total : null
+  const pnlRate = rate !== undefined ? rate : pnl !== null && total > 0 ? (pnl / total) * 100 : null
+  return {
+    shares: fmtMoney(shares),
+    unit: fmtNav((total - (dividend ?? 0)) / shares),
+    dividend: dividend !== null ? fmtMoney(dividend) : '—',
+    hasDividend: dividend !== null,
+    total: fmtMoney(total),
+    value: nav !== null ? fmtMoney(shares * nav) : '—',
+    profit: signed(pnl),
+    profitNum: pnl,
+    rate: fmtPct(pnlRate),
+  }
+}
+
+export default function SetPositionModal({ code, name, position: livePosition, create = false, group, officialNav, onClose, onDone }: Props) {
+  // a11y(v1.6.28 #10):label↔input 显式关联(htmlFor/id),读屏点 label 聚焦对应输入框。
+  const uid = useId()
+  // v1.14.2:折算依据只取一次、此后固定 —— 打开弹窗时的完整持仓;打开时正在重建(refresh_pending)则取重建
+  // 结束后的第一份;原来没有持仓的行同样固定在「没有持仓」(v1.15.5，见下方 effect)。提交时把依据一并送给后端核对(expected)。
+  //   - 首页重建(202)期间上层会把持仓行的份额 / 总成本清成 null;此前弹窗跟着丢掉依据，已输入的值仍能提交，
+  //     折算出的总成本漏加已收现金分红。
+  //   - 依据不随页面轮询更新:别处买卖 / 定投落账后页面会刷新出新持仓，依据若跟着换，expected 永远与盘上
+  //     一致，用户按旧持仓敲的值照样覆盖新持仓。固定之后这类保存由后端 409 拦下，弹窗关闭并刷新页面。
+  const livePending = !!livePosition?.refresh_pending
+  const [basis, setBasis] = useState<Position | null | undefined>(livePending ? null : livePosition)
+  const [basisPending, setBasisPending] = useState(livePending)
+  const position = basis
+  const hasPosition = (toNum(position?.shares) ?? 0) > 0
+
+  // 折算用最新**官方**单位净值(与持有金额的展示口径一致),不用盘中估值。调用方已知时直接用
+  // (搜索结果 / 页面数据自带,秒开);否则取净值走势末点 —— 新基金首次取可能要几十秒。
+  // 净值文本同样先展开科学计数写法(与 decimalText 同一处理)，后面的折算只认普通十进制文本。
+  const knownNav = officialNav && Number(officialNav.nav) > 0
+    ? { ...officialNav, nav: expandExponent(String(officialNav.nav).trim()) } : null
+  const [official, setOfficial] = useState<{ nav: string; date: string } | null>(knownNav)
+  const [navState, setNavState] = useState<'loading' | 'ok' | 'error'>(knownNav ? 'ok' : 'loading')
+  const hasKnownNav = !!knownNav
+  useEffect(() => {
+    if (hasKnownNav) return undefined
+    let alive = true
+    setNavState('loading')
+    api.get<NavHistoryPayload>(`/api/funds/${encodeURIComponent(code)}/nav-history?days=30`)
+      .then((payload) => {
+        if (!alive) return
+        const last = payload?.nav_list?.[payload.nav_list.length - 1]
+        if (last && Number.isFinite(last.nav) && last.nav > 0) {
+          setOfficial({ nav: expandExponent(String(last.nav)), date: last.date })
+          setNavState('ok')
+        } else {
+          setNavState('error')
+        }
+      })
+      .catch(() => { if (alive) setNavState('error') })
+    return () => { alive = false }
+  }, [code, hasKnownNav])
+
+  // 对照表的持有金额与「金额 + 收益」回填用官方净值;净值没取到时退回持仓行自带的官净。
+  const navText = official?.nav ?? decimalText(position?.nav)
+  const current = useMemo(() => (hasPosition ? currentHolding(position, navText) : null), [hasPosition, position, navText])
+
+  // 调整已有持仓默认「份额 + 成本价」(招商银行 App 的填法);新录入默认「金额 + 收益」(用户手里最常见的两个数)。
+  const [mode, setMode] = useState<Mode>(hasPosition ? 'unit' : 'value')
+  // null = 还没动过,显示回填值;「金额 + 收益」的回填依赖净值,净值异步到达后才有。
+  const [sharesInput, setSharesInput] = useState<string | null>(null)
+  const [unitInput, setUnitInput] = useState<string | null>(null)
+  const [valueInput, setValueInput] = useState<string | null>(null)
+  const [profitInput, setProfitInput] = useState<string | null>(null)
+  const [dividendInput, setDividendInput] = useState<string | null>(null)
+  const sharesText = sharesInput ?? current?.sharesText ?? (hasPosition ? decimalText(position?.shares) ?? '' : '')
+  const unitText = unitInput ?? current?.unitText ?? ''
+  const valueText = valueInput ?? current?.valueText ?? ''
+  const profitText = profitInput ?? current?.profitText ?? ''
+  const dividendText = dividendInput ?? current?.dividendText ?? ''
+  // 已收现金分红只在录入 / 调整的「份额 + 成本价」里填(新加入的基金走 POST,没有持有期分红)。
+  const showDividend = !create && mode === 'unit'
+
+  const [fundName, setFundName] = useState('')
+  // 调整时首次买入日期默认收起(不改就沿用原日期);新录入直接展开。
+  const [dateOpen, setDateOpen] = useState(!hasPosition)
+  const [dateMode, setDateMode] = useState<'date' | 'days'>('date')
+  const [date, setDate] = useState('')
+  const [days, setDays] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  // 清空持仓:归零份额/成本但保留关注(区别于删除基金)。藏在弹窗内作为危险操作,二次确认才执行。
+  const [confirmClear, setConfirmClear] = useState(false)
+  const [clearing, setClearing] = useState(false)
+
+  useEffect(() => {
+    // 重建中不取;依据一旦到位就固定不变，原来没有持仓也一样。v1.15.5(Review P1):此前没有持仓的行一直跟随页面，
+    // 编辑期间别处建了持仓、页面轮询到之后，依据换成新持仓，用户按「没有持仓」敲的值照样通过后端核对并覆盖它。
+    if (livePending || !basisPending) return
+    setBasis(livePosition)
+    // 打开时还在重建:依据到位后按真实持仓重选默认填法与日期折叠状态。
+    const held = (toNum(livePosition?.shares) ?? 0) > 0
+    setMode(held ? 'unit' : 'value')
+    setDateOpen(!held)
+    setBasisPending(false)
+  }, [livePosition, livePending, basisPending])
+
+  const displayName = name || fundName.trim() || code
+  // 按持有金额录入要等净值到位才能折算,期间主按钮不可点并说明原因。
+  const navPending = mode === 'value' && navState === 'loading'
+
+  /** 当前填法折算出的保存目标;没填完返回 null,填错返回 error。对照表与保存用同一份结果。 */
+  const resolved = useMemo((): { target: Target } | { error: string } | null => {
+    // 什么都没动(含只改写法):原样保留，包括已存的已收分红与截至日。
+    const kept: Target | null = current
+      ? { shares: current.shares, totalCost: current.totalCost, dividend: current.dividend, dividendAsOf: current.storedAsOf }
+      : null
+    // 动了任一项时，已收分红按计入的合计(已存值 + 截至日后官方记录)截至今天重存 ——
+    // 回填的摊薄成本 / 收益都已扣掉这部分，仍按旧截至日存会让后端把截至日后的分红再加一次(Review R1 P1)。
+    const countedDividend = current?.counted ?? null
+    const countedAsOf = current?.countedAsOf ?? null
+    if (mode === 'value') {
+      if (!valueText.trim()) return null
+      if (current && kept && sameEntry(valueText, current.valueText) && sameEntry(profitText, current.profitText, true)) return { target: kept }
+      if (!official) return { error: navState === 'loading' ? '正在获取最新净值，稍候再保存' : '暂取不到最新净值，可改用份额填写' }
+      // 「金额 + 收益」不改已收分红:收益按 持有金额 − 摊薄成本 反算，分红计回总成本。
+      const result = convertHoldingValue(valueText, profitText, official.nav, countedDividend)
+      return 'error' in result ? result : { target: { ...result, dividend: countedDividend, dividendAsOf: countedAsOf } }
+    }
+    if (!sharesText.trim() || !unitText.trim()) return null
+    // 已收现金分红:留空 = 不填(原来填过则清除);与回填值等价时沿用计入合计的原始精度。
+    const dividendSame = current ? sameEntry(dividendText, current.dividendText) : !dividendText.trim()
+    let dividend: string | null = null
+    let dividendAsOf: string | null = null
+    if (dividendSame) {
+      dividend = countedDividend
+      dividendAsOf = countedAsOf
+    } else if (dividendText.trim()) {
+      const parsed = parseDecimal(dividendText)
+      if (!parsed) return { error: '已收现金分红需为 ≥ 0 的数字,没有可留空' }
+      dividend = formatDecimal(parsed)
+    }
+    if (current && kept && sameEntry(unitText, current.unitText, true)) {
+      // 成本价没动(含只改写法):按原始单位成本(摊薄成本 ÷ 份额,不取 4 位)换算;份额也没动就是原值。
+      const sharesSame = sameEntry(sharesText, current.sharesText)
+      if (sharesSame && dividendSame) return { target: kept }
+      const shares = sharesSame ? current.shares : roundShares(sharesText)
+      const sharesDec = shares ? parseDecimal(shares) : null
+      const baseDec = parseDecimal(current.baseTotal, true)
+      if (!shares || !sharesDec || !baseDec) return { error: '持仓份额需为大于 0 的数字' }
+      const baseText = sharesSame ? current.baseTotal
+        : signedDivideToFixed(formatDecimal(multiplyDecimal(baseDec, sharesDec)), current.shares, 8)
+      const base = baseText !== null ? parseDecimal(baseText, true) : null
+      const total = base ? addDividend(base, dividend) : null
+      if (!total || total.digits <= 0n) {
+        return { error: dividend === null ? '份额乘成本价后的持仓成本过小' : '份额 × 成本价 + 已收现金分红需大于 0' }
+      }
+      return { target: { shares, totalCost: formatDecimal(total), dividend, dividendAsOf } }
+    }
+    const result = convertUnitCost(sharesText, unitText, dividend)
+    return 'error' in result ? result : { target: { ...result, dividend, dividendAsOf } }
+  }, [mode, current, official, navState, sharesText, unitText, valueText, profitText, dividendText])
+
+  const target = resolved && 'target' in resolved ? resolved.target : null
+  const prevDividend = current?.dividend ?? null
+  // 金额或截至日任一与已存值不同都要重存(Review R3 P1):把回填的合计改回已存金额时截至日也已推后，
+  // 只比金额会丢掉新截至日，后端再按旧截至日把之后的分红加一次。新填的值截至北京今天。
+  const dividendChanged = !!target && (target.dividend === null
+    ? prevDividend !== null
+    : prevDividend === null || !sameDecimalText(target.dividend, prevDividend)
+      || (target.dividendAsOf ?? bjtDateDaysAgo(0)) !== current?.storedAsOf)
+  const unchanged = !!current && !!target && !dividendChanged
+    && sameDecimalText(target.shares, current.shares) && sameDecimalText(target.totalCost, current.totalCost)
+
+  // 按天数换算的日期随北京日期走,渲染与提交各算一次,不缓存。
+  const createdPreview = resolveCreated(dateOpen, dateMode, date, days)
+
+  const submit = useCallback(async () => {
+    if (basisPending) { setError('持仓数据更新中，稍候再保存'); return }
+    if (!resolved) {
+      setError(mode === 'value' ? '请填写持有金额' : '请填写持仓份额和成本价')
+      return
+    }
+    if ('error' in resolved) { setError(resolved.error); return }
+    const createdResult = resolveCreated(dateOpen, dateMode, date, days)
+    if (createdResult.error) { setError(createdResult.error); return }
+    const created = createdResult.created
+    // 调整时什么都没改:直接关闭,不发请求、不报「已更新」。
+    if (unchanged && !created) { onClose(); return }
+    const { shares: sharesValue, totalCost: totalCostValue } = resolved.target
+    setSubmitting(true)
+    setError(null)
+    try {
+      if (create) {
+        await api.post('/api/funds', {
+          code, name: (name || fundName.trim()) || undefined,
+          shares: sharesValue, total_cost: totalCostValue, created,
+        })
+        // 建行与分组两阶段:基金已加入后分组失败只提示，不回滚(与原添加流程同口径)。
+        let groupFailed = false
+        if (group) {
+          try { await api.put(`/api/funds/${code}`, { group }) } catch (e) {
+            if (e instanceof ApiError && e.status === 401) return
+            groupFailed = true
+          }
+        }
+        onDone(groupFailed ? `⚠ 已加入持仓 ${displayName}，但分组设置失败` : `✓ 已加入持仓 ${displayName}`, { groupFailed })
+      } else {
+        // 已收现金分红只在金额变化时提交:新填的截至今天，自动合并的沿用合计覆盖到的日期;
+        // 留空且原来填过 = {} 清除。未变化不传，保留原截至日。
+        const { dividend: dividendValue, dividendAsOf } = resolved.target
+        const dividendBody = !dividendChanged ? {}
+          : { cash_dividend: dividendValue === null ? {} : { amount: dividendValue, date: dividendAsOf ?? bjtDateDaysAgo(0) } }
+        // 写入前提:折算所依据的持仓(打开弹窗时固定下来的那一份)。盘上已变(别处买卖 / 定投落账 / 另一设备改过)时
+        // 后端 409，不拿旧依据覆盖。按依据的情况分四种(v1.15.5):
+        //   - 份额、总成本都可用:带份额与总成本;已收现金分红只在依据里有合法填写值时带上(资料异常的行两个字段
+        //     都是 null，要允许在这里重填)。
+        //   - 有份额但总成本读不出(资料异常，正要在这里补正):带份额，并声明「总成本读不出」(total_cost: null)——
+        //     别处已经把成本补上(另一设备刚保存)时后端 409，不拿这里敲的值覆盖。`current` 为空不等于没有持仓。
+        //   - 其余(没有持仓数据、份额为 0、份额本身读不出):带「份额为 0」。后端把它当作「盘上没有可用的正份额」来核
+        //     (0 份、没有份额字段、读不出的脏值都算一致，脏值可以照常在这里修复);编辑期间别处已经建了持仓或把份额
+        //     补上(另一设备录入、定投 / 在途买入落账，页面还没轮询到)时 409，不按这里敲的绝对值覆盖。
+        const basisShares = decimalText(position?.shares)
+        const expected = current ? {
+          shares: current.shares, total_cost: current.totalCost,
+          ...(current.dividend !== null ? { cash_dividend: current.dividend, cash_dividend_date: current.storedAsOf } : {}),
+        } : hasPosition && basisShares ? { shares: basisShares, total_cost: null }
+          : { shares: '0' }
+        const expectedBody = { expected }
+        await api.put(`/api/funds/${code}`, { shares: sharesValue, total_cost: totalCostValue, created, ...dividendBody, ...expectedBody })
+        onDone(`✓ 已更新持仓 ${name}`)
+      }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.message.startsWith(HOLDING_CHANGED_PREFIX)) {
+        // 依据已过期:页面数据盘后几分钟才轮询一次，留在弹窗里重试或立刻重开拿到的还是旧数据、只会再 409。
+        // 关闭弹窗并让上层刷新页面数据，提示核对后重新调整。
+        onDone(`⚠ ${name} 的持仓已在别处变化，页面已刷新，请核对后重新调整`)
+      } else if (!(e instanceof ApiError && e.status === 401)) {
+        setError(e instanceof Error ? e.message : '保存失败')
+      }
+    } finally {
+      setSubmitting(false)
+    }
+  }, [code, name, fundName, displayName, create, group, mode, resolved, unchanged, dividendChanged, dateOpen, dateMode, date, days, onClose, onDone, basisPending, current, position, hasPosition])
+
+  const doClear = useCallback(async () => {
+    setClearing(true)
+    setError(null)
+    try {
+      await api.put(`/api/funds/${code}`, { shares: '0', total_cost: '0' })
+      onDone(`✓ 已清空持仓 ${name}`)
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 401)) {
+        setError(e instanceof Error ? e.message : '清空失败')
+      }
+    } finally {
+      setClearing(false)
+    }
+  }, [code, name, onDone])
+
+  const title = create ? `加入持仓 · ${displayName}` : hasPosition ? `调整持仓 · ${name}` : `录入持仓 · ${name}`
+  const before = current
+    ? holdingView(current.shares, current.totalCost, current.counted, navText, current.perShareValue, current.pnl, holdingPnlRate(position ?? undefined))
+    : null
+  // 新填 / 改了已收现金分红(截至今天):保存后持有收益 = 份额 × 官净 − 摊薄成本,不依赖买入基线，可直接算。
+  const exactProfit = target && target.dividend !== null && dividendChanged && navText
+    ? Number(target.shares) * Number(navText) - (Number(target.totalCost) - Number(target.dividend)) : undefined
+  // 没改动时保存后一栏与当前逐字相同,不让收益估算的浮点尾差显示成「变了 0.01」。
+  const afterBase = current && target
+    ? (unchanged ? before : holdingView(target.shares, target.totalCost, target.dividend, navText, current.perShareValue, exactProfit))
+    : null
+  // 保存后的持有收益由后端重算、这里不预估:改了首次买入日期(没有买入流水的份额以它为买入基线),
+  // 或改了份额(后端按新份额重建清仓点、覆盖率与加权买入净值,成本法 / 分红修正可能互相切换),
+  // 或清除了已收现金分红(改回按官方分红记录)。只改成本时这些基线都不变,按原每份价值估算是准的。
+  const recompute = exactProfit === undefined && (!!createdPreview.created
+    || (!!current && !!target && (!sameDecimalText(target.shares, current.shares) || dividendChanged)))
+  const after = afterBase && recompute ? { ...afterBase, profit: '待重算', profitNum: null, rate: '待重算' } : afterBase
+  const showDividendRows = !!before && (before.hasDividend || !!after?.hasDividend)
+  const compareRows: [string, string, string | null, boolean][] = before ? [
+    ['持仓份额', before.shares, after?.shares ?? null, false],
+    ['成本价', before.unit, after?.unit ?? null, false],
+    ...(showDividendRows ? [['已收分红', before.dividend, after?.dividend ?? null, false] as [string, string, string | null, boolean]] : []),
+    [showDividendRows ? '原始投入' : '持仓成本', before.total, after?.total ?? null, false],
+    ['持有金额', before.value, after?.value ?? null, false],
+    ['持有收益', before.profit, after?.profit ?? null, true],
+    ['收益率', before.rate, after?.rate ?? null, true],
+  ] : []
+  // 新录入没有对照表,只在填完后给一行折算结果。
+  const createPreview = !current && target
+    ? mode === 'value' ? `折合 ${fmtMoney(target.shares)} 份 · 持仓成本 ${fmtMoney(target.totalCost)} 元`
+      : `持仓成本 ${fmtMoney(target.totalCost)} 元`
+    : null
+  const pendingBuys = position?.pending_buy_count ?? 0
+  const pendingBuyAmount = toNum(position?.pending_buy_amount)
+  const pendingSells = position?.pending_sell_count ?? 0
+
+  return (
+    <Modal
+      title={title}
+      onClose={onClose}
+      busy={submitting || clearing}
+      onSubmit={() => void submit()}
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose} disabled={submitting || clearing}>{create ? '取消' : '关闭编辑'}</button>
+          <button type="submit" className="btn btn-primary" onClick={(e) => { e.preventDefault(); void submit() }} disabled={submitting || clearing || navPending || basisPending}>
+            {submitting ? '保存中…' : basisPending ? '持仓更新中…' : navPending ? '获取净值中…' : create ? '加入持仓' : '保存'}
+          </button>
+        </>
+      }
+    >
+      <div className="form-hint muted" data-testid="setpos-nav">
+        {navState === 'ok' && official
+          ? `最新净值 ${fmtNav(official.nav)} · 净值日 ${official.date.slice(5)}`
+          : navState === 'loading' ? '正在获取最新净值…' : '暂取不到最新净值，可用份额填写'}
+      </div>
+      {basisPending ? (
+        <div className="form-hint muted" role="status" data-testid="setpos-basis-pending">持仓数据更新中，更新完成后才能保存</div>
+      ) : null}
+      {before ? (
+        <table className="setpos-compare" data-testid="setpos-compare">
+          <thead>
+            <tr><td /><th scope="col">当前</th><th scope="col">保存后</th></tr>
+          </thead>
+          <tbody>
+            {compareRows.map(([label, was, will, isProfit]) => (
+              <tr key={label}>
+                <th scope="row">{label}</th>
+                <td className={isProfit ? dirClass(before.profitNum) : undefined}>{was}</td>
+                <td className={[will !== null && will !== was ? 'chg' : 'same', isProfit && after ? dirClass(after.profitNum) : ''].filter(Boolean).join(' ')}>
+                  {will ?? '—'}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : null}
+      {create && !name ? (
+        <div className="form-row">
+          <label className="form-label" htmlFor={`${uid}-name`}>名称(可选)</label>
+          <input id={`${uid}-name`} className="input" value={fundName} onChange={(e) => setFundName(e.target.value)} placeholder="留空自动获取" />
+        </div>
+      ) : null}
+      <div className="form-row">
+        <div className="seg" role="group" aria-label="填写方式">
+          {MODES.map((m) => (
+            <button key={m.mode} type="button" className={mode === m.mode ? 'seg-btn on' : 'seg-btn'} aria-pressed={mode === m.mode}
+              onClick={() => { setMode(m.mode); setError(null) }}>{m.label}</button>
+          ))}
+        </div>
+      </div>
+      {mode === 'value' ? (
+        <div className="form-grid">
+          <div className="form-row">
+            <label className="form-label" htmlFor={`${uid}-value`}>持有金额(元)</label>
+            <input id={`${uid}-value`} className="input" value={valueText} onChange={(e) => setValueInput(e.target.value)} placeholder="如 10000" inputMode="decimal" autoFocus />
+          </div>
+          <div className="form-row">
+            <label className="form-label" htmlFor={`${uid}-profit`}>{current?.dividendAdjusted ? '持有收益(元,不含分红)' : '持有收益(元)'}</label>
+            <input id={`${uid}-profit`} className="input" value={profitText} onChange={(e) => setProfitInput(e.target.value)} placeholder="亏损填负数,不填按 0" inputMode="decimal" />
+          </div>
+        </div>
+      ) : (
+        <div className="form-grid">
+          <div className="form-row">
+            <label className="form-label" htmlFor={`${uid}-shares`}>持仓份额</label>
+            <input id={`${uid}-shares`} className="input" value={sharesText} onChange={(e) => setSharesInput(e.target.value)} placeholder="如 10000" inputMode="decimal" autoFocus />
+          </div>
+          <div className="form-row">
+            <label className="form-label" htmlFor={`${uid}-unit`}>成本价(元/份)</label>
+            <input id={`${uid}-unit`} className="input" value={unitText} onChange={(e) => setUnitInput(e.target.value)} placeholder="如 1.2345" inputMode="decimal" />
+          </div>
+        </div>
+      )}
+      {showDividend ? (
+        <div className="form-row">
+          <label className="form-label" htmlFor={`${uid}-dividend`}>已收现金分红(元)</label>
+          <input id={`${uid}-dividend`} className="input" value={dividendText} onChange={(e) => setDividendInput(e.target.value)} placeholder="没有可留空" inputMode="decimal" />
+          <div className="form-note">App 分红记录里的现金分红合计(红利再投资不算),截至今天;成本价照 App 的摊薄成本价填</div>
+        </div>
+      ) : null}
+      {createPreview ? <div className="form-note" data-testid="setpos-preview">{createPreview}</div> : null}
+      {pendingBuys > 0 ? (
+        <div className="form-note" data-testid="setpos-pending">
+          另有 {pendingBuys} 笔买入在途{pendingBuyAmount ? ` ${fmtMoney(pendingBuyAmount)} 元` : ''}，确认后自动加进份额，这里不用算上
+        </div>
+      ) : null}
+      {pendingSells > 0 ? <div className="form-note">{pendingSells} 笔卖出待确认，份额已先扣除</div> : null}
+      <div className="form-row">
+        <div className="form-label-row">
+          {dateOpen
+            ? <label className="form-label" htmlFor={`${uid}-date`}>首次买入日期</label>
+            : <span className="form-label">首次买入日期</span>}
+          {dateOpen ? (
+            <div className="seg seg-sm">
+              <button type="button" className={dateMode === 'date' ? 'seg-btn on' : 'seg-btn'} onClick={() => setDateMode('date')}>选日期</button>
+              <button type="button" className={dateMode === 'days' ? 'seg-btn on' : 'seg-btn'} onClick={() => setDateMode('days')}>按天数</button>
+            </div>
+          ) : (
+            <button type="button" className="btn btn-sm" onClick={() => setDateOpen(true)}>修改</button>
+          )}
+        </div>
+        {dateOpen ? (
+          dateMode === 'days' ? (
+            <input id={`${uid}-date`} className="input" value={days} onChange={(e) => setDays(e.target.value)} placeholder="持有天数,如 30" inputMode="numeric" />
+          ) : (
+            <input id={`${uid}-date`} className="input" type="date" value={date} onChange={(e) => setDate(e.target.value)} />
+          )
+        ) : null}
+        <div className="form-note">
+          {create ? '留空按今天算'
+            : !dateOpen && position?.holding_days != null ? `已持有 ${position.holding_days} 天，不改就沿用`
+              : '留空沿用原日期'}
+        </div>
+      </div>
+      {error ? <div className="form-error">{error}</div> : null}
+      {!create && hasPosition ? (
+        <div className="form-danger">
+          {confirmClear ? (
+            <div className="form-danger-confirm">
+              <span>清空后份额/成本归零(仍保留关注),不可撤销?</span>
+              <div className="form-danger-acts">
+                <button type="button" className="btn btn-sm" onClick={() => setConfirmClear(false)} disabled={clearing}>取消清空</button>
+                <button type="button" className="btn btn-sm btn-danger" onClick={() => void doClear()} disabled={clearing}>{clearing ? '清空中…' : '确认清空'}</button>
+              </div>
+            </div>
+          ) : (
+            <button type="button" className="link-danger" onClick={() => setConfirmClear(true)} disabled={submitting}>清空持仓</button>
+          )}
+        </div>
+      ) : null}
+    </Modal>
+  )
+}

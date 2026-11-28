@@ -1,0 +1,222 @@
+import { useEffect, useId, useState } from 'react'
+import { ApiError, api } from '../api/client'
+import Modal from './Modal'
+import { Skeleton } from './Skeleton'
+
+// 编辑基金元信息(阶段5):手动标签 / 分组 / 定投计划。读 GET /api/funds/{code}(normalize_fund
+// 透传 user_tags/group/dca),保存走 PUT(自动带 CSRF)。空标签/空分组/关定投 = 清除。
+interface FundDetail {
+  user_tags?: string[]
+  group?: string
+  dca?: { amount: number | string; freq: string; day?: number } | null
+  // v1.6.21:对账脚本推进的游标(最近补录的净值日 YYYY-MM-DD)。GET 已透传,旧版被丢弃,只读展示。
+  dca_last?: string | null
+  // v1.8.12 #11:市场归属手动覆盖(缺失/空 = 自动)+ 按名派生的当前自动值(选项标签用)。
+  market_group?: string
+  market_group_auto?: string
+}
+
+// 两桶字面量(v1.8.12 复验拍板),与后端 core/valuation/regions.MARKET_GROUPS / 前端 market.MARKET_ORDER 同值。
+const MARKET_GROUP_OPTIONS = ['A股', '海外'] as const
+
+export default function FundMetaModal({
+  code, name, groups = [], onClose, onSaved,
+}: { code: string; name: string; groups?: string[]; onClose: () => void; onSaved: () => void }) {
+  // a11y(v1.6.28 #10):label↔input 显式关联(htmlFor/id),读屏点 label 聚焦对应输入框。
+  const uid = useId()
+  const [tagsInput, setTagsInput] = useState('')
+  const [group, setGroup] = useState('')
+  // v1.8.12 #11:'' = 自动(按名派生);marketGroupAuto 仅作选项标签展示。
+  const [marketGroup, setMarketGroup] = useState('')
+  const [marketGroupAuto, setMarketGroupAuto] = useState<string | null>(null)
+  const [dcaOn, setDcaOn] = useState(false)
+  const [dcaAmount, setDcaAmount] = useState('')
+  const [dcaFreq, setDcaFreq] = useState<'weekly' | 'monthly' | 'daily'>('monthly')
+  const [dcaDay, setDcaDay] = useState('')
+  // v1.6.21:只读游标(对账脚本写,前端不改),展示"最近自动补录"日期。
+  const [dcaLast, setDcaLast] = useState<string | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [loadVersion, setLoadVersion] = useState(0)
+  const [saving, setSaving] = useState(false)
+  const [err, setErr] = useState<string | null>(null)
+
+  useEffect(() => {
+    setLoading(true)
+    setLoadFailed(false)
+    setErr(null)
+    setTagsInput('')
+    setGroup('')
+    setMarketGroup('')
+    setMarketGroupAuto(null)
+    setDcaOn(false)
+    setDcaAmount('')
+    setDcaFreq('monthly')
+    setDcaDay('')
+    setDcaLast(null)
+    api
+      .get<{ fund: FundDetail }>(`/api/funds/${code}`)
+      .then(({ fund }) => {
+        setTagsInput((fund.user_tags ?? []).join(' '))
+        setGroup(fund.group ?? '')
+        setMarketGroup(fund.market_group ?? '')
+        setMarketGroupAuto(fund.market_group_auto ?? null)
+        if (fund.dca && Number(fund.dca.amount) > 0) {
+          setDcaOn(true)
+          setDcaAmount(String(fund.dca.amount))
+          setDcaFreq(fund.dca.freq === 'weekly' || fund.dca.freq === 'daily' ? fund.dca.freq : 'monthly')
+          setDcaDay(fund.dca.day != null ? String(fund.dca.day) : '')
+        }
+        setDcaLast(fund.dca_last ?? null)
+      })
+      .catch((e) => {
+        setLoadFailed(true)
+        if (!(e instanceof ApiError && e.status === 401)) setErr('读取信息失败，未加载原数据，已禁止保存')
+      })
+      .finally(() => setLoading(false))
+  }, [code, loadVersion])
+
+  const save = async () => {
+    if (loading || loadFailed) return
+    setErr(null)
+    const user_tags = tagsInput.split(/[\s,、]+/).map((s) => s.trim()).filter(Boolean)
+    let dca: Record<string, unknown> = {} // 空 = 清除
+    if (dcaOn) {
+      const amountText = dcaAmount.trim()
+      const amount = Number(amountText)
+      if (!amountText || !Number.isFinite(amount) || amount <= 0) { setErr('定投金额须大于 0'); return }
+      // 每天定投无执行日,不带 day(后端也会忽略)。
+      // v1.9.23 codex R20-P1#2:weekly/monthly 的 day 从「可选」改为**必填** ——
+      // 此前留空能保存,但对账 cron 把缺 day 判永久 invalid、跳过补录,等于造出
+      // 一个永远不执行的计划(后端 schema 已同步强制)。
+      let day: number | undefined
+      if (dcaFreq !== 'daily') {
+        if (!dcaDay.trim()) {
+          setErr(dcaFreq === 'weekly' ? '每周定投须填写周几(1-7)' : '每月定投须填写几号(1-28)')
+          return
+        }
+        // v1.6.17:校验执行日落在 label 标注范围(周 1-7 / 月 1-28),旧实现 Number(dcaDay) 不校验,
+        // 可填 99 / -3 与文案不符直接提交。
+        const d = Number(dcaDay)
+        const max = dcaFreq === 'weekly' ? 7 : 28
+        if (!Number.isInteger(d) || d < 1 || d > max) {
+          setErr(dcaFreq === 'weekly' ? '周几需为 1-7 的整数' : '每月几号需为 1-28 的整数')
+          return
+        }
+        day = d
+      }
+      // 金额按输入文本交给后端 Decimal 权威校验/量化,不先用 JS number 改写小数。
+      dca = { amount: amountText, freq: dcaFreq, ...(day != null ? { day } : {}) }
+    }
+    setSaving(true)
+    try {
+      await api.put(`/api/funds/${code}`, { user_tags, group: group.trim(), dca, market_group: marketGroup })
+      onSaved()
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) return
+      setErr(e instanceof Error ? e.message : '保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal
+      title={`编辑信息 · ${name}`}
+      onClose={onClose}
+      busy={saving}
+      // v1.6.18 #11:Enter 提交(与 Buy/Sell/SetPos 对齐)。
+      onSubmit={() => void save()}
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose} disabled={saving}>取消</button>
+          <button type="submit" className="btn btn-primary" onClick={(e) => { e.preventDefault(); void save() }} disabled={saving || loading || loadFailed}>
+            {saving ? '保存中…' : '保存'}
+          </button>
+        </>
+      }
+    >
+      {loading ? (
+        <div className="skel-form">
+          <Skeleton h={36} r={8} /><Skeleton h={36} r={8} /><Skeleton h={36} r={8} />
+        </div>
+      ) : loadFailed ? (
+        <div className="empty-state" role="alert">
+          <div className="empty-title">读取信息失败</div>
+          <div className="empty-action">
+            <button type="button" className="btn" onClick={() => setLoadVersion((v) => v + 1)}>重试</button>
+          </div>
+          {err ? <div className="form-error">{err}</div> : null}
+        </div>
+      ) : (
+        <>
+          <div className="form-row">
+            <label className="form-label" htmlFor={`${uid}-tags`}>标签(空格分隔)</label>
+            <input id={`${uid}-tags`} className="input" value={tagsInput} onChange={(e) => setTagsInput(e.target.value)} placeholder="如 核心 长期 观察" />
+          </div>
+          <div className="form-row">
+            <label className="form-label" htmlFor={`${uid}-group`}>分组(留空 = 不分组)</label>
+            {/* v1.8.12 #10:datalist 建议既有分组(可选可新建)—— 纯自由文本时打错一个字
+                就静默裂出新组(「核心仓/核心倉」);这里要支持新建故用 input+datalist。
+                (添加基金不再选分组:在自定义分组页加入的基金直接归入该分组。) */}
+            <input
+              id={`${uid}-group`} className="input" value={group}
+              onChange={(e) => setGroup(e.target.value)}
+              placeholder="如 核心仓 / 卫星仓" maxLength={20}
+              list={groups.length > 0 ? `${uid}-group-list` : undefined}
+            />
+            {groups.length > 0 ? (
+              <datalist id={`${uid}-group-list`}>
+                {groups.map((g) => <option key={g} value={g} />)}
+              </datalist>
+            ) : null}
+          </div>
+          <div className="form-row">
+            <label className="form-label" htmlFor={`${uid}-mkt`}>市场归属</label>
+            {/* v1.8.12 #11:冷门海外基金名不含关键字会被自动判 A股(v1.8.3 押后项①),
+                这里手动改口 —— 类比 v1.7.4 手动锚。'自动' = 按名称派生(留空后端字段)。 */}
+            <select id={`${uid}-mkt`} className="input" value={marketGroup} onChange={(e) => setMarketGroup(e.target.value)}>
+              <option value="">{marketGroupAuto ? `自动(当前:${marketGroupAuto})` : '自动'}</option>
+              {MARKET_GROUP_OPTIONS.map((g) => <option key={g} value={g}>{g}</option>)}
+            </select>
+          </div>
+          <div className="form-row">
+            <label className="form-label form-label-check">
+              <input type="checkbox" checked={dcaOn} onChange={(e) => setDcaOn(e.target.checked)} /> 定投计划
+            </label>
+          </div>
+          {dcaOn ? (
+            <>
+            <div className="form-grid">
+              <div className="form-row">
+                <label className="form-label" htmlFor={`${uid}-dca-amount`}>金额(元)</label>
+                <input id={`${uid}-dca-amount`} className="input" type="number" min="0.01" max="1000000000" step="0.01" inputMode="decimal" value={dcaAmount} onChange={(e) => setDcaAmount(e.target.value)} />
+              </div>
+              <div className="form-row">
+                <label className="form-label" htmlFor={`${uid}-dca-freq`}>频率</label>
+                <select id={`${uid}-dca-freq`} className="input" value={dcaFreq} onChange={(e) => setDcaFreq(e.target.value as 'weekly' | 'monthly' | 'daily')}>
+                  <option value="monthly">每月</option>
+                  <option value="weekly">每周</option>
+                  <option value="daily">每天</option>
+                </select>
+              </div>
+              {dcaFreq !== 'daily' ? (
+                <div className="form-row">
+                  <label className="form-label" htmlFor={`${uid}-dca-day`}>{dcaFreq === 'weekly' ? '周几(1-7,必填)' : '每月几号(1-28,必填)'}</label>
+                  <input id={`${uid}-dca-day`} className="input" type="number" value={dcaDay} onChange={(e) => setDcaDay(e.target.value)} placeholder={dcaFreq === 'weekly' ? '1-7' : '1-28'} />
+                </div>
+              ) : null}
+            </div>
+            <div className="form-hint muted">
+              {dcaLast
+                ? `最近补录 ${dcaLast}`
+                : '尚未补录'}
+            </div>
+            </>
+          ) : null}
+          {err ? <div className="form-error">{err}</div> : null}
+        </>
+      )}
+    </Modal>
+  )
+}

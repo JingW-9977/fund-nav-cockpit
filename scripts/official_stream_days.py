@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""只读:按披露日汇总官净流影子的对账结果(读 `data/official_stream_shadow.json` 里 v1.15.5 起有的 `days`)。
+
+路线图 C 的验收要按披露日逐基金核「影子有没有预测、对上没有」。决定明细上限 3000 条只够两天多,所以影子在淘汰决定
+之前把每个披露日每只基金的结果记进 `days`(保留 45 天)。本脚本把它读出来:每个披露日一行各类结果的只数,下面列出
+不是「对上」的基金,最后给出最近连续没有例外的披露日数。只有当天至少有一只基金的**新净值**被核验并对上(净值那一位
+是「对上」),才算一个披露日。当天只有旧订单结算对上、只有旧响应活动、只有首次看到基金时的基线核对、或什么结果都没有
+的日子不计入、也不打断连续天数(这样的日子再多也不会把验收进度撑起来);结算对上的只数单独列出。
+
+`days[披露日]["codes"][基金代码]` 是 4 个字符,依次是 净值 / 入账 / 结算 / 配对:
+`-` 无  `s` 被取代  `b` 首次看到时的基线核对  `m` 对上  `p` 待确认  `c` 24 小时未确认
+`u` 盘上有、影子没预测(配对)  `k` 漏记  `x` 不一致。
+
+只读契约:只打开影子文件读一次;不 import 应用模块、不写任何文件;输出只有基金代码、日期与结果,不含用户名与金额。
+退出码:0 = 已输出;2 = 文件读不了,或文件里没有逐日汇总(v1.15.5 之前写的)。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+KINDS = (("actual", "净值"), ("ledger", "入账"), ("settle", "结算"), ("pair", "配对"))
+CHARS = {"-": "无", "s": "被取代", "b": "基线", "m": "对上", "p": "待确认", "c": "未确认",
+         "u": "无预测", "k": "漏记", "x": "不一致"}
+OPEN = "p"
+BAD = "cukx"
+ACTUAL_POS = [key for key, _name in KINDS].index("actual")
+SETTLE_POS = [key for key, _name in KINDS].index("settle")
+
+
+def summarize(data: dict, last: int) -> list[dict]:
+    """→ [{day, funds, verified, settled, kinds: {名: {结果: 只数}}, open: [...], bad: [...], late, lag, regress}],
+    按披露日升序。`verified` = 当天新净值被核验并对上的基金只数(净值那一位是「对上」;入账、配对跟着新净值走,
+    结算是旧订单的事,都不能单独证明当天有新披露);`settled` = 当天结算对上的基金只数,单独统计。"""
+    days = data.get("days")
+    if not isinstance(days, dict):
+        return []
+    out = []
+    for day in sorted(days)[-last:] if last > 0 else sorted(days):
+        bucket = days[day] if isinstance(days[day], dict) else {}
+        codes = bucket.get("codes") if isinstance(bucket.get("codes"), dict) else {}
+        kinds = {name: Counter() for _key, name in KINDS}
+        open_items, bad_items = [], []
+        verified = settled = 0
+        for code in sorted(codes):
+            marks = codes[code]
+            if not isinstance(marks, str) or len(marks) != len(KINDS):
+                continue
+            verified += marks[ACTUAL_POS] == "m"
+            settled += marks[SETTLE_POS] == "m"
+            for (_key, name), char in zip(KINDS, marks):
+                if char == "-" or char not in CHARS:
+                    continue
+                kinds[name][CHARS[char]] += 1
+                if char in OPEN:
+                    open_items.append(f"{code} {name}:{CHARS[char]}")
+                elif char in BAD:
+                    bad_items.append(f"{code} {name}:{CHARS[char]}")
+        late = bucket.get("late") if isinstance(bucket.get("late"), list) and len(bucket.get("late")) == 3 else None
+        out.append({"day": day, "funds": len(codes), "verified": verified, "settled": settled,
+                    "kinds": {name: dict(c) for name, c in kinds.items() if c},
+                    "open": open_items, "bad": bad_items,
+                    "late": ({"n": late[0], "avg_s": round(late[1] / late[0], 1) if late[0] else 0.0, "max_s": late[2]}
+                             if late else None),
+                    "lag": int(bucket.get("lag") or 0), "regress": int(bucket.get("regress") or 0)})
+    return out
+
+
+def clean_streak(rows: list[dict]) -> int:
+    """从最近一天往前数,连续没有例外(未确认 / 无预测 / 漏记 / 不一致)且没有待确认项的披露日数。
+    当天没有任何新净值被核验并对上(`verified` 为 0)的日子不是披露日:不计入,也不打断。"""
+    streak = 0
+    for row in reversed(rows):
+        if row["bad"] or row["open"]:
+            break
+        if row["verified"] > 0:
+            streak += 1
+    return streak
+
+
+def render(rows: list[dict], data: dict) -> str:
+    lines = []
+    for row in rows:
+        parts = [f"{row['day']}  基金 {row['funds']}"]
+        if not row["verified"]:
+            parts.append("没有新净值被核验,不计入披露日" + (f"(结算对上 {row['settled']} 只)" if row["settled"] else ""))
+        for name, counts in row["kinds"].items():
+            parts.append(name + " " + " ".join(f"{label} {n}" for label, n in sorted(counts.items())))
+        if row["late"]:
+            parts.append(f"影子晚于正式流程 {row['late']['n']} 条(平均 {row['late']['avg_s']} 秒,最长 {row['late']['max_s']} 秒)")
+        if row["lag"] or row["regress"]:
+            parts.append(f"拿到旧净值 {row['lag']} 次,上游回退 {row['regress']} 次")
+        lines.append(" | ".join(parts))
+        for label, items in (("例外", row["bad"]), ("待确认", row["open"])):
+            if items:
+                lines.append(f"    {label}({len(items)}): " + ";".join(items[:40]) + (" …" if len(items) > 40 else ""))
+    disclosure_days = sum(1 for row in rows if row["verified"])
+    lines.append(f"最近连续没有例外、也没有待确认项的披露日:{clean_streak(rows)} 个"
+                 f"(共列出 {len(rows)} 天,其中有新净值被核验的 {disclosure_days} 天)")
+    unpredicted = [u for u in data.get("unpredicted") or [] if isinstance(u, dict)]
+    if unpredicted:
+        lines.append(f"配对无预测明细(最近 {min(len(unpredicted), 20)} / {len(unpredicted)} 条):")
+        for item in unpredicted[-20:]:
+            lines.append(f"    {item.get('code')} 净值日 {item.get('date')} 原因 {item.get('reason')}")
+    return "\n".join(lines)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="只读:按披露日汇总官净流影子的对账结果")
+    parser.add_argument("--file", default=str(ROOT / "data" / "official_stream_shadow.json"), help="影子文件路径")
+    parser.add_argument("--last", type=int, default=14, help="只看最近多少个披露日(0 = 全部,默认 14)")
+    parser.add_argument("--json", action="store_true", help="输出 JSON")
+    args = parser.parse_args(argv)
+    try:
+        data = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"影子文件读不了: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(data, dict) or not isinstance(data.get("days"), dict):
+        print("文件里没有逐披露日汇总(v1.15.5 之前写的影子文件)", file=sys.stderr)
+        return 2
+    rows = summarize(data, args.last)
+    if args.json:
+        print(json.dumps({"days": rows, "clean_streak": clean_streak(rows)}, ensure_ascii=False))
+    else:
+        print(render(rows, data))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

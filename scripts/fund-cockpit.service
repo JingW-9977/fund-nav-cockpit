@@ -1,0 +1,60 @@
+[Unit]
+Description=Fund Cockpit Web
+After=network-online.target
+Wants=network-online.target
+# 60 秒内最多重启 5 次，超过则停止；防止快速失败风暴
+StartLimitBurst=5
+StartLimitIntervalSec=60
+
+[Service]
+Type=simple
+
+
+User=root
+Group=root
+WorkingDirectory=/opt/fund-cockpit
+Environment=PYTHONUNBUFFERED=1
+# 可选：创建 /etc/fund-cockpit/fund-cockpit.env 追加环境变量（如代理、日志级别）
+EnvironmentFile=-/etc/fund-cockpit/fund-cockpit.env
+
+
+ExecStart=/opt/fund-cockpit/.venv/bin/python -m uvicorn web.main:app \
+  --host 0.0.0.0 --port 8765 \
+  --ssl-keyfile key.pem --ssl-certfile cert.pem \
+  --loop uvloop \
+  --http httptools \
+  --timeout-keep-alive 30 \
+  --timeout-graceful-shutdown 5
+# 不设 --limit-max-requests:按请求数自退重启可被未登录请求驱动,且会清空进程内登录限速;
+# 内存保护交给下方 MemoryMax。Restart=always 兜底任何退出;StartLimit* 已限制失败风暴。
+Restart=always
+RestartSec=5
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=fund-cockpit
+
+NoNewPrivileges=true
+PrivateTmp=true
+# strict:整个文件系统只读,仅 data/ 可写(会话/审计/缓存/备份救援等运行时写入全在 data/;
+# Python 写不了代码目录的 __pycache__ 会自动跳过)。/tmp 由 PrivateTmp 提供。
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/fund-cockpit/data
+UMask=0077
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+
+# 资源上限:numpy / sklearn 在病态矩阵 + 多基金并发时易吃内存,uvloop fd 也无上限,
+# 防服务自身 OOM 拖死整机或 fork 风暴。2G/512 对 fund-cockpit 工作集是宽松上限。
+MemoryMax=2G
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target

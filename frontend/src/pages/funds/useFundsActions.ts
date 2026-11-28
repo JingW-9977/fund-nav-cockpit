@@ -1,0 +1,224 @@
+import { useCallback, useState } from 'react'
+import { ApiError, api } from '../../api/client'
+import type { FundSearchPayload, ValuationPayload } from '../../api/types'
+import { bjtDateDaysAgo } from '../../businessDate'
+import { toNum } from '../../format'
+import { DEMO_QUERIES } from './constants'
+import type { FundsRow } from './types'
+import { bulkPendingNote, pendingNoteFromInfo, type PendingDeleteInfo } from './utils'
+
+const rowPendingText = (info: PendingDeleteInfo | null): string => (info ? ` ${pendingNoteFromInfo(info)}` : '')
+
+interface ConfirmOpts { title: string; msg: string; confirmLabel?: string; danger?: boolean }
+interface PromptOpts { title: string; msg: string; defaultValue?: string; placeholder?: string; confirmLabel?: string; suggestions?: string[] }
+
+// v1.6.8 P1-5:/api/funds/batch-{delete,update} 返回结构(对齐后端 web.services
+// .fund_service.batch_delete_funds_entry / batch_update_funds_entry 的 partial 报告)。
+interface BatchResult {
+  ok: boolean
+  succeeded: string[]
+  failed: { code: string; error: string }[]
+  total: number
+  succeeded_count: number
+  failed_count: number
+  message: string
+}
+
+interface Args {
+  sorted: FundsRow[]
+  reload: () => Promise<void>
+  onToast: (msg: string) => void
+  /** v1.6.7:Modal-based 替代 window.confirm。父组件渲染 {dialog}。 */
+  confirm: (opts: ConfirmOpts) => Promise<boolean>
+  /** v1.6.7:Modal-based 替代 window.prompt。返回 null = 用户取消。 */
+  prompt: (opts: PromptOpts) => Promise<string | null>
+  /** v1.8.12 #10:既有分组名 → 批量移动 prompt 的 datalist 建议(可选可新建)。 */
+  groups?: string[]
+  /** 删除成功的代码:列表立即隐藏,不等页面数据后台重建(usePendingFunds)。 */
+  onRemoved?: (codes: string[]) => void
+  /** 拖拽排序:先按即将提交的完整顺序展示(codes),保存失败撤销(null)。 */
+  onReorder?: (codes: string[] | null) => void
+  /** v1.15.3:某只基金删除会一并移除的在途 / 待处理(没有为 null),删除确认框写明笔数与金额。 */
+  pendingInfoOf?: (code: string) => PendingDeleteInfo | null
+}
+
+/**
+ * 用户动作:演示数据加载、批量(删/移动分组)、拖拽排序、行内删除。
+ * 401 由 api client 自跳登录;其余失败一律 Toast,不抛到上层。
+ * v1.6.7:批量删/移动 + 行内删 + 重排失败 全部走 Modal + Toast,不再用 window.* 原生弹窗。
+ */
+export function useFundsActions({ sorted, reload, onToast, confirm, prompt, groups, onRemoved, onReorder, pendingInfoOf }: Args) {
+  const [demoBusy, setDemoBusy] = useState(false)
+  const [selCodes, setSelCodes] = useState<Set<string>>(new Set())
+  const [dragCode, setDragCode] = useState<string | null>(null)
+  const [bulkBusy, setBulkBusy] = useState(false)
+
+  const toggleSel = useCallback((code: string) => setSelCodes((s) => {
+    const n = new Set(s)
+    n.has(code) ? n.delete(code) : n.add(code)
+    return n
+  }), [])
+  const allSelected = sorted.length > 0 && sorted.every((f) => selCodes.has(f.code))
+  const toggleSelAll = useCallback(
+    () => setSelCodes(() => (allSelected ? new Set() : new Set(sorted.map((f) => f.code)))),
+    [allSelected, sorted],
+  )
+  const clearSel = useCallback(() => setSelCodes(new Set()), [])
+
+  // 空仓首屏:加载演示数据 = 真实建仓(添加 + 回拨 120 天买入,~¥1万/只)
+  // 按主题搜索取首条适配数据源;取最新净值定份额(买价≈现价 → 盈亏从小起);单条失败跳过,全程容错。
+  const loadDemo = useCallback(async () => {
+    setDemoBusy(true)
+    try {
+      const date = bjtDateDaysAgo(120)
+      const picked: { code: string; name: string }[] = []
+      for (const query of DEMO_QUERIES) {
+        try {
+          const r = await api.get<FundSearchPayload>(`/api/fund-search?q=${encodeURIComponent(query)}&limit=1`)
+          const hit = r.results[0]
+          if (hit && !picked.some((p) => p.code === hit.code)) {
+            await api.post('/api/funds', { code: hit.code, name: hit.name, created: date })
+            picked.push({ code: hit.code, name: hit.name })
+          }
+        } catch (e) { if (e instanceof ApiError && e.status === 401) return }
+      }
+      let built = 0
+      if (picked.length) {
+        try {
+          const val = await api.get<ValuationPayload>('/api/valuation')
+          const navOf: Record<string, number> = {}
+          for (const f of val.funds) {
+            const nav = toNum(f.actual?.nav) ?? toNum(f.est_nav)
+            if (nav && nav > 0) navOf[f.code] = nav
+          }
+          for (const p of picked) {
+            const nav = navOf[p.code]
+            if (!nav) continue
+            const shares = Math.max(1, Math.round(10000 / nav))
+            try {
+              await api.post(`/api/funds/${p.code}/buy`, { shares: String(shares), nav: String(nav), date })
+              built++
+            } catch (e) { if (e instanceof ApiError && e.status === 401) return }
+          }
+        } catch (e) { if (e instanceof ApiError && e.status === 401) return }
+      }
+      await reload()
+      if (picked.length === 0) {
+        onToast('演示数据加载失败，可手动添加')
+      } else {
+        const summary = `已添加 ${picked.length} 只演示基金，${built} 只模拟买入成功`
+        onToast(built === picked.length ? `✓ ${summary}` : `⚠ ${summary}，${picked.length - built} 只未确认建仓`)
+      }
+    } finally { setDemoBusy(false) }
+  }, [reload, onToast])
+
+  // v1.6.8 P1-5:bulk 走单次 POST /api/funds/batch-{delete,update},
+  // partial 报告 — failed.code 保留选中给用户重试入口,成功的从选择中清。
+  const bulkDelete = useCallback(async () => {
+    const ok = await confirm({
+      title: '批量删除',
+      msg: `确认删除选中的 ${selCodes.size} 只基金?该基金及持仓 / 流水将从关注列表移除,不可撤销。`
+        + (pendingInfoOf ? bulkPendingNote(Array.from(selCodes).map((code) => [code, pendingInfoOf(code)])) : ''),
+      confirmLabel: '删除',
+      danger: true,
+    })
+    if (!ok) return
+    setBulkBusy(true)
+    try {
+      const codes = Array.from(selCodes)
+      const r = await api.post<BatchResult>('/api/funds/batch-delete', { codes })
+      // 选择保留:把失败 code 设回 selected,成功 code 从 selection 移除
+      const failedCodes = new Set((r.failed ?? []).map((f) => f.code))
+      setSelCodes(failedCodes)
+      onRemoved?.(r.succeeded ?? [])
+      await reload()
+      if (r.failed_count === 0) {
+        onToast(`✓ 已删除 ${r.succeeded_count} 只基金`)
+      } else if (r.succeeded_count === 0) {
+        onToast(`✗ 批量删除全部失败(${r.failed_count} 只)`)
+      } else {
+        onToast(`⚠ 成功 ${r.succeeded_count} 只,失败 ${r.failed_count} 只 — 失败项已保留选中`)
+      }
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 401)) onToast('批量删除失败')
+    } finally { setBulkBusy(false) }
+  }, [selCodes, reload, confirm, onToast, onRemoved, pendingInfoOf])
+
+  const bulkMove = useCallback(async () => {
+    const g = await prompt({
+      title: '批量移动分组',
+      msg: '把选中的基金移动到哪个分组?',
+      placeholder: '分组名(留空 = 移出分组)',
+      confirmLabel: '移动',
+      suggestions: groups,  // v1.8.12 #10:datalist 建议既有分组,防手打错字裂组
+    })
+    if (g === null) return  // 用户取消
+    setBulkBusy(true)
+    const target = g.trim()
+    try {
+      const codes = Array.from(selCodes)
+      const r = await api.post<BatchResult>('/api/funds/batch-update', { codes, group: target })
+      const failedCodes = new Set((r.failed ?? []).map((f) => f.code))
+      setSelCodes(failedCodes)
+      await reload()
+      if (r.failed_count === 0) {
+        onToast(target ? `✓ 已移动到「${target}」(${r.succeeded_count} 只)` : `✓ 已移出分组(${r.succeeded_count} 只)`)
+      } else if (r.succeeded_count === 0) {
+        onToast(`✗ 批量移动全部失败(${r.failed_count} 只)`)
+      } else {
+        onToast(`⚠ 成功 ${r.succeeded_count} 只,失败 ${r.failed_count} 只 — 失败项已保留选中`)
+      }
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 401)) onToast('批量移动失败')
+    } finally { setBulkBusy(false) }
+  }, [selCodes, reload, prompt, onToast, groups])
+
+  const reorderTo = useCallback((from: string, to: string) => {
+    if (from === to) return
+    const order = sorted.map((x) => x.code)
+    const fi = order.indexOf(from), ti = order.indexOf(to)
+    if (fi < 0 || ti < 0) return
+    order.splice(ti, 0, order.splice(fi, 1)[0])
+    setDragCode(null)
+    // 先按新顺序展示:保存与后台重建期间行停在拖放位置,不先弹回原位。
+    onReorder?.(order)
+    // v1.6.7:重排失败不再静默 — 给 toast,用户知道顺序没存上(否则刷新一次还能回来,
+    // 但中间状态用户已经操作过,体验上等于"明明拖动了但没生效")。
+    void api.post('/api/funds/reorder', { codes: order }).then(
+      () => reload(),
+      (e) => {
+        onReorder?.(null)
+        if (e instanceof ApiError && e.status === 401) return
+        onToast('排序保存失败,刷新后会回到原顺序')
+      },
+    )
+  }, [sorted, reload, onToast, onReorder])
+
+  // 行内删除:轻量入口 + Modal 二次确认(与批量删除一致);调用方 stopPropagation 不触发行详情。
+  // FundsTable 移动 mrow 路径也接入这里,不在 FundsTable 本地再起 Modal(避免双弹)。
+  const rowDelete = useCallback(async (code: string, name: string) => {
+    const ok = await confirm({
+      title: '删除基金',
+      msg: `确认删除「${name}」?该基金及持仓 / 流水将从关注列表移除,不可撤销。`
+        + rowPendingText(pendingInfoOf?.(code) ?? null),
+      confirmLabel: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
+    try {
+      await api.del(`/api/funds/${code}`)
+      onRemoved?.([code])
+      await reload()
+      onToast(`✓ 已删除「${name}」`)
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 401)) onToast('删除失败')
+    }
+  }, [reload, confirm, onToast, onRemoved, pendingInfoOf])
+
+  return {
+    demoBusy, loadDemo,
+    selCodes, dragCode, setDragCode, bulkBusy,
+    allSelected, toggleSel, toggleSelAll, clearSel,
+    bulkDelete, bulkMove, reorderTo, rowDelete,
+  }
+}

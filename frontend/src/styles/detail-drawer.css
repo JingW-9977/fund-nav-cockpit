@@ -1,0 +1,122 @@
+/* —— 详情抽屉 —— */
+.drawer-scrim {
+  position: fixed; inset: 0; background: rgba(2, 6, 16, 0.5); z-index: var(--z-drawer);
+  animation: overlayFade var(--motion-fast) ease both;
+}
+.drawer {
+  position: fixed; top: 0; right: 0; bottom: 0; width: 420px; max-width: 92vw;
+  border-left: 1px solid var(--border);
+  box-shadow: none; z-index: calc(var(--z-drawer) + 1); padding: 18px 20px;   /* 面板压自己 scrim */
+  display: flex; flex-direction: column; overflow: hidden;   /* round8:标题/hero/操作固定,只滚下方明细 */
+  animation: drawerIn var(--motion-panel) ease-out both;
+}
+@keyframes drawerIn { from { opacity: 0; transform: translateX(18px); } to { opacity: 1; transform: translateX(0); } }
+@keyframes overlayFade { from { opacity: 0; } to { opacity: 1; } }
+/* round8:抽屉可滚区(候选源/行情等),负边距让滚动条贴边,内容仍内缩 20px */
+.drawer-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; margin: 0 -20px; padding: 0 20px; }
+.drawer-head {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  margin-bottom: 16px;
+}
+.drawer-name { font-size: var(--fs-title); font-weight: 700; }
+.drawer-code { font-size: 12px; color: var(--text-faint); margin-top: 2px; }
+.drawer-close {
+  background: none; border: none; color: var(--text-dim);
+  font-size: 26px; line-height: 1; cursor: pointer; padding: 0 4px;
+}
+.drawer-close:hover { color: var(--text); }
+.drawer-hero {
+  display: flex; align-items: baseline; gap: 18px;
+  padding: 16px 18px; margin-bottom: 18px;
+  background: var(--bg-elev-2);
+  border: 1px solid var(--border); border-radius: var(--radius-card);
+}
+.hero-rate { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.hero-meta { font-size: 13px; color: var(--text-dim); }   /* round9:估值净值/区间压成一行,给 tab 让空间 */
+.hero-meta b { color: var(--text); }
+.drawer-section { margin-bottom: 18px; }
+.drawer-section h4 {
+  font-size: 12px; font-weight: 600; color: var(--text-faint);
+  text-transform: uppercase; letter-spacing: 0.5px;
+  margin: 0 0 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border-soft);
+}
+.drawer-row {
+  display: flex; justify-content: space-between; gap: 12px;
+  padding: 5px 0; font-size: 13px;
+}
+/* 键名是稳定语义列,不得为长说明让路而拆成「状 / 态」;值区负责收缩和自然换行。 */
+.drawer-row-label { color: var(--text-dim); flex: 0 0 auto; white-space: nowrap; }
+.drawer-row-val { flex: 1 1 auto; min-width: 0; text-align: right; font-variant-numeric: tabular-nums; }
+/* myret 标题后的状态 chip 可整枚换到下一行,但中文徽标自身不能拆字竖排。 */
+.myret-k .tag { display: inline-flex; white-space: nowrap; }
+.drawer-reason {
+  font-size: 13px; color: var(--text-dim); margin: 6px 0 0;
+  padding: 8px 10px; background: var(--bg-elev-2); border-radius: var(--radius-sm);
+}
+.history-pages {
+  display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: var(--space-2);
+  margin-top: var(--space-2); color: var(--text-dim); font-size: var(--fs-sm); font-variant-numeric: tabular-nums;
+}
+.drawer-empty { font-size: 13px; color: var(--text-faint); margin: 4px 0; }
+/* v1.3 P0:详情抽屉「为什么选这个估值」整合段的二级标题 + QDII 非技术化提示 */
+.drawer-subh { font-size: 12px; font-weight: 600; color: var(--text-faint); margin: 14px 0 6px; letter-spacing: 0.3px; }
+.drawer-qdii-hint { display: block; margin-top: 6px; font-size: 12px; color: var(--text-faint); }
+.cand-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.cand-table th, .cand-table td {
+  padding: 6px 8px; border-bottom: 1px solid var(--border-soft); text-align: right;
+}
+.cand-table th:first-child, .cand-table td:first-child { text-align: left; }
+.cand-table th { color: var(--text-faint); font-weight: 600; }
+.cand-table td { font-variant-numeric: tabular-nums; }
+/* v1.3.1:误差风险来源块,bullet 列表;命中规则才显示 */
+.drawer-risks {
+  list-style: disc; padding-left: 20px; margin: 6px 0 0;
+  font-size: 12px; color: var(--text-dim); line-height: 1.6;
+}
+.drawer-risks li { margin: 2px 0; }
+/* v1.3.0:winner 行高亮 + ✓ 徽章;混合估值在 winner 行外另给分量权重 chip */
+.cand-table .cand-winner { background: rgba(76, 175, 80, 0.08); }
+.cand-tick {
+  display: inline-flex; align-items: center; gap: 3px;
+  font-size: 12px; font-weight: 700; color: var(--confirm);
+}
+/* v1.9.40 UI-COPY:单候选时胜率/比较样本「不适用」—— 与真实数值区分开的弱化字样 */
+.cand-na { color: var(--text-faint); font-size: 12px; }
+.drawer-hint { font-size: 12px; color: var(--text-faint); margin: 8px 0 0; }
+
+/* —— 前十大重仓表(复用 cand-table,首列放股票名+代码+行业) —— */
+.holdings-table td:first-child { padding-right: 12px; }
+.holdings-asof { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; color: var(--text-faint); font-size: var(--fs-sm); }
+/* v1.9.40 UI-COPY:披露不满十 / 解析丢行时的原因说明(与 asof 同一档次的弱化字重) */
+.holdings-note { margin: 0 0 6px; color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.5; }
+.stk-name { display: flex; align-items: center; gap: 5px; font-weight: 500; }
+.stk-sub { font-size: var(--fs-sm); color: var(--text-faint); margin-top: 1px; }
+
+/* —— 抽屉操作区(round7 上移到 hero 下方;round8 随容器固定不滚走)—— */
+.drawer-actions {
+  display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px;
+}
+.drawer-more-wrap { position: relative; margin-left: auto; }
+.drawer-more-wrap > .btn.on { border-color: var(--accent); color: var(--accent-2-text); }
+.drawer-more-menu {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: var(--z-popover);
+  min-width: 148px; padding: 5px; background: var(--bg-solid);
+  border: 1px solid var(--border); border-radius: var(--radius-control); box-shadow: none;
+}
+.drawer-more-menu button {
+  display: block; width: 100%; padding: 9px 10px; border: 0; border-radius: var(--radius-control);
+  background: none; color: var(--text); text-align: left; font: inherit; cursor: pointer;
+}
+.drawer-more-menu button:hover { background: var(--bg-elev-2); }
+.drawer-more-menu button.danger { color: var(--lo); }
+
+/* 详情只先展示收益、日期与风险；专业指标由明确的按钮展开。 */
+.detail-group { margin-top: 12px; border-top: 1px solid var(--border-soft); }
+.detail-group-toggle {
+  display: flex; align-items: center; gap: 6px; width: 100%; min-height: 44px;
+  padding: 8px 0; border: 0; background: none; color: var(--text-dim);
+  font: inherit; font-size: var(--fs-sm); font-weight: 600; text-align: left; cursor: pointer;
+}
+.detail-group-toggle:hover { color: var(--text); }
+.detail-group-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.detail-group > [role="region"] { padding-bottom: 8px; }

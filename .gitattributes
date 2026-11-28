@@ -1,0 +1,36 @@
+# 强制 LF 换行的 Unix 文本：在 Win 上编辑也不会写入 CRLF，scp 到 Ubuntu 不会带 \r。
+* text=auto eol=lf
+
+*.sh        text eol=lf
+*.service   text eol=lf
+*.py        text eol=lf
+*.json      text eol=lf
+*.toml      text eol=lf
+*.cfg       text eol=lf
+*.ini       text eol=lf
+*.yml       text eol=lf
+*.yaml      text eol=lf
+*.md        text eol=lf
+*.txt       text eol=lf
+*.html      text eol=lf
+*.css       text eol=lf
+*.js        text eol=lf
+requirements*.txt text eol=lf
+.env*       text eol=lf
+
+# 二进制：跳过换行符转换
+*.png       binary
+*.jpg       binary
+*.jpeg      binary
+*.gif       binary
+*.ico       binary
+*.pdf       binary
+*.zip       binary
+*.gz        binary
+*.tar       binary
+*.xlsx      binary
+*.xls       binary
+*.db        binary
+*.sqlite    binary
+*.sqlite3   binary
+*.pem       binary

@@ -1,0 +1,6 @@
+
+
+
+SHELL=/bin/sh
+# 分 时 日 月 周  用户  命令(北京 06:30 ≈ 美股收盘后 + 远离活跃时段;按服务器时区,不敏感)
+30 6 * * * root cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh dca_reconcile /var/log/fund-cockpit/dca_reconcile.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/dca_reconcile.py --execute

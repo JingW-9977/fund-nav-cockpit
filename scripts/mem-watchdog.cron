@@ -1,0 +1,14 @@
+# Install as /etc/cron.d/fund-cockpit-mem-watchdog after reviewing the schedule.
+# 停用时核对 fund-cockpit-mem-watchdog.deploy-paused 和部署锁 /run/lock/fund-cockpit-deploy.lock。
+# 用 pgrep -af 'mem_watchdog' 核对是否还有任务运行或排队。
+
+
+
+SHELL=/bin/sh
+
+
+FC_MEM_WATCHDOG_READY_URL=http://127.0.0.1:8766/readyz
+
+10 7 * * * root /opt/fund-cockpit/scripts/cron_run.sh mem_watchdog_routine /var/log/fund-cockpit/mem_watchdog.log -- /opt/fund-cockpit/.venv/bin/python -u -I /opt/fund-cockpit/scripts/mem_watchdog.py --check routine --below-mb 500 --execute
+8-58/10 * * * * root /opt/fund-cockpit/scripts/cron_run.sh mem_watchdog_guard /var/log/fund-cockpit/mem_watchdog.log -- /opt/fund-cockpit/.venv/bin/python -u -I /opt/fund-cockpit/scripts/mem_watchdog.py --check guard --below-mb 200 --confirm-after-minutes 10 --execute
+30 23 * * * root /opt/fund-cockpit/scripts/cron_run.sh mem_watchdog_precheck /var/log/fund-cockpit/mem_watchdog.log -- /opt/fund-cockpit/.venv/bin/python -u -I /opt/fund-cockpit/scripts/mem_watchdog.py --check precheck --below-mb 400 --execute

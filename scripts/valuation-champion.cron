@@ -1,0 +1,21 @@
+
+
+
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+CRON_TZ=Asia/Shanghai
+
+20 8 * * 1-5 root set -a; [ -f /etc/fund-cockpit/valuation-champion.env ] && . /etc/fund-cockpit/valuation-champion.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh valuation_champion_0820 /var/log/fund-cockpit/valuation_champion.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/valuation_champion.py run --execute
+
+40 8 * * 1-5 root set -a; [ -f /etc/fund-cockpit/valuation-champion.env ] && . /etc/fund-cockpit/valuation-champion.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh valuation_champion_0840 /var/log/fund-cockpit/valuation_champion.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/valuation_champion.py run --execute
+
+0 9 * * 1-5 root set -a; [ -f /etc/fund-cockpit/valuation-champion.env ] && . /etc/fund-cockpit/valuation-champion.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh valuation_champion_0900 /var/log/fund-cockpit/valuation_champion.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/valuation_champion.py run --execute
+
+# 每周报告:冠军管理那一批之后。脚本自己判断是不是本周第一个 A 股交易日;只读各处文件、不联网,
+# 把报告写进 data/valuation_reports/(不看 FC_VALUATION_CHAMPION:冠军管理关着时报告照样有分类、漂移、区间这些)。
+20 9 * * 1-5 root cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh valuation_weekly_0920 /var/log/fund-cockpit/valuation_champion.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/valuation_weekly.py run --execute
+
+# 正式分类的资料刷新:每周六上午取一部分基金(每次最多 120 只;四类资料各按有效期取——基本资料 28 天、季报占比 100 天、
+# 产品档案 100 天、披露持仓 28 天,一只基金第一次取要 4 个请求),所以「每周的类型复核」「每季的股债占比与持仓刷新」
+# 都由它按新旧程度轮到。要联网(天天基金四个公开接口)。
+30 9 * * 6 root cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh valuation_profile_refresh /var/log/fund-cockpit/valuation_champion.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/valuation_profile.py refresh --execute

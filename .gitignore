@@ -1,0 +1,88 @@
+__pycache__/
+*.pyc
+
+# Runtime data
+data/*
+!data/.gitkeep
+*.tmp
+*.bak
+
+# 根目录敏感文件保底（正式位置在 data/ 下，此处兜底防止残留被提交）
+.fc_auth.json
+.fc_audit.log
+.fc_audit.log.*
+
+# 日志与环境
+logs/
+*.log
+.env
+.env.*
+!.env.example
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# SSL certificates
+key.pem
+cert.pem
+
+# Misc
+cookies*.txt
+
+# 调试/预览产物（不应入库）
+preview-*.png
+preview-*.html
+screenshot.png
+chrome-log.txt
+# UI 验证 agent 临时产物(截图 + notes.json/error.txt,纯临时证据,不入库)
+ui-verify-*/
+# 其他工具在仓库根散落的配置软链(Gemini / Antigravity CLI 等)
+.antigravitycli/
+# 根目录 UUID/哈希命名图片（对话中临时分享,不入库）
+/[0-9a-f]*-[0-9a-f]*.png
+/[0-9a-f]*.jpg
+/[0-9a-f]*.jpeg
+/[0-9a-f]*.png
+# UI 复审截图(Playwright / Edge CDP 一次性产物,不入库)
+/review-*.png
+/retest-*.png
+/local-ui-*.png
+
+# 工具缓存
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+
+# macOS Finder 元数据
+.DS_Store
+**/.DS_Store
+
+# 本地演示/审计产物（一次性 HTML / 截图，不入库）
+demos/
+
+# v1.6.30:scripts/deploy.sh 已改为入库的跨平台一条龙部署脚本(撤下原「本地 macOS 版,不入库」
+#   槽位 + 已无消费方的 scripts/deploy.config.sh 占位);bash 侧服务器配置走环境变量(FC_DEPLOY_HOST 等)。
+
+# Claude Code 本地权限配置（含机器特定路径，不入库）
+**/.claude/settings.local.json
+
+# Claude Code 调度器运行时锁
+**/.claude/scheduled_tasks.lock
+
+# Claude Code 本地 skill 工作目录(临时,不入库)
+**/.claude/skills/
+
+# codex 浏览器自动化产物 + 临时对比脚本(一次性,不入库)
+.chrome-*/
+.edge-*/
+ui-review-*/
+tmp_*.ps1
+# 屏幕录制(参考站 UI 对比用,体积大,不入库)
+*.mp4
+
+# uv 锁文件:pyproject 无 [project] 依赖声明,uv lock 只会生成空壳锁(锁不到任何依赖),
+# 依赖权威 = requirements.txt(版本范围) + requirements.lock(带 hash 的精确版本,CI 与 prod 部署都装它)。
+# 哪天依赖迁进 pyproject 再移出此行入库。
+uv.lock

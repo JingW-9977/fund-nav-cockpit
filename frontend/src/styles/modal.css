@@ -1,0 +1,162 @@
+/* —— Modal —— */
+.modal-scrim {
+  position: fixed; inset: 0; background: rgba(2, 6, 16, 0.55); z-index: var(--z-modal);
+  display: flex; align-items: center; justify-content: center; padding: 20px;
+  animation: overlayFade var(--motion-fast) ease both;
+}
+.modal {
+  border: 1px solid var(--border); border-radius: var(--radius-overlay); box-shadow: none;
+  width: 460px; max-width: 100%; max-height: 90vh; max-height: 90dvh; overflow: hidden;
+  display: flex; flex-direction: column;
+  animation: modalIn var(--motion-panel) ease-out both;
+}
+@keyframes modalIn { from { opacity: 0; transform: translateY(8px) scale(0.99); } to { opacity: 1; transform: translateY(0) scale(1); } }
+/* 提交时焦点暂存在容器上，键盘提示集中在标题；表单控件沿用各自的焦点样式。 */
+.modal[aria-busy="true"]:focus-visible { outline: none; }
+.modal[aria-busy="true"]:focus-visible .modal-title {
+  text-decoration: underline 2px var(--accent); text-underline-offset: 0.25em;
+}
+.modal > form { display: flex; flex-direction: column; min-height: 0; }
+.modal-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 15px 20px; border-bottom: 1px solid var(--border-soft); flex: 0 0 auto;
+}
+.modal-title { font-size: 16px; font-weight: 700; margin: 0; }
+.modal-fields { margin: 0; padding: 0; min-inline-size: 0; border: 0; }
+.modal-body { padding: 18px 20px; overflow-y: auto; min-height: 0; }
+.modal-foot {
+  display: flex; justify-content: flex-end; gap: var(--space-3);
+  padding: var(--space-5) 20px; border-top: 1px solid var(--border-soft); flex: 0 0 auto;
+}
+
+/* —— 表单 —— */
+.form-row { margin-bottom: var(--space-4); }
+.form-label { display: block; font-size: var(--fs-sm); color: var(--text-dim); margin-bottom: 4px; }
+/* checkbox 包裹 label(FundMetaModal 定投计划):横排 input+文案,沿用 .form-label 字号/色,只覆盖布局 */
+.form-label-check { display: flex; align-items: center; gap: var(--space-1); }
+.input {
+  width: 100%; background: var(--bg-solid); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-2) var(--space-3); font-size: var(--fs-md);
+}
+.input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); box-shadow: none; }
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 var(--space-4); }
+.form-hint { font-size: var(--fs-sm); margin-top: 4px; }
+.form-error { color: var(--lo); font-size: var(--fs-md); margin-top: var(--space-2); }
+.form-note { font-size: var(--fs-sm); color: var(--text-dim); margin: 2px 0 var(--space-3); }
+/* 月度收益「近似」基金明细:默认收起,只在有流水对不平的基金时出现 */
+.cal-approx-detail { margin: calc(-1 * var(--space-2)) 0 var(--space-3); font-size: var(--fs-sm); line-height: 1.5; }
+.cal-approx-detail > summary { width: fit-content; color: var(--text-dim); cursor: pointer; }
+.cal-approx-detail > p { margin: var(--space-1) 0 0; color: var(--text-faint); }
+.cal-approx-detail > p > b { color: var(--text-dim); font-weight: 600; }
+/* 弹窗内危险区:与主表单拉开分隔线;清空持仓默认是弱化文本链接,二次确认才出红色按钮 */
+.form-danger { margin-top: var(--space-6); padding-top: var(--space-4); border-top: 1px solid var(--border-soft); }
+.link-danger {
+  background: none; border: none; padding: 0; cursor: pointer;
+  font-size: var(--fs-md); color: var(--text-faint); text-decoration: underline;
+  text-underline-offset: 2px; transition: color 0.15s;
+}
+.link-danger:hover:not(:disabled) { color: var(--lo); }
+.link-danger:disabled { opacity: 0.5; cursor: default; }
+.form-danger-confirm { display: flex; flex-direction: column; gap: var(--space-3); }
+.form-danger-confirm > span { font-size: var(--fs-md); color: var(--text-dim); }
+.form-danger-acts { display: flex; justify-content: flex-end; gap: var(--space-2); }
+.form-danger-acts .btn-sm { margin-left: 0; }
+/* 添加基金面板:结果列表(行样式与搜索框下拉共用 .fund-search-row)+ 搜不到时的按代码添加 */
+.fund-search-list {
+  list-style: none; margin: var(--space-1) 0 var(--space-3); padding: 4px;
+  max-height: min(320px, 45vh); overflow-y: auto;
+  border: 1px solid var(--border-soft); border-radius: var(--radius-sm);
+}
+.add-manual { margin-top: var(--space-2); }
+.add-manual > summary { cursor: pointer; padding: var(--space-1) 0; color: var(--accent-text); font-size: var(--fs-md); }
+.add-manual[open] > summary { margin-bottom: var(--space-2); }
+.add-manual-actions { display: flex; justify-content: flex-end; gap: var(--space-2); }
+.add-manual-actions .btn-sm { margin-left: 0; }
+.search-name { font-size: var(--fs-md); }
+.search-code { font-size: var(--fs-sm); color: var(--text-faint); white-space: nowrap; }
+/* —— 收益日历 —— */
+.cal-head { display: flex; align-items: center; justify-content: center; gap: var(--space-6); margin-bottom: var(--space-1); }
+.cal-year { font-size: 15px; font-weight: 600; }
+.cal-total { text-align: center; font-size: var(--fs-base); color: var(--text-dim); margin-bottom: var(--space-5); }
+.cal-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--space-2); margin-bottom: var(--space-3); }
+/* 收益日历状态条：校准中 / 较慢 / 更新中 / 失败均在日历上方，已有校准结果时不挡住数据。 */
+.cal-load-status {
+  display: flex; align-items: center; gap: var(--space-3);
+  min-height: 52px; margin: 0 0 var(--space-3); padding: var(--space-3);
+  color: var(--text-dim); background: color-mix(in srgb, var(--accent) 8%, var(--bg-elev-2));
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  border-radius: var(--radius-sm);
+}
+.cal-load-copy { display: flex; flex: 1 1 auto; min-width: 0; flex-direction: column; }
+.cal-load-icon { flex: 0 0 auto; }
+.cal-load-status b { color: var(--text); font-size: var(--fs-md); font-weight: 600; }
+.cal-load-status small { color: var(--text-faint); font-size: var(--fs-sm); line-height: 1.45; }
+.cal-load-status.is-slow { border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
+.cal-load-status.is-error { color: var(--state-risk); border-color: color-mix(in srgb, var(--state-risk) 45%, var(--border)); }
+.cal-load-status.is-error .cal-load-copy b { color: inherit; }
+.cal-load-status.is-error .btn { flex: 0 0 auto; margin-left: auto; }
+.cal-spinner {
+  width: 16px; height: 16px; flex: 0 0 auto; border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  border-top-color: var(--accent); animation: calSpin .8s linear infinite;
+}
+@keyframes calSpin { to { transform: rotate(360deg); } }
+.cal-error .btn { margin-top: var(--space-2); }
+.cal-cell { padding: var(--space-4) var(--space-2); text-align: center; background: var(--bg-elev-2); border-radius: var(--radius-sm); }
+.cal-cell > span { display: block; }
+button.cal-cell { color: inherit; font: inherit; cursor: pointer; }
+button.cal-cell .cal-m::after { content: '▾'; margin-left: 4px; }
+button.cal-cell[aria-expanded="true"] .cal-m::after { content: '▴'; }
+button.cal-cell[aria-expanded="true"], button.cal-cell:focus-visible { border-color: var(--accent); }
+.cal-month-detail {
+  grid-column: 1 / -1; padding: var(--space-3); border-radius: var(--radius-sm);
+  background: var(--bg-elev-2); color: var(--text-dim); font-size: var(--fs-sm); overflow-wrap: anywhere;
+}
+.cal-month-detail b { color: var(--text); }
+.cal-month-detail p { margin: var(--space-1) 0 0; }
+.cal-m { font-size: var(--fs-sm); color: var(--text-dim); }
+.cal-v { font-size: var(--fs-md); font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 4px; }
+/* 月度收益完整性：部分确认 / 截至某日 / 近似只用小字与描边提示，不改金额颜色语义 */
+.cal-note { margin-top: 2px; font-size: var(--fs-sm); color: var(--text-faint); line-height: 1.3; }
+.cal-cell.is-partial { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
+.cal-cell.is-partial .cal-note { color: var(--warn); }
+.cal-badge {
+  display: inline-block; margin-left: var(--space-1); padding: 0 4px; border-radius: var(--radius-sm);
+  font-size: var(--fs-sm); font-weight: 400; line-height: 1.4; vertical-align: middle;
+  color: var(--text-dim); background: color-mix(in srgb, var(--text-faint) 16%, transparent);
+}
+.cal-note .cal-badge:first-child { margin-left: 0; }
+.cal-pending { color: var(--text-faint); font-weight: 600; }
+.cal-grid.is-pending .cal-v { color: var(--text-faint); }
+
+/* —— 设置面板 —— */
+.set-group { margin-bottom: 18px; }
+.set-group h4 {
+  font-size: var(--fs-sm); font-weight: 600; color: var(--text-faint);
+  text-transform: uppercase; letter-spacing: 0.5px; margin: 0 0 var(--space-3);
+}
+.set-links { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.set-links a.btn { text-decoration: none; display: inline-block; }
+/* —— 确认 / 输入弹窗(useConfirmDialog)—— */
+.confirm-msg { margin: 0 0 var(--space-4); line-height: 1.6; }
+/* —— v1.6.44 安全与日志:活跃会话行 + 审计日志行 —— */
+.sess-row { display: flex; align-items: center; gap: 10px; padding: 9px 2px; border-bottom: 1px solid var(--border-soft); }
+.sess-main { flex: 1; min-width: 0; }
+.sess-dev { display: flex; align-items: center; gap: var(--space-1); font-size: 13px; }
+.sess-device-icon { width: 16px; height: 16px; flex: 0 0 auto; color: var(--text-dim); }
+.sess-meta { font-size: 12px; color: var(--text-faint); margin-top: 2px; }
+.sess-cur { font-size: var(--fs-sm); color: var(--state-flow); border: 1px solid currentColor; border-radius: var(--radius-control); padding: 1px 8px; flex: 0 0 auto; }
+.sess-revoke-all { margin-top: var(--space-2); }
+.audit-list { max-height: 300px; overflow-y: auto; }
+.audit-row {
+  display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: 5px 10px; align-items: start;
+  padding: 8px 2px; border-bottom: 1px solid var(--border-soft); font-size: 12px;
+}
+.audit-ts { color: var(--text-faint); flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+.audit-act { flex: 0 0 auto; }
+.audit-act.fail { color: var(--state-risk); }
+.audit-det { display: flex; flex-wrap: wrap; gap: 4px 10px; min-width: 0; color: var(--text-faint); }
+.audit-field { display: inline-flex; gap: 4px; min-width: 0; }
+.audit-field-label { color: var(--text-faint); white-space: nowrap; }
+.audit-field-value { color: var(--text-dim); overflow-wrap: anywhere; }
+.audit-more { margin-top: var(--space-2); }

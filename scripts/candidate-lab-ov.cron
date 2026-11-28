@@ -1,0 +1,31 @@
+
+
+
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+CRON_TZ=Asia/Shanghai
+
+# 港股截面:北京时间 16:15 ≤ 时刻 < 17:30。16:17 是主时间点,后两个是补跑。
+17 16 * * 1-5 root set -a; [ -f /etc/fund-cockpit/candidate-lab.env ] && . /etc/fund-cockpit/candidate-lab.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh candidate_lab_hk_capture_1617 /var/log/fund-cockpit/candidate_lab_ov.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/candidate_lab_ov.py capture --lab hk --execute
+
+32 16 * * 1-5 root set -a; [ -f /etc/fund-cockpit/candidate-lab.env ] && . /etc/fund-cockpit/candidate-lab.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh candidate_lab_hk_capture_1632 /var/log/fund-cockpit/candidate_lab_ov.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/candidate_lab_ov.py capture --lab hk --execute
+
+52 16 * * 1-5 root set -a; [ -f /etc/fund-cockpit/candidate-lab.env ] && . /etc/fund-cockpit/candidate-lab.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh candidate_lab_hk_capture_1652 /var/log/fund-cockpit/candidate_lab_ov.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/candidate_lab_ov.py capture --lab hk --execute
+
+# 美股截面:美东收盘 25 分钟之后、6 小时以内(常规收盘 = 北京次日 04:00 夏令时 / 05:00 冬令时;半日市更早)。
+# 北京时间周二到周六的清晨。04:32 / 04:52 是夏令时的主时间点,05:32 / 05:52 是冬令时的主时间点,06:32 兜底。
+32 4 * * 2-6 root set -a; [ -f /etc/fund-cockpit/candidate-lab.env ] && . /etc/fund-cockpit/candidate-lab.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh candidate_lab_us_capture_0432 /var/log/fund-cockpit/candidate_lab_ov.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/candidate_lab_ov.py capture --lab us --execute
+
+52 4 * * 2-6 root set -a; [ -f /etc/fund-cockpit/candidate-lab.env ] && . /etc/fund-cockpit/candidate-lab.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh candidate_lab_us_capture_0452 /var/log/fund-cockpit/candidate_lab_ov.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/candidate_lab_ov.py capture --lab us --execute
+
+32 5 * * 2-6 root set -a; [ -f /etc/fund-cockpit/candidate-lab.env ] && . /etc/fund-cockpit/candidate-lab.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh candidate_lab_us_capture_0532 /var/log/fund-cockpit/candidate_lab_ov.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/candidate_lab_ov.py capture --lab us --execute
+
+52 5 * * 2-6 root set -a; [ -f /etc/fund-cockpit/candidate-lab.env ] && . /etc/fund-cockpit/candidate-lab.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh candidate_lab_us_capture_0552 /var/log/fund-cockpit/candidate_lab_ov.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/candidate_lab_ov.py capture --lab us --execute
+
+32 6 * * 2-6 root set -a; [ -f /etc/fund-cockpit/candidate-lab.env ] && . /etc/fund-cockpit/candidate-lab.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh candidate_lab_us_capture_0632 /var/log/fund-cockpit/candidate_lab_ov.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/candidate_lab_ov.py capture --lab us --execute
+
+# 每晚:观察官方净值 → 配对 → 登记修订 / 过期 / 缺口 → 核迟到的公司行动 → 重学参数 → 发布参数快照。
+# 排在境内记账台(23:50)之后;两个截面各有自己的任务锁,互不等待。
+54 23 * * * root set -a; [ -f /etc/fund-cockpit/candidate-lab.env ] && . /etc/fund-cockpit/candidate-lab.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh candidate_lab_hk_nightly /var/log/fund-cockpit/candidate_lab_ov.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/candidate_lab_ov.py nightly --lab hk --execute
+
+57 23 * * * root set -a; [ -f /etc/fund-cockpit/candidate-lab.env ] && . /etc/fund-cockpit/candidate-lab.env; set +a; cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh candidate_lab_us_nightly /var/log/fund-cockpit/candidate_lab_ov.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/candidate_lab_ov.py nightly --lab us --execute

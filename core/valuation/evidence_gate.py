@@ -1,0 +1,183 @@
+"""共享展示证据闸 `evidence_gate`(v1.13.0 首页「永不重建」阶段 A;方案 4.7「共享证据闸」)。
+
+为什么要有它:展示账本 `display_evidence.json` 按**基金代码**共享,`scope`(账户)不是隔离键。任何一个写者
+(首页发布、`/api/valuation`、`/internal/refresh` 预建、builder 子进程经 RPC)拿着**旧基底**算出的行去记证据,
+都可能在别的写者已处理过更新官净之后,把旧 pending 写回展示账本(重新建槽),之后再被配对就会覆盖
+`history` 里的正确样本。所以顺序控制必须按基金代码、对全部写者生效,且检查与记录在同一临界区内完成。
+
+实现:`display_evidence.record_display_batch` 前面**唯一**的进程内包装,持进程级闸锁:
+① **分片 `actual` 身份**:批内每个带 dict `actual` 的 code,先比调用方消费时的分片身份(`identities`,来自
+   monitor 结果 `_cache_view.file_identities`)与此刻 stat 到的身份;身份变了才读该分片正文,按落盘口径
+   (`same_persisted`,剥离内部窗口键)比对整个 `actual` —— 日期前进、同日净值 / 涨幅修订、`base_nav` 修订
+   都算变化。没给 `identities` 时直接比正文。盘上没有该 code 条目(维护删除 / 测试环境)时无从比对,不作拒绝理由;
+   盘上**读不出来**(布局异常等)按不可验证拒绝(fail-closed)。
+② **目标日已观测**:候选行会在账本里走 `_capture_action == "create"`(重新建槽)、而 `history[code]` 已有该
+   目标日同策略版本的配对行 → 拒绝;候选行只是完成**既有**等待样本(`replace` / `close_snapshot`,即「官净早于
+   收盘到达、收盘后补采再配对」)→ 放行。判定直接复用账本自己的 `_plan_batch` / `_capture_action`(只读,不改
+   `_LAST_SEEN`),不另抄规则;闸没有自己的持久状态,重启后以磁盘账本为准。
+任一 code 失败 → 抛 `EvidenceGateRejected`(逐 code 原因),整份候选**不记**;调用方据此不发布(状态机)或只在
+响应里标状态(`/api/valuation`)。冻结文件 `display_evidence.py` 一个字节不改。
+"""
+import logging
+from collections.abc import Mapping
+from threading import RLock
+
+from core import config, quant_cache_store
+from core.money import same_persisted
+from core.valuation import display_evidence, official_window
+
+logger = logging.getLogger(__name__)
+
+_GATE_LOCK = RLock()
+
+REASON_ACTUAL_CHANGED = "actual_changed"
+REASON_DISK_UNREADABLE = "disk_unreadable"
+REASON_TARGET_DAY_OBSERVED = "target_day_already_observed"
+
+
+class EvidenceGateRejected(RuntimeError):
+    """整份候选被闸拒绝;`reasons` = {code: 原因}。
+
+    也接受单个消息串构造(`build_process.rebuild_exception` 跨进程按 `cls(message)` 重建,此时 `reasons` 为空)。
+    """
+
+    def __init__(self, reasons_or_message):
+        if isinstance(reasons_or_message, Mapping):
+            self.reasons = dict(reasons_or_message)
+            detail = ", ".join(f"{code}={reason}" for code, reason in sorted(self.reasons.items()))
+            super().__init__(f"展示证据闸拒绝整份候选: {detail}")
+        else:
+            self.reasons = {}
+            super().__init__(str(reasons_or_message))
+
+
+def identities_for(view, codes):
+    """从 monitor 结果的 `_cache_view`(CacheSnapshot)取批内 code 的分片身份;视图缺失 / 无身份时返回 None。"""
+    stamps = getattr(view, "file_identities", None)
+    if not isinstance(stamps, Mapping) or not stamps:
+        return None
+    return {code: stamps[code] for code in codes if code in stamps}
+
+
+def _disk_actuals(codes):
+    """盘上各 code 当前 `actual`(公开形态,剥离内部窗口键);缓存不存在按全部缺失。读失败上抛给调用方判拒绝。"""
+    if not codes:
+        return {}
+    try:
+        data = quant_cache_store.read_cache_at(
+            config.CACHE_FILE, tuple(codes), active_cache_file=config.CACHE_FILE,
+        )
+    except FileNotFoundError:
+        return {}
+    found = {}
+    for code in codes:
+        entry = data.get(code) if isinstance(data, Mapping) else None
+        if isinstance(entry, Mapping) and isinstance(entry.get("actual"), Mapping):
+            found[code] = official_window.public_actual(entry["actual"])
+    return found
+
+
+def _check_actual_identity(rows, identities, reasons):
+    consumed = {}
+    for row in rows:
+        code = row.get("code")
+        actual = row.get("actual")
+        if isinstance(code, str) and code and isinstance(actual, Mapping):
+            consumed.setdefault(code, actual)
+    if not consumed:
+        return
+    suspects = list(consumed)
+    if isinstance(identities, Mapping):
+        known = [code for code in suspects if code in identities]
+        if known:
+            try:
+                current = dict(config.cache_entry_file_identities(tuple(known)))
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.warning("展示证据闸读取分片身份失败,按不可验证拒绝: %s", type(exc).__name__)
+                for code in known:
+                    reasons[code] = REASON_DISK_UNREADABLE
+                current = {}
+                known = []
+            # 身份未变 → actual 必然未变,免读正文;身份变了(可能只是别的账户写回估值槽)才比正文。
+            suspects = [code for code in suspects
+                        if code not in known or current.get(code) != identities[code]]
+    if not suspects:
+        return
+    try:
+        on_disk = _disk_actuals(suspects)
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.warning("展示证据闸读取分片正文失败,按不可验证拒绝: %s", type(exc).__name__)
+        for code in suspects:
+            reasons.setdefault(code, REASON_DISK_UNREADABLE)
+        return
+    for code in suspects:
+        disk = on_disk.get(code)
+        if disk is None:
+            continue
+        if not same_persisted(official_window.public_actual(consumed[code]), disk):
+            reasons[code] = REASON_ACTUAL_CHANGED
+
+
+def _history_has(ledger, code, target, display_policy_version) -> bool:
+    rows = (ledger.get("history") or {}).get(code)
+    if not isinstance(rows, list):
+        return False
+    return any(
+        isinstance(row, dict)
+        and display_evidence._day(row.get("date")) == target
+        and row.get("display_policy_version") == display_policy_version
+        for row in rows
+    )
+
+
+def _check_target_day(rows, *, display_policy_version, scope, incomparable_dates, reasons):
+    ledger = display_evidence.load_display_evidence()
+    if ledger.get("corrupt"):
+        return  # 账本损坏由 record_display_batch 自己拒绝(DisplayEvidenceCorruptError),闸不抢它的语义
+    pending = ledger.get("pending") or {}
+    plans = display_evidence._plan_batch(
+        rows, display_policy_version=display_policy_version, scope=scope,
+        now=display_evidence.now_bjt(), incomparable_dates=incomparable_dates or {},
+    )
+    for plan in plans:
+        intent = plan["intent"]
+        code = plan["code"]
+        if intent is None or code in reasons:
+            continue
+        code_pending = pending.get(code)
+        by_version = code_pending.get(intent["target"]) if isinstance(code_pending, dict) else None
+        # v1.15.2:被记账台候选接管展示的行按它自己那一段的展示身份核
+        policy = display_evidence._plan_policy(plan, display_policy_version)
+        sample = by_version.get(policy) if isinstance(by_version, dict) else None
+        action = display_evidence._capture_action(sample, intent)
+        if action == "create" and _history_has(ledger, code, intent["target"], policy):
+            reasons[code] = REASON_TARGET_DAY_OBSERVED
+
+
+def check(rows, *, identities=None, display_policy_version=None, scope="", incomparable_dates=None) -> dict:
+    """只读校验,返回 {code: 原因};空 dict = 放行。调用方须在 `_GATE_LOCK` 内调用以保证与记录同临界区。"""
+    reasons = {}
+    _check_actual_identity(rows, identities, reasons)
+    if isinstance(display_policy_version, str) and display_policy_version:
+        _check_target_day(
+            rows, display_policy_version=display_policy_version, scope=scope or "",
+            incomparable_dates=incomparable_dates, reasons=reasons,
+        )
+    return reasons
+
+
+def record_display_batch(rows, *, identities=None, **kwargs):
+    """全部证据写者的唯一入口:校验 → 放行则原样转交 `display_evidence.record_display_batch` 并返回其结果;
+    任一 code 失败抛 `EvidenceGateRejected`,不记任何一行。`kwargs` 与账本函数相同
+    (`display_policy_version` / `incomparable_dates` / `scope`)。"""
+    prepared = [row for row in rows if isinstance(row, dict)]
+    with _GATE_LOCK:
+        reasons = check(
+            prepared, identities=identities,
+            display_policy_version=kwargs.get("display_policy_version"),
+            scope=kwargs.get("scope") or "",
+            incomparable_dates=kwargs.get("incomparable_dates"),
+        )
+        if reasons:
+            raise EvidenceGateRejected(reasons)
+        return display_evidence.record_display_batch(prepared, **kwargs)

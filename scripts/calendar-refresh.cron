@@ -1,0 +1,6 @@
+
+
+
+SHELL=/bin/sh
+# 分 时 日 月 周  用户  命令(每周一 05:30 只读巡检)
+30 5 * * 1 root /opt/fund-cockpit/scripts/cron_run.sh calendar_refresh /var/log/fund-cockpit/calendar_refresh.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/refresh_calendar.py --check

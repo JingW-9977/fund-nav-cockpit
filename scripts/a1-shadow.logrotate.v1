@@ -1,0 +1,10 @@
+# Fund Cockpit A1 shadow v1 日志轮转模板；与 cron 一同获授权后再安装。
+/var/log/fund-cockpit/a1_shadow_v1.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

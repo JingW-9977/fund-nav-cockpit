@@ -1,0 +1,21 @@
+
+
+
+SHELL=/bin/sh
+
+
+FC_REFRESH_URL=http://127.0.0.1:8766/internal/refresh
+
+
+5 3 * * 2-6 root /opt/fund-cockpit/scripts/cron_run.sh scheduled_refresh_fx_0305 /var/log/fund-cockpit/scheduled_refresh.log -- /opt/fund-cockpit/scripts/prod_scheduled_refresh.sh
+# 美股收盘后捕尾盘:夏令时收盘 04:00 / 冬令时 05:00(周二~六 = 美股周一~五 session)
+2 4 * * 2-6 root /opt/fund-cockpit/scripts/cron_run.sh scheduled_refresh /var/log/fund-cockpit/scheduled_refresh.log -- /opt/fund-cockpit/scripts/prod_scheduled_refresh.sh
+2 5 * * 2-6 root /opt/fund-cockpit/scripts/cron_run.sh scheduled_refresh /var/log/fund-cockpit/scheduled_refresh.log -- /opt/fund-cockpit/scripts/prod_scheduled_refresh.sh
+# A股收盘定格(工作日 15:05)
+5 15 * * 1-5 root /opt/fund-cockpit/scripts/cron_run.sh scheduled_refresh /var/log/fund-cockpit/scheduled_refresh.log -- /opt/fund-cockpit/scripts/prod_scheduled_refresh.sh
+# 港股收市竞价(16:00~16:10)后定格(工作日 16:20):港股指数锚基金的展示值在 15:05 仍随港股
+# 交易变化,这类基金多为当晚披露官净;没有这一轮时,19:05 前披露的官净只能与盘中值配对。
+20 16 * * 1-5 root /opt/fund-cockpit/scripts/cron_run.sh scheduled_refresh /var/log/fund-cockpit/scheduled_refresh.log -- /opt/fund-cockpit/scripts/prod_scheduled_refresh.sh
+# 官净披露窗(工作日 19:05~22:35 每半小时 + 23:05 收尾)
+5,35 19-22 * * 1-5 root /opt/fund-cockpit/scripts/cron_run.sh scheduled_refresh /var/log/fund-cockpit/scheduled_refresh.log -- /opt/fund-cockpit/scripts/prod_scheduled_refresh.sh
+5 23 * * 1-5 root /opt/fund-cockpit/scripts/cron_run.sh scheduled_refresh /var/log/fund-cockpit/scheduled_refresh.log -- /opt/fund-cockpit/scripts/prod_scheduled_refresh.sh

@@ -1,0 +1,171 @@
+# Fund Cockpit main CI — local Release Gate remains the authoritative pre-release gate.
+# CI is a post-merge safety net: no pull_request or working-branch push trigger.
+# 工作分支 / 总分支需要 CI 时用 workflow_dispatch 手动触发(整树 full 范围)。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read   # scope 步骤用 gh 查询 main 上最近一次 CI 成功的提交
+
+# 不设 concurrency 取消:连续推送时旧运行被取消、新运行只比 before...sha,会让前一次
+# 推送的改动永远不被验证(2026-09 实测 6 次发版合并因此漏验)。各次运行独立跑完。
+
+jobs:
+  scope:
+    name: classify changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      backend: ${{ steps.scope.outputs.backend }}
+      frontend: ${{ steps.scope.outputs.frontend }}
+      tooling: ${{ steps.scope.outputs.tooling }}
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      has_changes: ${{ steps.scope.outputs.has_changes }}
+      full: ${{ steps.scope.outputs.full }}
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python (.python-version)
+        uses: actions/setup-python@v7
+        with:
+          python-version-file: ".python-version"
+
+      - name: Classify changed paths
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          # 基线 = main 上最近一次 CI 成功的提交,而不是 github.event.before:
+          # 失败或被取消的运行,其改动会被下一次推送重新纳入范围;纯文档推送不能把红 main 刷绿。
+          BASE=""
+          if [ "$EVENT_NAME" = "push" ]; then
+            BASE=$(gh run list -R "$REPO" --workflow ci.yml --branch main --status success \
+                     --limit 1 --json headSha -q '.[0].headSha' 2>/dev/null || true)
+          fi
+          if [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null \
+              && git merge-base --is-ancestor "$BASE" "$TARGET_SHA"; then
+            echo "scope base = last successful CI commit $BASE"
+            python scripts/change_scope.py \
+              --base "$BASE" \
+              --head "$TARGET_SHA" \
+              --committed-only \
+              --github-output "$GITHUB_OUTPUT"
+          else
+            echo "no usable last-success base (event=$EVENT_NAME); running full scope"
+            python scripts/change_scope.py --full --github-output "$GITHUB_OUTPUT"
+          fi
+
+      - name: Diff whitespace check
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          if [ -n "$BEFORE_SHA" ] && ! [[ "$BEFORE_SHA" =~ ^0+$ ]] && git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+            git diff --check "$BEFORE_SHA" "$TARGET_SHA"
+          else
+            git show --check --format= "$TARGET_SHA"
+          fi
+
+  docs:
+    name: docs (lightweight)
+    needs: scope
+    if: needs.scope.outputs.docs_only == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Reject unresolved Markdown conflict markers
+        run: |
+          if git grep -nE '^(<<<<<<< |>>>>>>> )' -- '*.md'; then
+            echo 'Unresolved Markdown conflict marker found.' >&2
+            exit 1
+          fi
+
+  backend:
+    name: backend (pytest + ruff + bandit)
+    needs: scope
+    if: needs.scope.outputs.backend == 'true' || needs.scope.outputs.tooling == 'true' || needs.scope.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python (.python-version)
+        uses: actions/setup-python@v7
+        with:
+          python-version-file: ".python-version"
+          cache: pip
+          cache-dependency-path: requirements.lock
+
+      - name: Ensure data scaffolding
+        run: mkdir -p data
+
+      - name: Install dependencies (locked, same versions as prod)
+        run: |
+          python -m pip install --upgrade pip
+          pip install --require-hashes -r requirements.lock
+
+      - name: Ruff lint
+        run: ruff check .
+
+      - name: Bandit security scan
+        run: python -m bandit -r web core scripts -q --severity-level medium
+
+      - name: Pytest
+        # 不加 -x:一条失败不能遮住其后全部用例(2026-09 曾因此约 8% 用例在 CI 从未执行)。
+        run: pytest tests/ -q
+
+  frontend:
+    name: frontend (styles + typecheck + vitest + build)
+    needs: scope
+    if: needs.scope.outputs.frontend == 'true' || needs.scope.outputs.tooling == 'true' || needs.scope.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Check styles
+        working-directory: frontend
+        run: npm run check-styles
+
+      - name: Type check
+        working-directory: frontend
+        run: npm run typecheck
+
+      - name: Vitest
+        working-directory: frontend
+        run: npm test
+
+      - name: Build bundle
+        working-directory: frontend
+        run: npm run build:bundle
+
+      - name: Check dist
+        working-directory: frontend
+        run: npm run check-dist

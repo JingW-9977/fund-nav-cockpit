@@ -1,0 +1,484 @@
+/* Demo2：实体面板、紧凑信息层级。颜色仍来自 tokens，所有断点与组件放在一起。 */
+.app-header, .table-wrap, .modal, .drawer, .search-results {
+  background: var(--bg-elev);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+.app-header { gap: 24px; }
+.brand-name { background: none; color: var(--text-strong); filter: none; font-size: 18px; letter-spacing: -.3px; }
+.brand-tag { font-size: 12px; padding-left: 12px; border-left: 1px solid var(--border); line-height: 16px; }
+.brand { align-items: center; gap: 12px; }
+.app-main { max-width: 1440px; }
+.cockpit-page-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 20px 0 16px; }
+.cockpit-page-head h1 { margin: 0; font-size: 23px; font-weight: 650; letter-spacing: -.5px; overflow-wrap: anywhere; }
+.cockpit-page-head .btn { flex-shrink: 0; }
+.cockpit-page-head .row-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.vtab.on, .sortchip.on, .view-toggle button.on, .seg button.on, .dt-tab.on {
+  color: var(--text); background: var(--selected-bg);
+  box-shadow: none; border-color: var(--accent);
+}
+.btn-primary, .btn-primary:hover:not(:disabled) { color: var(--accent-on); background: var(--accent); box-shadow: none; }
+.sum-card:hover, .sum-card:focus-visible { box-shadow: none; transform: none; border-color: var(--border); }
+/* 市场 / 分组卡可点：悬停只换边框色(不移动卡片)，色调取该卡识别色。 */
+.sum-card:hover { border-color: color-mix(in srgb, var(--tone, var(--accent)) 45%, var(--border)); }
+/* 汇总页识别色：A股 / 海外各一色，手动分组中性色；用于色点与占比条。 */
+.tone-a { --tone: var(--accent); }
+.tone-overseas { --tone: var(--accent-2); }
+.tone-group { --tone: var(--state-flow); }
+.mkt-dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--tone, var(--state-flow)); }
+.fund-card:hover, .fund-card:focus-visible { box-shadow: none; border-color: var(--border); }
+
+.summary-cockpit { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+@media (min-width: 1100px) {
+  .summary-cockpit { grid-template-columns: minmax(340px, 1fr) minmax(0, 1.9fr); }
+}
+.today-focus, .summary-cockpit > .asset-bar-full {
+  min-width: 0; margin: 0; border: 1px solid var(--border); border-radius: var(--radius-panel); box-shadow: var(--shadow-panel);
+}
+/* 今日预估卡：主色淡底(左上最浓，向右下淡出)，与右侧白卡区分。 */
+.today-focus {
+  display: flex; flex-direction: column; gap: 12px; padding: 22px; container-type: inline-size;
+  border-color: color-mix(in srgb, var(--accent) 22%, var(--border));
+  background: linear-gradient(160deg, color-mix(in srgb, var(--accent) 10%, var(--bg-elev)) 0%, var(--bg-elev) 75%);
+}
+/* 标题 + ⓘ 在左，来源胶囊在右，截至时间在胶囊下方右对齐。 */
+.today-focus-head { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 8px 12px; }
+.today-focus-title { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.today-focus-asof { grid-column: 2; justify-self: end; color: var(--text-faint); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+/* 今日预估来源：只列非零档，每档一个淡底胶囊，色点与文字取该档状态色(与当日收益小标签 tag-pnl-* 同一套)。 */
+.tf-status { grid-column: 2; justify-self: end; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; font-size: var(--fs-sm); }
+.tf-st {
+  --chip: var(--text-dim);
+  display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; white-space: nowrap;
+  color: var(--chip); background: color-mix(in srgb, var(--chip) 12%, transparent); font-weight: 500;
+}
+.tf-st > i { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.tf-st > b { color: inherit; font-weight: 650; font-variant-numeric: tabular-nums; }
+.tf-st-official, .tf-st-locked { --chip: var(--state-flow); }
+.tf-st-live { --chip: var(--accent-text); }
+.tf-st-pending, .tf-st-estimate { --chip: var(--state-wait); }
+.tf-st-missing { --chip: var(--state-risk); }
+.today-focus-label { font-size: 17px; font-weight: 700; }
+/* 主数在上、百分比在下(设计稿)；v1.12.40:与右侧资产卡等高时多出的空白平分到主数上下。 */
+.today-focus-value { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; margin-top: auto; font-variant-numeric: tabular-nums; }
+/* 主数按卡宽缩放(12cqi)且不折行：窄卡里千万级金额也不在数字中间断开(Review R2 P2)。 */
+.today-focus-value > strong { font-size: clamp(28px, 12cqi, 52px); font-weight: 700; line-height: 1.1; letter-spacing: -1px; white-space: nowrap; }
+.today-focus-value > span { font-size: 24px; font-weight: 650; line-height: 1.2; }
+.today-focus-ref { margin: 0; color: var(--text-faint); font-size: 12px; }
+.today-focus-ref > span { font-weight: 600; font-variant-numeric: tabular-nums; }
+/* 盈亏金额条 + 分市场行：整块贴卡片底部，上方一条分隔线。 */
+.today-focus-breakdown { display: flex; flex-direction: column; gap: 8px; margin-top: auto; padding-top: 12px; border-top: 1px solid var(--border); }
+/* 盈亏金额条(v1.12.39，参考同花顺涨跌条)：亏的合计(绿)| 横条 | 赚的合计(红)同一行，横条两段按金额分宽度；
+   与右侧资产卡并排时卡高有 300px 上限，标签不单独占行，放不下时右侧标签折到下一行。 */
+.tf-split { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tf-split-label { white-space: nowrap; }
+.tf-split-bar { display: flex; flex: 1 1 64px; gap: 2px; height: 8px; border-radius: 999px; background: var(--bg-elev-2); overflow: hidden; }
+.tf-split-fill { height: 100%; background: currentColor; opacity: .75; }
+/* 分市场今日收益(v1.13.3)：每行 名称 | 金额 | 对组合贡献 | 净值日 | ›，各行经 subgrid 共用列宽对齐；
+   可点时整行是按钮，跳到对应市场列表。百分比分母是组合总成本；各行只含当前持仓且分别四舍五入，相加不一定等于头条。
+   v1.13.7 修金额压住名称：原金额列是唯一可收缩列(minmax(0, 1fr))，日期列按最宽一行(如 11-02～11-03)定宽、先分走剩余宽度，
+   窄卡里金额列被挤到十几 px，金额不折行又靠右对齐，只能向左溢出盖住「11 只」。现金额列最小取内容宽度、空余时仍由它撑开；
+   名称与百分比本就按内容定宽，只剩日期列可收缩、折行，再按卡宽分档(见下方容器查询)。 */
+.today-focus-markets {
+  display: grid; grid-template-columns: max-content minmax(max-content, 1fr) max-content minmax(0, max-content) 10px;
+  column-gap: 12px; row-gap: 2px; align-items: center;
+}
+.tf-mkt {
+  display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; min-width: 0;
+  margin: 0 -8px; padding: 5px 8px; border: 0; border-radius: var(--radius-control);
+  background: none; color: inherit; font: inherit; text-align: left;
+}
+button.tf-mkt { cursor: pointer; }
+button.tf-mkt:hover { background: var(--bg-elev-2); }
+.tf-mkt-name { display: inline-flex; align-items: center; gap: 6px; color: var(--text-dim); font-size: 13px; white-space: nowrap; }
+.tf-mkt-name small { color: var(--text-faint); font-size: var(--fs-sm); }
+.tf-mkt-amt { justify-self: end; font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tf-mkt-pct { justify-self: end; font-size: var(--fs-md); font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tf-mkt > .today-market-date { color: var(--text-faint); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.tf-mkt-go { justify-self: end; color: var(--text-faint); font-size: 16px; line-height: 1; }
+/* 触屏(手机 / 粗指针)：分市场行至少 44px 高、行间留 6px，减少相邻市场误触(Review R1 P3)。 */
+@media (max-width: 640px), (pointer: coarse) {
+  .today-focus-markets { row-gap: 6px; }
+  .tf-mkt { min-height: 44px; }
+}
+/* 分市场行按卡宽分档(v1.13.7)。按最坏输入 A股 11 只 / -12,345.67 / -10.00% / 净值日 11-02～11-03 量：一行放全约需 368px，
+   去掉「净值日」字样约需 329px；所以 330～370px 只隐去字样仍排一行，不足 330px 时日期换到名称下方第二行(此时有空间，字样恢复)，
+   第一行只剩 名称 | 金额 | 占比 | ›，约 236～245px 即可放下。金额、占比不再被挤，超出这些估算时也只是日期列多折一行。 */
+@container (330px < width <= 370px) {
+  .tf-date-k { display: none; }
+}
+@container (max-width: 330px) {
+  .today-focus-markets { grid-template-columns: max-content minmax(max-content, 1fr) max-content 10px; }
+  /* 左缩进 14px = 圆点 8px + 间距 6px，与市场名文字对齐。 */
+  .tf-mkt > .today-market-date { grid-column: 1 / 4; grid-row: 2; padding-left: 14px; }
+  .tf-mkt-go { grid-column: 4; grid-row: 1 / span 2; }
+}
+/* 窄卡(平板并排 / 320 手机)：截至时间让位，金额收小。 */
+@container (max-width: 300px) {
+  .today-focus-asof { display: none; }
+  .tf-mkt-amt { font-size: 15px; }
+}
+/* 总资产卡(v1.13.3 按设计稿)：顶部 总资产 | 持有收益(官方) 两栏(中间竖线)，下方浅底面板放近30日收益率走势
+   (纵轴收益率、横轴日期)。标签旁 ⓘ 点开口径说明。 */
+.summary-cockpit > .asset-bar-full { display: block; height: auto; padding: 22px; background: var(--bg-elev); container-type: inline-size; }
+.summary-cockpit .returns-overview { display: flex; flex-direction: column; gap: 16px; height: 100%; }
+.summary-cockpit .returns-overview-top,
+.summary-cockpit .returns-overview-top.has-refresh-status {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 4px 0;
+}
+.summary-cockpit .returns-overview-top > .returns-page-status { grid-column: 1 / -1; }
+.summary-cockpit .returns-overview-total { align-items: flex-start; flex-direction: column; gap: 6px; min-width: 0; padding-right: 20px; overflow: visible; }
+.returns-overview-label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.summary-cockpit .returns-overview-total .returns-overview-label > span { color: var(--text); font-size: 17px; font-weight: 700; }
+.official-holding-summary .returns-overview-label > span { color: var(--text-dim); font-size: 14px; }
+.summary-cockpit .returns-overview-total strong,
+.official-holding-value > strong {
+  min-width: 0; font-weight: 700; line-height: 1.15; letter-spacing: -.5px;
+  overflow: visible; text-overflow: clip; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.summary-cockpit .returns-overview-total strong { font-size: clamp(22px, 5.2cqi, 40px); }
+.official-holding-value > strong { font-size: clamp(20px, 4.4cqi, 32px); }
+.official-holding-summary { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; padding-left: 20px; border-left: 1px solid var(--border-soft); }
+/* 持有收益金额在上、收益率在下(设计稿)。 */
+.official-holding-value { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; font-variant-numeric: tabular-nums; }
+.official-holding-value > b { font-size: 16px; font-weight: 600; white-space: nowrap; }
+/* 金额不折行；两栏按金额实际宽度放不下时(组件量宽后标 is-stacked)，总资产与持有收益改为上下两行(Review R2 P2)。 */
+.summary-cockpit .returns-overview-top.is-stacked { grid-template-columns: minmax(0, 1fr); gap: 12px 0; }
+.summary-cockpit .returns-overview-top.is-stacked > .returns-overview-total { padding-right: 0; }
+.summary-cockpit .returns-overview-top.is-stacked > .official-holding-summary { padding-left: 0; border-left: 0; }
+.asset-pending-summary { display: flex; flex-wrap: wrap; gap: 3px 12px; width: 100%; color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.5; }
+.asset-pending-summary > span { overflow-wrap: anywhere; }
+.asset-bar-compact.has-pending { flex-wrap: wrap; }
+.asset-bar-compact > .asset-pending-summary { flex-basis: 100%; white-space: normal; }
+.returns-overview-panel {
+  display: flex; flex-direction: column; gap: 10px; flex: 1 1 auto; min-height: 0;
+  padding: 14px 16px 10px; border-radius: 10px; background: color-mix(in srgb, var(--accent) 4%, var(--bg-elev-2));
+}
+.returns-overview-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 4px 12px; }
+.summary-cockpit .returns-overview-metrics { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 22px; min-width: 0; }
+/* 每项「标签 | 收益率 金额」放不下时收益率与金额整组换到标签下一行，不压住右侧「收益明细」。 */
+.summary-cockpit .returns-overview-metrics > div { display: inline-flex; flex-flow: row wrap; align-items: baseline; gap: 0 8px; min-width: 0; }
+.summary-cockpit .returns-overview-metrics > div > * { white-space: nowrap; }
+.summary-cockpit .returns-overview-metrics > div > span { display: inline-flex; align-items: center; gap: 4px; color: var(--text-dim); font-size: 13px; }
+.returns-overview-values { display: inline-flex; align-items: baseline; gap: 8px; }
+/* 标签文字与「（官方）」后缀同字号同色(盖过 funds-summary.css 对 .returns-overview-metrics 内所有 span 的 12px 灰字)。 */
+.summary-cockpit .returns-overview-metric-label > span:first-child,
+.summary-cockpit .returns-overview-metric-label .official-suffix { font-size: inherit; color: inherit; }
+.summary-cockpit .is-official .returns-overview-values > strong { font-size: 18px; font-weight: 700; }
+.summary-cockpit .is-preview .returns-overview-values > strong { font-size: 13px; font-weight: 600; }
+.summary-cockpit .returns-overview-values > b { font-size: 13px; font-weight: 500; }
+/* 直接用指标标签作图例；三种线只在图上确实画出时出现。 */
+.returns-overview-metrics > .has-line > span:first-child::before,
+.returns-overview-partial::before {
+  content: ''; display: inline-block; width: 14px; flex: none; border-top: 2px solid var(--accent);
+}
+.returns-overview-metrics > .is-preview.has-line > span:first-child::before {
+  border-top-style: dashed; border-color: var(--accent-2);
+}
+.returns-overview-partial {
+  display: inline-flex; align-items: center; gap: 4px; color: var(--text-dim); font-size: var(--fs-sm); white-space: nowrap;
+}
+.returns-overview-partial::before { border-top-style: dashed; opacity: .46; }
+.summary-cockpit .returns-overview-actions { justify-self: end; }
+.summary-cockpit .returns-overview-chart { flex: 1 1 auto; min-height: 0; }
+.summary-cockpit .returns-overview-plot {
+  display: grid; grid-template-columns: 40px minmax(0, 1fr); grid-template-rows: 116px 18px; column-gap: 8px;
+  height: auto; padding: 0;
+}
+.returns-overview-yaxis { position: relative; grid-area: 1 / 1; }
+.returns-overview-yaxis > span {
+  position: absolute; right: 0; transform: translateY(-50%);
+  color: var(--returns-date); font-size: 11px; line-height: 1; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.returns-overview-canvas { position: relative; grid-area: 1 / 2; min-width: 0; }
+.summary-cockpit .returns-overview-canvas svg { position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0; overflow: visible; }
+.summary-cockpit .returns-overview-dates { position: relative; inset: auto; grid-area: 2 / 2; display: block; }
+.returns-overview-dates > span { position: absolute; top: 5px; white-space: nowrap; }
+.returns-overview-dates > .is-middle { transform: translateX(-50%); }
+.returns-overview-dates > .is-end { transform: translateX(-100%); }
+.returns-overview-grid { stroke: var(--border); stroke-width: 1; stroke-dasharray: 3 4; vector-effect: non-scaling-stroke; }
+.returns-overview-area-top { stop-color: var(--accent); stop-opacity: .22; }
+.returns-overview-area-bottom { stop-color: var(--accent); stop-opacity: 0; }
+.summary-cockpit .returns-overview-line { stroke-width: 2; stroke-linejoin: round; }
+.summary-cockpit .returns-overview-line.is-preview { stroke: var(--accent-2); }
+.summary-cockpit .returns-overview-preview-dot { fill: var(--accent-2); }
+.summary-cockpit .returns-overview-empty-plot { min-height: 122px; }
+.asset-bar-compact { box-shadow: none; background: var(--bg-elev); border-radius: var(--radius-card); }
+.sum-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 16px; }
+.sum-grid-markets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.sum-card { background: var(--bg-elev); box-shadow: none; padding: 18px 20px; border-radius: var(--radius-panel); }
+.sum-mid { margin: 12px 0 0; }
+.sum-assets { font-size: 24px; }
+.sum-section-title { color: var(--text); font-size: 17px; font-weight: 700; }
+/* ⓘ 口径说明(v1.13.3 按设计稿)：标题旁的小图标按钮，点开浮层；浮层在按钮下方，start 从左缘向右、end 从右缘向左展开，
+   宽度不超过视口，避免手机横向溢出。触屏热区放大到 32px(上下负外边距抵消，不撑高标题行；左右不用负外边距，
+   免得按钮越出标签盒)。 */
+.info-tip { position: relative; display: inline-flex; align-items: center; flex: none; }
+.info-tip-btn {
+  display: inline-grid; place-items: center; width: 18px; height: 18px; margin: -2px 0; padding: 0;
+  border: 0; border-radius: 50%; background: none; color: var(--text-faint); font-size: 15px; line-height: 1; cursor: pointer;
+}
+.info-tip-btn:hover, .info-tip-btn[aria-expanded="true"] { color: var(--accent-text); }
+.info-tip-pop {
+  position: absolute; top: calc(100% + 6px); left: -8px; z-index: var(--z-popover);
+  width: max-content; max-width: min(280px, calc(100vw - 40px)); padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-overlay); background: var(--bg-elev); box-shadow: var(--shadow-lg);
+  color: var(--text-dim); font-size: var(--fs-sm); font-weight: 400; line-height: 1.55; letter-spacing: 0; text-align: left; white-space: normal;
+}
+.info-tip.is-end > .info-tip-pop { left: auto; right: -8px; }
+@media (max-width: 640px), (pointer: coarse) {
+  .info-tip-btn { width: 32px; height: 32px; margin: -7px 0; }
+}
+/* 「（官方）」后缀作为整体，不在「官」「方」之间断开(Review R3 P3)。 */
+.official-suffix { white-space: nowrap; }
+@media (max-width: 640px) {
+  /* 手机按第 5 / 6 张稿不写「（官方）」后缀(口径仍在 ⓘ 与悬停说明里)，窄卡标签不折行。 */
+  .official-suffix { display: none; }
+}
+/* 两卡并排时总资产卡也可能只有手机宽度，图例区沿用手机内边距。 */
+@container (max-width: 420px) {
+  .returns-overview-panel { padding: 10px 12px 6px; }
+  /* 部分披露图例借用明细入口下方的空位，保持手机绘图区高度。 */
+  .summary-cockpit .returns-overview-metrics:has(> .returns-overview-partial) { display: contents; }
+  .returns-overview-metrics > .is-official { grid-area: 1 / 1; }
+  .returns-overview-metrics > .is-preview { grid-area: 2 / 1; }
+  .returns-overview-partial { grid-area: 2 / 2; justify-self: end; align-self: center; }
+  .returns-overview-actions { grid-area: 1 / 2; }
+}
+/* 桌面窄总资产卡(约 700px 视口两卡并排时卡内宽不足 340px)同手机省掉后缀，「持有收益 ⓘ」与「近30日收益 ⓘ」保持单行
+   (Review R3 P3)。只限总资产卡：市场卡、分组卡自身也是查询容器，放得下时照常显示后缀(Review R4 P2)。 */
+@container (max-width: 340px) {
+  .asset-bar-full .official-suffix { display: none; }
+}
+/* 市场分布面板(v1.13.3 按设计稿)：标题 + ⓘ 在面板内，下面是各市场卡。 */
+.sum-panel {
+  margin: 0; padding: 20px 22px 22px; border: 1px solid var(--border); border-radius: var(--radius-panel);
+  background: var(--bg-elev); box-shadow: var(--shadow-panel);
+}
+.sum-panel-head { display: flex; align-items: center; gap: 6px; margin-bottom: 14px; }
+.sum-panel-head > .sum-section-title { margin: 0; }
+/* 市场卡：识别色淡底、无描边；图标独占左列，名称 / 资产 / 持仓占比在右；卡宽 ≥480px 时持有收益以竖线隔在右半。
+   各市场今日金额已在「今日预估」卡分市场行，这里不重复。 */
+.sum-card-market {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "icon head" "icon body"; column-gap: 14px;
+  border-color: transparent; background: color-mix(in srgb, var(--tone) 7%, var(--bg-elev));
+}
+.sum-card-market > .sum-icon { grid-area: icon; align-self: start; }
+.sum-card-market > .sum-head { grid-area: head; min-height: 36px; }
+.sum-card-market > .sum-body { grid-area: body; }
+.sum-icon {
+  display: inline-grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 50%;
+  background: color-mix(in srgb, var(--tone) 16%, transparent); color: var(--tone); font-size: 18px;
+}
+.sum-go { flex: none; color: var(--text-faint); font-size: 16px; line-height: 1; }
+.sum-card-market .sum-name { font-size: 16px; font-weight: 700; }
+/* 窄卡：资产左、持有收益右，放不下(大金额)时持有收益整块换到下一行；占比条总在最下一整行。 */
+.sum-card-market .sum-body {
+  display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 10px 16px; margin-top: 8px;
+}
+.sum-card-market .sum-body > .sum-mid { flex: 0 0 auto; max-width: 100%; margin: 0; }
+.sum-card-market .sum-body > .sum-foot { flex: 0 0 auto; display: block; margin: 0 0 0 auto; padding: 0; border: 0; text-align: right; }
+.sum-card-market .sum-body > .sum-foot > .sum-cell:first-child { padding-left: 0; border-left: 0; }
+.sum-card-market .sum-cell > div:last-child { font-size: 18px; }
+.sum-card-market .sum-assets { font-size: 26px; }
+.sum-share-line { grid-area: share; order: 3; flex: 1 0 100%; display: flex; align-items: center; gap: 10px; min-width: 0; }
+.sum-share-line > .sum-share { display: inline-flex; align-items: baseline; gap: 4px; white-space: nowrap; }
+.sum-share-line > .sum-share b { color: var(--text); font-weight: 600; }
+.sum-share-bar {
+  flex: 1 1 auto; min-width: 40px; height: 6px; border-radius: 999px; overflow: hidden;
+  background: color-mix(in srgb, var(--tone) 14%, var(--bg-elev-2));
+}
+.sum-share-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--tone); }
+/* 宽卡(设计稿第 1 张)：左栏资产在上、「持仓占比」标签与数值上下两行；右栏持有收益竖跨两行；占比只写数值、不画条。 */
+@container (min-width: 480px) {
+  .sum-card-market .sum-body {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-areas: "mid foot" "share foot"; gap: 10px 0;
+  }
+  .sum-card-market .sum-body > .sum-mid { grid-area: mid; }
+  .sum-card-market .sum-body > .sum-mid, .sum-card-market .sum-share-line { padding-right: 20px; }
+  .sum-share-line > .sum-share { flex-direction: column; align-items: flex-start; gap: 2px; }
+  .sum-share-line > .sum-share b { font-size: 16px; }
+  .sum-share-bar { display: none; }
+  .sum-card-market .sum-body > .sum-foot {
+    grid-area: foot; align-self: stretch; display: flex; align-items: center; margin: 0;
+    padding-left: 20px; border-left: 1px solid var(--border-soft); text-align: left;
+  }
+}
+.today-movers { margin-top: 16px; border-radius: var(--radius-panel); padding: 16px 18px; background: var(--bg-elev); box-shadow: var(--shadow-panel); }
+.fund-card { box-shadow: none; background: var(--bg-elev); border-radius: var(--radius-card); }
+.fund-table th { background: var(--bg-elev-2); }
+.fund-table td { padding-top: 13px; padding-bottom: 13px; }
+.fund-table .col-name { width: 28%; }
+.cell-name { font-weight: 600; }
+.cell-pnl-secondary { display: block; margin-top: 3px; font-size: 11px; opacity: .85; }
+.summary-focus-skeleton { min-height: 238px; }
+.sort-hint { margin-left: 5px; opacity: .55; }
+.sortable[aria-sort=ascending], .sortable[aria-sort=descending] { color: var(--accent); }
+.sortchips { display: flex; align-items: stretch; flex-wrap: nowrap; gap: 0; min-width: 0; }
+.sortchips .sortmore-wrap { display: flex; }
+.sortchips .sortchip { border-radius: var(--radius-control) 0 0 var(--radius-control); box-shadow: none; }
+.sort-direction { background: var(--bg-elev); color: var(--text-dim); border: 1px solid var(--border); border-left: 0; border-radius: 0 var(--radius-control) var(--radius-control) 0; padding: 7px 9px; font-size: 12px; cursor: pointer; white-space: nowrap; min-height: 34px; }
+.sort-direction:hover:not(:disabled) { color: var(--accent); background: var(--bg-elev-2); }
+.sort-direction:disabled { opacity: .5; cursor: default; }
+.sortchip { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings-help { margin: 4px 8px 8px; max-width: 280px; color: var(--text-faint); font-size: var(--fs-sm); line-height: 1.5; }
+/* 费率输入的小数→百分比换算(随输入实时更新)。 */
+.fee-convert { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+/* 弹层共享面板/表单语言，原 focus trap、提交锁和 z-index 均保持不变。 */
+.modal { border-color: var(--border); }
+.modal-head, .drawer-head { background: var(--bg-elev); }
+.modal-head { padding: 18px 22px; }
+.modal-body { padding: 20px 22px; }
+.modal-foot { padding: 14px 22px; background: var(--bg-elev-2); }
+.modal-title { font-size: 18px; font-weight: 650; }
+.input { background: var(--bg-elev-2); min-height: 38px; }
+.form-grid { gap: 0 16px; }
+.form-row { margin-bottom: 16px; }
+.form-label { margin-bottom: 6px; }
+.drawer { width: 480px; border-left: 1px solid var(--border); }
+.drawer-head { gap: 12px; }
+.drawer-name { font-size: 18px; font-weight: 600; }
+.drawer-hero { justify-content: space-between; align-items: center; gap: 16px; padding: 14px 16px; background: var(--bg-elev-2); box-shadow: none; }
+.hero-label { color: var(--text-faint); font-size: 12px; margin-bottom: 3px; }
+.hero-meta { text-align: right; line-height: 1.6; }
+.drawer-close { flex-shrink: 0; }
+.dt-explain { border-radius: var(--radius-control); }
+.dt-tabs { gap: 4px; padding: 4px; background: var(--bg-elev-2); border-radius: var(--radius-control); }
+.dt-tab { flex: 1; border: 0; border-radius: var(--radius-control); padding: 8px; }
+.dt-tab.on { background: var(--bg-elev); color: var(--accent); box-shadow: none; }
+.cal-cell { border: 1px solid var(--border); padding: 16px 8px; background: var(--bg-elev-2); }
+.cal-v { font-size: 15px; }
+.cal-total { padding: 10px 12px; background: var(--bg-elev-2); border-radius: var(--radius-control); }
+.set-group { padding-bottom: 16px; margin-bottom: 16px; border-bottom: 1px solid var(--border); }
+.set-group:last-child { border-bottom: 0; margin-bottom: 0; padding-bottom: 0; }
+.set-group h4 { color: var(--text-dim); letter-spacing: 0; font-size: 13px; }
+.returns-detail-dialog { background: var(--bg-elev); }
+@media (min-width: 641px) {
+  .cockpit-page-head > .btn {
+    min-width: 100px; padding: 7px 14px; font-size: 13px; font-weight: 600;
+    line-height: 20px; border-radius: var(--radius-sm);
+  }
+  /* v1.13.3 按设计稿：桌面导航改为下划线标签 —— 未选中只有文字；选中为主色文字 + 3px 主色下划线；
+     整排下方一条细线。市场子视图时「汇总」用半透明下划线(软高亮语义不变)。 */
+  .vtabs { gap: 8px; margin-bottom: 16px; border-bottom: 1px solid var(--border); }
+  .vtabs > .vtab {
+    min-width: 72px; margin-bottom: -1px; padding: 10px 16px 11px;
+    border: 0; border-bottom: 3px solid transparent; border-radius: 0;
+    background: none; color: var(--text-dim); font-size: 16px; font-weight: 600; line-height: 22px;
+  }
+  .vtabs > .vtab:hover { color: var(--text); }
+  .vtabs > .vtab.on { color: var(--accent-text); background: none; border-bottom-color: var(--accent); }
+  .vtabs > .vtab.on-soft { color: var(--accent-text); background: none; border-bottom-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+}
+@media (max-width: 1050px) {
+  .brand-tag { display: none; }
+  .app-header { gap: 16px; }
+  .today-focus, .summary-cockpit > .asset-bar-full { padding: 16px; }
+}
+@media (max-width: 768px) {
+  .fund-mlist { gap: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--bg-elev); }
+  /* 持仓行两段式：名称 + 代码独占首行(⋯ 固定右上角，不占列宽)，持仓金额 / 当日收益 / 持有收益为第二行三列。
+     名称最多两行；e2e 守卫：单行名称 ≤92px、Demo2 长名两行 ≤100px，日期与说明字号不低于 --fs-sm。 */
+  .cockpit-mrow {
+    position: relative; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-areas: "id id id" "pos est hold"; align-items: start; gap: 4px 8px;
+    margin: 0; padding: 7px 10px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: none; box-shadow: none;
+  }
+  .cockpit-mrow:last-child { border-bottom: 0; }
+  .cockpit-mrow > .mrow-identity { grid-area: id; display: flex; align-items: baseline; gap: 6px; min-width: 0; padding-right: 38px; }
+  .cockpit-mrow > .mrow-position { grid-area: pos; }
+  .cockpit-mrow > .mrow-estimate { grid-area: est; }
+  .cockpit-mrow > .mrow-holding { grid-area: hold; }
+  /* v1.12.16 D02:清仓行「计入今日预估」补充行占满三列，一行显示完 */
+  .cockpit-mrow > .mrow-cleared-preview { grid-column: 1 / -1; }
+  .cockpit-mrow .mrow-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; flex: 0 1 auto; min-width: 0; white-space: normal; overflow: hidden; overflow-wrap: anywhere; font-size: 13px; font-weight: 600; line-height: 1.25; }
+  .mrow-meta { display: flex; align-items: center; gap: 4px; flex: none; font-size: var(--fs-sm); line-height: 1.3; color: var(--text-faint); white-space: nowrap; }
+  .mrow-meta .tag { font-size: var(--fs-sm); padding: 0 4px; line-height: 1.35; }
+  .mrow-position, .mrow-estimate, .mrow-holding { display: flex; flex-direction: column; align-items: flex-start; gap: 0; min-width: 0; font-size: var(--fs-sm); line-height: 1.25; text-align: left; }
+  /* 当日收益列在可点时是 button.tag-btn:用 0,2,0 盖过手机 button.tag-btn 的居中 / 内边距 / 行高，与左右两列同一排版。 */
+  .cockpit-mrow > .mrow-estimate { display: flex; justify-content: flex-start; border: 0; background: none; padding: 0; margin: 0; font-family: inherit; font-size: var(--fs-sm); line-height: 1.25; color: inherit; }
+  .cockpit-mrow > .mrow-estimate.tag-btn { align-items: flex-start; cursor: pointer; }
+  /* 整行本就可点:去掉 tag-btn 的悬停描边(触屏点按后会残留成一个白框),键盘焦点环保留。 */
+  .cockpit-mrow > .mrow-estimate.tag-btn:hover { outline: none; }
+  .cockpit-mrow .mrow-caption { display: flex; gap: 4px; max-width: 100%; min-height: 0; border: 0; border-radius: 0; margin: 0; padding: 0; background: none; font: inherit; font-size: var(--fs-sm); line-height: 1.25; color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cockpit-mrow .mrow-caption-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .cockpit-mrow .mrow-caption-date { flex: none; }
+  .mrow-position > strong, .mrow-estimate > strong, .mrow-holding > strong { max-width: 100%; font-size: 13px; font-weight: 600; line-height: 1.25; white-space: normal; overflow-wrap: anywhere; }
+  .cockpit-mrow .mrow-money { color: var(--text); }
+  .cockpit-mrow .mrow-rate { font-size: var(--fs-sm); font-weight: 500; margin: 0; white-space: nowrap; }
+  .cockpit-mrow .mrow-time { font-size: var(--fs-sm); color: var(--text-faint); white-space: nowrap; }
+  .cockpit-mrow .mrow-src { font-size: var(--fs-sm); }
+  /* v1.12.59:距行边留 6px,透明扩展区(四向各 5px,补到 44px)整块落在行内 —— 原 3 / 4px 时上方与右侧
+     扩展区越出行边，被列表 overflow:hidden 裁掉，首行⋯上方 / 右侧点不中。 */
+  .cockpit-mrow .mrow-more { position: absolute; top: 6px; right: 6px; width: 34px; height: 34px; min-width: 34px; min-height: 34px; padding: 0; margin: 0; border: 0; background: none; }
+  /* 误差提示保留 24px 触控高度，负外边距抵消多出的行高，不撑高整行。 */
+  .mrow-error-hint { min-height: 24px; max-width: 100%; border: 0; padding: 0; margin: -4px 0 -5px; background: none; color: var(--state-risk); font: inherit; font-size: var(--fs-sm); line-height: 1.25; cursor: pointer; overflow-wrap: anywhere; text-align: left; }
+  /* 自选行保持「名称 | 估值比例 | ⋯」单行结构。 */
+  .cockpit-mrow-watch { grid-template-columns: minmax(0, 1fr) 104px 34px; grid-template-areas: "id est more"; align-items: center; gap: 6px; padding: 8px 8px 8px 10px; min-height: 72px; }
+  .cockpit-mrow-watch > .mrow-identity { flex-direction: column; align-items: flex-start; gap: 3px; padding-right: 0; }
+  .cockpit-mrow-watch .mrow-meta { flex-wrap: wrap; }
+  .cockpit-mrow-watch .mrow-money { font-size: var(--fs-sm); line-height: 1.3; color: var(--text-faint); overflow-wrap: anywhere; }
+  .cockpit-mrow-watch > .mrow-estimate { align-items: flex-end; gap: 2px; text-align: right; }
+  .cockpit-mrow-watch .mrow-rate { font-size: 17px; font-weight: 600; line-height: 1.2; }
+  .cockpit-mrow-watch .mrow-more { position: relative; top: auto; right: auto; grid-area: more; align-self: center; }
+}
+@media (max-width: 640px) {
+  /* 手机摘要分两行：金额保持完整，状态不再挤占今日收益的可用宽度。 */
+  .asset-bar-compact { display: grid; grid-template-columns: auto minmax(0, 1fr) auto 8px; gap: 4px 6px; white-space: normal; }
+  .asset-bar-compact > .asset-label { grid-area: 1 / 1 / 2 / 2; }
+  .asset-bar-compact > .asset-val-sm { grid-area: 1 / 2 / 2 / 4; min-width: 0; overflow-wrap: anywhere; }
+  .asset-bar-compact > .asset-pending-summary { grid-column: 1 / -1; grid-row: 3; }
+  .asset-compact-today { grid-area: 2 / 1 / 3 / 3; flex-wrap: wrap; gap: 2px 5px; overflow: visible; }
+  .asset-compact-today > span { max-width: 100%; overflow-wrap: anywhere; }
+  .asset-compact-today .asset-k { flex-shrink: 1; }
+  .asset-compact-status, .asset-compact-fresh { grid-area: 2 / 3 / 3 / 4; font-size: var(--fs-sm); white-space: nowrap; }
+  .asset-compact-arrow { grid-area: 1 / 4 / 3 / 5; margin-left: 0; align-self: center; }
+  .app-header { gap: 8px; }
+  .brand-name { font-size: 16px; }
+  .cockpit-page-head { margin: 14px 0 12px; gap: 10px; }
+  /* 手机无桌面导航,行情条直接接标题:条下边距已含原间距,标题不再叠加上边距。 */
+  .mkt-bar + .cockpit-page-head, .mkt-bar-placeholder + .cockpit-page-head { margin-top: 0; }
+  .cockpit-page-head h1 { font-size: 20px; }
+  .cockpit-page-head .btn { font-size: 12px; padding: 7px 9px; }
+  .summary-cockpit { grid-template-columns: minmax(0, 1fr); gap: 12px; margin-bottom: 16px; }
+  .today-focus { gap: 10px; }
+  .today-focus-value > span { font-size: 20px; }
+  .summary-cockpit > .asset-bar-full { height: auto; padding: 14px 16px; }
+  .summary-cockpit .returns-overview { gap: 12px; }
+  .returns-overview-panel { padding: 10px 12px 6px; }
+  .summary-cockpit .returns-overview-plot { grid-template-columns: 36px minmax(0, 1fr); grid-template-rows: 92px 18px; column-gap: 6px; }
+  /* 手机市场分布按第 5 / 6 张稿：面板内各市场一行一组、之间一条分隔线，不带图标与淡底。 */
+  .sum-panel { padding: 16px; }
+  .sum-panel-head { margin-bottom: 2px; }
+  .sum-grid-markets { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .sum-panel-markets .sum-card-market {
+    grid-template-columns: minmax(0, 1fr); grid-template-areas: "head" "body";
+    padding: 14px 0; border: 0; border-radius: 0; background: none;
+  }
+  .sum-panel-markets .sum-card-market > .sum-icon { display: none; }
+  .sum-panel-markets .sum-card-market > .sum-head { min-height: 0; }
+  .sum-panel-markets .sum-card-market + .sum-card-market { border-top: 1px solid var(--border-soft); }
+  .sum-grid-markets > .sum-card:only-child { width: 100%; }
+  .sum-grid-markets > .sum-card:focus-visible { outline-offset: -2px; }
+  .sum-card-market .sum-assets { font-size: 22px; }
+  .sum-card-market .sum-cell > div:last-child { font-size: 16px; }
+  .sum-card { padding: 14px 16px; }
+  .sum-mid { margin: 10px 0 0; }
+  .sum-assets { font-size: 21px; }
+  .today-focus-markets { column-gap: 10px; }
+  .toolbar { flex-direction: column; align-items: stretch; gap: 8px; }
+  .toolbar-info { order: 2; flex-wrap: wrap; gap: 6px; font-size: 12px; }
+  .toolbar-actions { display: flex; gap: 6px; flex-wrap: nowrap; justify-content: space-between; }
+  .sortchips { flex: 1; min-width: 0; }
+  .sortchips .sortmore-wrap { flex: 1; min-width: 0; }
+  .sortchips .sortchip { width: 100%; max-width: none; min-width: 0; padding: 7px 8px; font-size: 12px; }
+  .sort-direction { min-height: var(--tap); padding: 7px; font-size: var(--fs-sm); }
+  .toolbar-actions .filter-btn { padding: 7px 8px; font-size: 12px; }
+  .toolbar-icons { flex-shrink: 0; }
+  .modal-head { padding: 16px; }
+  .modal-body { padding: 16px; }
+  .modal-foot { padding: 12px 16px; }
+  .modal-title { font-size: 17px; }
+  .input { font-size: 16px; }
+  .cal-cell { padding: 12px 4px; }
+}

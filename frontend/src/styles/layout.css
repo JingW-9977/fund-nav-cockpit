@@ -1,0 +1,304 @@
+/* —— 外壳 —— */
+.app { display: flex; flex-direction: column; min-height: 100%; }
+.app-header {
+  display: flex; align-items: center; justify-content: space-between;
+  /* v1.9.4 M1:PWA/刘海屏安全区 —— viewport-fit=cover + black-translucent 下内容顶进状态栏,
+     header 吃掉 top inset(横屏刘海同理吃 left/right);非刘海环境 env()=0,恒等旧值 0 20px/56px。 */
+  padding: env(safe-area-inset-top, 0) calc(20px + env(safe-area-inset-right, 0)) 0 calc(20px + env(safe-area-inset-left, 0));
+  height: calc(56px + env(safe-area-inset-top, 0));
+  border-bottom: 1px solid var(--border);
+  position: sticky; top: 0; z-index: var(--z-header);
+}
+.brand { display: flex; align-items: baseline; gap: 10px; }
+.brand-name {
+  font-size: 16px; font-weight: 700; letter-spacing: 0.3px;
+  color: var(--text-strong);
+}
+.brand-tag { font-size: 12px; color: var(--text-faint); }
+/* v1.6.14 P1 #7:超宽屏放宽 1200 → 1500(大屏多列、少留白);卡片网格密度见 .fund-grid */
+/* codex R1-P2(v1.9.4):左右 safe-area 提到基线 —— 刘海机横屏视口 812~932px,≤640 的
+   mobile.css 覆盖不命中,内容会垫到刘海下;非刘海环境 env()=0 恒等 20px。 */
+.app-main { flex: 1; padding: 20px calc(20px + env(safe-area-inset-right, 0)) 20px calc(20px + env(safe-area-inset-left, 0)); max-width: 1500px; width: 100%; margin: 0 auto; }
+/* v1.9.40 UI-COPY:常驻页脚(反馈 / GitHub)已移除,入口迁到 UserMenu「关于」段与移动
+   「更多」设置面 —— .app-footer / .app-foot-link 规则随之删除,不留孤儿样式。 */
+
+/* —— 工具栏 —— */
+.toolbar {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-bottom: 14px;
+}
+.toolbar-info { display: flex; align-items: center; gap: 12px; font-size: 13px; }
+.muted { color: var(--text-faint); }
+/* —— 按钮 —— */
+.btn {
+  background: var(--bg-elev-2); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 7px 14px; font-size: 13px; cursor: pointer;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+.btn:hover:not(:disabled):not(.btn-primary):not(.btn-danger) {
+  border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--bg-elev-2));
+}
+.btn:disabled { opacity: 0.5; cursor: default; }
+.btn-sm { padding: 4px 10px; margin-left: 10px; }
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent); color: var(--accent-on); font-weight: 600;
+}
+.btn-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, var(--bg-elev)); }
+.btn-danger { color: var(--lo); border-color: rgba(255, 93, 93, 0.5); background: rgba(255, 93, 93, 0.08); }
+.btn-danger:hover:not(:disabled) { background: rgba(255, 93, 93, 0.16); color: var(--lo); border-color: var(--lo); }
+.toolbar-actions { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }   /* #4 排序组 ↔ 视图/系统组 留间距 */
+/* 工具栏内联控件(排序/刷新下拉) */
+.ctl {
+  background: var(--bg-elev-2); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 6px 8px; font-size: 13px; cursor: pointer;
+}
+.ctl:hover { border-color: var(--accent); }
+
+/* —— 徽标 —— */
+.badge {
+  display: inline-block; font-size: 12px; line-height: 1.4;
+  padding: 1px 8px; border-radius: var(--radius-sm); border: 1px solid transparent;
+}
+.badge-dim { color: var(--text-faint); border-color: var(--border); }
+.conf-high { color: var(--state-flow); border-color: var(--state-flow); }
+.conf-medium { color: var(--state-wait); border-color: var(--state-wait); }
+.conf-low { color: var(--state-risk); border-color: var(--state-risk); }
+/* v1.7.4 inline 改锚控件(详情抽屉跟踪锚块旁) */
+.anchor-edit-btn { font-size: 11px; color: var(--text-faint); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0 6px; background: none; cursor: pointer; }
+.anchor-edit-btn:hover { color: var(--text); }
+.anchor-edit { display: inline-flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.anchor-edit-input { width: 110px; }
+/* 涨跌色 */
+.up { color: var(--up); }
+.down { color: var(--down); }
+.flat { color: var(--flat); }
+
+/* 行内小标签保留语义色，使用统一控件圆角。 */
+.tag { display: inline-flex; align-items: center; white-space: nowrap; font-size: var(--fs-sm); padding: 0 7px; border-radius: var(--radius-sm); line-height: 1.5; }
+.tag-pos { background: rgba(76, 141, 255, 0.18); color: var(--accent); }
+.tag-warn { background: color-mix(in srgb, var(--state-risk) 14%, transparent); color: var(--state-risk); }
+/* v1.9.42:跨日行情波动是中性信息，走流程蓝灰，不冒充低可信风险。 */
+.tag-wave { background: color-mix(in srgb, var(--state-flow) 14%, transparent); color: var(--state-flow); }
+.tag-add { background: rgba(255, 93, 93, 0.16); color: var(--up); }
+/* v1.9.42:状态色与涨跌红绿分流：缺数/低可信=风险橙，校验=等待黄，待披露/在途=弱化等待色，
+   锁定/确认=流程蓝灰，休市=中性灰。正常等待不再与风险同样醒目。 */
+.tag-missing { background: color-mix(in srgb, var(--state-risk) 14%, transparent); color: var(--state-risk); }
+.tag-verifying { background: color-mix(in srgb, var(--state-wait) 14%, transparent); color: var(--state-wait); }
+.tag-pending { background: color-mix(in srgb, var(--state-wait) 8%, transparent); color: var(--state-wait-soft); }
+.tag-locked { background: color-mix(in srgb, var(--state-flow) 14%, transparent); color: var(--state-flow); }
+.tag-closed { background: rgba(148, 163, 184, 0.16); color: var(--text-dim); }
+.tag-cut { background: rgba(41, 199, 121, 0.16); color: var(--down); }
+/* v1.6.0:当日收益口径区分。official=深绿/蓝偏专业;estimated=橙黄偏提示 */
+.tag-pnl-official { background: color-mix(in srgb, var(--state-flow) 14%, transparent); color: var(--state-flow); margin-left: 6px; font-weight: 500; }
+.tag-pnl-estimated { background: color-mix(in srgb, var(--state-wait) 14%, transparent); color: var(--state-wait); margin-left: 6px; font-weight: 500; }
+/* 当日收益估算态按细态上色(dailyPnlTagClass),与首页今日预估来源色点 tf-st-* 同色:最近确认 / 锁定 = 流程蓝灰,
+   盘中实时 = 主色蓝,待披露(含无细态的旧口径预估)= 弱化等待色。 */
+.tag-pnl-estimated.tag-pnl-is-confirmed, .tag-pnl-estimated.tag-pnl-is-locked { background: color-mix(in srgb, var(--state-flow) 14%, transparent); color: var(--state-flow); }
+.tag-pnl-estimated.tag-pnl-is-live { background: rgba(76, 141, 255, 0.16); color: var(--accent-text); }
+.tag-pnl-estimated.tag-pnl-is-pending { background: color-mix(in srgb, var(--state-wait) 8%, transparent); color: var(--state-wait-soft); }
+/* v1.6.21:海外市场休市 —— 中性灰底/text-dim,信息性标签(当日收益已归零),不用语义涨跌色。 */
+.tag-pnl-closed { background: rgba(148, 163, 184, 0.16); color: var(--text-dim); margin-left: 6px; font-weight: 500; }
+
+/* v1.6.57:今日已卖虚拟行 —— 紫蓝色调,与 official(绿)/estimated(橙)语义独立,
+   提示用户这是 sell 当日浮动 PnL 而非持仓收益。 */
+.tag-pnl-cleared { background: rgba(139, 130, 240, 0.18); color: #8b82f0; margin-left: 6px; font-weight: 500; }
+/* v1.6.12 P0:盘中预估 vs 官方确认差额。低调灰底/text-dim 颜色,不抢主信息 — 是
+   补充信号,不该比金额本身更显眼。 */
+.tag-est-error { background: rgba(138, 143, 153, 0.16); color: var(--text-dim); margin-left: 6px; font-weight: 500; font-size: var(--fs-sm); }
+/* v1.6.12 P2:tag 改 button 时复用 .tag-pnl-* 视觉 + 加 cursor:pointer/hover —— 不重写颜色,
+   只重置 button 的浏览器默认样式(border/font/bg/padding 与 .tag 基线对齐)。 */
+button.tag-btn { font: inherit; cursor: pointer; border: none; padding: 0 7px; line-height: 1.5; }
+button.tag-btn:hover { outline: 1px solid currentColor; }
+button.tag-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* —— 顶栏右侧工具区(刷新 + 主题切换 + 用户菜单) —— */
+.header-tools { display: flex; align-items: center; gap: 8px; }
+/* 身份落定前不可见但占位(App HeaderTools):用户名换实名改宽时按钮不会在眼前横移 */
+.header-tools.is-pending { visibility: hidden; }
+/* v1.6.45:RefreshButton 顶栏插槽(Funds 页 portal 注入;空态零内容不占位) */
+.header-refresh-slot { display: flex; align-items: center; }
+/* 状态文字悬浮在按钮左侧、不占布局(funds-table.css .fc-refresh-status);窄屏改短文案而不再隐藏,点完能看到结果。 */
+.icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 34px; height: 34px; padding: 0; font-size: 15px;
+  background: var(--bg-elev-2); color: var(--text-dim);   /* v1.1.0 #5 静息降亮:青色只留给激活态/主操作,降低同屏竞争 */
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  cursor: pointer; transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+.icon-btn:hover { border-color: var(--accent); color: var(--text); }
+
+/* v1.6.42:新版本可用提示条 —— header 下方全宽,点击整条刷新加载新 bundle */
+.update-banner {
+  width: 100%;
+  border: none; border-bottom: 1px solid var(--border);
+  background: var(--bg-elev-2);
+  color: var(--accent);
+  font: inherit; font-size: 13px; font-weight: 600;
+  padding: 8px 16px; cursor: pointer;
+}
+.update-banner:hover { background: var(--bg-elev-3); }
+
+/* —— 用户菜单 —— */
+.user-menu { position: relative; }
+.user-trigger {
+  position: relative;          /* v1.6.42:.user-dot 角标定位参照 */
+  display: flex; align-items: center; gap: 8px;
+  height: var(--tap-sm); padding: 0 10px 0 4px; background: var(--bg-elev-2);   /* 与刷新 / 主题图标钮同高 34px */
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  color: var(--text); cursor: pointer; font-size: 13px;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+.user-trigger:hover { border-color: var(--accent); }
+.user-avatar {
+  width: 26px; height: 26px; border-radius: 50%; flex: 0 0 auto;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 12px; font-weight: 700; color: var(--accent-on);
+  background: var(--accent);
+}
+.user-name { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.user-pop {
+  position: absolute; right: 0; top: calc(100% + 8px); z-index: var(--z-dropdown);
+  min-width: 240px; padding: 6px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border); border-radius: var(--radius-overlay); box-shadow: var(--shadow);
+}
+.user-pop-head { padding: 10px 12px 12px; border-bottom: 1px solid var(--border-soft); }
+.user-pop-email { font-size: 13px; font-weight: 600; word-break: break-all; }
+.user-pop-sub { font-size: 12px; color: var(--text-faint); margin-top: 3px; }
+.menu-item {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 9px 12px; margin-top: 4px; font-size: 13px; text-align: left;
+  background: none; border: none; border-radius: var(--radius-sm);
+  color: var(--text); cursor: pointer;
+}
+.menu-item:hover { background: var(--bg-elev-2); }
+.menu-item.danger { color: var(--lo); }
+/* v1.9.40 UI-COPY:「关于」段外链项 —— <a> 复用 .menu-item 外观,只需去掉下划线并
+   与按钮项对齐字号(font 不继承到 a);分隔线把账户操作与外链分成两段。 */
+.menu-item-link { font-family: inherit; text-decoration: none; color: var(--text-dim); }
+.menu-item-link:hover { color: var(--text); }
+.menu-sep { height: 1px; margin: 6px 0 2px; background: var(--border-soft); }
+/* v1.6.42:会话临期预警 —— 头像角标 + 菜单内提示行 */
+.user-dot {
+  position: absolute; top: -2px; right: 6px;
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--warn);
+  box-shadow: 0 0 0 2px var(--bg);
+}
+.session-warn {
+  padding: 8px 12px; font-size: 12px; line-height: 1.5;
+  color: var(--warn); border-bottom: 1px solid var(--border-soft);
+}
+/* —— 骨架屏 —— */
+.skeleton {
+  display: block;
+  background: linear-gradient(90deg, var(--skel-base) 0%, var(--skel-hi) 50%, var(--skel-base) 100%);
+  background-size: 200% 100%;
+  border-radius: var(--radius-sm);
+  animation: skelShimmer 1.4s ease-in-out infinite;
+}
+@keyframes skelShimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+/* 骨架卡:不要 hover 抬升 / 入场动画(它本身就是占位) */
+.skel-card { animation: none; cursor: default; }
+.skel-card > * + * { margin-top: 10px; }
+.skel-card:hover { transform: none; border-color: var(--border); box-shadow: none; }
+.skel-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.skel-metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 14px; }
+.skel-table { padding: 2px 0; }
+.skel-trow {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 13px 14px; border-bottom: 1px solid var(--border-soft);
+}
+.skel-trow:last-child { border-bottom: none; }
+.skel-rows { margin: 4px 0; }
+.skel-rows .skel-trow { padding: 9px 0; }
+.chart-skel { position: relative; padding: 4px 0; }
+.chart-skel-label { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--text-dim); font-size: var(--fs-sm); pointer-events: none; }
+.skel-form { display: flex; flex-direction: column; gap: 12px; }
+
+/* —— 空 / 错误态 —— */
+.empty-state {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 8px; padding: 56px 20px; text-align: center;
+}
+.empty-icon { font-size: 40px; line-height: 1; opacity: 0.9; }
+.empty-title { font-size: 15px; font-weight: 600; color: var(--text); }
+.empty-hint { font-size: 13px; color: var(--text-faint); max-width: 320px; line-height: 1.6; }
+.empty-action { margin-top: 8px; display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+/* v1.0.3 移动端两行紧凑列表:桌面隐藏基线必须写在下方 @media 之前。
+   同特异性下后写者胜,若 display:none 放在 @media(display:flex)之后,
+   移动端反被 none 覆盖 → 宽表与列表全空(codex P2 回归修复)。 */
+.fund-mlist { display: none; }
+/* #4 底部操作栏隐藏基线:同 .fund-mlist,必须写在下方 @media 之前(源序),
+   否则 @media 的 display:flex 会被后写的 display:none 盖掉,移动端也隐藏。 */
+.mobilebar { display: none; }
+/* —— 成功 Toast —— */
+.toast {
+  position: fixed; top: calc(18px + env(safe-area-inset-top, 0px)); left: 50%; transform: translateX(-50%); z-index: var(--z-toast);
+  padding: 10px 18px; border-radius: var(--radius-overlay); font-size: 14px; font-weight: 600;
+  background: var(--bg-elev); color: var(--text); border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  animation: toastIn 0.25s ease;
+  display: inline-flex; align-items: center; gap: 8px;
+}
+/* v1.10.17(T58):toast 前缀 SVG 图标,语义色跟随前缀类 */
+.toast-icon { display: inline-flex; font-size: 16px; line-height: 1; }
+.toast-ok .toast-icon { color: var(--up, #16a34a); }
+.toast-err .toast-icon { color: var(--down, #dc2626); }
+.toast-warn .toast-icon { color: var(--warn, #d97706); }
+.toast-pending .toast-icon { color: currentColor; }
+.empty-icon svg { display: block; margin: 0 auto; }
+@keyframes toastIn { from { opacity: 0; transform: translate(-50%, -8px); } to { opacity: 1; transform: translate(-50%, 0); } }
+/* ===== v1.1.0 #4 移动端底部操作栏 + 设置面(借鉴基估宝 App 式底栏)=====
+   底栏仅窄屏 display:flex(见 @media);精简三格不与页内 vtabs 重复。
+   注:.mobilebar 的 display:none 基线写在 @media 之前(同 .fund-mlist),
+   否则附在文件末尾会按源序盖过 @media 的 display:flex → 移动端也被隐藏。 */
+.mobilebar-btn {
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  padding: 4px 0; background: none; border: none; color: var(--text-dim);
+  font-family: inherit; cursor: pointer; border-radius: var(--radius-sm); transition: color 0.15s;
+}
+.mobilebar-btn:active { background: var(--bg-elev-2); }
+.mobilebar-btn .mb-ic { font-size: 19px; line-height: 1; display: inline-flex; }   /* v1.9.4 M5:图标改内联 SVG,flex 对齐 */
+.mobilebar-btn .mb-tx { font-size: var(--fs-sm); }
+/* v1.9.4 M5:底栏改主导航 —— 激活态青色强调(原 .mobilebar-add 类随「添加」格移除);
+   on-soft = 市场视图下汇总格软高亮(FundsTabs on-soft 同语义,不谎称当前就是汇总页)。 */
+.mobilebar-btn.on { color: var(--accent-2-text); font-weight: 600; }
+.mobilebar-btn.on-soft { color: var(--text); }
+/* 设置 sheet 内主题行(标签 + 段控件),与 .settings-row 同行距 */
+.mset-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 8px 10px; font-size: 13px; }
+.mset-section { margin: 0; padding: var(--space-2) 0; border-bottom: 1px solid var(--border-soft); }
+.mset-section:last-child { border-bottom: 0; padding-bottom: 0; }
+.mset-section-title {
+  margin: 0; padding: var(--space-1) var(--space-3);
+  color: var(--text-faint); font-size: var(--fs-sm); font-weight: 600; letter-spacing: 0.04em;
+}
+/* v1.9.40 UI-RESP:「更多」设置面里的分组入口 —— 手机顶部隐掉系统 tab 后的第二条可达路径。
+   chip 自带完整外观(.tagchip 已于 v1.6.40 / 2026-10 两轮删净,不可复用,
+   否则会渲染成浏览器原生按钮)。热区按 --tap 给足,与设置行同档。 */
+.mset-groups { padding: 4px 10px 10px; border-bottom: 1px solid var(--border-soft); }
+.mset-groups-h { margin-bottom: 7px; color: var(--text-dim); font-size: var(--fs-sm); font-weight: 600; }
+.mset-groups-list { display: flex; flex-wrap: wrap; gap: 7px; }
+.mset-group-chip {
+  min-height: var(--tap); padding: var(--space-1) var(--space-4);
+  font-family: inherit; font-size: var(--fs-md); color: var(--text-dim); cursor: pointer;
+  background: var(--bg-elev-2); border: 1px solid var(--border-soft); border-radius: var(--radius-sm);
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+.mset-group-chip:hover { border-color: var(--accent); color: var(--text); }
+.mset-group-chip.on {
+  background: var(--selected-bg);
+  border-color: var(--accent); color: var(--text);
+}
+/* ===== v1.1.0 桌面二轮 #8:状态徽标可点筛选 + 当前筛选指示 ===== */
+button.riskbadge { font-family: inherit; border: none; cursor: pointer; }
+button.riskbadge:hover { outline: 1px solid currentColor; }
+.riskbadge.on { outline: 1px solid currentColor; outline-offset: 1px; }   /* 当前正按此风险筛选 */
+.filter-active {
+  font-family: inherit; font-size: 12px; cursor: pointer;
+  color: var(--accent-2-text); background: color-mix(in srgb, var(--accent-2) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-2) 30%, transparent); border-radius: var(--radius-sm); padding: 2px 10px;
+}
+.filter-active:hover { background: color-mix(in srgb, var(--accent-2) 15%, transparent); }

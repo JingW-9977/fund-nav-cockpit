@@ -1,0 +1,323 @@
+/* 详情抽屉移动端底部弹出动画 */
+@keyframes sheetUp { from { transform: translateY(100%); } to { transform: translateY(0); } }
+/* —— v1.6.47 codex fold #1:表格 ↔ 紧凑列表切换断点 640 → 768,与手机壳层解耦 ——
+   641~768px(半屏窗口 / 200% 高缩放等效视口)桌面表格即使列分档后也偏挤,
+   紧凑列表信息密度更合适;底部导航 / 触控放大 / 工具栏分行等手机壳层仍按 ≤640(下方块)。
+   641~768 区间点 ⋯ 走桌面锚定 popover(mlist 已传 anchor rect),不依赖 ≤640 的 sheet 样式。 */
+@media (max-width: 768px) {
+  .table-wrap { display: none; }
+  .fund-mlist { display: flex; flex-direction: column; gap: 6px; }
+
+  /* v1.6.47 codex fold(中):mlist 内部样式随切换断点一起上移 —— 原在 ≤640 块时,
+     641~768 区间 ⋯ 是浏览器原生白按钮(27×22px)、tag padding 也回退。
+     mrow 行基线样式在 funds-table.css(无媒体门),只有这些"⋯/标签微调"需要跟队。 */
+  /* v1.6.2:移动行内 "…" 操作触发器
+     v1.6.3:32 → 40px,符合移动触控可点击区域指南(WCAG 2.5.5 / Apple HIG / Material 48dp)
+     v1.6.46:40 → 34px(--tap-sm)—— ⋯ 是 L3 高度地板,40px 把整行撑过 92px 密度线;
+     34 是触控规格下限(不再小),与全站紧凑控件档一致。
+     codex fold(P2):去横向 padding —— 0 8px + 20px 字形把宽撑到 38px,横向密度没到位;
+     宽度交给 min-width 定准 34×34(字形靠 button 默认居中)。 */
+  .mrow-more {
+    margin-left: auto; min-width: var(--tap-sm); min-height: var(--tap-sm); padding: 0;
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    background: var(--bg-elev); color: var(--text-dim);
+    font-size: 20px; line-height: 1; cursor: pointer;
+  }
+  .mrow-more:active { background: var(--bg-elev-2); }
+
+  /* v1.6.46:mrow 内标签左右 padding 收窄(7→5px),多标签行(确认+误差+QDII)不易顶到换行 */
+  .mrow .tag { padding: 0 5px; }
+
+  /* v1.6.3:移动 mrow 内的当日收益 kind 标签 —— 与金额拉开间距,避免视觉混在一起
+     v1.6.46:间距/padding 随行密度同步收一档(8→6 / 6→5) */
+  .mrow-today .tag-pnl-official,
+  .mrow-today .tag-pnl-estimated,
+  .mrow-today .tag-pnl-closed {
+    margin-left: 6px;
+    padding: 1px 5px;
+  }
+}
+
+/* v1.9.33:触屏平板只增强真实交互热区，不按宽度把 769px 鼠标窗口套进手机壳层。
+   641~844px 覆盖常见平板竖屏/横屏与窄触屏笔记本；pointer 条件避免普通鼠标桌面
+   被无谓撑大。按钮文字仍由自身内容决定，不设置固定宽度以免工具栏横向溢出。 */
+@media (hover: none) and (pointer: coarse) and (min-width: 641px) and (max-width: 844px) {
+  .icon-btn,
+  .view-toggle button,
+  .filter-btn,
+  .sortchip,
+  .vtab,
+  .btn,
+  .ctl { min-height: var(--tap); }
+  .icon-btn { min-width: var(--tap); }
+  .view-toggle button { min-width: var(--tap); }
+  .mkt-cfg-btn { min-width: var(--tap-sm); min-height: var(--tap-sm); }
+  .mrow-more { min-width: var(--tap); min-height: var(--tap); }
+  .mset-row .seg button { min-width: var(--tap); min-height: var(--tap); }
+  .seg-sm button { min-height: var(--tap); }
+}
+
+/* —— 移动端适配(≤640px):工具栏分行、卡片单列、宽表横滚、Modal/抽屉底部弹出 —— */
+@media (max-width: 640px) {
+  /* v1.9.4 M1:安全区同步 base 层(≤640 覆盖 padding 时不能丢 top/left/right inset) */
+  .app-header { padding: env(safe-area-inset-top, 0) calc(14px + env(safe-area-inset-right, 0)) 0 calc(14px + env(safe-area-inset-left, 0)); }
+  .brand-tag { display: none; }          /* 省横向空间 */
+  /* v1.9.4 M2:顶栏去重复入口 —— 主题切换在「更多」设置面里已有(mset-row 主题段),
+     手机隐藏独立按钮;用户名收成头像(账户名在菜单头/设置面仍可见)。 */
+  .theme-toggle { display: none; }
+  .user-name { display: none; }
+  /* #5 复审:底部给固定操作栏留足,末条卡片/行不被遮;v1.9.4 M1:横屏刘海补左右 inset */
+  .app-main { padding: 14px calc(12px + env(safe-area-inset-right, 0)) calc(76px + env(safe-area-inset-bottom, 0)) calc(12px + env(safe-area-inset-left, 0)); }
+
+  /* 触控目标放大到 ≥38px,指肚点得准(v1.6.25:尺寸走 --tap* token,见 tokens.css) */
+  .btn, .ctl, .vtab { min-height: var(--tap); }
+  /* v1.8.12 #14:tab 行溢出提示 —— 右缘 24px 渐隐暗示可横滑(截图实测「海外」被生截断,
+     无任何可滑线索)。已知取舍:滑到最右时末 tab 也略淡(纯 CSS mask 不感知滚动位置,
+     换滚动阴影需 JS,不值);内容不满一行时 mask 落在空白区,无视觉影响。 */
+  .vtabs {
+    mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 24px), transparent);
+    -webkit-mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 24px), transparent);
+  }
+  .btn-sm { min-height: var(--tap-sm); }
+  .icon-btn { width: var(--tap); height: var(--tap); }
+  .user-trigger { height: var(--tap); }   /* 与手机 40px 刷新钮同高(桌面同为 34px 图标钮高) */
+  .mset-row .seg button { min-width: var(--tap); }
+  /* v1.6.47 fold #4:视图切换/时段段控件 34→40(--tap)、筛选(N)入口同档 ——
+     高频切换控件按反馈提到 40+;行内 ⋯ 仍 34(v1.6.46 行密度规格,≤92px 密度线地板)。 */
+  .view-toggle button, .seg button { min-height: var(--tap); }
+  .filter-btn { min-height: var(--tap); }
+  /* prod UI 复验:这些行内按钮仍低于 --tap-sm(34px) —— 保留紧凑密度,
+     只把真实可点击元素的热区补到同档。 */
+  .sortchip, .tm-row { min-height: var(--tap-sm); }
+  button.tag-btn {
+    min-height: var(--tap-sm);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  /* v1.6.23:补上一行漏网的交互控件热区 —— 这几个 class 不在 .btn 内,之前没放大。
+     button.acc-chip=详情抽屉里的「重试」按钮;**只读信息 chip 是 <span> 故限定 button. 前缀**。
+     drawer-close 同时是 Modal 的 ×(Modal.tsx 复用此 class);searchadd-clear=搜索清除 ×。 */
+  button.acc-chip { min-height: var(--tap-sm); }
+  /* 关闭 × 统一 44px 热区(图标字号不变)。行内 ⋯、行情齿轮、市场条关闭保持原视觉尺寸,
+     用透明伪元素把可点区域四向扩到 44px:不撑高行和工具条,也不改变已有布局。 */
+  .drawer-close { min-width: var(--tap-lg); min-height: var(--tap-lg); padding: 4px 8px; display: inline-flex; align-items: center; justify-content: center; }
+  .mrow-more::after, .mkt-cfg-btn::after, .mkt-sumbar-close::after {
+    content: ''; position: absolute; inset: calc((var(--tap-lg) - 100%) / -2);
+  }
+  .mkt-cfg-btn, .mkt-sumbar-close { position: relative; }
+  .searchadd-clear { min-width: var(--tap-icon); min-height: var(--tap-icon); top: 50%; transform: translateY(-50%); }
+
+  /* iOS Safari 对 <16px 的输入控件聚焦时会自动放大整页 —— 表单/工具栏控件
+     桌面用 13px,移动端统一抬到 16px 消除聚焦缩放跳变(视觉几乎无变化)。 */
+  .input, .ctl, select { font-size: 16px; }
+
+  /* 工具栏:统计行 + 操作行竖排;操作行 = 排序下拉(左)+ 图标组(右)一行铺开 */
+  .toolbar { flex-direction: column; align-items: stretch; gap: 10px; }
+  .toolbar-actions { gap: 8px; justify-content: space-between; }
+
+  /* 收益概览的手机基础样式；Demo2 的双卡、自适应高度和缩略图尺寸由 cockpit.css 覆盖。 */
+  .returns-overview { gap: 8px; }
+  .returns-overview-top { align-items: flex-start; }
+  .returns-overview-total { flex-direction: column; align-items: stretch; gap: 1px; overflow: hidden; }
+  .returns-overview-total strong { font-size: 23px; }
+  .returns-overview-actions { gap: 4px; }
+  .returns-detail-link { min-height: var(--tap-sm); padding: 4px 2px 4px 10px; }
+  .returns-overview-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .returns-overview-metrics > div { flex-direction: column; align-items: flex-start; gap: 2px; }
+  .returns-overview-metrics strong { font-size: 15px; }
+  .returns-overview-retry { min-height: var(--tap-sm); padding-inline: 7px; }
+  .returns-overview-retry-context { display: none; }
+  .returns-overview-plot { padding-bottom: 15px; }
+  .returns-overview-plot svg { min-height: 54px; }
+  .modal.returns-detail-dialog { width: 100%; max-width: 100%; }
+  .returns-detail-dialog .modal-body { padding: 12px 14px calc(16px + env(safe-area-inset-bottom, 0)); }
+  .returns-detail-account { flex-wrap: wrap; gap: 6px 8px; }
+  .returns-chart { margin-top: 5px; padding-top: 5px; }
+  .returns-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .returns-kpi > span { line-height: 1.2; }
+  .returns-kpi-main strong { font-size: 18px; }
+  .returns-kpi strong { font-size: 17px; line-height: 1.15; }
+  .returns-controls { grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 8px; }
+  .returns-control-primary { grid-column: 1; grid-row: 1; }
+  .returns-control-period { grid-column: 1; grid-row: 2; }
+  .returns-toggle { width: auto; }
+  .returns-toggle button, .returns-ranges button { min-height: var(--tap-sm); padding: 3px 7px; }
+  .returns-ranges { justify-content: space-between; padding-right: 0; overflow-x: auto; }
+  .returns-plot-wrap svg { height: 105px; }
+  .returns-chart.is-expanded .returns-plot-wrap svg { height: 140px; }
+  .summary-skel-overview-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .summary-skel-plot { min-height: 70px; }
+  .returns-tooltip { width: min(220px, calc(100vw - 48px)); bottom: 32px; }
+  .returns-chart.is-expanded .returns-tooltip {
+    left: 50% !important; width: min(280px, calc(100vw - 48px)); padding: 5px 7px;
+  }
+  .returns-chart.is-expanded .returns-tooltip dl {
+    grid-template-columns: 1fr auto; gap: 1px 8px;
+  }
+  .returns-legend { top: 1px; right: 2px; gap: 6px; }
+  .returns-empty { min-height: 105px; }
+  .returns-chart.is-expanded .returns-empty { min-height: 140px; }
+  .returns-control-period { gap: 6px; }
+  .returns-footer {
+    grid-column: 1; grid-row: 5; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    min-height: var(--tap-sm); gap: 6px;
+  }
+  .returns-footer button { width: 100%; min-height: var(--tap-sm); padding: 3px 6px; }
+  .returns-footer .returns-retry { grid-column: 1 / -1; }
+  .returns-refresh-state { display: none; }
+  .returns-notes { grid-template-columns: 1fr; gap: 8px; }
+  .returns-notes ul { grid-template-columns: 1fr; }
+  .returns-data-status { align-items: flex-start; min-width: 0; }
+
+  .fund-grid, .sum-grid { grid-template-columns: 1fr; }   /* 卡片单列 */
+  /* codex P0 #2:市场条 ticker 全量重做(基线在 funds-summary.css);移动端补:省「市场」前缀
+     腾地、齿轮固定可见 + 热区 ≥34px。窄屏行情靠 marquee 自动滚,无需手势。 */
+  .mkt-bar-label { display: none; }
+  .mkt-cfg-btn { opacity: 1; min-width: var(--tap-sm); min-height: var(--tap-sm); padding: 6px; }
+  /* v1.6.40 #6:行情条独立刷新按钮已删(与工具栏主刷新重复),移动端只剩单指数 + ⚙ */
+  /* 抽屉排序 ▲▼ 触控热区 ≥34px */
+  .mkt-set-move button { width: var(--tap-sm); height: var(--tap-sm); }
+
+  /* #3 卡片密度:窄屏压紧内边距与竖向节奏,一屏多放卡(v1.6.40 #3:整卡点开详情,无底部按钮) */
+  .fund-card { padding: 12px 14px; }
+  .fc-hold-grid { margin: 2px 0 8px; padding-top: 6px; }
+  .fc-tags { margin-top: 6px; }
+
+  /* 列表视图:紧凑列表替代宽表的切换已上移到 ≤768 块(v1.6.47 codex fold #1);
+     v1.6.46 行间距 6px 规格也随之上移。 */
+
+  /* #4 底部操作栏:固定实体底栏;z-index 低于抽屉(21)/Modal(30),被覆盖不挡 sheet */
+  .mobilebar {
+    display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: var(--z-mobilebar);
+    align-items: stretch; gap: 6px;
+    padding: 6px calc(14px + env(safe-area-inset-right, 0)) calc(6px + env(safe-area-inset-bottom, 0)) calc(14px + env(safe-area-inset-left, 0));
+    background: var(--bg-elev);
+    border-top: 1px solid var(--border);
+  }
+  .settings-wrap { display: none; }   /* 工具栏 ⚙ 收进底栏「设置」,避免重复 */
+
+  /* Modal:居中卡片 → 底部弹出 sheet(与抽屉一致的手机交互) */
+  .modal-scrim { align-items: flex-end; padding: 0; }
+  .modal {
+    width: 100%; max-width: 100%;
+    max-height: 90vh;   /* v1.9.4 M1:dvh 双写 —— 移动浏览器地址栏收放/软键盘下 vh 不稳,老浏览器忽略 dvh 行回退 vh */
+    max-height: 90dvh;
+    border-radius: var(--radius-overlay) var(--radius-overlay) 0 0;
+    animation: sheetUp var(--motion-panel) ease;
+    padding-bottom: env(safe-area-inset-bottom, 0);
+  }
+
+  /* 详情抽屉:右侧 → 底部弹出 sheet,底部留刘海/手势条安全区 */
+  .drawer {
+    top: auto; left: 0; right: 0; bottom: 0; width: 100%; max-width: 100%;
+    max-height: 88vh; max-height: 88dvh; border-left: none; border-top: 1px solid var(--border);
+    border-radius: var(--radius-overlay) var(--radius-overlay) 0 0; animation: sheetUp var(--motion-panel) ease;
+    padding-bottom: calc(20px + env(safe-area-inset-bottom, 0));
+  }
+  /* 标题 / hero / 主操作本就在 drawer-scroll 外固定；tab 在内部滚动区吸顶，
+     长图表和诊断展开后仍可一键切换。 */
+  .drawer-scroll .dt-tabs {
+    position: sticky; top: 0; z-index: var(--z-header);
+    margin-bottom: 10px; padding: 4px 0 8px;
+    background: var(--bg-solid);
+  }
+  /* 主操作提高到 44px；行内紧凑控件仍维持既有 34px 密度档。 */
+  .drawer-actions > .btn, .drawer-more-wrap > .btn { min-height: var(--tap-lg); }
+
+  /* 六个时间区间的 3×2 基线已覆盖桌面和移动；手机只补触控尺寸。 */
+  .navchart-head .seg button { min-width: 0; padding: 5px 4px; }
+  .navchart-head-state { min-height: 16px; }
+
+  /* #3 复审:移动端排序底部 sheet(替代左侧下拉,不再压住第一张卡片)。z 高于底栏(15),低于 Modal(30) */
+  .sortsheet-scrim { position: fixed; inset: 0; z-index: var(--z-popover); display: flex; align-items: flex-end; padding: 0; background: rgba(0, 0, 0, 0.45); }
+  .sortsheet {
+    width: 100%; max-height: 82vh; max-height: 82dvh; overflow-y: auto;
+    padding: 6px 8px calc(10px + env(safe-area-inset-bottom, 0));
+    background: var(--bg-solid); border-top: 1px solid var(--border);
+    border-radius: var(--radius-overlay) var(--radius-overlay) 0 0; box-shadow: var(--shadow); animation: sheetUp var(--motion-panel) ease;
+  }
+  .sortsheet-handle { display: block; width: 36px; height: 4px; margin: 2px auto 0; border-radius: 999px; background: var(--border); }
+  /* 行操作沿用 v1.9.41 的对称留白；只有带关闭键的排序头走紧凑 modifier。 */
+  .sortsheet-head { padding: 12px 12px 8px; font-size: 13px; font-weight: 600; color: var(--text-dim); }
+  .sortsheet-head-sort { padding: 6px 8px 8px 12px; }
+  .sortsheet-close { min-width: var(--tap-lg); min-height: var(--tap-lg); font-size: 22px; line-height: 1; border-radius: var(--radius-sm); }
+  .sortsheet-group { padding-top: var(--space-1); border-top: 1px solid var(--border-soft); }
+  .sortsheet-group-label { padding: var(--space-2) var(--space-2) var(--space-1); }
+  .sortsheet-group-items { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px; }
+  .sortsheet-row { display: block; width: 100%; padding: 13px 14px; border: none; background: none; color: var(--text); font: inherit; font-size: 15px; text-align: left; border-radius: var(--radius-sm); cursor: pointer; }
+  .sortsheet-row:active { background: var(--bg-elev-2); }
+
+  /* v1.9.4 M1:热区补齐(实景截图核实:设置行/主题行 ~34px、详情 tab ~33px、市场关闭 28px)
+     —— 手机统一到 --tap(40);mrow-more 维持 --tap-sm(34,v1.6.46 行密度拍板不动)。 */
+  .settings-row, .mset-row { min-height: var(--tap); }
+  .dt-tab { min-height: var(--tap); }
+  .mkt-sumbar-close { width: var(--tap); height: var(--tap); }
+  .sortsheet-row.on { background: var(--bg-elev-2); color: var(--accent); font-weight: 600; }
+  .sortsheet-row:disabled { opacity: 0.4; cursor: not-allowed; }
+  /* v1.6.2:删除项 danger 高亮 */
+  .sortsheet-row-danger { color: var(--lo); }
+  .sortsheet-row-danger:active { background: rgba(255, 93, 93, 0.08); }
+  /* v1.6.47 codex fold(中):mrow-more / mrow 标签微调已随表格↔列表切换上移到 ≤768 块。 */
+
+  /* ===== v1.6.4 移动端首屏密度优化 —— Pixel 5(393x735) 首屏至少露 1 条 mrow =====
+     v1.6.3 已做"asset-side 一行铺开"+"更多质量指标折叠";v1.6.4 进一步压字号/padding。
+     不删字段不动 JSX,只是字号/间距/留白下调一级,首屏多挤出 ~80px 给基金列表。 */
+  .asset-bar { padding: 8px 12px; margin-bottom: 10px; }
+  .asset-bar-full { height: 214px; padding: 12px 14px; }
+  .asset-kv { font-size: 13px; }
+  .asset-k { font-size: 11px; }   /* v1.6.47 fold #3:10→11,辅助字号下限(v1.6.4 密度推到 10 过小) */
+  .asset-status { padding: 2px 8px; font-size: var(--fs-sm); }
+  .acc-chip { padding: 1px 7px; font-size: var(--fs-sm); }
+  /* tab + 搜索栏间距:从默认 12/14px 收紧到 6/8px,让基金列表早进首屏 */
+  .vtabs { margin-bottom: 6px; }
+  .searchadd { margin-bottom: 8px; }
+  /* v1.6.22:今日动向「领涨/领跌」窄屏改单列 —— 390px 下两列 1fr 1fr 各放下长基金名
+     会横向溢出(实测 215px),叠加 funds-summary.css 的 min-width:0 一起根治。 */
+  .tm-cols { grid-template-columns: 1fr; gap: 8px; }
+  /* v1.8.12 #13:列分隔线只属于桌面双列布局 —— 单列堆叠下会变成「领跌段整体缩进 + 左竖线」
+     (mobile 复验截图实测),这里取消。 */
+  .tm-col + .tm-col { border-left: 0; padding-left: 0; }
+  .today-movers { margin-bottom: var(--space-4); }
+}
+
+@media (max-width: 360px) {
+  .returns-footer { gap: 4px; }
+  .returns-footer button { padding-inline: 3px; }
+}
+
+/* —— v1.6.47 codex fold #2:短视口纵向压缩(高缩放 / 矮窗口)——
+   触发面:200% 缩放 1440×900 → 等效 720×450、150% 笔记本 768 高 → 等效 ~512 等。
+   反馈目标:200% 缩放下首屏至少 1 条基金。720×450 实测(mock fixture)压缩前顶部
+   堆叠 369px、首行贴底零余量(真实环境再加市场条 ~58px 必出首屏);本块只压
+   padding/margin/高度,不删任何信息。压缩后顶部 ~300px,首行底 ~381 < 450,
+   留出真实环境市场条的开销。按高度触发与宽度无关(矮宽窗同样受益)。 */
+@media (max-height: 560px) {
+  .app-header { height: 44px; }
+  /* th sticky top 与 header 高度联动(funds-table.css 基线 56px = header 高) */
+  .fund-table th { top: 44px; }
+  .app-main { padding-top: 10px; }
+  .mkt-bar, .mkt-bar-placeholder { min-height: 32px; margin-bottom: 12px; }
+  .asset-bar { padding: 6px 18px; margin-bottom: 8px; }
+  /* v1.8.7: mixed 今日收益副行信息量变大,720x450 高缩放视口下需继续压缩资产条,
+     保持首条基金完整进首屏;正常高度桌面不受影响。 */
+  .asset-kv { align-items: flex-start; font-size: 13px; }
+  .asset-k { font-size: 11px; }
+  .asset-val-sm { font-size: 16px; }
+  .asset-sub { max-width: 360px; font-size: 11px; line-height: 1.15; text-align: left; white-space: nowrap; }
+  .asset-status { padding: 2px 8px; font-size: 11px; }
+  .searchadd { margin-bottom: 8px; }
+  .vtabs { margin-bottom: 6px; }
+  .toolbar { margin-bottom: 8px; }
+}
+
+@media (max-height: 560px) and (min-width: 641px) {
+  .asset-bar-full { padding-top: 6px; padding-bottom: 6px; }
+  .returns-chart { margin-top: 4px; padding-top: 4px; }
+  .returns-kpis { gap: 8px; }
+  .returns-toggle button, .returns-ranges button { min-height: 24px; padding: 2px 7px; }
+  .returns-plot-wrap svg { height: 112px; }
+  .returns-chart.is-expanded .returns-plot-wrap svg { height: 124px; }
+  .returns-empty { min-height: 112px; }
+  .returns-chart.is-expanded .returns-empty { min-height: 124px; }
+}
