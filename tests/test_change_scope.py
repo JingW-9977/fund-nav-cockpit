@@ -149,18 +149,21 @@ def test_rename_keeps_old_and_new_paths_for_safe_classification(tmp_path):
     assert scope.docs_only is False
 
 
-def test_ci_only_triggers_on_main_or_manual_and_avoids_duplicate_typecheck():
+def test_ci_checks_main_pull_requests_and_pushes_and_avoids_duplicate_typecheck():
     ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 
-    assert "pull_request:" not in ci
-    assert "branches: [main]" in ci
+    assert "pull_request:\n    branches: [main]" in ci
+    assert "push:\n    branches: [main]" in ci
+    assert "pull_request_target:" not in ci
+    assert "PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}" in ci
+    assert 'BASE="$PR_BASE_SHA"' in ci
+    assert "BEFORE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}" in ci
     assert "workflow_dispatch:" in ci
     assert "permissions:\n  contents: read" in ci
     # 取消 + before...sha 会让前一次推送永不被验证;范围基线取 main 最近一次成功运行。
     assert "cancel-in-progress: true" not in ci
-    assert "--status success" in ci
+    assert "--event push --status success" in ci
     assert '--base "$BEFORE_SHA"' not in ci
-
 
     assert ci.count("pip install --require-hashes -r requirements.lock") == 1
     assert "run: pytest tests/ -q" in ci and "pytest tests/ -x" not in ci
