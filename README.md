@@ -70,6 +70,11 @@
 - [部署说明](docs/DEPLOY.md)
 - [HTTP 接口](docs/API.md)
 - [文档目录](docs/README.md)
+- [开发说明](docs/DEVELOPMENT.md)
+
+## 参与贡献
+
+欢迎提交问题和合并请求，流程见 [参与贡献](CONTRIBUTING.md)。安全漏洞请按 [安全问题报告](SECURITY.md) 私下报告。
 
 ## 许可证
 

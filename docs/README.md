@@ -7,6 +7,7 @@
 - [页面存储](DASHBOARD_STORAGE.md)
 - [数据与精度](DATA.md)
 - [安装与部署](DEPLOY.md)
+- [开发说明](DEVELOPMENT.md)
 - [披露观察](DISCLOSURE_TIMING.md)
 - [估值与收益](LOGIC.md)
 - [产品范围](REQUIREMENTS.md)
