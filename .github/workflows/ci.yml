@@ -1,11 +1,12 @@
-# Fund Cockpit main CI — local Release Gate remains the authoritative pre-release gate.
-# CI is a post-merge safety net: no pull_request or working-branch push trigger.
-# 工作分支 / 总分支需要 CI 时用 workflow_dispatch 手动触发(整树 full 范围)。
+# Check changes proposed to main and changes pushed to main. Manual runs cover the full tree.
 name: CI
 
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
   workflow_dispatch:
 
 permissions:
@@ -42,33 +43,34 @@ jobs:
         id: scope
         env:
           EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           TARGET_SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
-          # 基线 = main 上最近一次 CI 成功的提交,而不是 github.event.before:
-          # 失败或被取消的运行,其改动会被下一次推送重新纳入范围;纯文档推送不能把红 main 刷绿。
-          BASE=""
+          # A PR compares its test merge against the target branch. On a push,
+          # include all changes since the last successful push CI on main.
+          BASE="$PR_BASE_SHA"
           if [ "$EVENT_NAME" = "push" ]; then
-            BASE=$(gh run list -R "$REPO" --workflow ci.yml --branch main --status success \
+            BASE=$(gh run list -R "$REPO" --workflow ci.yml --branch main --event push --status success \
                      --limit 1 --json headSha -q '.[0].headSha' 2>/dev/null || true)
           fi
           if [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null \
               && git merge-base --is-ancestor "$BASE" "$TARGET_SHA"; then
-            echo "scope base = last successful CI commit $BASE"
+            echo "scope base ($EVENT_NAME) = $BASE"
             python scripts/change_scope.py \
               --base "$BASE" \
               --head "$TARGET_SHA" \
               --committed-only \
               --github-output "$GITHUB_OUTPUT"
           else
-            echo "no usable last-success base (event=$EVENT_NAME); running full scope"
+            echo "no usable base (event=$EVENT_NAME); running full scope"
             python scripts/change_scope.py --full --github-output "$GITHUB_OUTPUT"
           fi
 
       - name: Diff whitespace check
         env:
-          BEFORE_SHA: ${{ github.event.before }}
+          BEFORE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           TARGET_SHA: ${{ github.sha }}
         run: |
           if [ -n "$BEFORE_SHA" ] && ! [[ "$BEFORE_SHA" =~ ^0+$ ]] && git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
