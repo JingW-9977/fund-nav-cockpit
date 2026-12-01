@@ -1065,7 +1065,7 @@ class PageRefresh:
                 from web.services import dashboard_state
                 verdict = dashboard_state.MANAGER.publish_base(key, value, _can_publish_locked, _publish_locked)
                 if verdict == "rejected":
-                    raise StaleBuild("基底展示证据被共享证据闸拒绝,按既有失效规则等下一次构建")
+                    raise StaleBuild("首页底稿发布校验未通过，等下一次构建")
             else:
                 _publish_locked(value)
             if published and persist is not None:

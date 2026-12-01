@@ -2,6 +2,7 @@
 
 **提交点是链头**:一次追加先把全部记录写进段文件并刷盘,再原子替换链头,最后原子替换另存的链头。
 链头指到哪里,哪里之前的内容才算提交过;链头之后多出来的字节一律是没提交的内容。
+新写入采样批次后,两份链头的 ``batch_hash`` 都指向最近一批的记录摘要;旧链头可没有此项。
 
 能发现的:某一条被改、中间被删、已提交的尾部被截断、文件损坏、链头与另存的那份对不上。
 发现后拒绝写入,不改动已提交的内容。
@@ -24,6 +25,7 @@ import os
 import secrets
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 GENESIS = "0" * 64
@@ -147,9 +149,14 @@ class ChainLog:
         return f"{self.name}-{moment.astimezone(_BEIJING):%Y%m}.jsonl"
 
     def segments(self) -> list[Path]:
-        if not self.directory.is_dir():
+        try:
+            names = os.listdir(self.directory)
+        except FileNotFoundError:
             return []
-        return sorted(self.directory.glob(f"{self.name}-[0-9][0-9][0-9][0-9][0-9][0-9].jsonl"))
+        except OSError as exc:
+            raise ChainError(f"记录目录列不出来: {exc}") from exc
+        pattern = f"{self.name}-" + "[0-9]" * 6 + ".jsonl"
+        return sorted(self.directory / name for name in names if fnmatchcase(name, pattern))
 
     def orphans(self) -> list[Path]:
         if not self.directory.is_dir():
@@ -170,6 +177,14 @@ class ChainLog:
                 os.close(fd)
 
     # ── 读 ────────────────────────────────────────────────────────────
+    def assert_empty(self) -> None:
+        """没有链头时确认确实还没有记录:有段文件或另存的链头就报错(``verify`` 的同一条规则)。
+
+        给只读方区分「还没有记录」与「链头不见了」用。列目录、读另存的链头出错照常报错,不当成没有。
+        """
+        if self.segments() or self.read_mirror() is not None:
+            raise ChainError("有记录文件或另存的链头,但没有链头")
+
     def read_head(self):
         value = _read_json(self.head_path)
         return None if value is None else _valid_head(value, "链头")
@@ -184,6 +199,7 @@ class ChainLog:
         链头之后多出来的字节和段文件不读(那是没提交的内容);已提交的部分短了、断了、改了都报错。
         """
         seq, prev, last_ts = 0, GENESIS, ""
+        batch_hash = None
         for path in self.segments():
             if path.name > head["segment"]:
                 break
@@ -205,7 +221,11 @@ class ChainLog:
                 if row["ts"] < last_ts:
                     raise ChainError(f"{path.name} 第 {row['seq']} 条时间倒退")
                 seq, prev, last_ts = row["seq"], row["hash"], row["ts"]
+                if row["kind"] == "batch":
+                    batch_hash = row["hash"]
                 yield path, row
+        if "batch_hash" in head and head["batch_hash"] != batch_hash:
+            raise ChainError("链头的最近采样批次与记录不一致")
         if seq != head["seq"] or prev != head["hash"]:
             raise ChainError("链头与最后一条已提交的记录对不上")
 
@@ -248,7 +268,7 @@ class ChainLog:
             raise ChainError(f"链头之后有没提交的内容: {', '.join(extra)}")
         if mirror is None:
             raise ChainError("另存的链头不见了")
-        if mirror["seq"] != head["seq"] or mirror["hash"] != head["hash"]:
+        if mirror != head:
             raise ChainError("另存的链头与链头对不上")
         return {"records": count, "seq": head["seq"], "hash": head["hash"], "segments": len(self.segments())}
 
@@ -275,9 +295,14 @@ class ChainLog:
         后一条的 ``prev`` 等于它的校验值)。读到窗口开头就停,所以拿到的是「最近的一段」,不保证更早的内容完好。
         给只需要最近一批的只读方用(主服务取最近一批冻结预测);完整核对仍是 ``iter_records`` / ``verify``。
         不拿写锁:链头是原子替换的,读到哪一版链头就只读它之前的内容。
+        窗口没用完、段文件却读完了,而最早读到的还不是第一条记录:更早的段文件没列出来(目录一时列不全或
+        文件缺失),报错——悄悄读完会让调用方把「没读全」当成「就这么多」。没有链头而有段文件或另存的链头
+        同样报错(``assert_empty``)。所以不报错而一条都没给只有两种情形:确实还没有记录,或者窗口比最新一条
+        记录还短。
         """
         head = self.read_head()
         if head is None:
+            self.assert_empty()
             return
         expect_seq, expect_hash, budget = head["seq"], head["hash"], max(1, int(max_bytes))
         for path in reversed([item for item in self.segments() if item.name <= head["segment"]]):
@@ -309,6 +334,8 @@ class ChainLog:
             budget -= limit - start
             if start > 0 or budget <= 0:
                 return
+        if expect_seq != 0:
+            raise ChainError(f"第 {expect_seq} 条及更早的记录没读到(段文件没列全或缺失)")
 
     def _quick_check(self):
         """写入前的快速检查:链头、文件长度、最后一条记录、另存的链头。不重算整条链。"""
@@ -327,7 +354,7 @@ class ChainLog:
             or record_hash(row["seq"], row["prev"], row["ts"], row["kind"], row["body"]) != row["hash"]
         ):
             raise ChainError("链头与最后一条已提交的记录对不上")
-        if mirror is None or mirror["seq"] != head["seq"] or mirror["hash"] != head["hash"]:
+        if mirror != head:
             raise ChainError("另存的链头与链头对不上")
         return head
 
@@ -351,6 +378,8 @@ class ChainLog:
                 if ts < head["ts"] or segment < head["segment"]:
                     raise ChainError("时间倒退,拒绝写入")
                 seq, prev = head["seq"], head["hash"]
+            # 新批次的摘要与链头一起原子提交。旧链头没有这个可选字段,直到下一批采样才补上。
+            batch_hash = head.get("batch_hash") if head is not None else None
             rows, payload = [], bytearray()
             for kind, body in entries:
                 if not isinstance(kind, str) or not kind or not isinstance(body, dict):
@@ -359,6 +388,8 @@ class ChainLog:
                 row = {"seq": seq, "prev": prev, "ts": ts, "kind": kind, "body": body}
                 row["hash"] = record_hash(seq, prev, ts, kind, body)
                 prev = row["hash"]
+                if kind == "batch":
+                    batch_hash = prev
                 rows.append(row)
                 payload += _canonical(row) + b"\n"
             path = self.directory / segment
@@ -370,6 +401,8 @@ class ChainLog:
             _fsync_dir(self.directory)
             new_head = {"schema": HEAD_SCHEMA, "seq": seq, "hash": prev, "ts": ts,
                         "segment": segment, "offset": offset}
+            if batch_hash is not None:
+                new_head["batch_hash"] = batch_hash
             _atomic_write_json(self.head_path, new_head)
             _atomic_write_json(self.mirror, new_head)
             return rows
@@ -416,7 +449,7 @@ class ChainLog:
                     os.replace(later, target)
                     _fsync_dir(self.directory)
                     orphans.append(target.name)
-            mirror_behind = mirror["seq"] != head["seq"] or mirror["hash"] != head["hash"]
+            mirror_behind = mirror != head
             if mirror_behind:
                 _atomic_write_json(self.mirror, head)
             action = "discarded_uncommitted" if orphans else ("mirror_updated" if mirror_behind else "consistent")

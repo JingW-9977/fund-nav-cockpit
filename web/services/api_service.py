@@ -193,7 +193,7 @@ def get_valuation_payload(store, *, _snapshot=None, _monitor_data=None, _evidenc
     monitor row),投影后追加。
 
     v1.13.0(首页永不重建 阶段 A):取数 → `project_valuation`(纯投影)→ `record_valuation_evidence`
-    (展示证据记录)三段拆开,本函数的输出与行为逐字同今;状态机覆盖路径只调前者、证据改在发布入口记。
+    (展示证据记录)三段拆开；行情覆盖只调投影，最终展示证据在发布时记录。
     `_evidence_sink`(私有,首页状态机启用时由 dashboard 路径传入 dict):不在这里记证据,把 `capture_rows` /
     `incomparable_dates` / `identities` / `scope` 放进 sink,由发布入口统一经共享证据闸记录;
     此时 `display_evidence_status` 先标 deferred,发布时再回填。
@@ -224,9 +224,14 @@ def get_valuation_payload(store, *, _snapshot=None, _monitor_data=None, _evidenc
         })
         evidence_status = {"persisted": None, "reason": "deferred"}
     else:
+        fallback = evidence_gate.FallbackCheck.from_monitor(data)
         evidence_status = record_valuation_evidence(
-            capture_rows, incomparable_dates, scope=scope, identities=identities,
+            capture_rows, incomparable_dates, scope=scope, identities=identities, fallback=fallback,
         )
+        if _snapshot is not None and fallback is not None and evidence_status["persisted"] is not True:
+            # 预建首页也不能安装未通过核对的底稿；独立估值读取沿用原有的记账状态响应。
+            from web.services.page_refresh import StaleBuild
+            raise StaleBuild("首页沿用的记账台展示值未能核实，等下一次构建")
     # 纯 CPU 投影段(白名单裁剪 + echo override + 单基金 accuracy 现算),不含取数。
     record_stage("valuation_project", stage_elapsed_ms(projection_started))
     return {
@@ -397,10 +402,10 @@ def _slot_display_identity(pending, target, row):
     return None
 
 
-def record_valuation_evidence(capture_rows, incomparable_dates, *, scope, identities=None):
+def record_valuation_evidence(capture_rows, incomparable_dates, *, scope, identities=None, fallback=None):
     """展示证据记录(今日行为,v1.13.0 由 `get_valuation_payload` 拆出):整批合并、至多一次原子写。
 
-    返回 `display_evidence_status`;写失败 / RPC 失败 / 回执丢失 / 证据闸拒绝都只记状态、不影响页面返回。
+    返回 `display_evidence_status`。独立估值读取回传该状态，首页据此决定能否发布底稿。
     同代码由全局账本按「目标净值日 × 展示策略版本」去重;训练 error_history 完全不动。
     `identities`:本轮消费的分片身份(code → 身份),交给共享证据闸核「行消费的 actual 仍是盘上当前值」。
     """
@@ -408,15 +413,17 @@ def record_valuation_evidence(capture_rows, incomparable_dates, *, scope, identi
     try:
         if display_evidence.load_display_evidence().get("corrupt"):
             raise display_evidence.DisplayEvidenceCorruptError("展示证据账本损坏")
+        # 远程写者只转发核对依据；核对和写盘都在主进程的同一组锁内完成。
         _record_display_batch(
             capture_rows,
             display_policy_version=_DISPLAY_POLICY_VERSION,
             incomparable_dates=incomparable_dates,
             scope=scope,
             identities=identities,
+            fallback=fallback,
         )
     except evidence_gate.EvidenceGateRejected as exc:
-        # 整份候选不记:行消费的官净已被更新 / 目标日已配对。页面照常返回,状态如实标出。
+        # 官净、已配对目标日或沿用的展示值校验失败；整份不记，交由调用方处理发布。
         # (不新增 observability 数值元数据:静态槽位 _MAX_METRICS 已满,拒绝原因以 WARNING 可见。)
         logger.warning("展示误差证据被共享证据闸拒绝,本次不记: %s", exc)
         evidence_status = {"persisted": False, "reason": "evidence_gate_rejected"}

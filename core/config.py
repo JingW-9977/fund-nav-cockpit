@@ -1387,26 +1387,30 @@ def load_cache_view(codes):
         return view
 
 
+@contextmanager
+def guard_cache_identities(expected):
+    """持有缓存写锁直到调用方完成写入；未取得身份的基金不能通过核对。"""
+    with state_file_lock(CACHE_FILE):
+        current = cache_entry_file_identities(expected)
+        yield all(expected[code] == stamp for code, stamp in current)
+
+
+@contextmanager
+def guard_current_view(snapshot):
+    """在缓存写锁内核对整份视图。旧单文件布局按整个文件的身份核对。"""
+    if not isinstance(snapshot, CacheSnapshot) or snapshot.scope_codes is None:
+        yield False
+        return
+    expected = {code: snapshot.file_identities.get(code) for code in snapshot.scope_codes}
+    with guard_cache_identities(expected) as current:
+        yield current
+
+
 def view_is_current(snapshot):
     """不复制 entry，核对选中代码的版本墓碑和完整文件身份。"""
-    if not isinstance(snapshot, CacheSnapshot) or snapshot.scope_codes is None:
-        return False
     try:
-        with CACHE_LOCK, state_file_lock(CACHE_FILE):
-            if _sharded_cache_layout():
-                manifest = quant_cache_store.read_manifest(CACHE_FILE, CACHE_VERSION)
-                for code in snapshot.scope_codes:
-                    previous = snapshot.file_identities.get(code)
-                    current = ((None, 0) if code in {"_version", "_entry_versions"} else (
-                        quant_cache_store.identity(quant_cache_store.entry_path(CACHE_FILE, code)),
-                        manifest["tombstones"].get(code, 0),
-                    ))
-                    if previous != current:
-                        return False
-                return True
-            stamp = quant_cache_store.identity(CACHE_FILE)
-            return all(snapshot.file_identities.get(code) == (stamp, None)
-                       for code in snapshot.scope_codes)
+        with CACHE_LOCK, guard_current_view(snapshot) as current:
+            return current
     except (OSError, ValueError, RuntimeError):
         return False
 

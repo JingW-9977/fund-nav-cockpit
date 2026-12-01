@@ -530,7 +530,11 @@ def test_disk_failure_returns_read_result_without_monitor_or_daily_cache(monitor
     engine, calls = monitor_failure_probe
     daily = []
     cache_state.invalidate_read_cache()
-    monkeypatch.setattr(engine, "_estimate_fund", lambda *a, **k: None)
+
+    def estimate(item, *args, **kwargs):
+        engine._cycle_champion_unreadable.append(item["code"])
+
+    monkeypatch.setattr(engine, "_estimate_fund", estimate)
     monkeypatch.setattr(monitor_service, "monitor_engine", engine)
     monkeypatch.setattr(monitor_service, "_load_fund_list", lambda _: [{"code": "a", "name": "测试"}])
     monkeypatch.setattr(monitor_service, "record_daily_snapshot", lambda *a, **k: daily.append(1))
@@ -542,6 +546,7 @@ def test_disk_failure_returns_read_result_without_monitor_or_daily_cache(monitor
     monkeypatch.setattr(config, "save_json_file", fail)
     result = monitor_service.get_monitor_result(store=STORE)
     assert result["summary"]["cache_persisted"] is False
+    assert result["summary"]["uncommitted_champion_unreadable"] == ["a"]
     assert result["settled_msgs"] == ["测试结算已完成"]
     assert not daily and calls["ledger"] == 0
     assert monitor_service._reuse_monitor_slot(STORE.username, result, result["fund_list"]) is None

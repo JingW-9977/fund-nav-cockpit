@@ -76,6 +76,9 @@ def entry(conn, epoch, settings):
     server.register_request("pid", lambda _rid, _payload: os.getpid())
     server.register_request("crash", lambda _rid, _payload: os._exit(3))
     server.register_request("poll_nav", poll_nav)
+    server.register_request("record_fallback", lambda _rid, payload: api_service.record_valuation_evidence(
+        payload["rows"], {}, scope="second", fallback=payload["fallback"],
+    ))
     server.register_request("hold_lock", hold_lock)
     server.register_request("hold_lock_until_released", hold_lock_until_released)
     server.run()

@@ -659,6 +659,9 @@ _CYCLE_ACCUMULATOR_FACTORIES = {
     "diagnostics": lambda: {"attempted": 0, "accepted": 0, "discarded": 0, "discard_reasons": {}},
     "estimate_failures": list,
     "fx_recovery_meta": dict,
+    "frozen_batches": lambda: None,
+    "champion_now": lambda: None,
+    "champion_unreadable": list,
 }
 
 
@@ -710,6 +713,17 @@ class LiveMonitorEngine:
     # 估值途中不重读开关文件与冠军状态。None = 这一轮还没定(单独调 estimate_one 时现读)。
     _cycle_display_switch = _cycle_attribute("display_switch", lambda: None)
     _cycle_display_choices = _cycle_attribute("display_choices", lambda: None)
+    # 这一遍估值看到的记账台:备忘表(最近一批采样、参数快照各读一次,champion_display.display_value 的 batches)
+    # 与这一遍开始的时刻(display_value 的 now)。主估值循环每一遍开头各换一份、结束时摘掉:一遍里各只基金按同一个
+    # 时刻判断换没换成冻结的预测、看到的是同一份记录——估值途中钟走过了收盘采样窗口结束的时刻、或者记录有了
+    # 追加,这一遍照旧,下一遍才整遍换过去。None = 不在主估值循环里(单独调 estimate_one),每只基金现读、
+    # 各取各的钟。写缓存冲突后的重算、状态机覆盖层各是新的一遍,各取各的。
+    _cycle_frozen_batches = _cycle_attribute("frozen_batches", lambda: None)
+    _cycle_champion_now = _cycle_attribute("champion_now", lambda: None)
+    # 这一遍估值里「读不到记账台的记录」的基金代码(champion_display.ledger_unreadable):它们的展示值要么沿用了
+    # 槽里的章、要么沿用了现行算法,只在权威缓存上作数。完整周期读的是盘上的缓存,照常提交;首页状态机是在基底的
+    # 副本上重算的,见到名单非空就整拍不出候选(dashboard_state.compute)——旧副本里的章不能当成新证据发出去。
+    _cycle_champion_unreadable = _cycle_attribute("champion_unreadable", list)
 
     def __init__(self):
         self._cycle_context = ContextVar("monitor_cycle", default=None)
@@ -2788,7 +2802,8 @@ class LiveMonitorEngine:
     def _note_champion_state(self, code, reason, *, active=False):
         """记账台候选展示本轮是否生效;只在状态变化时记一条 INFO,便于打开开关后只读核。
 
-        ``active`` 且带原因 = 缺腿降级到了跟踪型候选(展示的仍是记账台候选,只是不是开关定出的那一个)。
+        ``active`` 且带原因 = 缺腿降级到了跟踪型候选(展示的仍是记账台候选,只是不是开关定出的那一个),
+        或者这一轮读不到记账台的记录、沿用槽里上一轮盖下的章(``champion_display.REASON_HELD``)。
         """
         state = reason or "active"
         with self._background_lock:
@@ -5578,6 +5593,9 @@ class LiveMonitorEngine:
                 # 落回下面原分支,原因只在状态变化时记一条 INFO。
                 # 境内实例的候选用本轮行情现算(有权重的因子缺行情时降到跟踪型候选);港股、美股截面的候选
                 # 取记账台收盘后冻结的那条预测——盘中还没采样、多场净值日没有预测,都沿用现行算法。
+                # 境内实例过了目标净值日的收盘采样窗口同样取冻结的预测,不再现算(锚 ETF 行情行里的净值基期
+                # 当晚会换成当天的,再现算就退化成接近 0);读不到记录的那一遍沿用槽里上一遍盖下的章。
+                # 过没过窗口按这一遍开始的时刻算(_cycle_champion_now),一遍里各只基金是同一个答案。
                 _champion_rate = None
                 _champion_model = None
                 _champion_pick = self._champion_choice(code)
@@ -5585,13 +5603,19 @@ class LiveMonitorEngine:
                     _champion_target = (selected_effective_pair or self._model_effective_pair(
                         code, strat, nav_date, prices, max_price_date, is_overseas,
                     ))[0]
+                    _champion_slots = entry.get("pending_estimates")
                     _champion_rate, _champion_reason, _champion_model = champion_display.display_value(
                         code, _champion_pick, anchor=strat.get("anchor"), prices=prices,
-                        target_compact=_champion_target, now=_bjt_now_aware(),
+                        target_compact=_champion_target, now=self._cycle_champion_now or _bjt_now_aware(),
                         quote_is_live=candidates.quote_is_live,
                         overseas_source=bool(is_overseas or est_source.endswith("(海外)")),
+                        slot=(_champion_slots.get(_champion_target)
+                              if isinstance(_champion_slots, dict) else None),
+                        policy_version=_DISPLAY_POLICY_VERSION, batches=self._cycle_frozen_batches,
                     )
                     self._note_champion_state(code, _champion_reason, active=_champion_rate is not None)
+                    if champion_display.ledger_unreadable(_champion_reason):
+                        self._cycle_champion_unreadable.append(str(code))
                 if est_source == "均值":
                     error_offset = 0.0
                     est_rate = est_rate_raw
@@ -7150,12 +7174,20 @@ class LiveMonitorEngine:
         self._cycle_estimate_failures = []
         # 同一轮提交冲突后会用新缓存重算，不能沿用失效的收盘汇率记录。
         self._cycle_fx_recovery_meta = {}
-        for item in fund_list:
-            with stage_timing.stage("monitor_estimate"):
-                row = self._estimate_fund_isolated(item, cache, prices, bond_avg,
-                                                   max_price_date, is_overseas_keys, fx_rates=fx_rates)
-            if row:
-                results.append(row)
+        # 这一遍看到的记账台(备忘表与开始的时刻):每一遍一份新的,遍历结束即摘掉(见 _cycle_frozen_batches)。
+        self._cycle_frozen_batches = {}
+        self._cycle_champion_now = _bjt_now_aware()
+        self._cycle_champion_unreadable = []
+        try:
+            for item in fund_list:
+                with stage_timing.stage("monitor_estimate"):
+                    row = self._estimate_fund_isolated(item, cache, prices, bond_avg,
+                                                       max_price_date, is_overseas_keys, fx_rates=fx_rates)
+                if row:
+                    results.append(row)
+        finally:
+            self._cycle_frozen_batches = None
+            self._cycle_champion_now = None
         today_ymd = today_bjt().strftime("%Y%m%d")
         for row in results:
             if not row.get("is_today_real") or not row.get("code"):
@@ -7241,6 +7273,8 @@ class LiveMonitorEngine:
         }
 
     def _run_monitor(self, fund_list: FundViews, store):
+        # 缓存冲突只重算、不重抓行情。首页核底稿时使用首次读取输入之前的时刻。
+        monitor_started_at = time.time()
         # 只在读取/提交视图时持全局锁；网络与计算在锁外，entry CAS 拒绝陈旧提交。
         # v1.9.0 多用户:store = 该用户数据目录句柄,结算读写其 funds.json;市场数据
         # (cache/strategy/误差表)仍全局共享;buy_ljjz_map/buy_ljjz_info/
@@ -7417,6 +7451,9 @@ class LiveMonitorEngine:
         if not cache_persisted:
             # 临时读结果可展示，但不能成为下一次请求、用户收益或训练账本的缓存。
             summary["cache_persisted"] = False
+            # 未提交的结果没有可供核对的缓存视图，读不到账的基金仍需通知展示证据写者。
+            if self._cycle_champion_unreadable:
+                summary["uncommitted_champion_unreadable"] = list(self._cycle_champion_unreadable)
             logger.warning("估值缓存未提交，本轮仅返回临时读结果（冲突次数 %d）", conflict_count)
             return monitor_result
         ledger_observations = list(self._cycle_replay_observations)
@@ -7506,6 +7543,7 @@ class LiveMonitorEngine:
         # v1.13.0 阶段 A:把本轮(已提交)的全部估值输入交给读侧,状态机以同一基底只换行情重算。
         # 无 sink 时零行为;cache 即上面已发布的计算视图,消费方重算前自行深拷贝。
         _cycle_inputs.publish_cycle_inputs({
+            "monitor_started_at": monitor_started_at,
             "fund_list": fund_list, "cache": cache, "prices": prices,
             "bond_avg": bond_avg, "max_price_date": max_price_date, "is_overseas_keys": is_overseas_keys,
             "fx_rates": fx_rates, "fx_needed": fx_needed, "fx_as_of": float(fx_as_of or 0.0),

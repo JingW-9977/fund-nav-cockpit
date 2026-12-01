@@ -1,5 +1,6 @@
 """候选记账台的只追加记录层:校验链、链头、另存的链头,以及各种不一致时的拒写与收拾。"""
 import json
+import os
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -38,6 +39,27 @@ def test_append_builds_a_verifiable_chain(tmp_path):
     assert [row["seq"] for row in log.iter_records(kinds=("fund_pair",))] == [3]
     assert log.read_head() == log.read_mirror()
     assert log.ensure_consistent() == {"seq": 3, "hash": second[0]["hash"], "recovered": False, "orphans": []}
+
+
+def test_batch_hash_survives_nightly_append_and_old_heads_upgrade_on_capture(tmp_path):
+    log = _log(tmp_path)
+    first = log.append([("batch", {"n": 1})], now=T0)[0]
+    assert log.read_head()["batch_hash"] == first["hash"]
+    old = log.read_head()
+    del old["batch_hash"]
+    for path in (log.head_path, log.mirror):
+        path.write_text(json.dumps(old))
+    log.append([("nav_obs", {"rows": []})], now=T0)
+    assert "batch_hash" not in log.read_head()
+    assert log.verify()["records"] == 2
+    new = log.append([("batch", {"n": 2}), ("fund_prediction", {})], now=T0)[0]
+    log.append([("nav_obs", {"rows": []})], now=T0)
+    assert log.read_head()["batch_hash"] == log.read_mirror()["batch_hash"] == new["hash"]
+    wrong = {**log.read_head(), "batch_hash": first["hash"]}
+    for path in (log.head_path, log.mirror):
+        path.write_text(json.dumps(wrong))
+    with pytest.raises(ChainError, match="批次"):
+        log.verify()
 
 
 def test_empty_append_writes_nothing(tmp_path):
@@ -306,6 +328,63 @@ def test_tail_records_crosses_into_the_previous_month(tmp_path):
     log.append([("nav_obs", {"rows": []})], now=datetime(2026, 12, 1, 16, 0, tzinfo=timezone.utc))
     assert len(log.segments()) == 2
     assert [row["kind"] for row in log.tail_records()] == ["nav_obs", "batch"]
+
+
+def test_tail_records_refuses_to_end_quietly_when_older_segments_are_not_listed(tmp_path, monkeypatch):
+    """窗口没用完、段文件却读完了,而最早读到的还不是第一条记录:更早的段文件没列出来。悄悄读完会让只读方把
+    「没读全」当成「就这么多」(主服务会据此认定没有批次)。"""
+    log = _log(tmp_path)
+    log.append([("batch", {"n": 1})], now=datetime(2026, 11, 30, 7, 5, tzinfo=timezone.utc))
+    log.append([("nav_obs", {"rows": []})], now=datetime(2026, 12, 1, 16, 0, tzinfo=timezone.utc))
+    older, newer = log.segments()
+    monkeypatch.setattr(ChainLog, "segments", lambda self: [newer])        # 目录没列全:少了更早的那个月
+    rows = log.tail_records()
+    assert next(rows)["kind"] == "nav_obs", "读得到的那一段照常给"
+    with pytest.raises(ChainError, match="没读到"):
+        next(rows)
+    monkeypatch.setattr(ChainLog, "segments", lambda self: [])              # 目录一时列不出来
+    with pytest.raises(ChainError, match="没读到"):
+        list(log.tail_records())
+    monkeypatch.setattr(ChainLog, "segments", lambda self: [older, newer])
+    assert [row["seq"] for row in log.tail_records(max_bytes=newer.stat().st_size)] == [2], \
+        "窗口用完了才停的:不算没读全"
+    assert [row["seq"] for row in log.tail_records()] == [2, 1]
+
+
+def test_missing_head_with_records_or_mirror_on_disk_is_an_error_for_tail_readers(tmp_path, monkeypatch):
+    """没有链头时,只读方要分得清「还没有记录」与「链头不见了」:段文件或另存的链头还在就报错,列不出目录也报错。"""
+    log = _log(tmp_path)
+    log.assert_empty()
+    assert list(log.tail_records()) == []
+    log.append([("batch", {"n": 1})], now=T0)
+    log.head_path.unlink()
+    with pytest.raises(ChainError, match="没有链头"):
+        list(log.tail_records())
+    mirror = log.mirror.read_bytes()
+    log.mirror.unlink()
+    with pytest.raises(ChainError, match="没有链头"):
+        log.assert_empty()                                        # 只剩段文件
+    log.mirror.write_bytes(mirror)
+    for path in log.segments():
+        path.unlink()
+    with pytest.raises(ChainError, match="没有链头"):
+        log.assert_empty()                                        # 只剩另存的链头
+    log.mirror.unlink()
+    (log.directory / "notes.txt").write_text("x", encoding="utf-8")   # 不是段文件的东西不算记录
+    (log.directory / "ledger-backup.jsonl").write_text("{}\n", encoding="utf-8")
+    assert log.verify()["records"] == 0
+    log.assert_empty()
+    assert list(log.tail_records()) == []
+    real = os.listdir
+
+    def denied(path):
+        if str(path) == str(log.directory):
+            raise PermissionError("listdir")
+        return real(path)
+
+    monkeypatch.setattr(os, "listdir", denied)
+    with pytest.raises(ChainError, match="列不出来"):
+        log.assert_empty()
 
 
 def test_tail_records_stops_at_uncommitted_bytes_and_rejects_damage(tmp_path):

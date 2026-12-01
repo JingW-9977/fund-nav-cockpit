@@ -34,6 +34,7 @@ import os
 import queue
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 
 from core import disclosure_timing, funds_schema, nav_confirm_log, timeutil
@@ -109,6 +110,14 @@ def accept_reason(displayed, candidate: VersionVector, *, current_gen: int, fact
 
 class OverlaySkipped(RuntimeError):
     """本拍不出覆盖值(快照未覆盖本账户 / aux 缺失等),等下一拍或完整周期;不是错误。"""
+
+
+class LabLedgerUnreadable(OverlaySkipped):
+    """本拍无法核实的基金，退回完整周期底稿前仍要逐只复核。"""
+
+    def __init__(self, codes):
+        super().__init__("lab_ledger_unreadable")
+        self.codes = frozenset(codes)
 
 
 @dataclass
@@ -462,7 +471,7 @@ class DashboardStateManager:
         )
 
     def _compose(self, base: Base):
-        """热流快照已新于基底行情且在交易时段 → 预算内算一次复合候选;算不出 / 校验不过 → None(基底单独可见)。"""
+        """行情更新时尝试重算。记账台不可读时通知发布方核对底稿,其余跳过原因沿用完整周期结果。"""
         snapshot = quote_stream.STREAM.current()
         if snapshot is None or int(snapshot.seq) <= base.quotes_seq or not quote_stream.session_active():
             return None
@@ -477,6 +486,8 @@ class DashboardStateManager:
                 candidate = None
         except OverlaySkipped as exc:
             self._count(f"composite_skipped_{exc}")
+            if isinstance(exc, LabLedgerUnreadable):
+                raise
         except Exception:  # noqa: BLE001 — 复合失败 → 基底单独可见
             self._count("composite_errors")
             logger.exception("首页状态机复合发布异常,基底单独可见")
@@ -491,17 +502,20 @@ class DashboardStateManager:
         账户发布锁内(所有换条目路径都在同一把锁下,见 `page_refresh._state_publish_lock`):③ `precheck()`
         —— 本次构建是否仍可发布(条目未被硬失效 / 软写入 / 预建 / 淘汰换掉,代次未变),否 → `"discarded"`,
         **不记任何证据**;④ **只记最终候选**(复合值或基底)的展示证据 —— 复合值被闸拒绝退回基底再记一次,
-        基底也被拒 → `"rejected"`,不调 `commit`;⑤ `commit(可见值)` 换值 —— 到这里只有停服能让它失败(计数);
-        成功才换基底。④ 之前的任何异常都退化为「基底单独可见、本次不记证据」,绝不让 `commit` 被调两次或不调。
+        回到底稿时，先核实完整周期或行情重算中读不到记账台的基金，缓存或展示记录已被更新就拒绝。
+        底稿复核未过或其展示证据被拒 → `"rejected"`，不调 `commit`；⑤ `commit(可见值)` 成功才换基底。
         """
         state = self._state(key)
         seed = value.seed if isinstance(getattr(value, "seed", None), dict) else {}
         monitor_data = seed.get("monitor_data")
         base = composite = None
+        fallback = evidence_gate.FallbackCheck.from_monitor(monitor_data)
         try:
             if isinstance(monitor_data, dict) and isinstance(monitor_data.get("_cycle_inputs"), dict):
                 base = self._make_base(key, state, seed, value, monitor_data)
                 composite = self._compose(base)
+        except LabLedgerUnreadable as exc:
+            fallback = evidence_gate.FallbackCheck.from_monitor(monitor_data, exc.codes)
         except disclosure_timing.ProfileSnapshotChanged:
             self._count("base_skipped_disclosure_changed")
             logger.warning("首页分类快照读取期间换版，当前完整页面照常发布，下一周期重建基底")
@@ -511,7 +525,7 @@ class DashboardStateManager:
             self._count("publish_base_errors")
             base = composite = None
         pages = page_refresh.PAGES
-        with state.lock:
+        with state.lock, ExitStack() as guards:
             # Review R3 P1:记证据 → 换值期间钉住条目,别的 key(含非首页请求)发起的容量淘汰跳过它。
             pages.pin(key)
             try:
@@ -525,13 +539,19 @@ class DashboardStateManager:
                             self._count("composite_rejected_evidence")
                             composite = None
                     if composite is None:
+                        if fallback is not None and not guards.enter_context(
+                                evidence_gate.guard_base_fallback(fallback, seed.get("evidence"))):
+                            self._count("base_rejected_stale_fallback")
+                            return "rejected"
                         status = self._record_evidence(seed.get("evidence"), value.payload)
                         if status.get("reason") == _EVIDENCE_REJECTED:
                             self._count("base_rejected_evidence")
                             return "rejected"
                 except Exception:  # noqa: BLE001 — 同上:证据记录异常不拖垮发布
-                    logger.exception("首页状态机基底证据记录异常,基底单独可见")
+                    logger.exception("首页状态机发布时记录展示证据异常")
                     self._count("publish_base_errors")
+                    if fallback is not None:
+                        return "rejected"
                     composite = None
                 if composite is not None:
                     display = page_refresh.BuiltPage(composite.payload, composite.quote_meta,
@@ -596,6 +616,9 @@ class DashboardStateManager:
                     is_overseas_keys=inputs.get("is_overseas_keys") or set(), fx_rates=fx_rates, now_bjt=now,
                 ))
                 failures = list(engine._cycle_estimate_failures)
+                if engine._cycle_champion_unreadable:
+                    # 副本中的冻结预测可能落后于盘上记录；把本拍的名单带出估值上下文，供底稿发布时复核。
+                    raise LabLedgerUnreadable(engine._cycle_champion_unreadable)
             summary = engine.summarize_rows(rows, failures)
             market_times = LiveMonitorEngine.market_times_from(prices, gold, now=now)
             quote_meta = snapshot.meta()

@@ -15,16 +15,23 @@
    目标日同策略版本的配对行 → 拒绝;候选行只是完成**既有**等待样本(`replace` / `close_snapshot`,即「官净早于
    收盘到达、收盘后补采再配对」)→ 放行。判定直接复用账本自己的 `_plan_batch` / `_capture_action`(只读,不改
    `_LAST_SEEN`),不另抄规则;闸没有自己的持久状态,重启后以磁盘账本为准。
+③ **沿用值**：读不到记账台的基金额外核对缓存身份与同日已发布的展示记录。
+   核对与记录在实际写账的进程内持同一组锁，新行情本身不能证明缓存里的冻结预测更新。
 任一 code 失败 → 抛 `EvidenceGateRejected`(逐 code 原因),整份候选**不记**;调用方据此不发布(状态机)或只在
 响应里标状态(`/api/valuation`)。冻结文件 `display_evidence.py` 一个字节不改。
 """
 import logging
 from collections.abc import Mapping
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from datetime import datetime
 from threading import RLock
 
 from core import config, quant_cache_store
 from core.money import same_persisted
-from core.valuation import display_evidence, official_window
+from core.safe_num import safe_finite
+from core.valuation.constants import _DISPLAY_POLICY_VERSION
+from core.valuation import champion_model, display_evidence, official_window
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +161,122 @@ def _check_target_day(rows, *, display_policy_version, scope, incomparable_dates
             reasons[code] = REASON_TARGET_DAY_OBSERVED
 
 
+@dataclass(frozen=True)
+class FallbackCheck:
+    """只带读不到记账台的基金及其缓存身份，供实际写账的进程核对。"""
+
+    identities: dict
+    started_at: float | None
+
+    @classmethod
+    def from_monitor(cls, data, overlay_codes=()):
+        if not isinstance(data, dict):
+            return None
+        inputs = data.get("_cycle_inputs")
+        inputs = inputs if isinstance(inputs, dict) else {}
+        summary = data.get("summary") or {}
+        codes = set((inputs.get("cycle_state") or {}).get("champion_unreadable") or ())
+        codes.update(summary.get("uncommitted_champion_unreadable") or ())
+        codes.update(overlay_codes)
+        if not codes:
+            return None
+        view = data.get("_cache_view")
+        # 缺身份也保留该代码，写入前无法核实就拒绝；不把整个账户的缓存送进进程间通信。
+        stamps = dict.fromkeys(codes)
+        if summary.get("cache_persisted") is not False and isinstance(view, config.CacheSnapshot):
+            for code in codes.intersection(view.scope_codes or ()):
+                stamps[code] = view.file_identities.get(code)
+        return cls(stamps, inputs.get("monitor_started_at"))
+
+
+def _quote_order(revision):
+    """热流序号会随重启归零,先比发布时间,同一时刻再比序号。旧证据和独立抓取可能没有版本。"""
+    if not isinstance(revision, str):
+        return None
+    parts = revision.split(":")
+    if len(parts) != 3 or parts[0] != "quote" or not parts[1].isascii() or not parts[1].isdecimal():
+        return None
+    wall = safe_finite(parts[2])
+    return (wall, int(parts[1])) if wall is not None else None
+
+
+def _captured_at(sample):
+    """已落盘的展示时间，旧记录缺时间或时区时无法证明先后。"""
+    value = sample.get("captured_at")
+    if not isinstance(value, str):
+        return None
+    captured = datetime.fromisoformat(value)
+    return captured.timestamp() if captured.tzinfo is not None else None
+
+
+def _base_evidence_current(evidence, started_at, unreadable_codes):
+    ledger = display_evidence.load_display_evidence()
+    if ledger.get("corrupt"):
+        return False
+    rows = (row for row in evidence.get("capture_rows") or () if row.get("code") in unreadable_codes)
+    plans = display_evidence._plan_batch(
+        rows, display_policy_version=_DISPLAY_POLICY_VERSION,
+        scope=evidence.get("scope") or "", now=display_evidence.now_bjt(),
+        incomparable_dates=evidence.get("incomparable_dates") or {},
+    )
+    for plan in plans:
+        intent = plan["intent"]
+        if intent is None:
+            continue
+        incoming = intent["sample"]
+        order = _quote_order(incoming["revision"])
+        samples = ledger["pending"].get(plan["code"], {}).get(intent["target"], {})
+        own_policy = plan["policy"]
+        own_latest = (samples.get(own_policy) or {}).get("latest") or {}
+        same_value = (own_latest.get("estimate"), own_latest.get("source")) == (incoming["estimate"], incoming["source"])
+        # 用盘上同一候选、同值、同来源的那笔作证。新底稿的计算时间不能证明沿用值更晚。
+        confirmed_at = None
+        if len(samples) > 1 and same_value and champion_model.is_champion_identity(own_policy):
+            confirmed_at = _captured_at(own_latest)
+        for policy, sample in samples.items():
+            latest = sample.get("latest") or {}
+            prior = _quote_order(latest.get("revision"))
+            # 同值的新行情不会重写账本;当前进程仍记得它的版本。
+            seen = display_evidence._LAST_SEEN.get(plan["code"], {}).get((intent["target"], policy), {})
+            seen_order = _quote_order(seen.get("revision"))
+            if seen_order is not None and (prior is None or seen_order > prior):
+                prior = seen_order
+            if prior is not None and order is not None and prior > order:
+                return False
+            if not latest:
+                continue
+            if policy == own_policy and same_value:
+                continue
+            # 普通盘中记录须早于本遍开始。候选或收盘记录只允许与已核实的较晚候选并存；
+            # 两个身份分开记账。同秒、缺时间、改同一候选的值或退回现行算法都不能这样放行。
+            protected = champion_model.is_champion_identity(policy) or latest.get("after_close")
+            cutoff = confirmed_at if protected else started_at
+            captured = _captured_at(latest)
+            if cutoff is None or captured is None:
+                return False
+            last_update = max(captured, prior[0]) if prior is not None else captured
+            if last_update >= int(cutoff):
+                return False
+    return True
+
+
+@contextmanager
+def guard_base_fallback(fallback, evidence):
+    """仅复核读不到记账台的基金；持锁直到记账完成，首页发布时还覆盖页面换值。"""
+    with _GATE_LOCK, ExitStack() as locks:
+        try:
+            current = locks.enter_context(config.guard_cache_identities(fallback.identities))
+            if current:
+                # 和记账写入保持同一加锁顺序,让其它进程也不能在核对与写回之间插入较新的样本。
+                locks.enter_context(display_evidence._BATCH_LOCK)
+                locks.enter_context(config.state_file_lock(display_evidence.DISPLAY_EVIDENCE_FILE))
+                current = _base_evidence_current(evidence or {}, fallback.started_at, fallback.identities)
+        except (OSError, KeyError, ValueError, TypeError, OverflowError, RuntimeError) as exc:
+            logger.warning("底稿展示证据无法核实: %s", type(exc).__name__)
+            current = False
+        yield current
+
+
 def check(rows, *, identities=None, display_policy_version=None, scope="", incomparable_dates=None) -> dict:
     """只读校验,返回 {code: 原因};空 dict = 放行。调用方须在 `_GATE_LOCK` 内调用以保证与记录同临界区。"""
     reasons = {}
@@ -166,12 +289,15 @@ def check(rows, *, identities=None, display_policy_version=None, scope="", incom
     return reasons
 
 
-def record_display_batch(rows, *, identities=None, **kwargs):
+def record_display_batch(rows, *, identities=None, fallback=None, **kwargs):
     """全部证据写者的唯一入口:校验 → 放行则原样转交 `display_evidence.record_display_batch` 并返回其结果;
     任一 code 失败抛 `EvidenceGateRejected`,不记任何一行。`kwargs` 与账本函数相同
     (`display_policy_version` / `incomparable_dates` / `scope`)。"""
     prepared = [row for row in rows if isinstance(row, dict)]
-    with _GATE_LOCK:
+    guard = _GATE_LOCK if fallback is None else guard_base_fallback(fallback, {"capture_rows": prepared, **kwargs})
+    with guard as current:
+        if fallback is not None and not current:
+            raise EvidenceGateRejected(dict.fromkeys(fallback.identities, "stale_fallback"))
         reasons = check(
             prepared, identities=identities,
             display_policy_version=kwargs.get("display_policy_version"),
