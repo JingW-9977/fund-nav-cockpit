@@ -252,6 +252,33 @@ def test_a_snapshot_that_fell_back_to_the_previous_generation_is_not_remembered(
     assert cd.load_snapshot("cn")[1] == "current" and len(reads) == 3, "读准的那一份记着,文件没变不再读盘"
 
 
+def test_a_failed_stat_of_the_snapshot_pointer_is_not_taken_for_a_missing_snapshot(lab, monkeypatch):
+    """Review P2:查不到 ``current.json`` 的状态(权限、读盘出错)不等于文件不存在。拿它去对缓存里「还没有快照」
+    那一条,就会在快照已经发布之后还按没有算。查不到状态 = 这一次读不出,不记住。"""
+    from core.candidate_lab import overseas
+    store = LabStore(lab, overseas.LABS["us"].store_name)
+    assert cd.load_snapshot("us") == (None, "missing")
+    store.publish_snapshot({"train_cutoff": "2026-11-17", "funds": {}, "rejected": {}, "inputs": {}}, CREATED)
+    pointer = store.params_dir / "current.json"
+    real_stat, denied = type(pointer).stat, [True]
+
+    def stat(self, *args, **kwargs):
+        if denied[0] and self == pointer:
+            raise PermissionError("stat")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(pointer), "stat", stat)
+    for _ in range(2):
+        assert cd.load_snapshot("us") == (None, "unreadable:PermissionError")
+    denied[0] = False
+    snapshot, note = cd.load_snapshot("us")
+    assert (snapshot["generation"], note) == (1, "current")
+    denied[0] = True
+    assert cd.load_snapshot("us") == (None, "unreadable:PermissionError"), "查不到状态时不拿记着的那一份顶"
+    denied[0] = False
+    assert cd.load_snapshot("us")[1] == "current"
+
+
 def test_overseas_labs_are_not_live_yet(lab):
     choice = _pin("lab_ov_combo_core", lab_name="us")
     assert choice.lab == "us" and _rate(choice) == (None, "lab_not_live", None)
@@ -459,6 +486,46 @@ def test_latest_batch_follows_new_captures_and_skips_later_nightly_records(lab):
     _ov_batch(lab, "us", "2026-11-18", {CODE: _ov_pred(0.6)}, moment=datetime(2026, 11, 18, 23, 0, tzinfo=timezone.utc))
     assert cd.frozen_rate(CODE, choice, target_compact=TARGET)[0] == 0.6
     assert cd.frozen_rate(CODE, choice, target_compact="20261117") == (None, "frozen_batch_other_day", None)
+
+
+def test_overseas_candidate_keeps_its_frozen_prediction_when_the_ledger_cannot_be_read(lab, monkeypatch):
+    """Review P1:港股、美股截面读不到记录的那一遍,同样不让现行算法的值盖掉已经盖下的冻结预测。这个进程读准过
+    的那一批接着用;没读准过(换了进程)就沿用槽里上一遍替这个候选盖下的章——主估值函数给海外基金盖的标签带
+    海外后缀,带不带都认。槽里没有这样的章才原样返回读不到的原因。"""
+    choice = _pin("lab_ov_combo_core", lab_name="us")
+    ledger = _ov_batch(lab, "us", "2026-11-18", {CODE: _ov_pred()})
+    kwargs = {"anchor": "usSPY", "prices": {}, "target_compact": TARGET, "now": NOW,
+              "quote_is_live": quote_gate.quote_is_live, "overseas_source": True}
+    frozen = cd.display_value(CODE, choice, **kwargs)
+    assert frozen[:2] == (0.85, "")
+    ledger.append([("nav_obs", {"rows": []})], now=datetime(2026, 11, 18, 22, 0, tzinfo=timezone.utc))
+    _failing_reads(monkeypatch)
+    assert cd.latest_batch("us") == (None, "unreadable:ChainError")
+    assert cd.display_value(CODE, choice, **kwargs) == frozen, "这个进程读准过这一批:接着用它"
+    assert cd.frozen_rate(CODE, choice, target_compact="20261117") == (None, "frozen_batch_other_day", None), \
+        "读准过的那一批比这一天晚:结论不变"
+    unreadable = (None, "no_frozen_batch:unreadable:ChainError", None)
+    assert cd.frozen_rate(CODE, choice, target_compact="20261119") == unreadable, "更晚的净值日仍然说不准"
+    cd.reset_cache()                                                     # 换进程:没读准过
+    assert cd.display_value(CODE, choice, **kwargs) == unreadable, "槽里没有章:原样返回读不到的原因"
+    model, held = frozen[2], {"policy_version": _DISPLAY_POLICY_VERSION}
+    for label in ("拟合(海外)", "拟合"):
+        slot = {**_stamped(choice, rate=0.85), "display_source": cd.source_for_model(model, label)}
+        assert cd.display_value(CODE, choice, slot=slot, **held, **kwargs) == (0.85, cd.REASON_HELD, model)
+    other = _stamped(replace(choice, segment=9), rate=0.85)              # 上一段开关盖下的章
+    assert cd.display_value(CODE, choice, slot=other, **held, **kwargs) == unreadable
+    cn_choice = replace(choice, lab="cn", candidate="lab_combo_core", formula_version="lab_combo_core_w120_l30_v1")
+    suffixed = {**_stamped(cn_choice), "display_source": "记账台·组合(海外)"}
+    assert cd.held_display(suffixed, cn_choice, _DISPLAY_POLICY_VERSION) is None, "境内实例的标签不带海外后缀"
+
+
+def test_reasons_that_mean_the_ledger_could_not_be_read():
+    for reason in (cd.REASON_HELD, cd.REASON_LEDGER_UNKNOWN, "no_frozen_batch:unreadable:ChainError",
+                   "no_frozen_batch:unreadable:tail_exhausted"):
+        assert cd.ledger_unreadable(reason) is True
+    for reason in ("", None, "frozen_batch_other_day", "no_frozen_batch:no_ledger", "no_frozen_batch:contract_mismatch",
+                   cd.REASON_LIVE_CLOSED, "frozen_anchor_mismatch", "no_snapshot:unreadable:OSError"):
+        assert cd.ledger_unreadable(reason) is False
 
 
 def test_damaged_ledger_tail_is_treated_as_no_prediction(lab, caplog):
@@ -791,6 +858,62 @@ def test_head_seen_but_no_record_read_is_unknown_not_an_empty_ledger(lab, monkey
     assert cd.latest_batch("cn") == (None, "unreadable:ChainError")
     gone[0] = False
     assert cd.batch_state("cn", TARGET)[0] == cd.BATCH_CAPTURED
+
+
+def test_missing_head_file_with_records_on_disk_is_unknown_not_an_empty_ledger(lab, monkeypatch):
+    """Review P1:链头文件不见了,段文件和另存的链头都还在(记账台自己的完整核对会报错)。这不是「还没有记录」:
+    当成没采的话,窗口结束以后已经采下的这一天会被现行算法的值盖掉、拿去配对。核过记录层确实是空的才算没有。"""
+    choice = _pin("lab_track_beta")
+    assert cd.latest_batch("cn") == (None, "no_ledger") and cd.batch_state("cn", TARGET) == (cd.BATCH_ABSENT, None)
+    ledger = _cn_batch(lab, "2026-11-18", {CODE: _cn_pred()})
+    aside = ledger.head_path.with_name("head.json.aside")
+    ledger.head_path.rename(aside)
+    cd.reset_cache()
+    for _ in range(2):
+        assert cd.latest_batch("cn") == (None, "unreadable:ChainError")
+        assert cd.batch_state("cn", TARGET) == (cd.BATCH_UNKNOWN, None)
+    slot = {"slot": _stamped(choice), "policy_version": _DISPLAY_POLICY_VERSION}
+    assert _shown(choice, {}, _at(20, 35), **slot) == (6.5, cd.REASON_HELD, TRACK_MODEL)
+    assert _shown(choice, {}, _at(20, 35)) == (None, cd.REASON_LEDGER_UNKNOWN, None)
+    aside.rename(ledger.head_path)
+    assert _shown(choice, {}, _at(20, 36)) == (6.5, "", TRACK_MODEL)
+    ledger.head_path.rename(aside)                                       # 读准过之后链头才不见:那一批照样作数
+    assert cd.latest_batch("cn") == (None, "unreadable:ChainError")
+    assert _shown(choice, {}, _at(20, 37)) == (6.5, "", TRACK_MODEL)
+
+
+def test_later_batch_this_process_already_read_still_counts_when_the_next_read_fails(lab, monkeypatch):
+    """Review P1:这个进程已经读准「最近一批是更晚的净值日」,这一天沿用现行算法。下一次读盘失败时这个结论不能
+    退回「说不准」——那样槽里更早盖下的冻结预测会重新被沿用、拿去配对。记录只追加,最近一批的净值日只会往后走。"""
+    choice = _pin("lab_track_beta")
+    _cn_batch(lab, "2026-11-18", {CODE: _cn_pred()})
+    ledger = _cn_batch(lab, "2026-11-19", {CODE: _cn_pred(1.1)}, moment=datetime(2026, 11, 19, 7, 5, tzinfo=timezone.utc))
+    slot = {"slot": _stamped(choice), "policy_version": _DISPLAY_POLICY_VERSION}
+    other_day = (None, "frozen_batch_other_day", None)
+    assert _shown(choice, {}, _at(15, 31, day=19), **slot) == other_day
+    ledger.append([("nav_obs", {"rows": []})], now=datetime(2026, 11, 19, 8, 0, tzinfo=timezone.utc))
+    _failing_reads(monkeypatch)
+    assert cd.latest_batch("cn") == (None, "unreadable:ChainError")
+    assert cd.batch_state("cn", TARGET) == (cd.BATCH_LATER, None)
+    assert _shown(choice, {}, _at(15, 32, day=19), **slot) == other_day, "不沿用槽里更早盖下的那一章"
+    assert cd.batch_state("cn", "20261119")[0] == cd.BATCH_CAPTURED
+    assert cd.batch_state("cn", "20261120") == (cd.BATCH_UNKNOWN, None), "更晚的净值日仍然说不准"
+
+
+def test_newest_record_longer_than_the_first_tail_window_widens_the_window(lab, monkeypatch):
+    """Review P2:最新一条记录比先读的那一段还长,这一段里一整行都没有,读到的是零条。那不是读失败(每一遍只重试
+    最小的一段,永远读不到):逐级加大再读;最大的一段也装不下才是「说不准」,按链头记住。"""
+    choice = _pin("lab_track_beta")
+    ledger = _cn_batch(lab, "2026-11-18", {CODE: _cn_pred()})
+    ledger.append([("nav_obs", {"rows": ["x" * 3000]})], now=datetime(2026, 11, 18, 15, 40, tzinfo=timezone.utc))
+    monkeypatch.setattr(cd, "_FROZEN_TAIL_STEPS", (1000, 1 << 20))
+    cd.reset_cache()
+    assert list(ledger.tail_records(1000)) == [], "用例前提:最小的一段装不下最新一条"
+    assert _shown(choice, {}, _at(23, 50)) == (6.5, "", TRACK_MODEL)
+    monkeypatch.setattr(cd, "_FROZEN_TAIL_STEPS", (1000, 2000))
+    ledger.append([("nav_obs", {"rows": ["y" * 3000]})], now=datetime(2026, 11, 18, 15, 41, tzinfo=timezone.utc))
+    assert cd.latest_batch("cn") == (None, "unreadable:tail_exhausted")
+    assert cd.batch_state("cn", TARGET)[0] == cd.BATCH_CAPTURED, "读准过的那一批照样作数"
 
 
 def test_overseas_ledger_read_failure_is_not_remembered_either(lab, monkeypatch):

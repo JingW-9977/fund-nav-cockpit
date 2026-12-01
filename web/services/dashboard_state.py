@@ -596,6 +596,11 @@ class DashboardStateManager:
                     is_overseas_keys=inputs.get("is_overseas_keys") or set(), fx_rates=fx_rates, now_bjt=now,
                 ))
                 failures = list(engine._cycle_estimate_failures)
+                ledger_unreadable = bool(engine._cycle_champion_unreadable)
+            if ledger_unreadable:
+                # 这一拍有基金读不到记账台的记录:它的展示值沿用的是这份副本里的章(或现行算法),而副本可能比盘上的
+                # 旧——别的周期已经把冻结的预测写进了缓存和展示证据。不出候选,留给读盘上缓存的完整周期。
+                raise OverlaySkipped("lab_ledger_unreadable")
             summary = engine.summarize_rows(rows, failures)
             market_times = LiveMonitorEngine.market_times_from(prices, gold, now=now)
             quote_meta = snapshot.meta()

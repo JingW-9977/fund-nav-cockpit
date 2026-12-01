@@ -661,6 +661,7 @@ _CYCLE_ACCUMULATOR_FACTORIES = {
     "fx_recovery_meta": dict,
     "frozen_batches": lambda: None,
     "champion_now": lambda: None,
+    "champion_unreadable": list,
 }
 
 
@@ -719,6 +720,10 @@ class LiveMonitorEngine:
     # 各取各的钟。写缓存冲突后的重算、状态机覆盖层各是新的一遍,各取各的。
     _cycle_frozen_batches = _cycle_attribute("frozen_batches", lambda: None)
     _cycle_champion_now = _cycle_attribute("champion_now", lambda: None)
+    # 这一遍估值里「读不到记账台的记录」的基金代码(champion_display.ledger_unreadable):它们的展示值要么沿用了
+    # 槽里的章、要么沿用了现行算法,只在权威缓存上作数。完整周期读的是盘上的缓存,照常提交;首页状态机是在基底的
+    # 副本上重算的,见到名单非空就整拍不出候选(dashboard_state.compute)——旧副本里的章不能当成新证据发出去。
+    _cycle_champion_unreadable = _cycle_attribute("champion_unreadable", list)
 
     def __init__(self):
         self._cycle_context = ContextVar("monitor_cycle", default=None)
@@ -5609,6 +5614,8 @@ class LiveMonitorEngine:
                         policy_version=_DISPLAY_POLICY_VERSION, batches=self._cycle_frozen_batches,
                     )
                     self._note_champion_state(code, _champion_reason, active=_champion_rate is not None)
+                    if champion_display.ledger_unreadable(_champion_reason):
+                        self._cycle_champion_unreadable.append(str(code))
                 if est_source == "均值":
                     error_offset = 0.0
                     est_rate = est_rate_raw
@@ -7170,6 +7177,7 @@ class LiveMonitorEngine:
         # 这一遍看到的记账台(备忘表与开始的时刻):每一遍一份新的,遍历结束即摘掉(见 _cycle_frozen_batches)。
         self._cycle_frozen_batches = {}
         self._cycle_champion_now = _bjt_now_aware()
+        self._cycle_champion_unreadable = []
         try:
             for item in fund_list:
                 with stage_timing.stage("monitor_estimate"):

@@ -368,6 +368,28 @@ class TestOverlay:
         assert manager.overlay(state, _snapshot(3, 1.5)) is False
         assert manager.stats()["skipped_aux_missing"] == 1
 
+    def test_beat_that_could_not_read_the_lab_ledger_publishes_nothing(self, world):
+        """这一拍有基金读不到记账台的记录:它的展示值沿用的是基底副本里的章(或现行算法),而副本可能比盘上的旧——
+        别的周期已经把冻结的预测写进了缓存和展示证据。这一拍不出候选、不记证据,留给读盘上缓存的完整周期;
+        读得到记录的下一拍照常。"""
+        manager, eng = world["manager"], world["engine"]
+        _publish_base(world)
+        state = manager._state(KEY)
+        fake, unreadable = eng._estimate_fund, [True]
+
+        def estimate(item, *args, **kwargs):
+            if unreadable[0]:
+                eng._cycle_champion_unreadable.append(item["code"])     # 主估值函数读不到记录时记下的
+            return fake(item, *args, **kwargs)
+
+        eng._estimate_fund = estimate
+        recorded_before = list(world["recorded"])
+        assert manager.overlay(state, _snapshot(2, 1.5)) is False
+        assert manager.stats()["skipped_lab_ledger_unreadable"] == 1 and world["recorded"] == recorded_before
+        unreadable[0] = False
+        assert manager.overlay(state, _snapshot(3, 1.5)) is True
+        assert len(world["recorded"]) == len(recorded_before) + 1
+
     def test_stale_base_is_not_overlaid(self, world):
         manager, clock = world["manager"], world["clock"]
         _publish_base(world)

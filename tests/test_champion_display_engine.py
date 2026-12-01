@@ -708,6 +708,36 @@ class TestFrozenOverseasCandidate:
         assert champion_model.slot_identity_ok(slot, _DISPLAY_POLICY_VERSION)
         assert [(c.method, c.selected) for c in vr.candidates][-1] == ("lab_ov_combo_core", True)
 
+    def test_unreadable_ledger_does_not_replace_the_frozen_prediction(self, lab, monkeypatch):
+        """Review P1:美股截面读不到记录的那一遍。同一个进程读准过这一批 → 接着用;换了进程 → 沿用槽里上一遍盖下
+        的章(海外基金的标签带海外后缀);槽里没有章才沿用现行算法。"""
+        from core.candidate_lab import overseas
+        from core.candidate_lab.chainlog import ChainError
+        _pin(CODE, "lab_ov_combo_core", lab_name="us")
+        self._batch(lab)
+        cache, eng = _cache(), LiveMonitorEngine()
+        assert self._overseas_run(eng, cache).est_rate == pytest.approx(0.85)
+        LabStore(lab, overseas.LABS["us"].store_name).ledger().append(
+            [("nav_obs", {"rows": []})], now=CREATED + timedelta(hours=1))          # 记录有了追加,要重读
+
+        def failing(lab_name, ledger):
+            raise ChainError("head 读不出")
+
+        monkeypatch.setattr(cd, "_read_latest_batch", failing)
+        vr = self._overseas_run(eng, cache)
+        assert vr.est_source == "记账台·组合(海外)" and vr.est_rate == pytest.approx(0.85)
+        assert eng._champion_state[CODE] == "active", "这个进程读准过这一批"
+        cd.reset_cache()                                               # 换进程
+        eng = LiveMonitorEngine()
+        vr = self._overseas_run(eng, cache)
+        assert vr.est_source == "记账台·组合(海外)" and vr.est_rate == pytest.approx(0.85)
+        assert eng._champion_state[CODE] == cd.REASON_HELD
+        slot = _slot(cache)
+        assert slot["display_model"] == self.US_MODEL and slot["display_policy_version"] == self.US_IDENTITY
+        assert slot["display_rate"] == pytest.approx(0.85) and slot["display_source"] == "记账台·组合(海外)"
+        vr = self._overseas_run(eng, _cache())                         # 槽里没有章
+        assert vr.est_source == "拟合(海外)" and eng._champion_state[CODE] == "no_frozen_batch:unreadable:ChainError"
+
     def test_a_batch_for_another_day_is_not_used(self, lab):
         _pin(CODE, "lab_ov_combo_core", lab_name="us")
         self._batch(lab, target="2026-10-20")
@@ -1481,9 +1511,10 @@ class TestDomesticFrozenAfterCapture:
 
     FUNDS = [{"code": CODE, "name": "测试沪深300指数"}, {"code": CODE, "name": "测试沪深300指数"}]
 
-    def _one_pass(self, eng, clock, *, between=None):
+    def _one_pass(self, eng, clock, *, between=None, cache=None, scope=True):
         """主估值循环跑一遍(两只基金)→ 各只的展示值。``clock`` 是每次取钟的返回值(函数);``between`` 在估完
-        第一只之后调一次。"""
+        第一只之后调一次。这一遍记下的「读不到记录」的基金留在 ``self.unreadable``。``scope=False`` 时不另开
+        一轮上下文(调用方自己开:写缓存冲突后的重算与前一遍在同一轮上下文里)。"""
         real, done = eng._estimate_fund, []
 
         def estimate(item, *args, **kwargs):
@@ -1496,12 +1527,65 @@ class TestDomesticFrozenAfterCapture:
         with patch.object(monitor_module, "_bjt_now_aware", side_effect=clock), \
                 patch.object(monitor_module, "_now_bjt", return_value=fixed), \
                 patch.object(eng, "_anchor_traded_today", return_value=True), \
-                patch.object(eng, "_estimate_fund", estimate), eng.cycle_scope():
-            rows = eng._estimate_cycle_results(self.FUNDS, _cache(), _prices(sh000300=self.AT_CLOSE), {}, SESSION,
-                                               set(), {})
+                patch.object(eng, "_estimate_fund", estimate), (eng.cycle_scope() if scope else contextlib.nullcontext()):
+            rows = eng._estimate_cycle_results(self.FUNDS, _cache() if cache is None else cache,
+                                               _prices(sh000300=self.AT_CLOSE), {}, SESSION, set(), {})
             assert eng._cycle_frozen_batches is None and eng._cycle_champion_now is None, \
                 "一遍结束就摘掉:下一遍、单独估一只基金都重新取"
+            self.unreadable = list(eng._cycle_champion_unreadable)
             return [row["est_rate"] for row in rows]
+
+    def test_a_pass_that_cannot_read_the_ledger_names_the_funds_it_could_not_settle(self, lab, monkeypatch):
+        """Review P1:读不到记录的那一遍,展示值沿用的是这一遍所用缓存里的章(或现行算法),只在权威缓存上作数。
+        主估值循环把这些基金记下来,首页状态机(在基底的副本上重算)见到就整拍不出候选。靠这个进程读准过的
+        那一批给出的结果是准的,不在名单里。"""
+        _pin(CODE, "lab_track_beta")
+        self._capture(lab)
+        eng, stamped = LiveMonitorEngine(), _cache()
+
+        def late():
+            return self._at(15, 31)
+
+        assert self._one_pass(eng, late, cache=stamped) == [pytest.approx(self.FROZEN)] * 2 and self.unreadable == []
+        LabStore(lab).ledger().append([("nav_obs", {"rows": []})], now=datetime(2026, 10, 21, 8, 0, tzinfo=timezone.utc))
+        failing = self._failing_reads(monkeypatch)
+        assert self._one_pass(eng, late) == [pytest.approx(self.FROZEN)] * 2 and self.unreadable == [], \
+            "这个进程读准过这一批"
+        cd.reset_cache()                                               # 换进程:没读准过
+        assert self._one_pass(eng, late, cache=stamped) == [pytest.approx(self.FROZEN)] * 2, "沿用槽里的章"
+        assert self.unreadable == [CODE, CODE]
+        assert self._one_pass(eng, late) == [pytest.approx(1.0)] * 2 and self.unreadable == [CODE, CODE], \
+            "没有章可沿用、沿用现行算法的也在名单里"
+        failing[0] = False
+        assert self._one_pass(eng, late) == [pytest.approx(self.FROZEN)] * 2 and self.unreadable == [], "每一遍重新记"
+        with eng.cycle_scope():                                        # 同一轮上下文里连着两遍(写缓存冲突后重算)
+            failing[0] = True
+            cd.reset_cache()
+            self._one_pass(eng, late, scope=False)
+            assert self.unreadable == [CODE, CODE]
+            failing[0] = False
+            self._one_pass(eng, late, scope=False)
+            assert self.unreadable == [], "重算的那一遍不带着上一遍的名单"
+
+    def test_a_later_batch_already_read_keeps_the_earlier_day_off_the_old_stamp_when_reads_fail(self, lab, monkeypatch):
+        """Review P1:这个进程读准过更晚的一批,21 日已经改用现行算法。下一次读盘失败时不能退回「说不准」去沿用
+        旧缓存里 21 日那一章——它会重新被展示、拿去和官方净值配对。"""
+        from core.candidate_lab import contract
+        _pin(CODE, "lab_track_beta")
+        self._capture(lab)
+        cache, eng = _cache(), LiveMonitorEngine()
+        self._frozen(self._go(cache, self._at(20, 35), eng, sh000300=self.BASE_SWITCHED), cache)
+        stale = copy.deepcopy(cache)                                   # 槽里盖着 21 日冻结预测的旧缓存
+        ledger = LabStore(lab).ledger()
+        ledger.append([("batch", {"target_date": "2026-10-22", "captured_at": "t",
+                                  "contract_digest": contract.contract_digest(), "params": {}})],
+                      now=datetime(2026, 10, 22, 0, 10, tzinfo=timezone.utc))
+        self._current(self._go(cache, self._at(8, 30, day=22), eng, sh000300=self.BASE_SWITCHED), cache)
+        assert eng._champion_state[CODE] == "frozen_batch_other_day"
+        ledger.append([("nav_obs", {"rows": []})], now=datetime(2026, 10, 22, 0, 20, tzinfo=timezone.utc))
+        self._failing_reads(monkeypatch)
+        self._current(self._go(stale, self._at(8, 31, day=22), eng, sh000300=self.BASE_SWITCHED), stale)
+        assert eng._champion_state[CODE] == "frozen_batch_other_day"
 
     def test_a_pass_running_across_the_end_of_the_window_treats_every_fund_alike(self, lab):
         """Review P1:一遍估值途中钟走过了窗口结束的时刻。每只基金各取各的钟的话,先估的现算、后估的取冻结的预测,

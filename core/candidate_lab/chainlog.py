@@ -170,6 +170,21 @@ class ChainLog:
                 os.close(fd)
 
     # ── 读 ────────────────────────────────────────────────────────────
+    def assert_empty(self) -> None:
+        """没有链头时确认确实还没有记录:有段文件或另存的链头就报错(``verify`` 的同一条规则)。
+
+        给只读方区分「还没有记录」与「链头不见了」用。列目录、读另存的链头出错照常报错,不当成没有。
+        """
+        try:
+            names = os.listdir(self.directory)
+        except FileNotFoundError:
+            names = []
+        except OSError as exc:
+            raise ChainError(f"记录目录列不出来: {exc}") from exc
+        prefix = f"{self.name}-"
+        if self.read_mirror() is not None or any(n.startswith(prefix) and n.endswith(".jsonl") for n in names):
+            raise ChainError("有记录文件或另存的链头,但没有链头")
+
     def read_head(self):
         value = _read_json(self.head_path)
         return None if value is None else _valid_head(value, "链头")
@@ -276,10 +291,13 @@ class ChainLog:
         给只需要最近一批的只读方用(主服务取最近一批冻结预测);完整核对仍是 ``iter_records`` / ``verify``。
         不拿写锁:链头是原子替换的,读到哪一版链头就只读它之前的内容。
         窗口没用完、段文件却读完了,而最早读到的还不是第一条记录:更早的段文件没列出来(目录一时列不全或
-        文件缺失),报错——悄悄读完会让调用方把「没读全」当成「就这么多」。
+        文件缺失),报错——悄悄读完会让调用方把「没读全」当成「就这么多」。没有链头而有段文件或另存的链头
+        同样报错(``assert_empty``)。所以不报错而一条都没给只有两种情形:确实还没有记录,或者窗口比最新一条
+        记录还短。
         """
         head = self.read_head()
         if head is None:
+            self.assert_empty()
             return
         expect_seq, expect_hash, budget = head["seq"], head["hash"], max(1, int(max_bytes))
         for path in reversed([item for item in self.segments() if item.name <= head["segment"]]):

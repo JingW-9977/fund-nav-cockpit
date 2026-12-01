@@ -1,5 +1,6 @@
 """候选记账台的只追加记录层:校验链、链头、另存的链头,以及各种不一致时的拒写与收拾。"""
 import json
+import os
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -327,6 +328,40 @@ def test_tail_records_refuses_to_end_quietly_when_older_segments_are_not_listed(
     assert [row["seq"] for row in log.tail_records(max_bytes=newer.stat().st_size)] == [2], \
         "窗口用完了才停的:不算没读全"
     assert [row["seq"] for row in log.tail_records()] == [2, 1]
+
+
+def test_missing_head_with_records_or_mirror_on_disk_is_an_error_for_tail_readers(tmp_path, monkeypatch):
+    """没有链头时,只读方要分得清「还没有记录」与「链头不见了」:段文件或另存的链头还在就报错,列不出目录也报错。"""
+    log = _log(tmp_path)
+    log.assert_empty()
+    assert list(log.tail_records()) == []
+    log.append([("batch", {"n": 1})], now=T0)
+    log.head_path.unlink()
+    with pytest.raises(ChainError, match="没有链头"):
+        list(log.tail_records())
+    mirror = log.mirror.read_bytes()
+    log.mirror.unlink()
+    with pytest.raises(ChainError, match="没有链头"):
+        log.assert_empty()                                        # 只剩段文件
+    log.mirror.write_bytes(mirror)
+    for path in log.segments():
+        path.unlink()
+    with pytest.raises(ChainError, match="没有链头"):
+        log.assert_empty()                                        # 只剩另存的链头
+    log.mirror.unlink()
+    (log.directory / "notes.txt").write_text("x", encoding="utf-8")   # 不是段文件的东西不算记录
+    log.assert_empty()
+    assert list(log.tail_records()) == []
+    real = os.listdir
+
+    def denied(path):
+        if str(path) == str(log.directory):
+            raise PermissionError("listdir")
+        return real(path)
+
+    monkeypatch.setattr(os, "listdir", denied)
+    with pytest.raises(ChainError, match="列不出来"):
+        log.assert_empty()
 
 
 def test_tail_records_stops_at_uncommitted_bytes_and_rejects_damage(tmp_path):
