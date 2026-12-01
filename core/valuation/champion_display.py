@@ -24,9 +24,21 @@
 接近 0。所以现算只做到记账台采下这个净值日的收盘截面为止:最近一批采样的目标净值日就是本轮的目标日(``captured``)
 之后,展示值与港股、美股一样取记录层里那条预测——它在记录层里不会变,哪一轮、哪个进程、在哪一份缓存副本上
 重算,读到的都是同一个数,主服务自己不保存「收盘值」。这一批里没有这只基金这个候选的合格预测(只记诊断、
-候选被跳过)就沿用现行算法,不现算、也不降级。记账台当天没采成:现算到收盘采样窗口结束
-(``contract.CAPTURE_WINDOW_END_HHMM``,过了这个时刻当天不会再采),之后沿用现行算法(``REASON_LIVE_CLOSED``)。
-净值恒定型不靠行情,始终走现算那条路。
+候选被跳过、采样时基金的锚不是现在这个)就沿用现行算法,不现算、也不降级。记账台当天没采成:现算到收盘采样
+窗口结束(``contract.CAPTURE_WINDOW_END_HHMM``,过了这个时刻当天不会再采),之后沿用现行算法
+(``REASON_LIVE_CLOSED``)。净值恒定型不靠行情,始终走现算那条路;目标净值日的收盘采样窗口开始之前记账台不可能
+采过这一天,不读记录、直接现算。
+
+**一轮只认一份记录**:最近一批采样在一轮估值里只读一次(``display_value`` 的 ``batches``,主估值函数每轮给一个
+空表),这一轮里各只基金、同一只基金的前后两步看到的是同一份——采样在一轮估值途中落盘,这一轮照旧按采样之前的
+算,下一轮才整轮换成冻结的预测。
+
+**读不到记录不等于没采**(``batch_state`` 的 ``BATCH_UNKNOWN``):读盘或核对出错、读过的尾部里找不到批次而
+记录比读过的还长,都不能说明这个净值日采没采。这时不现算,也不让现行算法的值盖到槽上——槽里上一轮替这个候选
+盖下的章原样沿用(``held_display``),没有这样的章才沿用现行算法。读失败的结果不记住,下一轮重读;这个进程此前
+读到过这个净值日的那一批,就接着用它(记录只追加不改写,读到过的不会变)。
+最近一批已经是更晚的净值日(``BATCH_LATER``,这一天的净值迟迟没出)时与港股、美股一样沿用现行算法:
+这里只认最近一批。
 
 **缺腿降级**(方案第 5 节、8.1):所选候选有权重的因子缺行情时不临时改权重,直接降到同一实例的跟踪型候选;
 跟踪型也给不出才沿用现行算法。降级那一轮的来源证据、展示身份、标签都是实际展示的跟踪型候选的。
@@ -58,10 +70,17 @@ DISPLAY_LABS = LIVE_LABS + FROZEN_LABS
 _TRACKING_FALLBACK = {"cn": ("lab_track_beta", "lab_track_unit")}
 # 境内实例过了目标净值日的收盘采样窗口、记账台又没有采下这一天:不再现算,沿用现行算法
 REASON_LIVE_CLOSED = "live_window_closed"
+# 读不到记账台的记录、槽里又没有可沿用的章:这一轮沿用现行算法
+REASON_LEDGER_UNKNOWN = "ledger_unknown"
+# 沿用槽里上一轮替这个候选盖下的章(读不到记录的那一轮);展示的仍是记账台候选
+REASON_HELD = "held:ledger_unknown"
+# ``batch_state`` 的结论:采过这个净值日 / 确实还没采 / 最近一批已是更晚的净值日 / 说不准(这一次没读成)
+BATCH_CAPTURED, BATCH_ABSENT, BATCH_LATER, BATCH_UNKNOWN = "captured", "absent", "later", "unknown"
 _BEIJING = timezone(timedelta(hours=8))
-_FROZEN_TAIL_BYTES = 4 * 1024 * 1024    # 找最近一批采样时最多读记录文件尾部这么多字节
-_FROZEN: dict = {}
-_FROZEN_FAILED: dict = {}               # 最近一次读盘失败(只为同一种失败不重复记日志)
+# 找最近一批采样时读记录尾部的字节数:先读小的,读过的尾部里没有批次而记录比它长,再逐级加大
+_FROZEN_TAIL_STEPS = (4 * 1024 * 1024, 16 * 1024 * 1024, 64 * 1024 * 1024)
+_FROZEN: dict = {}                      # 最近一次读成功的结果(按链头的时间戳)
+_FROZEN_FAILED: dict = {}               # 最近一次读失败(只为同一种失败不重复记日志)
 
 _LOCK = RLock()
 _SNAPSHOTS: dict = {}
@@ -162,6 +181,11 @@ def load_snapshot(lab: str):
         except Exception as exc:                     # 记账台文件的任何异常都不该打断页面估值
             logger.error("记账台参数快照读取失败(%s:%s),沿用现行算法", lab, type(exc).__name__)
             snapshot, note = None, f"unreadable:{type(exc).__name__}"
+        if snapshot is None and note.startswith("unreadable"):
+            # 读不出来的结果不记住:记账台把读盘出错与内容损坏报成同一种说明,记住的话一次读盘失败就会让这个进程
+            # 直到快照换代之前都按「没有快照」算。下一次调用重读(读的是两个小文件)。
+            _SNAPSHOTS.pop(key, None)
+            return snapshot, note
         _SNAPSHOTS[key] = (stamp, snapshot, note)
         return snapshot, note
 
@@ -235,12 +259,24 @@ def _lab_quote(quote: dict) -> dict:
     return shaped
 
 
+def _wall_clock(now: datetime) -> tuple[str, str]:
+    """北京时间的(日期, 时分);没带时区的时刻按北京时间读。"""
+    local = now.replace(tzinfo=_BEIJING) if now.tzinfo is None else now.astimezone(_BEIJING)
+    return local.strftime("%Y%m%d"), local.strftime("%H%M")
+
+
 def live_closed(target_compact: str, now: datetime) -> bool:
     """境内实例对 ``target_compact`` 这个净值日是不是已经过了能现算的时候:目标日当天的收盘采样窗口结束之后
-    (含之后的任何一天)。只看北京时间的墙钟,时刻与记账台境内采样同一份;没带时区的时刻按北京时间读。"""
+    (含之后的任何一天)。只看北京时间的墙钟,时刻与记账台境内采样同一份。"""
     from core.candidate_lab import contract
-    local = now.replace(tzinfo=_BEIJING) if now.tzinfo is None else now.astimezone(_BEIJING)
-    return (local.strftime("%Y%m%d"), local.strftime("%H%M")) >= (target_compact, contract.CAPTURE_WINDOW_END_HHMM)
+    return _wall_clock(now) >= (target_compact, contract.CAPTURE_WINDOW_END_HHMM)
+
+
+def capture_due(target_compact: str, now: datetime) -> bool:
+    """记账台有没有可能已经采下 ``target_compact`` 这个净值日:到了目标日当天收盘采样窗口的开始时刻(含之后的
+    任何一天)才有可能。在此之前不必读记录。"""
+    from core.candidate_lab import contract
+    return _wall_clock(now) >= (target_compact, contract.CAPTURE_WINDOW_START_HHMM)
 
 
 def live_rate(code, choice: Choice, *, anchor, prices, target_compact: str, now: datetime, quote_is_live):
@@ -328,12 +364,10 @@ def _contract_digest(lab: str) -> str:
     return overseas.contract_digest(overseas.LABS[lab])
 
 
-def _read_latest_batch(lab: str, ledger):
-    """记录层里最近一批采样 → ``({"target_date", "seq", "captured_at", "funds": {代码: 预测正文}}, "ok")``
-    或 ``(None, 说明)``。一次采样是「一条批次记录 + 各基金的预测」连着追加的,从后往前读到批次记录为止。"""
-    expected = _contract_digest(lab)
+def _scan_tail(ledger, budget: int, expected: str):
+    """读记录尾部 ``budget`` 字节 → 最近一批采样,或 ``(None, 说明)``;整段读完都没遇到批次记录返回 None。"""
     funds = {}
-    for row in ledger.tail_records(_FROZEN_TAIL_BYTES):
+    for row in ledger.tail_records(budget):
         kind, body = row["kind"], row["body"]
         if kind == "fund_prediction":
             code = body.get("code")
@@ -349,53 +383,145 @@ def _read_latest_batch(lab: str, ledger):
                 "target_date": target, "seq": row["seq"], "captured_at": body.get("captured_at"),
                 "funds": {code: item for code, item in funds.items() if item.get("date") == target},
             }, "ok"
-    return None, "no_batch"
+    return None
+
+
+def _read_latest_batch(lab: str, ledger):
+    """记录层里最近一批采样 → ``({"target_date", "seq", "captured_at", "funds": {代码: 预测正文}}, "ok")``
+    或 ``(None, 说明)``。一次采样是「一条批次记录 + 各基金的预测」连着追加的,从后往前读到批次记录为止。
+
+    先读尾部一小段;这一段里没有批次、而记录比这一段长(一批采样加上它后面追加的记录超出了这一段),逐级加大
+    再读。最大的一段也没读到批次、记录还更长:说明是 ``unreadable:tail_exhausted``——那不是「没有批次」,
+    是说不准(与读失败同样对待;它只跟记录的内容有关,所以照常按链头记住,记录有追加才重读)。
+    """
+    expected = _contract_digest(lab)
+    for budget in _FROZEN_TAIL_STEPS:
+        found = _scan_tail(ledger, budget, expected)
+        if found is not None:
+            return found
+        if sum(path.stat().st_size for path in ledger.segments()) <= budget:
+            return None, "no_batch"                    # 整份记录都读过了:确实没有批次
+    return None, "unreadable:tail_exhausted"
+
+
+def _head_stamp(path: Path):
+    """链头文件的时间戳;文件不存在返回 None(还没有记录)。别的读盘错误照常抛出——那不等于没有记录。"""
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size, stat.st_ino)
 
 
 def latest_batch(lab: str):
-    """只读取该实例最近一批采样(``_read_latest_batch``),按链头文件的时间戳缓存。
+    """只读取该实例最近一批采样(``_read_latest_batch``)→ ``(批次 | None, 说明)``,按链头文件的时间戳缓存。
 
     只核读到的那一段记录(每条的校验值、相邻衔接、最新一条对链头),不重算整条校验链——那要读完整条记录,
-    热路径不做;完整核对在记账台自己的任务里。任何异常都当作「没有」,沿用现行算法。
-    读盘出错(``OSError``)可能只是一时的:这一次当作没有,不按链头的时间戳记住,下一次调用重读——
-    否则一次读盘失败会让这个进程直到记录再有追加之前都读不到这一批。
+    热路径不做;完整核对在记账台自己的任务里。任何异常都不外泄:说明以 ``unreadable:`` 开头,批次为 None。
+    读失败的结果**不记住**,下一次调用重读(同一种失败只记一条日志)——记账台的读取函数把读盘出错与内容损坏
+    报成同一种异常,分不出哪种只是一时的;记住的话,一次读盘失败就会让这个进程直到记录再有追加之前都读不到
+    这一批。调用方一轮只读一次(``display_value`` 的 ``batches``),重读的开销以轮计。
     """
+    return _load_batch(lab)[:2]
+
+
+def _load_batch(lab: str):
+    """``latest_batch`` 的本体,多返回一项:这个进程最近一次读成功的那一批(这一次读失败时才有意义,否则就是
+    这一次读到的;从没读成功过为 None)。"""
     store = _store(lab)
     ledger = store.ledger()
     key = (lab, str(store.root))
-    stamp = _stamp(ledger.head_path)
     with _LOCK:
         cached = _FROZEN.get(key)
-        if cached is not None and cached[0] == stamp:
-            return cached[1], cached[2]
         try:
+            stamp = _head_stamp(ledger.head_path)
+            if cached is not None and cached[0] == stamp:
+                return cached[1], cached[2], cached[1]
             batch, note = _read_latest_batch(lab, ledger) if stamp is not None else (None, "no_ledger")
-        except OSError as exc:                       # 读盘出错:不记住,下一次调用重读;同一种失败只记一条日志
-            if _FROZEN_FAILED.get(key) != (stamp, type(exc).__name__):
-                _FROZEN_FAILED[key] = (stamp, type(exc).__name__)
-                logger.error("记账台记录读盘出错(%s:%s),本次沿用现行算法,下次调用重读", lab, type(exc).__name__)
-            return None, f"unreadable:{type(exc).__name__}"
         except Exception as exc:                     # 记账台文件的任何异常都不该打断页面估值
-            logger.error("记账台记录读取失败(%s:%s),沿用现行算法", lab, type(exc).__name__)
-            batch, note = None, f"unreadable:{type(exc).__name__}"
+            kind = type(exc).__name__
+            if _FROZEN_FAILED.get(key) != kind:
+                _FROZEN_FAILED[key] = kind
+                logger.error("记账台记录读取失败(%s:%s),本轮按「说不准」处理,下一轮重读", lab, kind)
+            return None, f"unreadable:{kind}", cached[1] if cached is not None else None
         _FROZEN[key] = (stamp, batch, note)
-        return batch, note
+        _FROZEN_FAILED.pop(key, None)
+        return batch, note, batch
 
 
-def captured(lab: str, target_compact) -> bool:
-    """记账台这个实例最近一批采样采的是不是 ``target_compact`` 这个净值日(读不到记录、记录不是按现行合同记的 = 不是)。"""
+def _round_batch(lab: str, batches):
+    """这一轮看到的最近一批采样(``_load_batch`` 的结果)。``batches`` 是调用方给的一轮一份的空表:同一轮里
+    只读一次,之后都用记下的那一份;不给就每次现读。"""
+    if batches is None:
+        return _load_batch(lab)
+    if lab not in batches:
+        batches[lab] = _load_batch(lab)
+    return batches[lab]
+
+
+def batch_state(lab: str, target_compact, batches=None):
+    """记账台这个实例有没有采下 ``target_compact`` 这个净值日 → ``(结论, 那一批 | None)``。
+
+    - ``BATCH_CAPTURED``:最近一批采的就是这一天;或者这一次没读成,而这个进程此前读到过这一天的那一批
+      (记录只追加不改写,读到过的不会变)。
+    - ``BATCH_ABSENT``:读成了,最近一批是更早的净值日(或者还没有任何批次、那一批不是按现行合同记的)——
+      这一天确实还没采。
+    - ``BATCH_LATER``:读成了,最近一批已经是更晚的净值日。这里只认最近一批,这一天的那一批不再取用。
+    - ``BATCH_UNKNOWN``:这一次没读成,说不准。
+    """
     if not isinstance(target_compact, str) or len(target_compact) != 8 or not target_compact.isdigit():
-        return False
-    batch, _note = latest_batch(lab)
-    return batch is not None and batch["target_date"] == f"{target_compact[:4]}-{target_compact[4:6]}-{target_compact[6:]}"
+        return BATCH_ABSENT, None
+    target = f"{target_compact[:4]}-{target_compact[4:6]}-{target_compact[6:]}"
+    batch, note, known = _round_batch(lab, batches)
+    if batch is None and note.startswith("unreadable"):
+        if known is not None and known["target_date"] == target:
+            return BATCH_CAPTURED, known
+        return BATCH_UNKNOWN, None
+    if batch is None or batch["target_date"] < target:
+        return BATCH_ABSENT, None
+    if batch["target_date"] == target:
+        return BATCH_CAPTURED, batch
+    return BATCH_LATER, None
 
 
-def frozen_rate(code, choice: Choice, *, target_compact: str):
+def captured(lab: str, target_compact, batches=None) -> bool:
+    """记账台这个实例最近一批采样采的是不是 ``target_compact`` 这个净值日(见 ``batch_state``)。"""
+    return batch_state(lab, target_compact, batches)[0] == BATCH_CAPTURED
+
+
+def held_display(slot, choice: Choice, policy_version: str):
+    """待配对槽里上一轮替**此刻这个选择**盖下的记账台候选章 → ``(涨跌幅, REASON_HELD, display_model)`` 或 None。
+
+    只在读不到记账台记录的那一轮用(``display_value``):那一轮说不准采没采,不现算,也不让现行算法的值把已经
+    盖下的冻结预测换掉。只认:身份 / 来源证据 / 标签成组成立、身份里的全局版本是当前版本;来源证据与此刻的选择
+    是同一段展示(同实例、同候选、同公式版本、同一段开关——缺腿降级盖下的跟踪型候选的章不算);来源标签正是
+    来源证据那个候选的标签(境内实例不展示海外来源,标签不带海外后缀);展示值是有限的数。
+    已知的边界:章里不记盖章时基金的锚。基金换了锚、紧接着的一轮又恰好读不到记录(而且这个进程此前没读到过
+    这一批——读到过的话走的是 ``batch_state`` 里接着用那一批的路,锚照常核对),沿用的就是对着旧锚算的那一章;
+    记录读得出来的下一轮按 ``frozen_anchor_mismatch`` 换掉。
+    """
+    if not isinstance(slot, dict) or not champion_model.current_takeover(slot, policy_version):
+        return None
+    model = slot["display_model"]
+    if not champion_model.same_stream(model, display_model(choice, 0)):
+        return None
+    if slot.get("display_source") != champion_model.source_for_model(model, ""):
+        return None
+    raw = slot.get("display_rate")
+    rate = None if isinstance(raw, bool) or not isinstance(raw, (int, float)) else safe_finite(raw)
+    if rate is None:
+        return None
+    return rate, REASON_HELD, dict(model)
+
+
+def frozen_rate(code, choice: Choice, *, target_compact: str, anchor=None, batches=None):
     """取记账台收盘后冻结的那条预测 → ``(涨跌幅 | None, 原因, display_model | None)``。港股、美股截面的候选只有
     这一条路;境内实例的候选在记账台采下收盘截面之后走它(``display_value``)。
 
     只认最近一批采样,且它的目标净值日正是现行算法本轮的目标日、这只基金那条预测是合格的(不是只记诊断的);
     其余情形(盘中还没采样、多场净值日没有预测、候选当天被跳过)都沿用现行算法。
+    境内实例另核两处(``_frozen_prediction``):对着锚算的候选,采样时基金的锚必须就是 ``anchor``(现在的锚);
+    不需要训练参数的候选,来源证据的参数代次记 0,与现算一致。
     """
     if choice.lab not in DISPLAY_LABS:
         return None, "lab_not_frozen", None
@@ -405,16 +531,32 @@ def frozen_rate(code, choice: Choice, *, target_compact: str):
     if not isinstance(target_compact, str) or len(target_compact) != 8 or not target_compact.isdigit():
         return None, "bad_target_date", None
     target_iso = f"{target_compact[:4]}-{target_compact[4:6]}-{target_compact[6:]}"
-    batch, note = latest_batch(choice.lab)
+    batch, note, _known = _round_batch(choice.lab, batches)
     if batch is None:
         return None, f"no_frozen_batch:{note}", None
     if batch["target_date"] != target_iso:
         return None, "frozen_batch_other_day", None
+    return _frozen_prediction(code, choice, batch, anchor)
+
+
+def _frozen_prediction(code, choice: Choice, batch: dict, anchor):
+    """一批采样里这只基金这个候选的预测 → ``(涨跌幅 | None, 原因, display_model | None)``。"""
     row = batch["funds"].get(code)
     if not isinstance(row, dict):
         return None, "no_frozen_prediction", None
     if row.get("status") != "eligible":
         return None, "frozen_prediction_diagnostic", None
+    needs_params = True
+    if choice.lab in LIVE_LABS:
+        from core.candidate_lab import contract
+        spec = contract.CANDIDATE_BY_NAME.get(choice.candidate)
+        if spec is None:
+            return None, "candidate_not_registered", None
+        # 跟踪型和组合型的预测是对着采样时基金的那个锚算的:基金换了锚,这条预测说的就不是现在这只基金的估法了
+        # (现算时同样不用对着旧锚学出来的参数,见 capture._predict 的 params_anchor_mismatch)。
+        if spec.applies == "anchored" and (not isinstance(anchor, str) or row.get("anchor") != anchor):
+            return None, "frozen_anchor_mismatch", None
+        needs_params = spec.needs_params
     preds = row.get("preds") if isinstance(row.get("preds"), dict) else {}
     value = preds.get(choice.candidate)
     rate = None if isinstance(value, bool) else safe_finite(value)
@@ -425,26 +567,40 @@ def frozen_rate(code, choice: Choice, *, target_compact: str):
     generation = row.get("generation")
     if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
         return None, "bad_frozen_prediction", None
-    return rate, "", display_model(choice, generation)
+    return rate, "", display_model(choice, generation if needs_params else 0)
 
 
 def display_value(code, choice: Choice, *, anchor, prices, target_compact: str, now: datetime, quote_is_live,
-                  overseas_source: bool):
+                  overseas_source: bool, slot=None, policy_version: str = "", batches=None):
     """所选候选本轮的展示值 → ``(涨跌幅 | None, 原因, display_model | None)``,主估值函数只调这一个入口。
 
-    涨跌幅不是 None 而原因以 ``degraded:`` 开头 = 缺腿降级到了跟踪型候选(``display_model`` 是实际展示的那个)。
-    境内实例:记账台已经采下目标净值日的收盘截面 → 取冻结的预测(没有合格预测就返回 None,不现算);
-    还没采 → 现算,过了收盘采样窗口返回 None 与 ``REASON_LIVE_CLOSED``。净值恒定型始终现算。
+    涨跌幅不是 None 而原因以 ``degraded:`` 开头 = 缺腿降级到了跟踪型候选(``display_model`` 是实际展示的那个);
+    原因是 ``REASON_HELD`` = 这一轮读不到记账台的记录,沿用槽里上一轮替这个候选盖下的章。
+    ``slot`` 是目标净值日现有的待配对槽、``policy_version`` 是全局展示策略版本(只在读不到记录时用);
+    ``batches`` 是这一轮的一份空表(见模块说明「一轮只认一份记录」),不给就每次现读。
+
+    境内实例:净值恒定型、以及还没到目标日的收盘采样窗口 → 现算。之后看记账台有没有采下这一天(``batch_state``):
+    采过 → 取冻结的预测(没有合格预测就返回 None,不现算);确实还没采 → 现算,过了收盘采样窗口返回 None 与
+    ``REASON_LIVE_CLOSED``;最近一批已是更晚的净值日 → None 与 ``frozen_batch_other_day``;
+    说不准 → 沿用槽里的章,没有就返回 None 与 ``REASON_LEDGER_UNKNOWN``。
     """
     if choice.lab in LIVE_LABS:
         if overseas_source:
             return None, "overseas_source_not_supported", None
-        if choice.family != "constant" and captured(choice.lab, target_compact):
-            return frozen_rate(code, choice, target_compact=target_compact)
+        dated = isinstance(target_compact, str) and len(target_compact) == 8 and target_compact.isdigit()
+        if choice.family != "constant" and dated and capture_due(target_compact, now):
+            state, batch = batch_state(choice.lab, target_compact, batches)
+            if state == BATCH_CAPTURED:
+                return _frozen_prediction(code, choice, batch, anchor)
+            if state == BATCH_LATER:
+                return None, "frozen_batch_other_day", None
+            if state == BATCH_UNKNOWN:
+                held = held_display(slot, choice, policy_version)
+                return held if held is not None else (None, REASON_LEDGER_UNKNOWN, None)
         return live_rate(code, choice, anchor=anchor, prices=prices, target_compact=target_compact,
                          now=now, quote_is_live=quote_is_live)
     if choice.lab in FROZEN_LABS:
-        return frozen_rate(code, choice, target_compact=target_compact)
+        return frozen_rate(code, choice, target_compact=target_compact, batches=batches)
     return None, "lab_not_supported", None
 
 

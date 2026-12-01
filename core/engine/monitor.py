@@ -659,6 +659,7 @@ _CYCLE_ACCUMULATOR_FACTORIES = {
     "diagnostics": lambda: {"attempted": 0, "accepted": 0, "discarded": 0, "discard_reasons": {}},
     "estimate_failures": list,
     "fx_recovery_meta": dict,
+    "frozen_batches": lambda: None,
 }
 
 
@@ -710,6 +711,11 @@ class LiveMonitorEngine:
     # 估值途中不重读开关文件与冠军状态。None = 这一轮还没定(单独调 estimate_one 时现读)。
     _cycle_display_switch = _cycle_attribute("display_switch", lambda: None)
     _cycle_display_choices = _cycle_attribute("display_choices", lambda: None)
+    # 这一遍估值看到的记账台最近一批采样({实例: 读到的结果},champion_display.display_value 的 batches)。
+    # 主估值循环每一遍开头换一份空表、结束时摘掉:一遍里只读一次记录,各只基金看到的是同一份——采样在估值途中
+    # 落盘,这一遍照旧按采样之前的算,下一遍才整轮换成冻结的预测。None = 不在主估值循环里(单独调
+    # estimate_one),每只基金现读。写缓存冲突后的重算、状态机覆盖层各是新的一遍,各读各的。
+    _cycle_frozen_batches = _cycle_attribute("frozen_batches", lambda: None)
 
     def __init__(self):
         self._cycle_context = ContextVar("monitor_cycle", default=None)
@@ -2788,7 +2794,8 @@ class LiveMonitorEngine:
     def _note_champion_state(self, code, reason, *, active=False):
         """记账台候选展示本轮是否生效;只在状态变化时记一条 INFO,便于打开开关后只读核。
 
-        ``active`` 且带原因 = 缺腿降级到了跟踪型候选(展示的仍是记账台候选,只是不是开关定出的那一个)。
+        ``active`` 且带原因 = 缺腿降级到了跟踪型候选(展示的仍是记账台候选,只是不是开关定出的那一个),
+        或者这一轮读不到记账台的记录、沿用槽里上一轮盖下的章(``champion_display.REASON_HELD``)。
         """
         state = reason or "active"
         with self._background_lock:
@@ -5578,6 +5585,8 @@ class LiveMonitorEngine:
                 # 落回下面原分支,原因只在状态变化时记一条 INFO。
                 # 境内实例的候选用本轮行情现算(有权重的因子缺行情时降到跟踪型候选);港股、美股截面的候选
                 # 取记账台收盘后冻结的那条预测——盘中还没采样、多场净值日没有预测,都沿用现行算法。
+                # 境内实例在记账台采下目标净值日的收盘截面之后同样取冻结的预测,不再现算(锚 ETF 行情行里的
+                # 净值基期当晚会换成当天的,再现算就退化成接近 0);读不到记录的那一轮沿用槽里上一轮盖下的章。
                 _champion_rate = None
                 _champion_model = None
                 _champion_pick = self._champion_choice(code)
@@ -5585,11 +5594,15 @@ class LiveMonitorEngine:
                     _champion_target = (selected_effective_pair or self._model_effective_pair(
                         code, strat, nav_date, prices, max_price_date, is_overseas,
                     ))[0]
+                    _champion_slots = entry.get("pending_estimates")
                     _champion_rate, _champion_reason, _champion_model = champion_display.display_value(
                         code, _champion_pick, anchor=strat.get("anchor"), prices=prices,
                         target_compact=_champion_target, now=_bjt_now_aware(),
                         quote_is_live=candidates.quote_is_live,
                         overseas_source=bool(is_overseas or est_source.endswith("(海外)")),
+                        slot=(_champion_slots.get(_champion_target)
+                              if isinstance(_champion_slots, dict) else None),
+                        policy_version=_DISPLAY_POLICY_VERSION, batches=self._cycle_frozen_batches,
                     )
                     self._note_champion_state(code, _champion_reason, active=_champion_rate is not None)
                 if est_source == "均值":
@@ -7150,12 +7163,17 @@ class LiveMonitorEngine:
         self._cycle_estimate_failures = []
         # 同一轮提交冲突后会用新缓存重算，不能沿用失效的收盘汇率记录。
         self._cycle_fx_recovery_meta = {}
-        for item in fund_list:
-            with stage_timing.stage("monitor_estimate"):
-                row = self._estimate_fund_isolated(item, cache, prices, bond_avg,
-                                                   max_price_date, is_overseas_keys, fx_rates=fx_rates)
-            if row:
-                results.append(row)
+        # 这一遍看到的记账台最近一批采样:每一遍一份新的,遍历结束即摘掉(见 _cycle_frozen_batches)。
+        self._cycle_frozen_batches = {}
+        try:
+            for item in fund_list:
+                with stage_timing.stage("monitor_estimate"):
+                    row = self._estimate_fund_isolated(item, cache, prices, bond_avg,
+                                                       max_price_date, is_overseas_keys, fx_rates=fx_rates)
+                if row:
+                    results.append(row)
+        finally:
+            self._cycle_frozen_batches = None
         today_ymd = today_bjt().strftime("%Y%m%d")
         for row in results:
             if not row.get("is_today_real") or not row.get("code"):

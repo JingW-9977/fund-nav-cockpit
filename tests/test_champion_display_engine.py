@@ -1307,7 +1307,7 @@ class TestDomesticFrozenAfterCapture:
         """记账台境内实例采下 10-21 的收盘截面(北京时间 15:05)。"""
         from core.candidate_lab import contract
         target = f"{SESSION[:4]}-{SESSION[4:6]}-{SESSION[6:]}"
-        body = {"status": "eligible", "generation": 4, "skipped": {},
+        body = {"status": "eligible", "generation": 4, "anchor": "sh000300", "skipped": {},
                 "preds": {"lab_track_beta": TestDomesticFrozenAfterCapture.FROZEN, "lab_combo_core": 1.31}, **row}
         LabStore(lab).ledger().append([
             ("batch", {"target_date": target, "captured_at": "t", "contract_digest": contract.contract_digest(),
@@ -1401,24 +1401,96 @@ class TestDomesticFrozenAfterCapture:
         display_switch.change(CODE, mode="off", since="2026-10-21", updated_at="t3", execute=True)
         self._current(self._go(cache, self._at(20, 37), eng, sh000300=self.BASE_SWITCHED), cache)
 
-    def test_a_passing_ledger_read_error_costs_one_round_only(self, lab, monkeypatch):
-        """记录层有一次读盘出错:那一轮沿用现行算法;记录没动过,下一轮照样读得出来、章照样盖回去。"""
+    @staticmethod
+    def _failing_reads(monkeypatch):
+        """让读记账台记录失败(``flag[0]`` 为真时);记账台的读取函数把读盘出错与内容损坏都报成 ChainError。"""
+        from core.candidate_lab.chainlog import ChainError
+        real, flag = cd._read_latest_batch, [True]
+
+        def flaky(lab_name, ledger):
+            if flag[0]:
+                raise ChainError("head 读不出")
+            return real(lab_name, ledger)
+
+        monkeypatch.setattr(cd, "_read_latest_batch", flaky)
+        return flag
+
+    def test_unreadable_ledger_round_keeps_the_recorded_prediction_on_the_page_and_in_the_slot(
+            self, lab, monkeypatch, caplog):
+        """Review P1:这个进程刚起、头一回读记录就失败。那一轮说不准采没采:槽里上一轮盖下的冻结预测原样沿用,
+        不让现行算法的值盖上去——否则净值这时到了,配对用上的就是现行算法的值。"""
         _pin(CODE, "lab_track_beta")
         self._capture(lab)
         cache, eng = _cache(), LiveMonitorEngine()
         self._frozen(self._go(cache, self._at(20, 35), eng, sh000300=self.BASE_SWITCHED), cache)
-        cd.reset_cache()                                               # 这个进程还没读过这一批
-        real, failing = cd._read_latest_batch, [True]
-
-        def flaky(lab_name, ledger):
-            if failing[0]:
-                raise OSError("io")
-            return real(lab_name, ledger)
-
-        monkeypatch.setattr(cd, "_read_latest_batch", flaky)
-        self._current(self._go(cache, self._at(20, 36), eng, sh000300=self.BASE_SWITCHED), cache)
+        cache = json.loads(json.dumps(cache))                          # 换进程:缓存落盘再读回
+        cd.reset_cache()
+        failing = self._failing_reads(monkeypatch)
+        eng = LiveMonitorEngine()
+        with caplog.at_level(logging.INFO, logger="core.engine.monitor"):
+            for moment in (self._at(20, 36), self._at(20, 37)):
+                self._frozen(self._go(cache, moment, eng, sh000300=self.BASE_SWITCHED), cache)
+        assert [r.getMessage() for r in caplog.records if "记账台候选展示" in r.getMessage()] == [
+            f"记账台候选展示降级 {CODE}: {cd.REASON_HELD}"]
+        entry = copy.deepcopy(cache[CODE])
+        assert evaluation.record_error_history(entry, SESSION, 6.4, "拟合")
+        row = entry["error_history"][-1]
+        assert row["diff_display"] == pytest.approx(self.FROZEN - 6.4, abs=1e-4) and row["display_model"] == self.MODEL
         failing[0] = False
-        self._frozen(self._go(cache, self._at(20, 37), eng, sh000300=self.BASE_SWITCHED), cache)
+        self._frozen(self._go(cache, self._at(20, 38), eng, sh000300=self.BASE_SWITCHED), cache)
+        assert eng._champion_state[CODE] == "active", "读得出来了:照常取记录里的预测"
+
+    def test_unreadable_ledger_round_without_a_stamp_to_keep_uses_the_current_algorithm(self, lab, monkeypatch):
+        _pin(CODE, "lab_track_beta")
+        self._capture(lab)
+        self._failing_reads(monkeypatch)
+        cache, eng = _cache(), LiveMonitorEngine()
+        self._current(self._go(cache, self._at(20, 35), eng, sh000300=self.BASE_SWITCHED), cache)
+        assert eng._champion_state[CODE] == cd.REASON_LEDGER_UNKNOWN
+        _pin(CODE, "lab_combo_core")                                   # 槽里的章是别的候选、上一段开关的:不沿用
+        stamped = _cache()
+        self._go(stamped, self._at(14, 0), LiveMonitorEngine(), sh000300={"iopv": 1.03, "ref_nav": 1.0})
+        _pin(CODE, "lab_track_beta")
+        self._current(self._go(stamped, self._at(20, 35), eng, sh000300=self.BASE_SWITCHED), stamped)
+
+    def test_capture_landing_during_a_round_does_not_split_the_round(self, lab):
+        """Review P1:采样在一轮估值途中落盘。这一轮里先估的按采样之前的算、后估的取冻结的预测,同一轮就交出
+        两套数。主估值循环一遍只读一次记录:这一遍照旧,下一遍才整轮换成冻结的预测。"""
+        _pin(CODE, "lab_track_beta")
+        eng, moment = LiveMonitorEngine(), self._at(15, 4)
+        funds = [{"code": CODE, "name": "测试沪深300指数"}, {"code": CODE, "name": "测试沪深300指数"}]
+        real, landed = eng._estimate_fund, []
+
+        def estimate(item, *args, **kwargs):
+            row = real(item, *args, **kwargs)
+            if not landed:
+                landed.append(self._capture(lab))                      # 估完第一只,记账台采完了
+            return row
+
+        def one_pass(cache):
+            with patch.object(monitor_module, "_bjt_now_aware", return_value=moment), \
+                    patch.object(monitor_module, "_now_bjt", return_value=moment.replace(tzinfo=None)), \
+                    patch.object(eng, "_anchor_traded_today", return_value=True), \
+                    patch.object(eng, "_estimate_fund", estimate), eng.cycle_scope():
+                rows = eng._estimate_cycle_results(funds, cache, _prices(sh000300=self.AT_CLOSE), {}, SESSION,
+                                                   set(), {})
+                assert eng._cycle_frozen_batches is None, "一遍结束就摘掉:下一遍、单独估一只基金都重新读"
+                return [row["est_rate"] for row in rows]
+
+        assert one_pass(_cache()) == [pytest.approx(self.LIVE, abs=1e-4)] * 2, "这一遍:两只都按采样之前的算"
+        assert one_pass(_cache()) == [pytest.approx(self.FROZEN)] * 2, "下一遍:整轮取冻结的预测"
+
+    def test_changing_the_anchor_after_the_capture_stops_showing_the_old_anchors_prediction(self, lab):
+        """Review P1:记录里那条预测是对着采样时的锚算的。基金换了锚,它就不该再展示、也不该进展示误差。"""
+        _pin(CODE, "lab_track_beta")
+        self._capture(lab)
+        cache, eng = _cache(), LiveMonitorEngine()
+        self._frozen(self._go(cache, self._at(20, 35), eng, sh000300=self.BASE_SWITCHED), cache)
+        cache[CODE]["strategy"]["anchor"] = "sh000905"                  # 换锚
+        vr = self._go(cache, self._at(20, 36), eng, sh000300=self.BASE_SWITCHED)
+        assert vr.est_source == "拟合" and eng._champion_state[CODE] == "frozen_anchor_mismatch"
+        slot = _slot(cache)
+        assert slot["display_source"] == "拟合" and "display_model" not in slot
         entry = cache[CODE]
         assert evaluation.record_error_history(entry, SESSION, 6.4, "拟合")
-        assert entry["error_history"][-1]["diff_display"] == pytest.approx(self.FROZEN - 6.4, abs=1e-4)
+        assert "display_model" not in entry["error_history"][-1], "配对记的是现行算法的展示"

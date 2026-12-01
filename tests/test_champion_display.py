@@ -1,5 +1,6 @@
 """记账台候选的展示接入(v1.15.2):用记账台同一批纯函数算展示值;任何一环不满足就说明原因、沿用现行算法。"""
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -9,6 +10,7 @@ from core.candidate_lab.store import LabStore
 from core.valuation import candidates as quote_gate
 from core.valuation import champion_display as cd
 from core.valuation import champion_state, display_switch
+from core.valuation.constants import _DISPLAY_POLICY_VERSION
 
 CODE = "100001"
 TARGET = "20261118"                                            # 周三,交易日
@@ -190,6 +192,26 @@ def test_a_damaged_snapshot_falls_back_to_the_current_algorithm(lab):
     cd.reset_cache()
     rate, reason, model = _rate(choice)
     assert rate is None and reason.startswith("no_snapshot:unreadable") and model is None
+
+
+def test_a_failed_snapshot_read_is_not_remembered(lab, monkeypatch):
+    """参数快照有一次读不出来(记账台把读盘出错与内容损坏报成同一种说明):那一次沿用现行算法;文件没动过,
+    下一次调用照样读得出来——不按文件时间戳记住这次失败。读好的那一份照常记着。"""
+    choice = _pin("lab_track_beta")
+    real, failing, reads = LabStore.load_snapshot, [True], []
+
+    def flaky(self):
+        reads.append(1)
+        return (None, "unreadable:current.json 读不出") if failing[0] else real(self)
+
+    monkeypatch.setattr(LabStore, "load_snapshot", flaky)
+    cd.reset_cache()
+    assert _rate(choice)[:2] == (None, "no_snapshot:unreadable:current.json 读不出")
+    assert _rate(choice)[1].startswith("no_snapshot:unreadable") and len(reads) == 2, "每次都重读"
+    failing[0] = False
+    assert _rate(choice)[0] == 0.94 and len(reads) == 3
+    failing[0] = True
+    assert _rate(choice)[0] == 0.94 and len(reads) == 3, "读好的那一份记着,文件没变不再读盘"
 
 
 def test_overseas_labs_are_not_live_yet(lab):
@@ -429,6 +451,7 @@ ETF_AT_CLOSE = {"iopv": 1.07, "ref_nav": 1.0, "time": "1500"}            # 行�
 ETF_BASE_SWITCHED = {"iopv": 1.07, "ref_nav": 1.0702, "time": "1614"}    # 换成当天的 → 再算只剩 −0.02%
 TRACK_MODEL = {"candidate": "lab_track_beta", "lab": "cn", "formula_version": "lab_track_beta_w120_l10_v1",
                "generation": 4, "segment": 1}
+LIVE = round(0.94 * 7.0, 4)
 
 
 def _at(hour, minute, day=18):
@@ -447,13 +470,35 @@ def _cn_batch(tmp_path, target, funds, *, digest=None, moment=None):
 
 
 def _cn_pred(rate=6.5, **extra):
-    return {"status": "eligible", "generation": 4, "preds": {"lab_track_beta": rate, "lab_combo_core": 1.31},
-            "skipped": {}, **extra}
+    return {"status": "eligible", "generation": 4, "anchor": "sh510300", "skipped": {},
+            "preds": {"lab_track_beta": rate, "lab_combo_core": 1.31, "lab_track_unit": 7.0}, **extra}
 
 
-def _shown(choice, prices, moment, target=TARGET):
+def _shown(choice, prices, moment, target=TARGET, **extra):
     return cd.display_value(CODE, choice, anchor="sh510300", prices=prices, target_compact=target, now=moment,
-                            quote_is_live=quote_gate.quote_is_live, overseas_source=False)
+                            quote_is_live=quote_gate.quote_is_live, overseas_source=False, **extra)
+
+
+def _stamped(choice, rate=6.5, generation=4, shown=None, **over):
+    """槽里上一轮替 ``choice`` 盖下的记账台候选章(``shown`` = 实际展示的候选,缺腿降级时不是它自己)。"""
+    model = cd.display_model(shown or choice, generation)
+    return {"display_rate": rate, "display_source": cd.source_for_model(model, "拟合"),
+            "display_policy_version": cd.display_identity(_DISPLAY_POLICY_VERSION, model),
+            "display_model": model, **over}
+
+
+def _failing_reads(monkeypatch, error=None):
+    """让读记账台记录失败(``flag[0]`` 为真时)。记账台自己的读取函数把读盘出错与内容损坏都报成 ChainError。"""
+    from core.candidate_lab.chainlog import ChainError
+    real, flag = cd._read_latest_batch, [True]
+
+    def flaky(lab_name, ledger):
+        if flag[0]:
+            raise error or ChainError("head 读不出")
+        return real(lab_name, ledger)
+
+    monkeypatch.setattr(cd, "_read_latest_batch", flaky)
+    return flag
 
 
 def test_live_computation_ends_with_the_capture_window_of_the_target_day():
@@ -465,12 +510,14 @@ def test_live_computation_ends_with_the_capture_window_of_the_target_day():
     assert cd.live_closed(TARGET, datetime(2026, 11, 18, 7, 30, tzinfo=timezone.utc)) is True, "带别的时区的时刻换算成北京时间"
     assert cd.live_closed(TARGET, datetime(2026, 11, 18, 15, 29)) is False, "没带时区的按北京时间读"
     assert cd.live_closed(TARGET, datetime(2026, 11, 18, 15, 30)) is True
+    assert cd.capture_due(TARGET, _at(15, 1)) is False and cd.capture_due(TARGET, _at(15, 2)) is True
+    assert cd.capture_due(TARGET, _at(9, 0, day=19)) is True and cd.capture_due(TARGET, _at(23, 59, day=17)) is False
 
 
 def test_domestic_candidate_is_not_computed_after_the_capture_window(lab):
     choice = _pin("lab_track_beta")
     at_close = {"sh510300": _quote(4.9, **ETF_AT_CLOSE)}
-    assert _rate(choice, prices=at_close, now=_at(15, 29))[0] == round(0.94 * 7.0, 4)
+    assert _rate(choice, prices=at_close, now=_at(15, 29))[0] == LIVE
     switched = {"sh510300": _quote(4.71, **ETF_BASE_SWITCHED)}
     assert _rate(choice, prices=switched, now=_at(15, 29))[0] == round(0.94 * (1.07 / 1.0702 - 1) * 100, 4), \
         "用例前提:净值基期换掉以后照旧现算,得到的是接近 0 的数"
@@ -483,11 +530,11 @@ def test_domestic_candidate_is_not_computed_after_the_capture_window(lab):
 def test_domestic_candidate_shows_the_frozen_prediction_once_the_lab_captured_the_day(lab):
     choice = _pin("lab_track_beta")
     at_close = {"sh510300": _quote(4.9, **ETF_AT_CLOSE)}
-    assert cd.captured("cn", TARGET) is False
-    assert _shown(choice, at_close, _at(15, 3)) == (round(0.94 * 7.0, 4), "", {**TRACK_MODEL, "generation": 1}), \
+    assert cd.batch_state("cn", TARGET) == (cd.BATCH_ABSENT, None) and cd.captured("cn", TARGET) is False
+    assert _shown(choice, at_close, _at(15, 3)) == (LIVE, "", {**TRACK_MODEL, "generation": 1}), \
         "记账台还没采:收盘采样窗口里照常现算"
     _cn_batch(lab, "2026-11-18", {CODE: _cn_pred(), "100009": _cn_pred(0.1)})
-    assert cd.captured("cn", TARGET) is True
+    assert cd.captured("cn", TARGET) is True and cd.batch_state("cn", TARGET)[0] == cd.BATCH_CAPTURED
     for bad in ("2026-11-18", "2026111x", None, 20261118):
         assert cd.captured("cn", bad) is False, "目标日写法不对:不算采过,也不抛异常"
     frozen = (6.5, "", TRACK_MODEL)
@@ -495,22 +542,32 @@ def test_domestic_candidate_shows_the_frozen_prediction_once_the_lab_captured_th
     for prices, moment in ((at_close, _at(15, 6)), (switched, _at(20, 35)), ({}, _at(23, 59)),
                            (switched, _at(8, 30, day=19))):
         assert _shown(choice, prices, moment) == frozen, "采过以后只取记录里那条预测,与这一轮的行情、时刻无关"
-    assert cd.frozen_rate(CODE, choice, target_compact=TARGET) == frozen
+    assert cd.frozen_rate(CODE, choice, target_compact=TARGET, anchor="sh510300") == frozen
     assert _shown(_pin("lab_combo_core"), {}, _at(20, 35))[:2] == (1.31, ""), "换了候选:取同一条记录里它的那个预测"
+
+
+def test_ledger_is_not_read_before_the_capture_window_of_the_target_day_opens(lab, monkeypatch):
+    """目标净值日的收盘采样窗口开始之前,记账台不可能采过这一天:不读记录,直接现算。"""
+    choice = _pin("lab_track_beta")
+    _cn_batch(lab, "2026-11-17", {CODE: _cn_pred(0.2)})
+    monkeypatch.setattr(cd, "_load_batch", lambda lab_name: (_ for _ in ()).throw(AssertionError("不该读记录")))
+    quotes = {"sh510300": _quote(4.9, iopv=1.03, ref_nav=1.0)}
+    assert _shown(choice, quotes, _at(15, 1))[0] == round(0.94 * 3.0, 4)
+    assert _shown(choice, quotes, _at(9, 0), target="20261119")[1] == "anchor_unavailable", \
+        "目标日在明天:同样不读记录,走的是现算那条路(行情不是那一天的)"
 
 
 @pytest.mark.parametrize("funds, reason", [
     ({"100009": _cn_pred()}, "no_frozen_prediction"),
     ({CODE: _cn_pred(status="diagnostic")}, "frozen_prediction_diagnostic"),
-    ({CODE: {"status": "eligible", "generation": 4, "preds": {},
-             "skipped": {"lab_combo_core": "missing_leg:sh000905"}}}, "missing_leg:sh000905"),
-    ({CODE: {"status": "eligible", "generation": 4, "preds": {"lab_combo_core": float("nan")}, "skipped": {}}},
-     "no_prediction"),
-    ({CODE: {"status": "eligible", "generation": -1, "preds": {"lab_combo_core": 1.31}, "skipped": {}}},
-     "bad_frozen_prediction"),
+    ({CODE: _cn_pred(preds={}, skipped={"lab_combo_core": "missing_leg:sh000905"})}, "missing_leg:sh000905"),
+    ({CODE: _cn_pred(preds={"lab_combo_core": float("nan")})}, "no_prediction"),
+    ({CODE: _cn_pred(generation=-1)}, "bad_frozen_prediction"),
+    ({CODE: _cn_pred(anchor="sh510500")}, "frozen_anchor_mismatch"),
+    ({CODE: {k: v for k, v in _cn_pred().items() if k != "anchor"}}, "frozen_anchor_mismatch"),
 ])
-def test_captured_day_without_an_eligible_prediction_is_neither_computed_nor_degraded(lab, funds, reason):
-    """记账台采过这一天,却没有这只基金这个候选的合格预测:沿用现行算法。行情齐全也不现算、不降级到跟踪型——
+def test_captured_day_without_a_usable_prediction_is_neither_computed_nor_degraded(lab, funds, reason):
+    """记账台采过这一天,却没有这只基金这个候选可用的预测:沿用现行算法。行情齐全也不现算、不降级到跟踪型——
     采样之后展示只认记录里的数,各处读到的才是同一个。"""
     choice = _pin("lab_combo_core")
     _cn_batch(lab, "2026-11-18", funds)
@@ -518,20 +575,64 @@ def test_captured_day_without_an_eligible_prediction_is_neither_computed_nor_deg
         assert _shown(choice, PRICES, moment) == (None, reason, None)
 
 
-def test_batch_of_another_day_or_another_contract_does_not_count_as_captured(lab):
+def test_prediction_made_for_another_anchor_is_not_shown_after_the_fund_changed_its_anchor(lab):
+    """Review P1:跟踪型和组合型的预测是对着采样时基金的那个锚算的。基金换了锚,记录里那条预测说的就不是现在
+    这只基金的估法——现算时也不用对着旧锚学出来的参数(``params_anchor_mismatch``)。"""
+    _cn_batch(lab, "2026-11-18", {CODE: _cn_pred(), "100002": {
+        "status": "eligible", "generation": 4, "anchor": "sh000300", "skipped": {}, "preds": {"lab_fi_median": 0.07}}})
+    for name in ("lab_track_beta", "lab_combo_core", "lab_track_unit"):
+        choice = _pin(name)
+        kwargs = {"prices": {}, "target_compact": TARGET, "now": _at(20, 35), "quote_is_live": quote_gate.quote_is_live,
+                  "overseas_source": False}
+        assert cd.display_value(CODE, choice, anchor="sh510300", **kwargs)[0] is not None
+        for other in ("sh510500", "", None):
+            assert cd.display_value(CODE, choice, anchor=other, **kwargs) == (None, "frozen_anchor_mismatch", None)
+    display_switch.change("100002", mode="pin", lab="cn", candidate="lab_fi_median", since="2026-11-18",
+                          updated_at="t", execute=True)
+    fixed_income = cd.choice_for("100002")
+    assert cd.display_value("100002", fixed_income, anchor="sh511010", prices={}, target_compact=TARGET,
+                            now=_at(20, 35), quote_is_live=quote_gate.quote_is_live, overseas_source=False)[:2] == (
+        0.07, ""), "固收型的预测不对着锚算:锚不参与核对"
+
+
+def test_frozen_prediction_of_a_candidate_without_parameters_claims_no_parameter_generation(lab):
+    """Review P2:系数为 1 的跟踪型候选不需要训练参数,来源证据的参数代次记 0——与现算一致,不借这一批的代次。"""
+    _cn_batch(lab, "2026-11-18", {CODE: _cn_pred()})
+    unit = _pin("lab_track_unit")
+    live = cd.live_rate(CODE, unit, anchor="sh510300", prices={"sh510300": _quote(4.9, **ETF_AT_CLOSE)},
+                        target_compact=TARGET, now=_at(15, 1), quote_is_live=quote_gate.quote_is_live)
+    assert live[2]["generation"] == 0
+    rate, why, model = _shown(unit, {}, _at(20, 35))
+    assert (rate, why) == (7.0, "") and model["generation"] == 0 and model["candidate"] == "lab_track_unit"
+    assert _shown(_pin("lab_track_beta"), {}, _at(20, 35))[2]["generation"] == 4, "需要参数的候选记这一批用的代次"
+
+
+def test_batch_of_an_earlier_day_or_another_contract_means_the_day_is_not_captured(lab):
     choice = _pin("lab_track_beta")
     at_close = {"sh510300": _quote(4.9, **ETF_AT_CLOSE)}
-    live = round(0.94 * 7.0, 4)
     _cn_batch(lab, "2026-11-17", {CODE: _cn_pred(0.2)})                  # 最近一批还是前一天的
-    assert cd.captured("cn", TARGET) is False and cd.captured("cn", "20261117") is True
-    assert _shown(choice, at_close, _at(15, 3))[0] == live
+    assert cd.batch_state("cn", TARGET) == (cd.BATCH_ABSENT, None) and cd.captured("cn", "20261117") is True
+    assert _shown(choice, at_close, _at(15, 3))[0] == LIVE
     assert _shown(choice, at_close, _at(15, 30)) == (None, cd.REASON_LIVE_CLOSED, None), \
         "当天没采成:过了收盘采样窗口沿用现行算法,不拿前一天那一批顶"
     _cn_batch(lab, "2026-11-18", {CODE: _cn_pred()}, digest="0" * 64,
               moment=datetime(2026, 11, 18, 7, 6, tzinfo=timezone.utc))
-    assert cd.captured("cn", TARGET) is False, "这一批是按别的候选定义记的"
-    assert _shown(choice, at_close, _at(15, 10))[0] == live
+    assert cd.batch_state("cn", TARGET) == (cd.BATCH_ABSENT, None), "这一批是按别的候选定义记的"
+    assert _shown(choice, at_close, _at(15, 10))[0] == LIVE
     assert _shown(choice, at_close, _at(20, 35)) == (None, cd.REASON_LIVE_CLOSED, None)
+
+
+def test_a_later_batch_means_the_earlier_day_is_no_longer_served(lab):
+    """最近一批已经是更晚的净值日(这一天的净值迟迟没出):与港股、美股一样只认最近一批,这一天沿用现行算法。
+    不现算,也不当成「说不准」去沿用槽里的章。"""
+    choice = _pin("lab_track_beta")
+    _cn_batch(lab, "2026-11-18", {CODE: _cn_pred()})
+    _cn_batch(lab, "2026-11-19", {CODE: _cn_pred(1.1)}, moment=datetime(2026, 11, 19, 7, 5, tzinfo=timezone.utc))
+    assert cd.batch_state("cn", TARGET) == (cd.BATCH_LATER, None)
+    assert cd.batch_state("cn", "20261119")[0] == cd.BATCH_CAPTURED
+    at_close = {"sh510300": _quote(4.9, **ETF_AT_CLOSE)}
+    for extra in ({}, {"slot": _stamped(choice), "policy_version": _DISPLAY_POLICY_VERSION}):
+        assert _shown(choice, at_close, _at(15, 10, day=19), **extra) == (None, "frozen_batch_other_day", None)
 
 
 def test_constant_candidate_stays_on_the_live_path_after_the_capture(lab):
@@ -551,43 +652,172 @@ def test_domestic_candidate_stays_off_overseas_sources_after_the_capture(lab):
         None, "overseas_source_not_supported", None)
 
 
-def test_a_passing_ledger_read_error_is_not_remembered(lab, monkeypatch, caplog):
-    """读盘出错可能只是一时的:那一次当作没有这一批;记录没动过,下一次调用照样读得出来。
-    按链头的时间戳把失败记住的话,这个进程要等到记录再有追加(当晚的每晚任务)才读得到这一批。"""
+def test_one_round_sees_one_batch_even_if_the_capture_lands_on_the_way(lab):
+    """Review P1:采样在一轮估值途中落盘。这一轮里先估的基金按采样之前的算、后估的取冻结的预测,同一轮就交出
+    两套数;同一只基金的前后两步也可能各读到一份。一轮只读一次记录:这一轮照旧,下一轮才整轮换过去。"""
+    choice = _pin("lab_track_beta")
+    at_close = {"sh510300": _quote(4.9, **ETF_AT_CLOSE)}
+    this_round = {}
+    assert _shown(choice, at_close, _at(15, 4), batches=this_round)[0] == LIVE
+    _cn_batch(lab, "2026-11-18", {CODE: _cn_pred()})                     # 估到一半,记账台采完了
+    assert _shown(choice, at_close, _at(15, 5), batches=this_round)[0] == LIVE, "这一轮后估的基金:同一份记录"
+    assert cd.captured("cn", TARGET, this_round) is False and set(this_round) == {"cn"}
+    assert _shown(choice, at_close, _at(15, 5), batches={}) == (6.5, "", TRACK_MODEL), "下一轮:整轮取冻结的预测"
+    us = _pin("lab_ov_combo_core", lab_name="us")
+    seen = {}
+    assert cd.frozen_rate(CODE, us, target_compact=TARGET, batches=seen)[1] == "no_frozen_batch:no_ledger"
+    _ov_batch(lab, "us", "2026-11-18", {CODE: _ov_pred()})
+    assert cd.frozen_rate(CODE, us, target_compact=TARGET, batches=seen)[1] == "no_frozen_batch:no_ledger"
+    assert cd.frozen_rate(CODE, us, target_compact=TARGET, batches={})[0] == 0.85, "港股、美股截面同样一轮一份"
+
+
+def test_one_fund_reads_the_ledger_once(lab, monkeypatch):
     choice = _pin("lab_track_beta")
     _cn_batch(lab, "2026-11-18", {CODE: _cn_pred()})
-    real, failing = cd._read_latest_batch, [True]
+    reads, real = [], cd._load_batch
 
-    def flaky(lab_name, ledger):
-        if failing[0]:
-            raise OSError("io")
-        return real(lab_name, ledger)
+    def counting(lab_name):
+        reads.append(lab_name)
+        return real(lab_name)
 
-    monkeypatch.setattr(cd, "_read_latest_batch", flaky)
+    monkeypatch.setattr(cd, "_load_batch", counting)
+    assert _shown(choice, {}, _at(20, 35)) == (6.5, "", TRACK_MODEL) and reads == ["cn"], "判断采没采与取预测是同一次读取"
+    this_round = {}
+    for _ in range(3):
+        _shown(choice, {}, _at(20, 35), batches=this_round)
+    assert reads == ["cn", "cn"], "一轮里各只基金共用一次读取"
+
+
+def test_a_failed_ledger_read_is_not_remembered(lab, monkeypatch, caplog):
+    """Review P1:记账台的读取函数把读盘出错报成与内容损坏同一种异常(链头读不出也是)。读失败的结果按链头的
+    时间戳记住的话,一次失败就会让这个进程直到记录再有追加之前都读不到这一批。不记住:下一次调用重读。"""
+    choice = _pin("lab_track_beta")
+    _cn_batch(lab, "2026-11-18", {CODE: _cn_pred()})
+    failing = _failing_reads(monkeypatch)
     with caplog.at_level("ERROR"):
         for _ in range(3):
-            assert cd.latest_batch("cn") == (None, "unreadable:OSError") and cd.captured("cn", TARGET) is False
-            assert _shown(choice, {}, _at(20, 35)) == (None, cd.REASON_LIVE_CLOSED, None)
-    assert len([r for r in caplog.records if "记账台记录读盘出错" in r.getMessage()]) == 1, "同一种失败只记一条"
+            assert cd.latest_batch("cn") == (None, "unreadable:ChainError")
+            assert cd.batch_state("cn", TARGET) == (cd.BATCH_UNKNOWN, None)
+    assert len([r for r in caplog.records if "记账台记录读取失败" in r.getMessage()]) == 1, "同一种失败只记一条"
     failing[0] = False
-    assert _shown(choice, {}, _at(20, 36)) == (6.5, "", TRACK_MODEL)
+    assert _shown(choice, {}, _at(20, 36)) == (6.5, "", TRACK_MODEL), "记录没动过:下一次就读得出来"
     failing[0] = True
     assert _shown(choice, {}, _at(20, 37)) == (6.5, "", TRACK_MODEL), "读好的那一批记着,记录没变不再读盘"
+    with caplog.at_level("ERROR"):
+        cd._FROZEN.clear()
+        assert cd.latest_batch("cn")[1] == "unreadable:ChainError"
+    assert len([r for r in caplog.records if "记账台记录读取失败" in r.getMessage()]) == 2, "恢复之后再失败,重新记一条"
 
 
-def test_a_damaged_domestic_ledger_is_remembered_until_it_changes(lab, monkeypatch):
+def test_a_failed_head_stat_is_unknown_not_an_empty_ledger(lab, monkeypatch):
+    choice = _pin("lab_track_beta")
+    head = _cn_batch(lab, "2026-11-18", {CODE: _cn_pred()}).head_path
+    real_stat = type(head).stat
+
+    def denied(self, *args, **kwargs):
+        if self == head:
+            raise PermissionError("stat")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(head), "stat", denied)
+    assert cd.latest_batch("cn") == (None, "unreadable:PermissionError")
+    assert cd.batch_state("cn", TARGET) == (cd.BATCH_UNKNOWN, None), "查不到链头的状态不等于还没有记录"
+    assert _shown(choice, {}, _at(20, 35)) == (None, cd.REASON_LEDGER_UNKNOWN, None)
+
+
+def test_overseas_ledger_read_failure_is_not_remembered_either(lab, monkeypatch):
+    choice = _pin("lab_ov_combo_core", lab_name="us")
+    _ov_batch(lab, "us", "2026-11-18", {CODE: _ov_pred()})
+    failing = _failing_reads(monkeypatch)
+    assert cd.frozen_rate(CODE, choice, target_compact=TARGET) == (None, "no_frozen_batch:unreadable:ChainError", None)
+    failing[0] = False
+    assert cd.frozen_rate(CODE, choice, target_compact=TARGET)[0] == 0.85
+
+
+def test_unreadable_ledger_keeps_what_the_slot_holds_instead_of_falling_back(lab, monkeypatch):
+    """Review P1:读不到记录的那一轮说不准采没采。不现算;槽里上一轮替这个候选盖下的章原样沿用——让现行算法的值
+    盖上去,已经确认的冻结预测就被换掉了,配对用上的是现行算法的值。槽里没有这样的章才沿用现行算法。"""
+    choice = _pin("lab_track_beta")
+    _cn_batch(lab, "2026-11-18", {CODE: _cn_pred()})
+    _failing_reads(monkeypatch)
+    at_close = {"sh510300": _quote(4.9, **ETF_AT_CLOSE)}
+    slot = _stamped(choice)
+    for moment in (_at(15, 6), _at(20, 35), _at(8, 30, day=19)):
+        assert _shown(choice, at_close, moment, slot=slot, policy_version=_DISPLAY_POLICY_VERSION) == (
+            6.5, cd.REASON_HELD, TRACK_MODEL), "行情齐全也不现算"
+        assert _shown(choice, at_close, moment) == (None, cd.REASON_LEDGER_UNKNOWN, None)
+    assert _shown(choice, at_close, _at(15, 1), slot=slot, policy_version=_DISPLAY_POLICY_VERSION)[:2] == (LIVE, ""), \
+        "收盘采样窗口开始之前不看记录,也就没有「说不准」"
+
+
+def test_only_a_stamp_made_for_this_very_choice_is_held(lab):
+    choice = _pin("lab_track_beta")
+    good = _stamped(choice)
+    assert cd.held_display(good, choice, _DISPLAY_POLICY_VERSION) == (6.5, cd.REASON_HELD, TRACK_MODEL)
+    assert cd.held_display(good, choice, _DISPLAY_POLICY_VERSION)[2] is not good["display_model"]
+    combo = _pin("lab_combo_core")                                       # 改了开关:新的一段
+    refused = [
+        (good, combo), (_stamped(combo, shown=replace(combo, candidate="lab_track_beta", family="tracking",
+                                                      formula_version="lab_track_beta_w120_l10_v1")), combo),
+        ({**_stamped(combo), "display_source": "记账台·跟踪"}, combo),
+        ({**_stamped(combo), "display_source": "拟合"}, combo),
+        ({**_stamped(combo), "display_policy_version": _DISPLAY_POLICY_VERSION}, combo),
+        ({**_stamped(combo), "display_policy_version": "old-policy+lab.cn.lab_combo_core@lab_combo_core_w120_l30_v1#s2"},
+         combo),
+        (_stamped(combo, rate=float("nan")), combo), (_stamped(combo, rate=True), combo),
+        (_stamped(combo, rate="1.31"), combo),
+        ({k: v for k, v in _stamped(combo).items() if k != "display_model"}, combo), (None, combo), ({}, combo),
+    ]
+    assert cd.held_display(_stamped(combo, rate=1.31), combo, _DISPLAY_POLICY_VERSION)[0] == 1.31
+    for slot, pick in refused:
+        assert cd.held_display(slot, pick, _DISPLAY_POLICY_VERSION) is None
+
+
+def test_batch_read_earlier_keeps_serving_its_day_when_a_later_read_fails(lab, monkeypatch):
+    """记录只追加不改写:这个进程读到过这一天的那一批,之后记录有了追加(每晚任务)而重读失败——那一批照样是真的,
+    接着用它;别的净值日仍然说不准。"""
     choice = _pin("lab_track_beta")
     ledger = _cn_batch(lab, "2026-11-18", {CODE: _cn_pred()})
-    segment = ledger.segments()[-1]
-    segment.write_bytes(segment.read_bytes().replace(b"6.5", b"9.5"))
+    assert _shown(choice, {}, _at(20, 35)) == (6.5, "", TRACK_MODEL)
+    ledger.append([("nav_obs", {"rows": []})], now=datetime(2026, 11, 18, 15, 40, tzinfo=timezone.utc))
+    _failing_reads(monkeypatch)
+    assert cd.latest_batch("cn") == (None, "unreadable:ChainError")
+    assert cd.batch_state("cn", TARGET)[0] == cd.BATCH_CAPTURED
+    assert _shown(choice, {}, _at(23, 50)) == (6.5, "", TRACK_MODEL)
+    assert cd.batch_state("cn", "20261119") == (cd.BATCH_UNKNOWN, None)
+
+
+def test_batch_buried_deeper_than_the_first_tail_window_is_still_found(lab, monkeypatch):
+    """Review P2:一批完整合法的采样(加上它后面追加的记录)可能比先读的那一段尾部长。逐级加大再读;
+    最大的一段也够不着、记录还更长,是「说不准」而不是「没有批次」。"""
+    choice = _pin("lab_track_beta")
+    ledger = _cn_batch(lab, "2026-11-18", {CODE: _cn_pred()})
+    filler = [("nav_obs", {"rows": ["x" * 200]}) for _ in range(30)]
+    ledger.append(filler, now=datetime(2026, 11, 18, 15, 40, tzinfo=timezone.utc))
+    total = sum(path.stat().st_size for path in ledger.segments())
+    assert total > 6000, "用例前提:批次埋在 6000 字节之外"
+    budgets = []
+    real = cd._scan_tail
+
+    def scanning(ledger_, budget, expected):
+        budgets.append(budget)
+        return real(ledger_, budget, expected)
+
+    monkeypatch.setattr(cd, "_scan_tail", scanning)
+    monkeypatch.setattr(cd, "_FROZEN_TAIL_STEPS", (2000, total + 1000))
     cd.reset_cache()
-    reads, real = [], cd._read_latest_batch
+    assert _shown(choice, {}, _at(20, 35)) == (6.5, "", TRACK_MODEL) and budgets == [2000, total + 1000]
+    monkeypatch.setattr(cd, "_FROZEN_TAIL_STEPS", (2000, 4000))
+    cd.reset_cache()
+    budgets.clear()
+    assert cd.latest_batch("cn") == (None, "unreadable:tail_exhausted")
+    assert cd.batch_state("cn", TARGET) == (cd.BATCH_UNKNOWN, None), "够不着不等于没采"
+    assert cd.latest_batch("cn")[1] == "unreadable:tail_exhausted" and budgets == [2000, 4000], \
+        "这个结论只跟记录内容有关:按链头记住,不每次重读"
 
-    def counting(lab_name, ledger):
-        reads.append(lab_name)
-        return real(lab_name, ledger)
 
-    monkeypatch.setattr(cd, "_read_latest_batch", counting)
-    assert cd.latest_batch("cn") == (None, "unreadable:ChainError") == cd.latest_batch("cn")
-    assert reads == ["cn"], "记录本身坏了:结论按链头记住,不每轮重读"
-    assert _shown(choice, {}, _at(20, 35)) == (None, cd.REASON_LIVE_CLOSED, None)
+def test_ledger_without_any_batch_is_read_once_and_means_not_captured(lab, monkeypatch):
+    LabStore(lab).ledger().append([("nav_obs", {"rows": []})], now=datetime(2026, 11, 18, 7, 0, tzinfo=timezone.utc))
+    monkeypatch.setattr(cd, "_FROZEN_TAIL_STEPS", (4000, 8000))
+    cd.reset_cache()
+    assert cd.latest_batch("cn") == (None, "no_batch") and cd.batch_state("cn", TARGET) == (cd.BATCH_ABSENT, None)
