@@ -112,6 +112,14 @@ class OverlaySkipped(RuntimeError):
     """本拍不出覆盖值(快照未覆盖本账户 / aux 缺失等),等下一拍或完整周期;不是错误。"""
 
 
+class LabLedgerUnreadable(OverlaySkipped):
+    """本拍无法核实的基金，退回完整周期底稿前仍要逐只复核。"""
+
+    def __init__(self, codes):
+        super().__init__("lab_ledger_unreadable")
+        self.codes = frozenset(codes)
+
+
 @dataclass
 class Base:
     key: tuple
@@ -478,7 +486,7 @@ class DashboardStateManager:
                 candidate = None
         except OverlaySkipped as exc:
             self._count(f"composite_skipped_{exc}")
-            if str(exc) == "lab_ledger_unreadable":
+            if isinstance(exc, LabLedgerUnreadable):
                 raise
         except Exception:  # noqa: BLE001 — 复合失败 → 基底单独可见
             self._count("composite_errors")
@@ -494,22 +502,22 @@ class DashboardStateManager:
         账户发布锁内(所有换条目路径都在同一把锁下,见 `page_refresh._state_publish_lock`):③ `precheck()`
         —— 本次构建是否仍可发布(条目未被硬失效 / 软写入 / 预建 / 淘汰换掉,代次未变),否 → `"discarded"`,
         **不记任何证据**;④ **只记最终候选**(复合值或基底)的展示证据 —— 复合值被闸拒绝退回基底再记一次,
-        基底也被拒 → `"rejected"`,不调 `commit`;⑤ `commit(可见值)` 换值 —— 到这里只有停服能让它失败(计数);
-        成功才换基底。④ 之前的任何异常都退化为「基底单独可见、本次不记证据」,绝不让 `commit` 被调两次或不调。
+        回到底稿时，先核实完整周期或行情重算中读不到记账台的基金，缓存或展示记录已被更新就拒绝。
+        底稿复核未过或其展示证据被拒 → `"rejected"`，不调 `commit`；⑤ `commit(可见值)` 成功才换基底。
         """
         state = self._state(key)
         seed = value.seed if isinstance(getattr(value, "seed", None), dict) else {}
         monitor_data = seed.get("monitor_data")
         base = composite = None
-        verify_fallback = False
+        unreadable_codes = set()
         try:
             if isinstance(monitor_data, dict) and isinstance(monitor_data.get("_cycle_inputs"), dict):
                 inputs = monitor_data["_cycle_inputs"]
-                verify_fallback = bool((inputs.get("cycle_state") or {}).get("champion_unreadable"))
+                unreadable_codes.update((inputs.get("cycle_state") or {}).get("champion_unreadable") or ())
                 base = self._make_base(key, state, seed, value, monitor_data)
                 composite = self._compose(base)
-        except OverlaySkipped:
-            verify_fallback = True
+        except LabLedgerUnreadable as exc:
+            unreadable_codes.update(exc.codes)
         except disclosure_timing.ProfileSnapshotChanged:
             self._count("base_skipped_disclosure_changed")
             logger.warning("首页分类快照读取期间换版，当前完整页面照常发布，下一周期重建基底")
@@ -533,8 +541,9 @@ class DashboardStateManager:
                             self._count("composite_rejected_evidence")
                             composite = None
                     if composite is None:
-                        if verify_fallback and not guards.enter_context(evidence_gate.guard_base_fallback(
-                                monitor_data.get("_cache_view"), seed.get("evidence"), inputs.get("monitor_started_at"))):
+                        if unreadable_codes and not guards.enter_context(evidence_gate.guard_base_fallback(
+                                monitor_data.get("_cache_view"), seed.get("evidence"), inputs.get("monitor_started_at"),
+                                unreadable_codes=unreadable_codes)):
                             self._count("base_rejected_stale_fallback")
                             return "rejected"
                         status = self._record_evidence(seed.get("evidence"), value.payload)
@@ -544,7 +553,7 @@ class DashboardStateManager:
                 except Exception:  # noqa: BLE001 — 同上:证据记录异常不拖垮发布
                     logger.exception("首页状态机发布时记录展示证据异常")
                     self._count("publish_base_errors")
-                    if verify_fallback:
+                    if unreadable_codes:
                         return "rejected"
                     composite = None
                 if composite is not None:
@@ -610,11 +619,9 @@ class DashboardStateManager:
                     is_overseas_keys=inputs.get("is_overseas_keys") or set(), fx_rates=fx_rates, now_bjt=now,
                 ))
                 failures = list(engine._cycle_estimate_failures)
-                ledger_unreadable = bool(engine._cycle_champion_unreadable)
-            if ledger_unreadable:
-                # 这一拍有基金读不到记账台的记录:它的展示值沿用的是这份副本里的章(或现行算法),而副本可能比盘上的
-                # 旧——别的周期已经把冻结的预测写进了缓存和展示证据。不出候选,留给读盘上缓存的完整周期。
-                raise OverlaySkipped("lab_ledger_unreadable")
+                if engine._cycle_champion_unreadable:
+                    # 副本中的冻结预测可能落后于盘上记录；把本拍的名单带出估值上下文，供底稿发布时复核。
+                    raise LabLedgerUnreadable(engine._cycle_champion_unreadable)
             summary = engine.summarize_rows(rows, failures)
             market_times = LiveMonitorEngine.market_times_from(prices, gold, now=now)
             quote_meta = snapshot.meta()

@@ -169,12 +169,13 @@ def _quote_order(revision):
     return (wall, int(parts[1])) if wall is not None else None
 
 
-def _base_evidence_current(evidence, started_at):
+def _base_evidence_current(evidence, started_at, unreadable_codes):
     ledger = display_evidence.load_display_evidence()
     if ledger.get("corrupt"):
         return False
+    rows = (row for row in evidence.get("capture_rows") or () if row.get("code") in unreadable_codes)
     plans = display_evidence._plan_batch(
-        evidence.get("capture_rows") or [], display_policy_version=_DISPLAY_POLICY_VERSION,
+        rows, display_policy_version=_DISPLAY_POLICY_VERSION,
         scope=evidence.get("scope") or "", now=display_evidence.now_bjt(),
         incomparable_dates=evidence.get("incomparable_dates") or {},
     )
@@ -215,16 +216,16 @@ def _base_evidence_current(evidence, started_at):
 
 
 @contextmanager
-def guard_base_fallback(view, evidence, started_at):
-    """复合计算读不到账本时,锁内核底稿的缓存版本和展示证据,直到本次记证据与发布都结束。"""
+def guard_base_fallback(view, evidence, started_at, *, unreadable_codes):
+    """仅复核读不到记账台的基金；持锁到整份底稿按原有规则记证据并发布。"""
     with _GATE_LOCK, ExitStack() as locks:
         try:
-            current = locks.enter_context(config.guard_current_view(view))
+            current = locks.enter_context(config.guard_current_view(view, codes=unreadable_codes))
             if current:
                 # 和记账写入保持同一加锁顺序,让其它进程也不能在核对与写回之间插入较新的样本。
                 locks.enter_context(display_evidence._BATCH_LOCK)
                 locks.enter_context(config.state_file_lock(display_evidence.DISPLAY_EVIDENCE_FILE))
-                current = _base_evidence_current(evidence or {}, started_at)
+                current = _base_evidence_current(evidence or {}, started_at, unreadable_codes)
         except (OSError, KeyError, ValueError, TypeError, OverflowError, RuntimeError) as exc:
             logger.warning("底稿展示证据无法核实: %s", type(exc).__name__)
             current = False

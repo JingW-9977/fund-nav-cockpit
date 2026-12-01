@@ -13,7 +13,6 @@
 """
 import copy
 import time
-from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -64,12 +63,12 @@ def _engine():
     return eng
 
 
-def _seed(store, eng, chg=0.5, seq=1):
+def _seed(store, eng, chg=0.5, seq=1, *, codes=CODES):
     """模拟 `_get_dashboard_payload` 产出的首页 BuiltPage + 基底 seed(含 `_cycle_inputs` 与推迟的证据批次)。"""
-    fund_list = [_item("000001")]
+    fund_list = [_item(code) for code in codes]
     # 官净落在上一交易日(10-29):A 股白天市场 + 今日实时估值 → 持仓当日收益走盘中预估,不回显官方
     # (若官净落后 ≥2 个交易日会命中「慢披露始终回显官方」规则,今日预估就不随行情变)。
-    cache = {"000001": {**_entry(), "actual": {**_entry()["actual"], "date": "2026-10-29"}}}
+    cache = {code: {**_entry(), "actual": {**_entry()["actual"], "date": "2026-10-29"}} for code in codes}
     prices = _prices(chg)
     market_times = LiveMonitorEngine.market_times_from(prices, {}, now=NOW)
     cycle_cache = copy.deepcopy(cache)
@@ -429,20 +428,41 @@ class TestPublishBaseProtocol:
         assert state.displayed.quotes_seq == 3 and state.gen == 1
         assert manager.stats()["composite_published"] == 1
 
-    @pytest.mark.parametrize("current, expected", [(True, "published"), (False, "rejected")])
-    def test_unreadable_composite_rechecks_base_before_recording(self, world, monkeypatch, current, expected):
-        manager = world["manager"]
-        monkeypatch.setattr(qs, "STREAM", self._Stream())
+    @pytest.mark.parametrize("changed_code, accepted", [
+        ("990001", False),   # 只在完整周期读不到
+        ("990002", False),   # 只在新行情重算时读不到
+        ("990003", True),    # 两次都能读到，别的账户更新它不应挡住整页
+    ])
+    def test_base_rechecks_only_codes_unreadable_in_either_pass(self, world, monkeypatch, tmp_path,
+                                                                changed_code, accepted):
+        codes = ("990001", "990002", "990003")
+        eng = world["engine"]
+        estimate = eng._estimate_fund
 
-        def unavailable(*args):
-            raise ds.OverlaySkipped("lab_ledger_unreadable")
+        def estimate_with_read_failure(item, *args, **kwargs):
+            if item["code"] == unreadable_code:
+                eng._cycle_champion_unreadable.append(unreadable_code)
+            return estimate(item, *args, **kwargs)
 
-        monkeypatch.setattr(manager, "compute", unavailable)
-        monkeypatch.setattr(config, "guard_current_view", lambda view: nullcontext(current))
-        entry, base, verdict = _publish_base(world)
-        assert verdict == expected
-        assert world["recorded"] == ([[0.45]] if current else [])
-        assert entry.value is (base if current else None)
+        monkeypatch.setattr(eng, "_estimate_fund", estimate_with_read_failure)
+        unreadable_code = codes[0]
+        store = FakeStore([_item(code) for code in codes], username="demo_user")
+        base = _seed(store, eng, codes=codes)
+        monkeypatch.setattr(config, "CACHE_FILE", tmp_path / "quant_engine_cache.json")
+        assert config.save_cache(base.seed["cache"]) == set()
+        base.seed["monitor_data"]["_cache_view"] = config.load_cache_view(codes)
+
+        # 底稿已算完，另一个写者更新一只基金的分片，官净仍相同。
+        changed = config.load_cache_view((changed_code,))
+        changed[changed_code]["pending_estimates"] = {"20261030": {"rate": 0.75}}
+        assert config.save_cache(changed) == set()
+        unreadable_code = codes[1]
+        monkeypatch.setattr(qs.STREAM, "current", lambda: _snapshot(3, 2.0, covered_codes=codes))
+        published = []
+        verdict = world["manager"].publish_base(KEY, base, lambda: True, lambda page: published.append(page) or True)
+        assert verdict == ("published" if accepted else "rejected")
+        assert published == ([base] if accepted else [])
+        assert world["recorded"] == ([[0.45] * len(codes)] if accepted else [])
 
     def test_unreadable_base_without_new_quotes_still_needs_its_cache_view(self, world):
         value = _seed(world["store"], world["engine"])

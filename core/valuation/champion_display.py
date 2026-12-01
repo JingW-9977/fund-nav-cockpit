@@ -100,7 +100,7 @@ _FROZEN: dict = {}                      # 最近一次读完的结果(按链头�
 _FROZEN_FAILED: dict = {}               # 最近一次读失败(只为同一种失败不重复记日志)
 # 参数快照读准了的两种说明:读到了当前这一代 / 确实还没有快照。别的(退回上一代、读不出来)都不当成结论记住
 _SNAPSHOT_SETTLED = ("current", "missing")
-# 港股、美股截面读不到记录、这个进程也没读准过那一批时 ``frozen_rate`` 给的原因的开头
+# 港股、美股截面读不到记录、也无法核实最近一批时 ``frozen_rate`` 给的原因的开头
 _UNREADABLE_BATCH = "no_frozen_batch:unreadable"
 
 _LOCK = RLock()
@@ -649,7 +649,7 @@ def display_value(code, choice: Choice, *, anchor, prices, target_compact: str, 
     这一天(``batch_state``):采过 → 取冻结的预测(没有合格预测就返回 None,不现算);确实没采 → None 与
     ``REASON_LIVE_CLOSED``;最近一批已是更晚的净值日 → None 与 ``frozen_batch_other_day``;
     说不准 → 沿用槽里的章,没有就返回 None 与 ``REASON_LEDGER_UNKNOWN``。
-    港股、美股截面:取冻结的预测(``frozen_rate``);读不到记录、这个进程也没读准过那一批时同样沿用槽里的章,
+    港股、美股截面:取冻结的预测(``frozen_rate``);读不到记录、也无法核实最近一批时同样沿用槽里的章,
     没有就原样返回 ``frozen_rate`` 的原因。读不到记录的这几种结果见 ``ledger_unreadable``。
     """
     if choice.lab in LIVE_LABS:

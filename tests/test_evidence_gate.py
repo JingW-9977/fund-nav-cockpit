@@ -88,8 +88,28 @@ def test_base_fallback_orders_shared_evidence(ledger, monkeypatch, revision, sec
     config.save_cache({CODE: {"actual": _actual()}})
     view = config.load_cache_view((CODE,))
     fallback = {"capture_rows": [{**_row(3.0), "_display_revision": revision}], "scope": "second"}
-    with evidence_gate.guard_base_fallback(view, fallback, captured + seconds) as current:
+    with evidence_gate.guard_base_fallback(view, fallback, captured + seconds, unreadable_codes={CODE}) as current:
         assert current is accepted
+
+
+@pytest.mark.parametrize("updated_code, accepted", [("990001", False), ("990002", True)])
+def test_base_fallback_compares_only_unreadable_codes_evidence(ledger, monkeypatch, updated_code, accepted):
+    codes = ("990001", "990002")
+    monkeypatch.setattr(config, "CACHE_FILE", ledger.parent / "quant_engine_cache.json")
+    assert config.save_cache({code: {"actual": _actual()} for code in codes}) == set()
+    view = config.load_cache_view(codes)
+    fallback = {"capture_rows": [_row(code=code) for code in codes], "scope": "second"}
+    newer = {**_row(0.75, code=updated_code), "_display_revision": "quote:2:2.0"}
+    assert display_evidence.record_display_batch([newer], display_policy_version=V, scope="first")
+    with evidence_gate.guard_base_fallback(view, fallback, None, unreadable_codes={codes[0]}) as current:
+        assert current is accepted
+
+
+def test_base_fallback_rejects_unreadable_code_outside_original_view(ledger, monkeypatch):
+    monkeypatch.setattr(config, "CACHE_FILE", ledger.parent / "quant_engine_cache.json")
+    view = config.load_cache_view(("990001",))
+    with evidence_gate.guard_base_fallback(view, {}, None, unreadable_codes={"990002"}) as current:
+        assert not current
 
 
 # ── ① 分片 actual 身份 ────────────────────────────────────────────────────────

@@ -1388,13 +1388,17 @@ def load_cache_view(codes):
 
 
 @contextmanager
-def guard_current_view(snapshot):
-    """在缓存文件事务内核对本次读取的分片身份,并固定到调用方完成发布。用同一把跨进程写锁。"""
+def guard_current_view(snapshot, *, codes=None):
+    """在缓存写锁内核对视图中的指定基金，默认核对整份视图。旧单文件只能比较整份文件身份。"""
     if not isinstance(snapshot, CacheSnapshot) or snapshot.scope_codes is None:
         yield False
         return
+    selected = snapshot.scope_codes if codes is None else tuple(codes)
+    if codes is not None and not set(selected).issubset(snapshot.scope_codes):
+        yield False
+        return
     with state_file_lock(CACHE_FILE):
-        current = cache_entry_file_identities(snapshot.scope_codes)
+        current = cache_entry_file_identities(selected)
         yield all(snapshot.file_identities.get(code) == stamp for code, stamp in current)
 
 
