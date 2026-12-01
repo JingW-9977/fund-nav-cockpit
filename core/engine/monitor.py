@@ -7451,6 +7451,9 @@ class LiveMonitorEngine:
         if not cache_persisted:
             # 临时读结果可展示，但不能成为下一次请求、用户收益或训练账本的缓存。
             summary["cache_persisted"] = False
+            # 未提交的结果没有可供核对的缓存视图，读不到账的基金仍需通知展示证据写者。
+            if self._cycle_champion_unreadable:
+                summary["uncommitted_champion_unreadable"] = list(self._cycle_champion_unreadable)
             logger.warning("估值缓存未提交，本轮仅返回临时读结果（冲突次数 %d）", conflict_count)
             return monitor_result
         ledger_observations = list(self._cycle_replay_observations)

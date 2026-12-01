@@ -16,7 +16,7 @@ import pytest
 from core import config
 from core.engine.monitor import observe_funds_writes
 from core.user_store import UserStore
-from core.valuation import display_evidence
+from core.valuation import display_evidence, evidence_gate
 from tests import build_process_entries
 from web import cache_only, cache_state
 from web.services import build_jobs, build_process as bp, monitor_service as ms
@@ -148,6 +148,25 @@ def test_page_build_runs_in_child_with_parent_side_effects(real):
         assert build_jobs.page_build(store, viewer_role="admin")["cache_only"] is True
     with pytest.raises(StaleBuild, match="构建期间变化"):
         build_jobs.page_build(_store("stale"), viewer_role="admin")
+
+
+def test_fallback_evidence_is_checked_by_the_parent_writer(real, tmp_path, monkeypatch):
+    code = "990039"
+    monkeypatch.setattr(config, "CACHE_FILE", tmp_path / "quant_engine_cache.json")
+    assert config.save_cache({code: {"actual": {}}}) == set()
+    view = config.load_cache_view((code,))
+    check = evidence_gate.FallbackCheck.from_monitor({
+        "_cache_view": view, "_cycle_inputs": {"cycle_state": {"champion_unreadable": [code]}},
+    })
+    payload = {"rows": [{"code": code}], "fallback": check}
+    call = real["client"].request
+    assert call("record_fallback", payload, deadline=10)["persisted"] is True
+    assert len(real["evidence"]) == 1 and real["evidence"][0][0] == os.getpid()
+    # 同一份底稿再次送来之前分片已变化；通过真实进程管道收到拒绝，主进程没有再写一次。
+    view[code]["pending_estimates"] = {"20261030": {"rate": 0.85}}
+    assert config.save_cache(view) == set()
+    assert call("record_fallback", payload, deadline=10) == {"persisted": False, "reason": "evidence_gate_rejected"}
+    assert len(real["evidence"]) == 1
 
 
 def test_hang_and_crash_are_recovered(real):

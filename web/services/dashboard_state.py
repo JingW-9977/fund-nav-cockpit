@@ -509,15 +509,13 @@ class DashboardStateManager:
         seed = value.seed if isinstance(getattr(value, "seed", None), dict) else {}
         monitor_data = seed.get("monitor_data")
         base = composite = None
-        unreadable_codes = set()
+        fallback = evidence_gate.FallbackCheck.from_monitor(monitor_data)
         try:
             if isinstance(monitor_data, dict) and isinstance(monitor_data.get("_cycle_inputs"), dict):
-                inputs = monitor_data["_cycle_inputs"]
-                unreadable_codes.update((inputs.get("cycle_state") or {}).get("champion_unreadable") or ())
                 base = self._make_base(key, state, seed, value, monitor_data)
                 composite = self._compose(base)
         except LabLedgerUnreadable as exc:
-            unreadable_codes.update(exc.codes)
+            fallback = evidence_gate.FallbackCheck.from_monitor(monitor_data, exc.codes)
         except disclosure_timing.ProfileSnapshotChanged:
             self._count("base_skipped_disclosure_changed")
             logger.warning("首页分类快照读取期间换版，当前完整页面照常发布，下一周期重建基底")
@@ -541,9 +539,8 @@ class DashboardStateManager:
                             self._count("composite_rejected_evidence")
                             composite = None
                     if composite is None:
-                        if unreadable_codes and not guards.enter_context(evidence_gate.guard_base_fallback(
-                                monitor_data.get("_cache_view"), seed.get("evidence"), inputs.get("monitor_started_at"),
-                                unreadable_codes=unreadable_codes)):
+                        if fallback is not None and not guards.enter_context(
+                                evidence_gate.guard_base_fallback(fallback, seed.get("evidence"))):
                             self._count("base_rejected_stale_fallback")
                             return "rejected"
                         status = self._record_evidence(seed.get("evidence"), value.payload)
@@ -553,7 +550,7 @@ class DashboardStateManager:
                 except Exception:  # noqa: BLE001 — 同上:证据记录异常不拖垮发布
                     logger.exception("首页状态机发布时记录展示证据异常")
                     self._count("publish_base_errors")
-                    if unreadable_codes:
+                    if fallback is not None:
                         return "rejected"
                     composite = None
                 if composite is not None:

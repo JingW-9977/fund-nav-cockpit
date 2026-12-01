@@ -1388,6 +1388,14 @@ def load_cache_view(codes):
 
 
 @contextmanager
+def guard_cache_identities(expected):
+    """持有缓存写锁直到调用方完成写入；未取得身份的基金不能通过核对。"""
+    with state_file_lock(CACHE_FILE):
+        current = cache_entry_file_identities(expected)
+        yield all(expected[code] == stamp for code, stamp in current)
+
+
+@contextmanager
 def guard_current_view(snapshot, *, codes=None):
     """在缓存写锁内核对视图中的指定基金，默认核对整份视图。旧单文件只能比较整份文件身份。"""
     if not isinstance(snapshot, CacheSnapshot) or snapshot.scope_codes is None:
@@ -1397,9 +1405,9 @@ def guard_current_view(snapshot, *, codes=None):
     if codes is not None and not set(selected).issubset(snapshot.scope_codes):
         yield False
         return
-    with state_file_lock(CACHE_FILE):
-        current = cache_entry_file_identities(selected)
-        yield all(snapshot.file_identities.get(code) == stamp for code, stamp in current)
+    expected = {code: snapshot.file_identities.get(code) for code in selected}
+    with guard_cache_identities(expected) as current:
+        yield current
 
 
 def view_is_current(snapshot):
