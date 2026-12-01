@@ -20,10 +20,14 @@
 """
 import logging
 from collections.abc import Mapping
+from contextlib import ExitStack, contextmanager
+from datetime import datetime
 from threading import RLock
 
 from core import config, quant_cache_store
 from core.money import same_persisted
+from core.safe_num import safe_finite
+from core.valuation.constants import _DISPLAY_POLICY_VERSION
 from core.valuation import display_evidence, official_window
 
 logger = logging.getLogger(__name__)
@@ -152,6 +156,79 @@ def _check_target_day(rows, *, display_policy_version, scope, incomparable_dates
         action = display_evidence._capture_action(sample, intent)
         if action == "create" and _history_has(ledger, code, intent["target"], policy):
             reasons[code] = REASON_TARGET_DAY_OBSERVED
+
+
+def _quote_order(revision):
+    """热流序号会随重启归零,先比发布时间,同一时刻再比序号。旧证据和独立抓取可能没有版本。"""
+    if not isinstance(revision, str):
+        return None
+    parts = revision.split(":")
+    if len(parts) != 3 or parts[0] != "quote" or not parts[1].isascii() or not parts[1].isdecimal():
+        return None
+    wall = safe_finite(parts[2])
+    return (wall, int(parts[1])) if wall is not None else None
+
+
+def _base_evidence_current(evidence, started_at):
+    ledger = display_evidence.load_display_evidence()
+    if ledger.get("corrupt"):
+        return False
+    plans = display_evidence._plan_batch(
+        evidence.get("capture_rows") or [], display_policy_version=_DISPLAY_POLICY_VERSION,
+        scope=evidence.get("scope") or "", now=display_evidence.now_bjt(),
+        incomparable_dates=evidence.get("incomparable_dates") or {},
+    )
+    for plan in plans:
+        intent = plan["intent"]
+        if intent is None:
+            continue
+        incoming = intent["sample"]
+        order = _quote_order(incoming["revision"])
+        samples = ledger["pending"].get(plan["code"], {}).get(intent["target"], {})
+        for policy, sample in samples.items():
+            latest = sample.get("latest") or {}
+            prior = _quote_order(latest.get("revision"))
+            # 同值的新行情不会重写账本;当前进程仍记得它的版本。
+            seen = display_evidence._LAST_SEEN.get(plan["code"], {}).get((intent["target"], policy), {})
+            seen_order = _quote_order(seen.get("revision"))
+            if seen_order is not None and (prior is None or seen_order > prior):
+                prior = seen_order
+            if prior is not None and order is not None:
+                if prior > order:
+                    return False
+                if prior < order:
+                    continue
+            if not latest:
+                continue
+            if policy == plan["policy"] and (latest.get("estimate"), latest.get("source")) == (
+                    incoming["estimate"], incoming["source"]):
+                continue
+            # 同一行情或独立抓取时,底稿只能替换在本遍估值开始前就已入账的旧值。
+            # captured_at 只精确到秒,同秒发生的两件事无法证明先后。
+            captured = datetime.fromisoformat(latest["captured_at"])
+            if started_at is None or captured.tzinfo is None:
+                return False
+            last_update = max(captured.timestamp(), prior[0]) if prior is not None else captured.timestamp()
+            if last_update >= int(started_at):
+                return False
+    return True
+
+
+@contextmanager
+def guard_base_fallback(view, evidence, started_at):
+    """复合计算读不到账本时,锁内核底稿的缓存版本和展示证据,直到本次记证据与发布都结束。"""
+    with _GATE_LOCK, ExitStack() as locks:
+        try:
+            current = locks.enter_context(config.guard_current_view(view))
+            if current:
+                # 和记账写入保持同一加锁顺序,让其它进程也不能在核对与写回之间插入较新的样本。
+                locks.enter_context(display_evidence._BATCH_LOCK)
+                locks.enter_context(config.state_file_lock(display_evidence.DISPLAY_EVIDENCE_FILE))
+                current = _base_evidence_current(evidence or {}, started_at)
+        except (OSError, KeyError, ValueError, TypeError, OverflowError, RuntimeError) as exc:
+            logger.warning("底稿展示证据无法核实: %s", type(exc).__name__)
+            current = False
+        yield current
 
 
 def check(rows, *, identities=None, display_policy_version=None, scope="", incomparable_dates=None) -> dict:

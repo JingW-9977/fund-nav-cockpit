@@ -7273,6 +7273,8 @@ class LiveMonitorEngine:
         }
 
     def _run_monitor(self, fund_list: FundViews, store):
+        # 缓存冲突只重算、不重抓行情。首页核底稿时使用首次读取输入之前的时刻。
+        monitor_started_at = time.time()
         # 只在读取/提交视图时持全局锁；网络与计算在锁外，entry CAS 拒绝陈旧提交。
         # v1.9.0 多用户:store = 该用户数据目录句柄,结算读写其 funds.json;市场数据
         # (cache/strategy/误差表)仍全局共享;buy_ljjz_map/buy_ljjz_info/
@@ -7538,6 +7540,7 @@ class LiveMonitorEngine:
         # v1.13.0 阶段 A:把本轮(已提交)的全部估值输入交给读侧,状态机以同一基底只换行情重算。
         # 无 sink 时零行为;cache 即上面已发布的计算视图,消费方重算前自行深拷贝。
         _cycle_inputs.publish_cycle_inputs({
+            "monitor_started_at": monitor_started_at,
             "fund_list": fund_list, "cache": cache, "prices": prices,
             "bond_avg": bond_avg, "max_price_date": max_price_date, "is_overseas_keys": is_overseas_keys,
             "fx_rates": fx_rates, "fx_needed": fx_needed, "fx_as_of": float(fx_as_of or 0.0),

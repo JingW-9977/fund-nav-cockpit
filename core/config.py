@@ -1387,26 +1387,22 @@ def load_cache_view(codes):
         return view
 
 
+@contextmanager
+def guard_current_view(snapshot):
+    """在缓存文件事务内核对本次读取的分片身份,并固定到调用方完成发布。用同一把跨进程写锁。"""
+    if not isinstance(snapshot, CacheSnapshot) or snapshot.scope_codes is None:
+        yield False
+        return
+    with state_file_lock(CACHE_FILE):
+        current = cache_entry_file_identities(snapshot.scope_codes)
+        yield all(snapshot.file_identities.get(code) == stamp for code, stamp in current)
+
+
 def view_is_current(snapshot):
     """不复制 entry，核对选中代码的版本墓碑和完整文件身份。"""
-    if not isinstance(snapshot, CacheSnapshot) or snapshot.scope_codes is None:
-        return False
     try:
-        with CACHE_LOCK, state_file_lock(CACHE_FILE):
-            if _sharded_cache_layout():
-                manifest = quant_cache_store.read_manifest(CACHE_FILE, CACHE_VERSION)
-                for code in snapshot.scope_codes:
-                    previous = snapshot.file_identities.get(code)
-                    current = ((None, 0) if code in {"_version", "_entry_versions"} else (
-                        quant_cache_store.identity(quant_cache_store.entry_path(CACHE_FILE, code)),
-                        manifest["tombstones"].get(code, 0),
-                    ))
-                    if previous != current:
-                        return False
-                return True
-            stamp = quant_cache_store.identity(CACHE_FILE)
-            return all(snapshot.file_identities.get(code) == (stamp, None)
-                       for code in snapshot.scope_codes)
+        with CACHE_LOCK, guard_current_view(snapshot) as current:
+            return current
     except (OSError, ValueError, RuntimeError):
         return False
 

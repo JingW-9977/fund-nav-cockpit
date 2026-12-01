@@ -43,9 +43,9 @@
 **读不到记录不等于没采**(``batch_state`` 的 ``BATCH_UNKNOWN``):读盘或核对出错、段文件没列全、读过的尾部里
 找不到批次而记录比读过的还长,都不能说明这个净值日采没采——只有一直读到了第一条记录都没有批次才算「没有」。
 说不准时不现算,也不让现行算法的值盖到槽上:槽里上一遍替这个候选盖下的章原样沿用(``held_display``),没有这样
-的章才沿用现行算法。说不准的结果不当成结论记住;这个进程此前读准过的那一批照样作数(记录只追加不改写,读到过
-的不会变):它正是这个净值日的,就接着用它;它已经是更晚的净值日,这一天就仍是 ``BATCH_LATER``。港股、美股
-截面同样对待(``frozen_rate`` 接着用读准过的那一批,``display_value`` 沿用槽里的章)。查不到链头文件时要核过
+的章才沿用现行算法。见过更晚的净值日足以排除旧日。要使用此前读到的同日预测,当前链头和备用链头必须一致,
+且都指向该批次的摘要。
+没有摘要的旧账本照常读正文;正文不可读且无法核实最近批次时,境内、港股和美股都只沿用权威槽。查不到链头文件时要核过
 记录层确实是空的才算「还没有记录」——段文件或另存的链头还在,就是链头不见了,同样说不准。
 参数快照同理:只记住读准的(当前这一代,或者确实还没有),退回上一代、读不出来、查不到文件状态都只管这一遍。
 最近一批已经是更晚的净值日(``BATCH_LATER``,这一天的净值迟迟没出)时与港股、美股一样沿用现行算法:
@@ -412,7 +412,7 @@ def _scan_tail(ledger, budget: int, expected: str):
             if not isinstance(target, str):
                 return (None, "bad_batch"), first_seq
             return ({
-                "target_date": target, "seq": row["seq"], "captured_at": body.get("captured_at"),
+                "target_date": target, "seq": row["seq"], "hash": row["hash"], "captured_at": body.get("captured_at"),
                 "funds": {code: item for code, item in funds.items() if item.get("date") == target},
             }, "ok"), first_seq
     return None, first_seq
@@ -448,7 +448,21 @@ def latest_batch(lab: str):
     报成同一种异常,分不出哪种只是一时的;记住的话,一次读盘失败就会让这个进程直到记录再有追加之前都读不到
     这一批。调用方一遍只读一次(``display_value`` 的 ``batches``),重读的开销以遍计。
     """
-    return _load_batch(lab)[:2]
+    batch, note, _known = _load_batch(lab)
+    return (None if note.startswith("unreadable") else batch), note
+
+
+def _confirmed_batch(ledger, known):
+    """尾部读不全时,须由当前主链头及其副本共同确认记住的批次仍是最近一批。旧格式走权威槽。"""
+    if known is None:
+        return None
+    try:
+        head = ledger.read_head()
+        if head and head.get("batch_hash") == known["hash"] and ledger.read_mirror() == head:
+            return known
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
 
 
 def _load_batch(lab: str):
@@ -462,45 +476,54 @@ def _load_batch(lab: str):
         known = cached[3] if cached is not None else None
         try:
             stamp = _stamp(ledger.head_path)
-            if cached is not None and cached[0] == stamp:
-                return cached[1], cached[2], known
-            if stamp is None:
-                # 查不到链头文件:核过记录层确实是空的才算「还没有记录」。段文件或另存的链头还在 = 链头不见了,
-                # 记录层报错,按读失败算(说不准)——不然已经采下的这一天会被当成没采。
-                ledger.assert_empty()
-                batch, note = None, "no_ledger"
+            if stamp is not None and cached is not None and cached[0] == stamp:
+                batch, note = cached[1:3]
             else:
-                batch, note = _read_latest_batch(lab, ledger)
+                if stamp is None:
+                    # 即使上遍是空账本,期间也可能新增段文件或备用链头。
+                    ledger.assert_empty()
+                    batch, note = None, "no_ledger"
+                else:
+                    batch, note = _read_latest_batch(lab, ledger)
+                if note.startswith("unreadable"):
+                    logger.error("记账台记录读过的尾部里没有找到最近一批采样(%s:%s),按「说不准」处理,记录有追加再读", lab, note)
+                else:
+                    known = batch
+                _FROZEN[key] = (stamp, batch, note, known)
+            _FROZEN_FAILED.pop(key, None)
         except Exception as exc:                     # 记账台文件的任何异常都不该打断页面估值
             kind = type(exc).__name__
             if _FROZEN_FAILED.get(key) != kind:
                 _FROZEN_FAILED[key] = kind
                 logger.error("记账台记录读取失败(%s:%s),这一遍按「说不准」处理,下一遍重读", lab, kind)
-            return None, f"unreadable:{kind}", known
+            batch, note = None, f"unreadable:{kind}"
         if note.startswith("unreadable"):
-            logger.error("记账台记录读过的尾部里没有找到最近一批采样(%s:%s),按「说不准」处理,记录有追加再读", lab, note)
-        else:
-            known = batch
-        _FROZEN[key] = (stamp, batch, note, known)
-        _FROZEN_FAILED.pop(key, None)
+            batch = _confirmed_batch(ledger, known)
         return batch, note, known
 
 
-def _round_batch(lab: str, batches):
+def _round_batch(lab: str, target: str, batches):
     """这一遍看到的最近一批采样(``_load_batch`` 的结果)。``batches`` 是调用方给的一遍一份的备忘表:同一遍里
     只读一次,之后都用记下的那一份;不给就每次现读。"""
     if batches is None:
-        return _load_batch(lab)
-    if lab not in batches:
-        batches[lab] = _load_batch(lab)
-    return batches[lab]
+        result = _load_batch(lab)
+    else:
+        if lab not in batches:
+            batches[lab] = _load_batch(lab)
+        result = batches[lab]
+    batch, note, known = result
+    if note.startswith("unreadable"):
+        if known is not None and known["target_date"] > target:
+            return known, note  # 已见过的较晚净值日足以排除旧目标,无需重读。
+        if batch is None or batch["target_date"] != target:
+            return None, note
+    return batch, note
 
 
 def batch_state(lab: str, target_compact, batches=None):
     """记账台这个实例有没有采下 ``target_compact`` 这个净值日 → ``(结论, 那一批 | None)``。
 
-    - ``BATCH_CAPTURED``:最近一批采的就是这一天;或者这一次说不准,而这个进程此前读准过这一天的那一批
-      (记录只追加不改写,读到过的不会变)。
+    - ``BATCH_CAPTURED``:最近一批采的就是这一天;尾部不可读时,仅在链头摘要确认仍为同一批后使用已读的正文。
     - ``BATCH_ABSENT``:读成了,最近一批是更早的净值日(或者还没有任何批次、那一批不是按现行合同记的)——
       这一天确实还没采。
     - ``BATCH_LATER``:最近一批已经是更晚的净值日(这一次说不准、而这个进程此前读准过更晚的一批也算:
@@ -510,12 +533,8 @@ def batch_state(lab: str, target_compact, batches=None):
     if not isinstance(target_compact, str) or len(target_compact) != 8 or not target_compact.isdigit():
         return BATCH_ABSENT, None
     target = f"{target_compact[:4]}-{target_compact[4:6]}-{target_compact[6:]}"
-    batch, note, known = _round_batch(lab, batches)
+    batch, note = _round_batch(lab, target, batches)
     if batch is None and note.startswith("unreadable"):
-        if known is not None and known["target_date"] == target:
-            return BATCH_CAPTURED, known
-        if known is not None and known["target_date"] > target:
-            return BATCH_LATER, None
         return BATCH_UNKNOWN, None
     if batch is None or batch["target_date"] < target:
         return BATCH_ABSENT, None
@@ -538,8 +557,8 @@ def held_display(slot, choice: Choice, policy_version: str):
     来源证据那个候选的标签(境内实例不展示海外来源,标签不带海外后缀;港股、美股截面的基金,现行算法的来源带
     海外后缀时标签也带,两种都认);展示值是有限的数。
     槽必须来自权威缓存:在旧副本上沿用的是旧章(见模块说明「沿用槽里的章只在权威缓存上作数」)。
-    已知的边界:章里不记盖章时基金的锚。基金换了锚、紧接着的一轮又恰好读不到记录(而且这个进程此前没读到过
-    这一批——读到过的话走的是 ``batch_state`` 里接着用那一批的路,锚照常核对),沿用的就是对着旧锚算的那一章;
+    章里不记盖章时基金的锚。基金换锚后,若读不到记录、链头也无法确认之前读过的批次仍是最近一批,
+    沿用的章可能按旧锚计算;
     记录读得出来的下一轮按 ``frozen_anchor_mismatch`` 换掉。
     """
     if not isinstance(slot, dict) or not champion_model.current_takeover(slot, policy_version):
@@ -565,7 +584,7 @@ def frozen_rate(code, choice: Choice, *, target_compact: str, anchor=None, batch
 
     只认最近一批采样,且它的目标净值日正是现行算法本轮的目标日、这只基金那条预测是合格的(不是只记诊断的);
     其余情形(盘中还没采样、多场净值日没有预测、候选当天被跳过)都沿用现行算法。这一次读不到记录
-    (原因以 ``no_frozen_batch:unreadable`` 开头)时,这个进程此前读准过这一天或更晚的那一批就接着用它。
+    时,已知更晚的批次仍排除旧日;使用同日批次前要核链头确认它仍为最近一批。
     境内实例另核两处(``_frozen_prediction``):对着锚算的候选,采样时基金的锚必须就是 ``anchor``(现在的锚);
     不需要训练参数的候选,来源证据的参数代次记 0,与现算一致。
     """
@@ -577,9 +596,7 @@ def frozen_rate(code, choice: Choice, *, target_compact: str, anchor=None, batch
     if not isinstance(target_compact, str) or len(target_compact) != 8 or not target_compact.isdigit():
         return None, "bad_target_date", None
     target_iso = f"{target_compact[:4]}-{target_compact[4:6]}-{target_compact[6:]}"
-    batch, note, known = _round_batch(choice.lab, batches)
-    if batch is None and note.startswith("unreadable") and known is not None and known["target_date"] >= target_iso:
-        batch = known                # 这一次说不准,而这个进程读准过这一天(或更晚)的那一批:它照样作数
+    batch, note = _round_batch(choice.lab, target_iso, batches)
     if batch is None:
         return None, f"no_frozen_batch:{note}", None
     if batch["target_date"] != target_iso:
@@ -663,7 +680,7 @@ def display_value(code, choice: Choice, *, anchor, prices, target_compact: str, 
 
 def ledger_unreadable(reason) -> bool:
     """``display_value`` 给的原因是不是「这一遍读不到记账台的记录」:沿用了槽里的章,或者没有章可沿用而沿用了
-    现行算法。这一遍的结果只在权威缓存上作数(见模块说明);靠这个进程读准过的那一批给出的结果不在此列。"""
+    现行算法。这一遍的结果只在权威缓存上作数(见模块说明);已从当前链头确认批次的结果不在此列。"""
     return isinstance(reason, str) and (
         reason in (REASON_HELD, REASON_LEDGER_UNKNOWN) or reason.startswith(_UNREADABLE_BATCH))
 

@@ -70,6 +70,28 @@ def _recorded(monkeypatch):
     return calls
 
 
+@pytest.mark.parametrize("revision, seconds, accepted", [
+    ("quote:2:101", 10, False),   # 较早行情不能盖掉已经发布的第 3 拍
+    ("quote:1:103", 0, True),     # 热流重启后序号变小,发布时间更新
+    ("quote:3:102", 0, False),    # 同一拍、不同值,同秒不能定先后
+    ("", 0, False), ("", 2, True),
+])
+@pytest.mark.parametrize("unchanged_price", [False, True])
+def test_base_fallback_orders_shared_evidence(ledger, monkeypatch, revision, seconds, accepted, unchanged_price):
+    latest = {**_row(6.5), "_display_revision": "quote:3:102"}
+    if unchanged_price:
+        display_evidence.record_display_batch([{**latest, "_display_revision": "quote:1:100"}],
+                                              display_policy_version=V, scope="first")
+    display_evidence.record_display_batch([latest], display_policy_version=V, scope="first")
+    captured = display_evidence.now_bjt().timestamp()
+    monkeypatch.setattr(config, "CACHE_FILE", ledger.parent / "quant_engine_cache.json")
+    config.save_cache({CODE: {"actual": _actual()}})
+    view = config.load_cache_view((CODE,))
+    fallback = {"capture_rows": [{**_row(3.0), "_display_revision": revision}], "scope": "second"}
+    with evidence_gate.guard_base_fallback(view, fallback, captured + seconds) as current:
+        assert current is accepted
+
+
 # ── ① 分片 actual 身份 ────────────────────────────────────────────────────────
 
 class TestActualIdentity:

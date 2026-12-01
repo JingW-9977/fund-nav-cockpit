@@ -13,6 +13,7 @@
 """
 import copy
 import time
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -427,6 +428,28 @@ class TestPublishBaseProtocol:
         state = manager._state(KEY)
         assert state.displayed.quotes_seq == 3 and state.gen == 1
         assert manager.stats()["composite_published"] == 1
+
+    @pytest.mark.parametrize("current, expected", [(True, "published"), (False, "rejected")])
+    def test_unreadable_composite_rechecks_base_before_recording(self, world, monkeypatch, current, expected):
+        manager = world["manager"]
+        monkeypatch.setattr(qs, "STREAM", self._Stream())
+
+        def unavailable(*args):
+            raise ds.OverlaySkipped("lab_ledger_unreadable")
+
+        monkeypatch.setattr(manager, "compute", unavailable)
+        monkeypatch.setattr(config, "guard_current_view", lambda view: nullcontext(current))
+        entry, base, verdict = _publish_base(world)
+        assert verdict == expected
+        assert world["recorded"] == ([[0.45]] if current else [])
+        assert entry.value is (base if current else None)
+
+    def test_unreadable_base_without_new_quotes_still_needs_its_cache_view(self, world):
+        value = _seed(world["store"], world["engine"])
+        value.seed["monitor_data"]["_cycle_inputs"]["cycle_state"]["champion_unreadable"] = list(CODES)
+        calls = []
+        verdict = world["manager"].publish_base(KEY, value, lambda: True, calls.append)
+        assert verdict == "rejected" and calls == [] and world["recorded"] == []
 
     def test_composite_rejected_by_gate_falls_back_to_base_evidence(self, world, monkeypatch):
         manager = world["manager"]

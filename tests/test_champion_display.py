@@ -519,6 +519,24 @@ def test_overseas_candidate_keeps_its_frozen_prediction_when_the_ledger_cannot_b
     assert cd.held_display(suffixed, cn_choice, _DISPLAY_POLICY_VERSION) is None, "境内实例的标签不带海外后缀"
 
 
+@pytest.mark.parametrize("market", ["cn", "hk", "us"])
+def test_failed_read_of_new_head_does_not_reactivate_retired_batch(lab, monkeypatch, market):
+    """第二个进程已按新批次回退;第一个进程新链头读不全时,不能把旧批次盖回权威槽。"""
+    if market == "cn":
+        choice = _pin("lab_track_beta")
+        ledger = _cn_batch(lab, "2026-11-18", {CODE: _cn_pred()})
+    else:
+        choice = _pin("lab_ov_combo_core", lab_name=market)
+        ledger = _ov_batch(lab, market, "2026-11-18", {CODE: _ov_pred()})
+    assert cd.batch_state(market, TARGET)[0] == cd.BATCH_CAPTURED
+    ledger.append([("batch", {"target_date": "2026-11-19", "contract_digest": cd._contract_digest(market)})],
+                  now=_at(22, 0, day=19))
+    _failing_reads(monkeypatch)
+    slot = {"display_rate": 1.0, "display_source": "拟合", "display_policy_version": _DISPLAY_POLICY_VERSION}
+    rate, reason, model = _shown(choice, {}, _at(22, 1, day=19), slot=slot, policy_version=_DISPLAY_POLICY_VERSION)
+    assert rate is None and model is None and cd.ledger_unreadable(reason)
+
+
 def test_reasons_that_mean_the_ledger_could_not_be_read():
     for reason in (cd.REASON_HELD, cd.REASON_LEDGER_UNKNOWN, "no_frozen_batch:unreadable:ChainError",
                    "no_frozen_batch:unreadable:tail_exhausted"):
@@ -877,9 +895,19 @@ def test_missing_head_file_with_records_on_disk_is_unknown_not_an_empty_ledger(l
     assert _shown(choice, {}, _at(20, 35)) == (None, cd.REASON_LEDGER_UNKNOWN, None)
     aside.rename(ledger.head_path)
     assert _shown(choice, {}, _at(20, 36)) == (6.5, "", TRACK_MODEL)
-    ledger.head_path.rename(aside)                                       # 读准过之后链头才不见:那一批照样作数
+    ledger.head_path.rename(aside)  # 无法确认是否仍为最新,只能沿用权威槽。
     assert cd.latest_batch("cn") == (None, "unreadable:ChainError")
-    assert _shown(choice, {}, _at(20, 37)) == (6.5, "", TRACK_MODEL)
+    assert _shown(choice, {}, _at(20, 37), **slot) == (6.5, cd.REASON_HELD, TRACK_MODEL)
+    assert _shown(choice, {}, _at(20, 37)) == (None, cd.REASON_LEDGER_UNKNOWN, None)
+
+
+def test_cached_absence_rechecks_the_directory_when_the_head_is_still_missing(lab):
+    """另一个进程采过、但主链头缺失时,上次确认的空目录已经过期。"""
+    assert cd.latest_batch("cn") == (None, "no_ledger")
+    ledger = LabStore(lab).ledger()
+    ledger.append([("batch", {"target_date": "2026-11-18", "contract_digest": contract.contract_digest()})], now=NOW)
+    ledger.head_path.rename(ledger.head_path.with_suffix(".aside"))
+    assert cd.batch_state("cn", TARGET) == (cd.BATCH_UNKNOWN, None)
 
 
 def test_later_batch_this_process_already_read_still_counts_when_the_next_read_fails(lab, monkeypatch):

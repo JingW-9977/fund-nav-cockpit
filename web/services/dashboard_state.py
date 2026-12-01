@@ -34,6 +34,7 @@ import os
 import queue
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 
 from core import disclosure_timing, funds_schema, nav_confirm_log, timeutil
@@ -462,7 +463,7 @@ class DashboardStateManager:
         )
 
     def _compose(self, base: Base):
-        """热流快照已新于基底行情且在交易时段 → 预算内算一次复合候选;算不出 / 校验不过 → None(基底单独可见)。"""
+        """行情更新时尝试重算。记账台不可读时通知发布方核对底稿,其余跳过原因沿用完整周期结果。"""
         snapshot = quote_stream.STREAM.current()
         if snapshot is None or int(snapshot.seq) <= base.quotes_seq or not quote_stream.session_active():
             return None
@@ -477,6 +478,8 @@ class DashboardStateManager:
                 candidate = None
         except OverlaySkipped as exc:
             self._count(f"composite_skipped_{exc}")
+            if str(exc) == "lab_ledger_unreadable":
+                raise
         except Exception:  # noqa: BLE001 — 复合失败 → 基底单独可见
             self._count("composite_errors")
             logger.exception("首页状态机复合发布异常,基底单独可见")
@@ -498,10 +501,15 @@ class DashboardStateManager:
         seed = value.seed if isinstance(getattr(value, "seed", None), dict) else {}
         monitor_data = seed.get("monitor_data")
         base = composite = None
+        verify_fallback = False
         try:
             if isinstance(monitor_data, dict) and isinstance(monitor_data.get("_cycle_inputs"), dict):
+                inputs = monitor_data["_cycle_inputs"]
+                verify_fallback = bool((inputs.get("cycle_state") or {}).get("champion_unreadable"))
                 base = self._make_base(key, state, seed, value, monitor_data)
                 composite = self._compose(base)
+        except OverlaySkipped:
+            verify_fallback = True
         except disclosure_timing.ProfileSnapshotChanged:
             self._count("base_skipped_disclosure_changed")
             logger.warning("首页分类快照读取期间换版，当前完整页面照常发布，下一周期重建基底")
@@ -511,7 +519,7 @@ class DashboardStateManager:
             self._count("publish_base_errors")
             base = composite = None
         pages = page_refresh.PAGES
-        with state.lock:
+        with state.lock, ExitStack() as guards:
             # Review R3 P1:记证据 → 换值期间钉住条目,别的 key(含非首页请求)发起的容量淘汰跳过它。
             pages.pin(key)
             try:
@@ -525,13 +533,19 @@ class DashboardStateManager:
                             self._count("composite_rejected_evidence")
                             composite = None
                     if composite is None:
+                        if verify_fallback and not guards.enter_context(evidence_gate.guard_base_fallback(
+                                monitor_data.get("_cache_view"), seed.get("evidence"), inputs.get("monitor_started_at"))):
+                            self._count("base_rejected_stale_fallback")
+                            return "rejected"
                         status = self._record_evidence(seed.get("evidence"), value.payload)
                         if status.get("reason") == _EVIDENCE_REJECTED:
                             self._count("base_rejected_evidence")
                             return "rejected"
                 except Exception:  # noqa: BLE001 — 同上:证据记录异常不拖垮发布
-                    logger.exception("首页状态机基底证据记录异常,基底单独可见")
+                    logger.exception("首页状态机发布时记录展示证据异常")
                     self._count("publish_base_errors")
+                    if verify_fallback:
+                        return "rejected"
                     composite = None
                 if composite is not None:
                     display = page_refresh.BuiltPage(composite.payload, composite.quote_meta,

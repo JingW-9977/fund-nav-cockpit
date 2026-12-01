@@ -41,6 +41,27 @@ def test_append_builds_a_verifiable_chain(tmp_path):
     assert log.ensure_consistent() == {"seq": 3, "hash": second[0]["hash"], "recovered": False, "orphans": []}
 
 
+def test_batch_hash_survives_nightly_append_and_old_heads_upgrade_on_capture(tmp_path):
+    log = _log(tmp_path)
+    first = log.append([("batch", {"n": 1})], now=T0)[0]
+    assert log.read_head()["batch_hash"] == first["hash"]
+    old = log.read_head()
+    del old["batch_hash"]
+    for path in (log.head_path, log.mirror):
+        path.write_text(json.dumps(old))
+    log.append([("nav_obs", {"rows": []})], now=T0)
+    assert "batch_hash" not in log.read_head()
+    assert log.verify()["records"] == 2
+    new = log.append([("batch", {"n": 2}), ("fund_prediction", {})], now=T0)[0]
+    log.append([("nav_obs", {"rows": []})], now=T0)
+    assert log.read_head()["batch_hash"] == log.read_mirror()["batch_hash"] == new["hash"]
+    wrong = {**log.read_head(), "batch_hash": first["hash"]}
+    for path in (log.head_path, log.mirror):
+        path.write_text(json.dumps(wrong))
+    with pytest.raises(ChainError, match="批次"):
+        log.verify()
+
+
 def test_empty_append_writes_nothing(tmp_path):
     log = _log(tmp_path)
     assert log.append([], now=T0) == []
@@ -350,6 +371,8 @@ def test_missing_head_with_records_or_mirror_on_disk_is_an_error_for_tail_reader
         log.assert_empty()                                        # 只剩另存的链头
     log.mirror.unlink()
     (log.directory / "notes.txt").write_text("x", encoding="utf-8")   # 不是段文件的东西不算记录
+    (log.directory / "ledger-backup.jsonl").write_text("{}\n", encoding="utf-8")
+    assert log.verify()["records"] == 0
     log.assert_empty()
     assert list(log.tail_records()) == []
     real = os.listdir
