@@ -200,6 +200,15 @@ def _quote_order(revision):
     return (wall, int(parts[1])) if wall is not None else None
 
 
+def _captured_at(sample):
+    """已落盘的展示时间，旧记录缺时间或时区时无法证明先后。"""
+    value = sample.get("captured_at")
+    if not isinstance(value, str):
+        return None
+    captured = datetime.fromisoformat(value)
+    return captured.timestamp() if captured.tzinfo is not None else None
+
+
 def _base_evidence_current(evidence, started_at, unreadable_codes):
     ledger = display_evidence.load_display_evidence()
     if ledger.get("corrupt"):
@@ -217,6 +226,13 @@ def _base_evidence_current(evidence, started_at, unreadable_codes):
         incoming = intent["sample"]
         order = _quote_order(incoming["revision"])
         samples = ledger["pending"].get(plan["code"], {}).get(intent["target"], {})
+        own_policy = plan["policy"]
+        own_latest = (samples.get(own_policy) or {}).get("latest") or {}
+        same_value = (own_latest.get("estimate"), own_latest.get("source")) == (incoming["estimate"], incoming["source"])
+        # 用盘上同一候选、同值、同来源的那笔作证。新底稿的计算时间不能证明沿用值更晚。
+        confirmed_at = None
+        if len(samples) > 1 and same_value and champion_model.is_champion_identity(own_policy):
+            confirmed_at = _captured_at(own_latest)
         for policy, sample in samples.items():
             latest = sample.get("latest") or {}
             prior = _quote_order(latest.get("revision"))
@@ -229,20 +245,17 @@ def _base_evidence_current(evidence, started_at, unreadable_codes):
                 return False
             if not latest:
                 continue
-            if policy == plan["policy"] and (latest.get("estimate"), latest.get("source")) == (
-                    incoming["estimate"], incoming["source"]):
+            if policy == own_policy and same_value:
                 continue
-            # 读不到记账台时，缓存里的值可能早于只在首页行情覆盖中发布过的冻结预测。
-            # 即使本遍估值和行情都更晚，也不能据此更改已记录的候选值或收盘值。
-            if champion_model.is_champion_identity(policy) or latest.get("after_close"):
+            # 普通盘中记录须早于本遍开始。候选或收盘记录只允许与已核实的较晚候选并存；
+            # 两个身份分开记账。同秒、缺时间、改同一候选的值或退回现行算法都不能这样放行。
+            protected = champion_model.is_champion_identity(policy) or latest.get("after_close")
+            cutoff = confirmed_at if protected else started_at
+            captured = _captured_at(latest)
+            if cutoff is None or captured is None:
                 return False
-            # 普通盘中记录也只能替换本遍估值开始前已入账的值。
-            # captured_at 只精确到秒,同秒发生的两件事无法证明先后。
-            captured = datetime.fromisoformat(latest["captured_at"])
-            if started_at is None or captured.tzinfo is None:
-                return False
-            last_update = max(captured.timestamp(), prior[0]) if prior is not None else captured.timestamp()
-            if last_update >= int(started_at):
+            last_update = max(captured, prior[0]) if prior is not None else captured
+            if last_update >= int(cutoff):
                 return False
     return True
 

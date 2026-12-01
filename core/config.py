@@ -1396,16 +1396,12 @@ def guard_cache_identities(expected):
 
 
 @contextmanager
-def guard_current_view(snapshot, *, codes=None):
-    """在缓存写锁内核对视图中的指定基金，默认核对整份视图。旧单文件只能比较整份文件身份。"""
+def guard_current_view(snapshot):
+    """在缓存写锁内核对整份视图。旧单文件布局按整个文件的身份核对。"""
     if not isinstance(snapshot, CacheSnapshot) or snapshot.scope_codes is None:
         yield False
         return
-    selected = snapshot.scope_codes if codes is None else tuple(codes)
-    if codes is not None and not set(selected).issubset(snapshot.scope_codes):
-        yield False
-        return
-    expected = {code: snapshot.file_identities.get(code) for code in selected}
+    expected = {code: snapshot.file_identities.get(code) for code in snapshot.scope_codes}
     with guard_cache_identities(expected) as current:
         yield current
 
