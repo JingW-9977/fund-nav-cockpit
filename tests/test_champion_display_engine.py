@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
@@ -32,6 +33,7 @@ CODE, BOND = "100001", "100002"
 HISTORY_END = "2026-10-20"      # 周二:最新官净日
 SESSION = "20261021"            # 周三:其后第一个 A 股交易日
 CREATED = datetime(2026, 10, 20, 16, 10, tzinfo=timezone.utc)   # 北京时间 10-21 00:10,前一晚学出来的
+INTRADAY = datetime(2026, 10, 21, 2, 0, tzinfo=timezone.utc)    # 北京时间 10-21 10:00,目标净值日盘中
 PARAMS = {
     CODE: {
         "lab_track_beta": {"formula_version": "lab_track_beta_w120_l10_v1", "beta": 0.94, "anchor": "sh000300"},
@@ -73,6 +75,8 @@ def lab(tmp_path, monkeypatch):
         module.reset_cache()
     LabStore(tmp_path).publish_snapshot(
         {"train_cutoff": HISTORY_END, "funds": PARAMS, "rejected": {}, "inputs": {}}, CREATED)
+    # 境内候选只现算到目标净值日的收盘采样窗口结束:把主估值函数的时钟钉在当天盘中(要别的时刻的用例自己再打桩)。
+    monkeypatch.setattr(monitor_module, "_bjt_now_aware", lambda: INTRADAY)
     yield tmp_path
     for module in (cd, display_switch, champion_state):
         module.reset_cache()
@@ -1272,3 +1276,149 @@ class TestLedgerSelectionUnderNoEstimate:
         (base_vr, base_selected), (vr, selected) = out["off"], out["none"]
         assert base_vr.est_source.startswith("持仓穿透") and vr.no_estimate is True
         assert base_selected == "holding_top10" and selected == base_selected
+
+
+class TestDomesticFrozenAfterCapture:
+    """境内候选:记账台采下目标净值日的收盘截面之后,页面取记录层里那条预测,不再用行情现算。
+
+    锚是场内 ETF 时,跟踪型候选用的是参考净值 ÷ 行情行里的「最新已公布单位净值」:后者盘中是前一日的,当晚 ETF
+    公布净值后换成当天的,此后再现算就退化成接近 0,还会随配对记进展示误差。测试借锚的那一行带上这两个字段来
+    表示 ETF 行。主服务自己不保存「收盘值」:记录层里那条预测不会变,哪一轮、哪个进程、哪一份缓存副本读到的都一样。
+    """
+
+    AT_CLOSE = {"iopv": 1.07, "ref_nav": 1.0, "time": "1500"}           # 行内净值还是前一日的 → +7%
+    BASE_SWITCHED = {"iopv": 1.07, "ref_nav": 1.0702, "time": "1614"}   # 换成当天的 → 再现算只剩 −0.02%
+    LIVE = 6.58                                                         # 0.94 × 7
+    FROZEN = 6.5                                                        # 记账台记下的那条预测
+    MODEL = {"candidate": "lab_track_beta", "lab": "cn", "formula_version": "lab_track_beta_w120_l10_v1",
+             "generation": 4, "segment": 1}
+
+    @staticmethod
+    def _at(hour, minute, day=21):
+        return datetime(2026, 10, day, hour, minute, tzinfo=timezone(timedelta(hours=8)))
+
+    def _go(self, cache, moment, eng=None, **quotes):
+        with patch.object(monitor_module, "_bjt_now_aware", return_value=moment), \
+                patch.object(monitor_module, "_now_bjt", return_value=moment.replace(tzinfo=None)):
+            return _run(eng or LiveMonitorEngine(), cache, prices=_prices(**quotes))
+
+    @staticmethod
+    def _capture(lab, **row):
+        """记账台境内实例采下 10-21 的收盘截面(北京时间 15:05)。"""
+        from core.candidate_lab import contract
+        target = f"{SESSION[:4]}-{SESSION[4:6]}-{SESSION[6:]}"
+        body = {"status": "eligible", "generation": 4, "skipped": {},
+                "preds": {"lab_track_beta": TestDomesticFrozenAfterCapture.FROZEN, "lab_combo_core": 1.31}, **row}
+        LabStore(lab).ledger().append([
+            ("batch", {"target_date": target, "captured_at": "t", "contract_digest": contract.contract_digest(),
+                       "params": {}}),
+            ("fund_prediction", {"code": CODE, "date": target, **body}),
+        ], now=datetime(2026, 10, 21, 7, 5, tzinfo=timezone.utc))
+        cd.reset_cache()
+
+    def _frozen(self, vr, cache):
+        assert vr.est_source == "记账台·跟踪" and vr.est_rate == pytest.approx(self.FROZEN)
+        assert vr.est_rate_raw == pytest.approx(1.0), "训练口径仍是现行算法的"
+        slot = _slot(cache)
+        assert slot["display_rate"] == pytest.approx(self.FROZEN) and slot["display_source"] == "记账台·跟踪"
+        assert slot["display_model"] == self.MODEL
+        assert slot["base_display_rate"] == pytest.approx(1.0) and slot["base_display_source"] == "拟合"
+
+    def _current(self, vr, cache):
+        assert vr.est_source == "拟合" and vr.est_rate == pytest.approx(1.0)
+        slot = _slot(cache)
+        assert slot["display_source"] == "拟合" and slot["display_rate"] == pytest.approx(1.0)
+        assert "display_model" not in slot and slot["display_policy_version"] == _DISPLAY_POLICY_VERSION
+
+    def test_before_the_capture_the_page_follows_the_quotes(self):
+        _pin(CODE, "lab_track_beta")
+        cache, eng = _cache(), LiveMonitorEngine()
+        vr = self._go(cache, self._at(10, 0), eng, sh000300={"iopv": 1.03, "ref_nav": 1.0})
+        assert vr.est_source == "记账台·跟踪" and vr.est_rate == pytest.approx(0.94 * 3.0, abs=1e-4)
+        vr = self._go(cache, self._at(15, 3), eng, sh000300=self.AT_CLOSE)       # 收盘采样窗口里,记账台还没采
+        assert vr.est_rate == pytest.approx(self.LIVE, abs=1e-4)
+        assert _slot(cache)["display_model"]["generation"] == 1, "现算用的是参数快照这一代"
+
+    def test_after_the_capture_the_page_shows_the_recorded_prediction(self, lab):
+        _pin(CODE, "lab_track_beta")
+        cache, eng = _cache(), LiveMonitorEngine()
+        self._go(cache, self._at(15, 3), eng, sh000300=self.AT_CLOSE)
+        self._capture(lab)
+        rounds = ((self._at(15, 6), self.AT_CLOSE), (self._at(20, 35), self.BASE_SWITCHED),
+                  (self._at(23, 59), self.BASE_SWITCHED), (self._at(8, 30, day=22), self.BASE_SWITCHED))
+        for moment, quote in rounds:
+            self._frozen(self._go(cache, moment, eng, sh000300=quote), cache)
+        entry = cache[CODE]
+        assert evaluation.record_error_history(entry, SESSION, 6.4, "拟合")
+        row = entry["error_history"][-1]
+        assert row["diff_display"] == pytest.approx(self.FROZEN - 6.4, abs=1e-4), "配对用的是记账台那条预测"
+        assert row["display_model"] == self.MODEL and row["display_taken_over"] is True
+        assert row["est_display_base"] == pytest.approx(1.0)
+
+    def test_a_new_process_and_an_older_cache_copy_read_the_same_prediction(self, lab):
+        """换进程(重启、发版、构建子进程新起)、首页在较早的缓存副本上重算:读的都是记录层里那一条,不靠缓存里存着什么。"""
+        _pin(CODE, "lab_track_beta")
+        before = _cache()
+        self._go(before, self._at(14, 0), sh000300={"iopv": 1.03, "ref_nav": 1.0})     # 采样之前的缓存:盘中的章
+        assert _slot(before)["display_rate"] == pytest.approx(0.94 * 3.0, abs=1e-4)
+        self._capture(lab)
+        for moment in (self._at(15, 20), self._at(15, 30), self._at(20, 35)):
+            copied = copy.deepcopy(before)
+            self._frozen(self._go(copied, moment, LiveMonitorEngine(), sh000300=self.BASE_SWITCHED), copied)
+        cd.reset_cache()
+        reloaded = json.loads(json.dumps(before))
+        self._frozen(self._go(reloaded, self._at(20, 40), LiveMonitorEngine(), sh000300=self.BASE_SWITCHED), reloaded)
+
+    def test_a_day_the_lab_did_not_capture_ends_on_the_current_algorithm(self, caplog):
+        _pin(CODE, "lab_track_beta")
+        cache, eng = _cache(), LiveMonitorEngine()
+        vr = self._go(cache, self._at(15, 29), eng, sh000300=self.AT_CLOSE)
+        assert vr.est_rate == pytest.approx(self.LIVE, abs=1e-4), "收盘采样窗口结束之前照常现算"
+        with caplog.at_level(logging.INFO, logger="core.engine.monitor"):
+            for moment in (self._at(15, 30), self._at(20, 35), self._at(8, 30, day=22)):
+                self._current(self._go(cache, moment, eng, sh000300=self.BASE_SWITCHED), cache)
+        assert [r.getMessage() for r in caplog.records if "记账台候选展示" in r.getMessage()] == [
+            f"记账台候选展示未生效 {CODE}: {cd.REASON_LIVE_CLOSED}"], "原因只在状态变化时记一条"
+
+    def test_captured_day_without_a_prediction_for_the_candidate_uses_the_current_algorithm(self, lab):
+        """这一批里所选候选被跳过(采样时缺腿):沿用现行算法——行情齐全也不现算,不降级到跟踪型。"""
+        _pin(CODE, "lab_combo_core")
+        self._capture(lab, preds={"lab_track_beta": self.FROZEN}, skipped={"lab_combo_core": "missing_leg:sh000905"})
+        cache, eng = _cache(), LiveMonitorEngine()
+        for moment in (self._at(15, 6), self._at(20, 35)):
+            self._current(self._go(cache, moment, eng, sh000300=self.AT_CLOSE), cache)
+        assert eng._champion_state[CODE] == "missing_leg:sh000905"
+
+    def test_changing_the_switch_after_the_capture_reads_the_other_candidates_prediction(self, lab):
+        _pin(CODE, "lab_track_beta")
+        self._capture(lab)
+        cache, eng = _cache(), LiveMonitorEngine()
+        self._frozen(self._go(cache, self._at(20, 35), eng, sh000300=self.BASE_SWITCHED), cache)
+        _pin(CODE, "lab_combo_core")
+        vr = self._go(cache, self._at(20, 36), eng, sh000300=self.BASE_SWITCHED)
+        assert vr.est_source == "记账台·组合" and vr.est_rate == pytest.approx(1.31)
+        assert _slot(cache)["display_model"] == {**COMBO_MODEL, "generation": 4, "segment": 2}
+        display_switch.change(CODE, mode="off", since="2026-10-21", updated_at="t3", execute=True)
+        self._current(self._go(cache, self._at(20, 37), eng, sh000300=self.BASE_SWITCHED), cache)
+
+    def test_a_passing_ledger_read_error_costs_one_round_only(self, lab, monkeypatch):
+        """记录层有一次读盘出错:那一轮沿用现行算法;记录没动过,下一轮照样读得出来、章照样盖回去。"""
+        _pin(CODE, "lab_track_beta")
+        self._capture(lab)
+        cache, eng = _cache(), LiveMonitorEngine()
+        self._frozen(self._go(cache, self._at(20, 35), eng, sh000300=self.BASE_SWITCHED), cache)
+        cd.reset_cache()                                               # 这个进程还没读过这一批
+        real, failing = cd._read_latest_batch, [True]
+
+        def flaky(lab_name, ledger):
+            if failing[0]:
+                raise OSError("io")
+            return real(lab_name, ledger)
+
+        monkeypatch.setattr(cd, "_read_latest_batch", flaky)
+        self._current(self._go(cache, self._at(20, 36), eng, sh000300=self.BASE_SWITCHED), cache)
+        failing[0] = False
+        self._frozen(self._go(cache, self._at(20, 37), eng, sh000300=self.BASE_SWITCHED), cache)
+        entry = cache[CODE]
+        assert evaluation.record_error_history(entry, SESSION, 6.4, "拟合")
+        assert entry["error_history"][-1]["diff_display"] == pytest.approx(self.FROZEN - 6.4, abs=1e-4)

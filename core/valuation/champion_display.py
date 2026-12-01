@@ -14,10 +14,19 @@
 **与记账口径的差别**(合同 3.2):页面是盘中实时的,记账是收盘截面冻结的;主服务行情没有昨收,因子涨跌用
 行情自带的两位小数涨跌幅;展示不核参数快照是否在记录层登记过。冠军的资格只看记录层里的合格样本。
 
-**三个实例两种取法**:境内实例(``cn``)用本轮实时行情现算(``live_rate``)。港股、美股截面(``hk`` / ``us``)
+**三个实例两种取法**:境内实例(``cn``)盘中用本轮实时行情现算(``live_rate``)。港股、美股截面(``hk`` / ``us``)
 的候选用的是日线口径的场次事实(上一场收盘到这一场收盘,带公司行动核对与汇率中间价),盘中算不了;
 它们取记账台收盘后冻结进记录层的那条预测(``frozen_rate``)——展示值与记账的预测是同一个数,
 采样之前(盘中)沿用现行算法。统一入口 ``display_value``。
+
+**境内实例收盘采样之后也取冻结的预测**:跟踪型候选的锚是场内 ETF 时,用的是参考净值 ÷ 行情行里的「最新已公布
+单位净值」。这个净值盘中是前一日的,当晚 ETF 公布当天净值后会换成当天的(各只时点不同),此后再现算就退化成
+接近 0。所以现算只做到记账台采下这个净值日的收盘截面为止:最近一批采样的目标净值日就是本轮的目标日(``captured``)
+之后,展示值与港股、美股一样取记录层里那条预测——它在记录层里不会变,哪一轮、哪个进程、在哪一份缓存副本上
+重算,读到的都是同一个数,主服务自己不保存「收盘值」。这一批里没有这只基金这个候选的合格预测(只记诊断、
+候选被跳过)就沿用现行算法,不现算、也不降级。记账台当天没采成:现算到收盘采样窗口结束
+(``contract.CAPTURE_WINDOW_END_HHMM``,过了这个时刻当天不会再采),之后沿用现行算法(``REASON_LIVE_CLOSED``)。
+净值恒定型不靠行情,始终走现算那条路。
 
 **缺腿降级**(方案第 5 节、8.1):所选候选有权重的因子缺行情时不临时改权重,直接降到同一实例的跟踪型候选;
 跟踪型也给不出才沿用现行算法。降级那一轮的来源证据、展示身份、标签都是实际展示的跟踪型候选的。
@@ -26,7 +35,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from threading import RLock
 
@@ -42,13 +51,17 @@ from core.valuation.champion_model import (  # noqa: F401  (主估值函数与�
 logger = logging.getLogger(__name__)
 
 # 来源标签、display_model 的校验与展示误差的筛选在 champion_model(不触运行时配置的那一半)。
-LIVE_LABS = ("cn",)                 # 用本轮实时行情现算
-FROZEN_LABS = ("hk", "us")          # 取记账台收盘后冻结进记录层的预测
+LIVE_LABS = ("cn",)                 # 盘中用本轮实时行情现算;记账台采下收盘截面之后取冻结的预测
+FROZEN_LABS = ("hk", "us")          # 只取记账台收盘后冻结进记录层的预测
 DISPLAY_LABS = LIVE_LABS + FROZEN_LABS
 # 缺腿时依次试的跟踪型候选(带系数的在前,系数 1 的对照垫底)
 _TRACKING_FALLBACK = {"cn": ("lab_track_beta", "lab_track_unit")}
+# 境内实例过了目标净值日的收盘采样窗口、记账台又没有采下这一天:不再现算,沿用现行算法
+REASON_LIVE_CLOSED = "live_window_closed"
+_BEIJING = timezone(timedelta(hours=8))
 _FROZEN_TAIL_BYTES = 4 * 1024 * 1024    # 找最近一批采样时最多读记录文件尾部这么多字节
 _FROZEN: dict = {}
+_FROZEN_FAILED: dict = {}               # 最近一次读盘失败(只为同一种失败不重复记日志)
 
 _LOCK = RLock()
 _SNAPSHOTS: dict = {}
@@ -157,6 +170,7 @@ def reset_cache() -> None:
     with _LOCK:
         _SNAPSHOTS.clear()
         _FROZEN.clear()
+        _FROZEN_FAILED.clear()
 
 
 def _fund_params(snapshot, code, name):
@@ -221,11 +235,20 @@ def _lab_quote(quote: dict) -> dict:
     return shaped
 
 
+def live_closed(target_compact: str, now: datetime) -> bool:
+    """境内实例对 ``target_compact`` 这个净值日是不是已经过了能现算的时候:目标日当天的收盘采样窗口结束之后
+    (含之后的任何一天)。只看北京时间的墙钟,时刻与记账台境内采样同一份;没带时区的时刻按北京时间读。"""
+    from core.candidate_lab import contract
+    local = now.replace(tzinfo=_BEIJING) if now.tzinfo is None else now.astimezone(_BEIJING)
+    return (local.strftime("%Y%m%d"), local.strftime("%H%M")) >= (target_compact, contract.CAPTURE_WINDOW_END_HHMM)
+
+
 def live_rate(code, choice: Choice, *, anchor, prices, target_compact: str, now: datetime, quote_is_live):
     """用本轮行情算所选候选的涨跌幅 → ``(涨跌幅 | None, 原因, display_model | None)``。
 
     任何一环不满足都返回 None 与原因,调用方沿用现行算法;不临时改权重。唯一的例外是组合型缺腿(``missing_leg*``):
     降到同一实例的跟踪型候选(``_TRACKING_FALLBACK``),原因以 ``degraded:`` 开头,来源证据是实际展示的那个候选。
+    过了目标净值日的收盘采样窗口不再现算(``REASON_LIVE_CLOSED``,见模块说明;净值恒定型不靠行情,不受此限)。
     """
     if choice.lab not in LIVE_LABS:
         return None, "lab_not_live", None
@@ -243,6 +266,8 @@ def live_rate(code, choice: Choice, *, anchor, prices, target_compact: str, now:
         # 净值恒定型(摊余成本法货币基金):单位净值不动,不需要行情也不需要参数。
         from core.candidate_lab import models
         return models.predict_constant(), "", display_model(choice, 0)
+    if live_closed(target_compact, now):
+        return None, REASON_LIVE_CLOSED, None
     snapshot, note = load_snapshot(choice.lab)
     if snapshot is None:
         return None, f"no_snapshot:{note}", None
@@ -294,10 +319,19 @@ def live_rate(code, choice: Choice, *, anchor, prices, target_compact: str, now:
     return None, reason, None
 
 
+def _contract_digest(lab: str) -> str:
+    """这个实例现在的记账合同摘要(境内实例与港股、美股截面各有各的合同)。"""
+    if lab in LIVE_LABS:
+        from core.candidate_lab import contract
+        return contract.contract_digest()
+    from core.candidate_lab import overseas
+    return overseas.contract_digest(overseas.LABS[lab])
+
+
 def _read_latest_batch(lab: str, ledger):
     """记录层里最近一批采样 → ``({"target_date", "seq", "captured_at", "funds": {代码: 预测正文}}, "ok")``
     或 ``(None, 说明)``。一次采样是「一条批次记录 + 各基金的预测」连着追加的,从后往前读到批次记录为止。"""
-    from core.candidate_lab import overseas
+    expected = _contract_digest(lab)
     funds = {}
     for row in ledger.tail_records(_FROZEN_TAIL_BYTES):
         kind, body = row["kind"], row["body"]
@@ -306,7 +340,7 @@ def _read_latest_batch(lab: str, ledger):
             if isinstance(code, str):
                 funds.setdefault(code, body)
         elif kind == "batch":
-            if body.get("contract_digest") != overseas.contract_digest(overseas.LABS[lab]):
+            if body.get("contract_digest") != expected:
                 return None, "contract_mismatch"       # 这一批是按别的候选定义记的:不拿来展示
             target = body.get("target_date")
             if not isinstance(target, str):
@@ -323,6 +357,8 @@ def latest_batch(lab: str):
 
     只核读到的那一段记录(每条的校验值、相邻衔接、最新一条对链头),不重算整条校验链——那要读完整条记录,
     热路径不做;完整核对在记账台自己的任务里。任何异常都当作「没有」,沿用现行算法。
+    读盘出错(``OSError``)可能只是一时的:这一次当作没有,不按链头的时间戳记住,下一次调用重读——
+    否则一次读盘失败会让这个进程直到记录再有追加之前都读不到这一批。
     """
     store = _store(lab)
     ledger = store.ledger()
@@ -334,6 +370,11 @@ def latest_batch(lab: str):
             return cached[1], cached[2]
         try:
             batch, note = _read_latest_batch(lab, ledger) if stamp is not None else (None, "no_ledger")
+        except OSError as exc:                       # 读盘出错:不记住,下一次调用重读;同一种失败只记一条日志
+            if _FROZEN_FAILED.get(key) != (stamp, type(exc).__name__):
+                _FROZEN_FAILED[key] = (stamp, type(exc).__name__)
+                logger.error("记账台记录读盘出错(%s:%s),本次沿用现行算法,下次调用重读", lab, type(exc).__name__)
+            return None, f"unreadable:{type(exc).__name__}"
         except Exception as exc:                     # 记账台文件的任何异常都不该打断页面估值
             logger.error("记账台记录读取失败(%s:%s),沿用现行算法", lab, type(exc).__name__)
             batch, note = None, f"unreadable:{type(exc).__name__}"
@@ -341,13 +382,22 @@ def latest_batch(lab: str):
         return batch, note
 
 
+def captured(lab: str, target_compact) -> bool:
+    """记账台这个实例最近一批采样采的是不是 ``target_compact`` 这个净值日(读不到记录、记录不是按现行合同记的 = 不是)。"""
+    if not isinstance(target_compact, str) or len(target_compact) != 8 or not target_compact.isdigit():
+        return False
+    batch, _note = latest_batch(lab)
+    return batch is not None and batch["target_date"] == f"{target_compact[:4]}-{target_compact[4:6]}-{target_compact[6:]}"
+
+
 def frozen_rate(code, choice: Choice, *, target_compact: str):
-    """港股、美股截面的候选:取记账台收盘后冻结的那条预测 → ``(涨跌幅 | None, 原因, display_model | None)``。
+    """取记账台收盘后冻结的那条预测 → ``(涨跌幅 | None, 原因, display_model | None)``。港股、美股截面的候选只有
+    这一条路;境内实例的候选在记账台采下收盘截面之后走它(``display_value``)。
 
     只认最近一批采样,且它的目标净值日正是现行算法本轮的目标日、这只基金那条预测是合格的(不是只记诊断的);
     其余情形(盘中还没采样、多场净值日没有预测、候选当天被跳过)都沿用现行算法。
     """
-    if choice.lab not in FROZEN_LABS:
+    if choice.lab not in DISPLAY_LABS:
         return None, "lab_not_frozen", None
     spec = registry.lab_candidate(choice.lab, choice.candidate)
     if spec is None or spec.formula_version != choice.formula_version:
@@ -383,10 +433,14 @@ def display_value(code, choice: Choice, *, anchor, prices, target_compact: str, 
     """所选候选本轮的展示值 → ``(涨跌幅 | None, 原因, display_model | None)``,主估值函数只调这一个入口。
 
     涨跌幅不是 None 而原因以 ``degraded:`` 开头 = 缺腿降级到了跟踪型候选(``display_model`` 是实际展示的那个)。
+    境内实例:记账台已经采下目标净值日的收盘截面 → 取冻结的预测(没有合格预测就返回 None,不现算);
+    还没采 → 现算,过了收盘采样窗口返回 None 与 ``REASON_LIVE_CLOSED``。净值恒定型始终现算。
     """
     if choice.lab in LIVE_LABS:
         if overseas_source:
             return None, "overseas_source_not_supported", None
+        if choice.family != "constant" and captured(choice.lab, target_compact):
+            return frozen_rate(code, choice, target_compact=target_compact)
         return live_rate(code, choice, anchor=anchor, prices=prices, target_compact=target_compact,
                          now=now, quote_is_live=quote_is_live)
     if choice.lab in FROZEN_LABS:
