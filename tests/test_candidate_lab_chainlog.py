@@ -308,6 +308,27 @@ def test_tail_records_crosses_into_the_previous_month(tmp_path):
     assert [row["kind"] for row in log.tail_records()] == ["nav_obs", "batch"]
 
 
+def test_tail_records_refuses_to_end_quietly_when_older_segments_are_not_listed(tmp_path, monkeypatch):
+    """窗口没用完、段文件却读完了,而最早读到的还不是第一条记录:更早的段文件没列出来。悄悄读完会让只读方把
+    「没读全」当成「就这么多」(主服务会据此认定没有批次)。"""
+    log = _log(tmp_path)
+    log.append([("batch", {"n": 1})], now=datetime(2026, 11, 30, 7, 5, tzinfo=timezone.utc))
+    log.append([("nav_obs", {"rows": []})], now=datetime(2026, 12, 1, 16, 0, tzinfo=timezone.utc))
+    older, newer = log.segments()
+    monkeypatch.setattr(ChainLog, "segments", lambda self: [newer])        # 目录没列全:少了更早的那个月
+    rows = log.tail_records()
+    assert next(rows)["kind"] == "nav_obs", "读得到的那一段照常给"
+    with pytest.raises(ChainError, match="没读到"):
+        next(rows)
+    monkeypatch.setattr(ChainLog, "segments", lambda self: [])              # 目录一时列不出来
+    with pytest.raises(ChainError, match="没读到"):
+        list(log.tail_records())
+    monkeypatch.setattr(ChainLog, "segments", lambda self: [older, newer])
+    assert [row["seq"] for row in log.tail_records(max_bytes=newer.stat().st_size)] == [2], \
+        "窗口用完了才停的:不算没读全"
+    assert [row["seq"] for row in log.tail_records()] == [2, 1]
+
+
 def test_tail_records_stops_at_uncommitted_bytes_and_rejects_damage(tmp_path):
     log = _log(tmp_path)
     log.append([("batch", {"n": 1}), ("fund_prediction", {"code": "000001"})], now=T0)

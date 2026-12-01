@@ -1279,11 +1279,12 @@ class TestLedgerSelectionUnderNoEstimate:
 
 
 class TestDomesticFrozenAfterCapture:
-    """境内候选:记账台采下目标净值日的收盘截面之后,页面取记录层里那条预测,不再用行情现算。
+    """境内候选:过了目标净值日的收盘采样窗口(15:30),页面取记录层里那条预测,不再用行情现算。
 
     锚是场内 ETF 时,跟踪型候选用的是参考净值 ÷ 行情行里的「最新已公布单位净值」:后者盘中是前一日的,当晚 ETF
     公布净值后换成当天的,此后再现算就退化成接近 0,还会随配对记进展示误差。测试借锚的那一行带上这两个字段来
-    表示 ETF 行。主服务自己不保存「收盘值」:记录层里那条预测不会变,哪一轮、哪个进程、哪一份缓存副本读到的都一样。
+    表示 ETF 行。主服务自己不保存「收盘值」:记录层里那条预测不会变,哪一遍、哪个进程、哪一份缓存副本读到的都一样。
+    换班的时刻是固定的,不跟着批次落盘(15:05)的时刻走;一遍估值按它开始的那一刻算。
     """
 
     AT_CLOSE = {"iopv": 1.07, "ref_nav": 1.0, "time": "1500"}           # 行内净值还是前一日的 → +7%
@@ -1330,7 +1331,10 @@ class TestDomesticFrozenAfterCapture:
         assert slot["display_source"] == "拟合" and slot["display_rate"] == pytest.approx(1.0)
         assert "display_model" not in slot and slot["display_policy_version"] == _DISPLAY_POLICY_VERSION
 
-    def test_before_the_capture_the_page_follows_the_quotes(self):
+    def test_until_the_capture_window_is_over_the_page_follows_the_quotes(self, lab):
+        """Review P1:批次落盘不是换班的信号。批次落盘之后、窗口结束之前照常现算——跟着批次换班,就有「这一遍算的
+        时候还没落盘、存盘的时候已经落了」的缝。这段时间算出的是收盘之后、净值基期更换之前的有效值:下一遍估值
+        之前净值就到了的话,配对用的就是它。"""
         _pin(CODE, "lab_track_beta")
         cache, eng = _cache(), LiveMonitorEngine()
         vr = self._go(cache, self._at(10, 0), eng, sh000300={"iopv": 1.03, "ref_nav": 1.0})
@@ -1338,13 +1342,21 @@ class TestDomesticFrozenAfterCapture:
         vr = self._go(cache, self._at(15, 3), eng, sh000300=self.AT_CLOSE)       # 收盘采样窗口里,记账台还没采
         assert vr.est_rate == pytest.approx(self.LIVE, abs=1e-4)
         assert _slot(cache)["display_model"]["generation"] == 1, "现算用的是参数快照这一代"
+        self._capture(lab)
+        for moment in (self._at(15, 6), self._at(15, 29)):
+            vr = self._go(cache, moment, eng, sh000300=self.AT_CLOSE)
+            assert vr.est_source == "记账台·跟踪" and vr.est_rate == pytest.approx(self.LIVE, abs=1e-4)
+            assert _slot(cache)["display_model"]["generation"] == 1
+        entry = copy.deepcopy(cache[CODE])
+        assert evaluation.record_error_history(entry, SESSION, 6.4, "拟合")
+        assert entry["error_history"][-1]["diff_display"] == pytest.approx(self.LIVE - 6.4, abs=1e-4)
 
-    def test_after_the_capture_the_page_shows_the_recorded_prediction(self, lab):
+    def test_after_the_capture_window_the_page_shows_the_recorded_prediction(self, lab):
         _pin(CODE, "lab_track_beta")
         cache, eng = _cache(), LiveMonitorEngine()
         self._go(cache, self._at(15, 3), eng, sh000300=self.AT_CLOSE)
         self._capture(lab)
-        rounds = ((self._at(15, 6), self.AT_CLOSE), (self._at(20, 35), self.BASE_SWITCHED),
+        rounds = ((self._at(15, 30), self.AT_CLOSE), (self._at(20, 35), self.BASE_SWITCHED),
                   (self._at(23, 59), self.BASE_SWITCHED), (self._at(8, 30, day=22), self.BASE_SWITCHED))
         for moment, quote in rounds:
             self._frozen(self._go(cache, moment, eng, sh000300=quote), cache)
@@ -1362,7 +1374,7 @@ class TestDomesticFrozenAfterCapture:
         self._go(before, self._at(14, 0), sh000300={"iopv": 1.03, "ref_nav": 1.0})     # 采样之前的缓存:盘中的章
         assert _slot(before)["display_rate"] == pytest.approx(0.94 * 3.0, abs=1e-4)
         self._capture(lab)
-        for moment in (self._at(15, 20), self._at(15, 30), self._at(20, 35)):
+        for moment in (self._at(15, 30), self._at(15, 31), self._at(20, 35)):
             copied = copy.deepcopy(before)
             self._frozen(self._go(copied, moment, LiveMonitorEngine(), sh000300=self.BASE_SWITCHED), copied)
         cd.reset_cache()
@@ -1385,7 +1397,7 @@ class TestDomesticFrozenAfterCapture:
         _pin(CODE, "lab_combo_core")
         self._capture(lab, preds={"lab_track_beta": self.FROZEN}, skipped={"lab_combo_core": "missing_leg:sh000905"})
         cache, eng = _cache(), LiveMonitorEngine()
-        for moment in (self._at(15, 6), self._at(20, 35)):
+        for moment in (self._at(15, 30), self._at(20, 35)):
             self._current(self._go(cache, moment, eng, sh000300=self.AT_CLOSE), cache)
         assert eng._champion_state[CODE] == "missing_leg:sh000905"
 
@@ -1440,6 +1452,20 @@ class TestDomesticFrozenAfterCapture:
         self._frozen(self._go(cache, self._at(20, 38), eng, sh000300=self.BASE_SWITCHED), cache)
         assert eng._champion_state[CODE] == "active", "读得出来了:照常取记录里的预测"
 
+    def test_unreadable_ledger_right_after_the_window_keeps_the_value_computed_at_the_close(self, lab, monkeypatch):
+        """窗口结束后的头一遍就读不到记录:槽里是窗口结束之前现算的章(收盘时的有效值),原样沿用;读得出来再换。"""
+        _pin(CODE, "lab_track_beta")
+        self._capture(lab)
+        cache, eng = _cache(), LiveMonitorEngine()
+        self._go(cache, self._at(15, 10), eng, sh000300=self.AT_CLOSE)
+        failing = self._failing_reads(monkeypatch)
+        for moment in (self._at(15, 30), self._at(20, 35)):
+            vr = self._go(cache, moment, eng, sh000300=self.BASE_SWITCHED)
+            assert vr.est_source == "记账台·跟踪" and vr.est_rate == pytest.approx(self.LIVE, abs=1e-4), "不现算,也不换成现行算法"
+            assert eng._champion_state[CODE] == cd.REASON_HELD
+        failing[0] = False
+        self._frozen(self._go(cache, self._at(20, 36), eng, sh000300=self.BASE_SWITCHED), cache)
+
     def test_unreadable_ledger_round_without_a_stamp_to_keep_uses_the_current_algorithm(self, lab, monkeypatch):
         _pin(CODE, "lab_track_beta")
         self._capture(lab)
@@ -1453,32 +1479,56 @@ class TestDomesticFrozenAfterCapture:
         _pin(CODE, "lab_track_beta")
         self._current(self._go(stamped, self._at(20, 35), eng, sh000300=self.BASE_SWITCHED), stamped)
 
-    def test_capture_landing_during_a_round_does_not_split_the_round(self, lab):
-        """Review P1:采样在一轮估值途中落盘。这一轮里先估的按采样之前的算、后估的取冻结的预测,同一轮就交出
-        两套数。主估值循环一遍只读一次记录:这一遍照旧,下一遍才整轮换成冻结的预测。"""
-        _pin(CODE, "lab_track_beta")
-        eng, moment = LiveMonitorEngine(), self._at(15, 4)
-        funds = [{"code": CODE, "name": "测试沪深300指数"}, {"code": CODE, "name": "测试沪深300指数"}]
-        real, landed = eng._estimate_fund, []
+    FUNDS = [{"code": CODE, "name": "测试沪深300指数"}, {"code": CODE, "name": "测试沪深300指数"}]
+
+    def _one_pass(self, eng, clock, *, between=None):
+        """主估值循环跑一遍(两只基金)→ 各只的展示值。``clock`` 是每次取钟的返回值(函数);``between`` 在估完
+        第一只之后调一次。"""
+        real, done = eng._estimate_fund, []
 
         def estimate(item, *args, **kwargs):
             row = real(item, *args, **kwargs)
-            if not landed:
-                landed.append(self._capture(lab))                      # 估完第一只,记账台采完了
+            if between is not None and not done:
+                done.append(between())
             return row
 
-        def one_pass(cache):
-            with patch.object(monitor_module, "_bjt_now_aware", return_value=moment), \
-                    patch.object(monitor_module, "_now_bjt", return_value=moment.replace(tzinfo=None)), \
-                    patch.object(eng, "_anchor_traded_today", return_value=True), \
-                    patch.object(eng, "_estimate_fund", estimate), eng.cycle_scope():
-                rows = eng._estimate_cycle_results(funds, cache, _prices(sh000300=self.AT_CLOSE), {}, SESSION,
-                                                   set(), {})
-                assert eng._cycle_frozen_batches is None, "一遍结束就摘掉:下一遍、单独估一只基金都重新读"
-                return [row["est_rate"] for row in rows]
+        fixed = self._at(15, 0).replace(tzinfo=None)
+        with patch.object(monitor_module, "_bjt_now_aware", side_effect=clock), \
+                patch.object(monitor_module, "_now_bjt", return_value=fixed), \
+                patch.object(eng, "_anchor_traded_today", return_value=True), \
+                patch.object(eng, "_estimate_fund", estimate), eng.cycle_scope():
+            rows = eng._estimate_cycle_results(self.FUNDS, _cache(), _prices(sh000300=self.AT_CLOSE), {}, SESSION,
+                                               set(), {})
+            assert eng._cycle_frozen_batches is None and eng._cycle_champion_now is None, \
+                "一遍结束就摘掉:下一遍、单独估一只基金都重新取"
+            return [row["est_rate"] for row in rows]
 
-        assert one_pass(_cache()) == [pytest.approx(self.LIVE, abs=1e-4)] * 2, "这一遍:两只都按采样之前的算"
-        assert one_pass(_cache()) == [pytest.approx(self.FROZEN)] * 2, "下一遍:整轮取冻结的预测"
+    def test_a_pass_running_across_the_end_of_the_window_treats_every_fund_alike(self, lab):
+        """Review P1:一遍估值途中钟走过了窗口结束的时刻。每只基金各取各的钟的话,先估的现算、后估的取冻结的预测,
+        同一遍就交出两套数。一遍按它开始的那一刻算:这一遍照旧现算,下一遍才整遍换成冻结的预测。"""
+        _pin(CODE, "lab_track_beta")
+        self._capture(lab)
+        eng, asked = LiveMonitorEngine(), []
+
+        def crossing():
+            asked.append(1)
+            return self._at(15, 29) if len(asked) == 1 else self._at(15, 31)
+
+        assert self._one_pass(eng, crossing) == [pytest.approx(self.LIVE, abs=1e-4)] * 2, "这一遍:两只都现算"
+        assert self._one_pass(eng, lambda: self._at(15, 31)) == [pytest.approx(self.FROZEN)] * 2, "下一遍:整遍取冻结的预测"
+
+    def test_records_appended_during_a_pass_do_not_split_the_pass(self, lab):
+        """Review P1:记录在一遍估值途中有了追加(这里是批次在窗口结束之后才落盘,记账台自己的异常)。主估值循环
+        一遍只读一次记录:这一遍两只都按追加之前的算,下一遍才整遍换成冻结的预测。"""
+        _pin(CODE, "lab_track_beta")
+        eng = LiveMonitorEngine()
+
+        def late():
+            return self._at(15, 31)
+
+        assert self._one_pass(eng, late, between=lambda: self._capture(lab)) == [pytest.approx(1.0)] * 2, \
+            "这一遍:两只都沿用现行算法"
+        assert self._one_pass(eng, late) == [pytest.approx(self.FROZEN)] * 2, "下一遍:整遍取冻结的预测"
 
     def test_changing_the_anchor_after_the_capture_stops_showing_the_old_anchors_prediction(self, lab):
         """Review P1:记录里那条预测是对着采样时的锚算的。基金换了锚,它就不该再展示、也不该进展示误差。"""

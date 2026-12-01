@@ -275,6 +275,8 @@ class ChainLog:
         后一条的 ``prev`` 等于它的校验值)。读到窗口开头就停,所以拿到的是「最近的一段」,不保证更早的内容完好。
         给只需要最近一批的只读方用(主服务取最近一批冻结预测);完整核对仍是 ``iter_records`` / ``verify``。
         不拿写锁:链头是原子替换的,读到哪一版链头就只读它之前的内容。
+        窗口没用完、段文件却读完了,而最早读到的还不是第一条记录:更早的段文件没列出来(目录一时列不全或
+        文件缺失),报错——悄悄读完会让调用方把「没读全」当成「就这么多」。
         """
         head = self.read_head()
         if head is None:
@@ -309,6 +311,8 @@ class ChainLog:
             budget -= limit - start
             if start > 0 or budget <= 0:
                 return
+        if expect_seq != 0:
+            raise ChainError(f"第 {expect_seq} 条及更早的记录没读到(段文件没列全或缺失)")
 
     def _quick_check(self):
         """写入前的快速检查:链头、文件长度、最后一条记录、另存的链头。不重算整条链。"""
