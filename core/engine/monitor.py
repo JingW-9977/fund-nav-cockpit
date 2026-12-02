@@ -692,6 +692,27 @@ class _NavPoll:
         self.retry_m: float | None = None
 
 
+# 待结算买卖在等目标日的净值(当前净值日 < 买卖日)是正常等待，每轮刷新都会走到。同一笔等待(方向、基金、买卖日、
+# 当前净值日)只在第一次出现时记一条普通信息，不再每轮记一条警告把真警报淹掉;净值日前进后照常再记一条。
+# 键集合有上限，满了清空重来(最多多记一轮)，不随进程运行时间一直增长。
+_SETTLE_WAIT_LOGGED: set[tuple] = set()
+_SETTLE_WAIT_LOGGED_LIMIT = 4096
+_SETTLE_WAIT_LOCK = Lock()
+
+
+def _log_settle_wait(side, code, disp, nav_date, trade_date):
+    key = (side, code, trade_date, nav_date)
+    with _SETTLE_WAIT_LOCK:
+        if key in _SETTLE_WAIT_LOGGED:
+            return
+        if len(_SETTLE_WAIT_LOGGED) >= _SETTLE_WAIT_LOGGED_LIMIT:
+            _SETTLE_WAIT_LOGGED.clear()
+        _SETTLE_WAIT_LOGGED.add(key)
+    if side == "buy":
+        logger.info("买入结算跳过: %s nav_date(%s) < buy_date(%s), 等待最新净值", disp, nav_date, trade_date)
+    else:
+        logger.info("结算跳过: %s nav_date(%s) < sell_date(%s), 等待最新净值", disp, nav_date, trade_date)
+
 class LiveMonitorEngine:
     _cycle_holding_map = _cycle_attribute("holding")
     # 2026-10 holding_top10_v2 影子的篮子视图(raw 行 + 日韩覆盖身份报价,独立池产出;raw 仍只读
@@ -1410,7 +1431,7 @@ class LiveMonitorEngine:
                         remaining.append(ps)
                         continue
                     if nav_date < sell_date:
-                        logger.warning("结算跳过: %s nav_date(%s) < sell_date(%s), 等待最新净值", disp, nav_date, sell_date)
+                        _log_settle_wait("sell", code, disp, nav_date, sell_date)
                         remaining.append(ps)
                         continue
                     # v1.6.16(deep-audit):同日→act.nav;紧邻下一发布日(base_date==sell_date)→
@@ -1673,7 +1694,7 @@ class LiveMonitorEngine:
                         remaining.append(pb)
                         continue
                     if nav_date < buy_date:
-                        logger.warning("买入结算跳过: %s nav_date(%s) < buy_date(%s), 等待最新净值", disp, nav_date, buy_date)
+                        _log_settle_wait("buy", code, disp, nav_date, buy_date)
                         remaining.append(pb)
                         continue
                     resolved = self._resolve_settle_nav(act, nav_date, buy_date, code, exact_navs)
