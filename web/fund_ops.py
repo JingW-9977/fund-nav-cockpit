@@ -624,7 +624,7 @@ def _div_events_pages(start, today):
 def _collect_div_events_need(fund_list: FundViews, cache, fetched_ljjz=None, *, now=None):
     """锁外算出需要抓取官方分红记录的基金:[(code, mode, 起算日, 已缓存末日, 当前官净日)]。
 
-    fund_list 是加载边界校验过的读取视图(两个调用方:build_funds_payload / _build_positions_payload),
+    fund_list 是加载边界校验过的读取视图(两个调用方:_build_funds_payload / _build_positions_payload),
     code 恒为可用 str。
     mode=deep:没有记录或记录没覆盖到最早批次起算日;mode=incremental:已覆盖起算日，但没到当前
     官净日。处于退避期的基金不列入(cache-only 投影据此判断是否会触网)。"""
@@ -765,6 +765,10 @@ def _take_positions_copy(store, funds, source):
     return None
 
 
+# 视图上没有记下用户文件身份(没经过 `_overlaid_cache`)的哨兵：不能与「用户缓存文件不存在」的 None 混为一谈。
+_NO_USER_CACHE_IDENTITY = object()
+
+
 def _overlaid_cache(store, *, _view=None, _prepared=None):
     """v1.9.0:load_cache() deepcopy 视图 + 该用户私有三字段 overlay(T57:store 必传)。"""
     codes = config.current_cache_read_scope()
@@ -812,9 +816,10 @@ def _prefetch_buy_ljjz_locked(fund_list, fetched, store, *, _view=None, fetched_
     v1.9.0:buy_ljjz_map/info 是用户私有字段 —— 写 user_cache.json,
     全局 cache 文件不再承载(落盘前 extract 剥离,落完 overlay 回视图)。
     """
-    # 锁内仍核验版本及用户文件身份；漂移时重新载入，不能盲复用锁外视图。
+    # 锁内仍核验版本及用户文件身份；漂移时重新载入，不能盲复用锁外视图。没经过 `_overlaid_cache`
+    # (没记下用户文件身份)的视图一律重新载入：哨兵不等于任何文件身份，包括文件不存在时的 None。
     if (_view is not None and config.view_is_current(_view)
-            and getattr(_view, "user_cache_identity", None)
+            and getattr(_view, "user_cache_identity", _NO_USER_CACHE_IDENTITY)
             == dashboard_identity.file_identity(store.user_cache_file)):
         cache = _view
     else:
@@ -1186,7 +1191,9 @@ def normalize_fund(item, cache=None, weighted_navs=None, store=None):
     # T57:此时 store 必传(_overlaid_cache 守门),传了 cache 则不需要 store。判据是
     # `cache is None` 而非 falsy —— 显式传入的空 cache 应被尊重,不能悄悄换成读盘视图。
     if cache is None:
-        cache = _overlaid_cache(store)
+        # 本函数只按这只基金的代码取缓存:只读它自己的分片,不整读全站缓存(写链与详情每次只投影一只)。
+        with config.cache_read_scope((item["code"],)):
+            cache = _overlaid_cache(store)
     act = cache.get(item["code"], {}).get("actual") or {}
     shares = D(item.get("shares"))
     nav_raw = act.get("nav")
@@ -1220,6 +1227,16 @@ def normalize_fund(item, cache=None, weighted_navs=None, store=None):
 
 
 def build_funds_payload(fund_list, store):
+    """持仓列表投影只读本账户基金的缓存分片，作用域退出即恢复(与 `build_positions_payload` 同口径)。
+
+    不限定时每次请求要把全站缓存分片整读两遍(锁外一遍、锁内一遍),既慢又在进程里留下大块临时内存;
+    投影与预取只按本账户基金的代码取缓存，限定后结果不变。"""
+    codes = tuple(sorted(funds_schema.view_codes(fund_list)))
+    with config.cache_read_scope(codes):
+        return _build_funds_payload(fund_list, store)
+
+
+def _build_funds_payload(fund_list, store):
     # v1.6.16(deep-audit):网络抓取(LJJZ 预取)移到 CACHE_LOCK **外**,避免慢上游(单条最坏 ~16s)
     # 长时间独占缓存锁、阻塞 monitor 结算与所有 cache 读写。锁内只做 load→merge→save。
     # v1.9.0:缺口计算也要在 overlay 视图上做,否则用户已有的 buy_ljjz_map 会被误判缺失、每次重抓。
@@ -1238,7 +1255,8 @@ def build_funds_payload(fund_list, store):
         with CACHE_LOCK:
             record_stage("funds_cache_lock_wait", stage_elapsed_ms(started))
             with stage("funds_cache_lock_hold"):
-                cache = _prefetch_buy_ljjz_locked(fund_list, fetched, store=store,
+                # 锁外视图仍是最新(版本与用户文件身份都没变)时锁内直接复用，不再读第二遍;漂移时锁内重读。
+                cache = _prefetch_buy_ljjz_locked(fund_list, fetched, store=store, _view=overlaid,
                                                   fetched_events=fetched_events)
     # load_cache 返回独立 CacheSnapshot；锁外只读本轮快照，不共享可变全局对象。
     with stage("funds_project"):
