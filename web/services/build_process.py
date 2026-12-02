@@ -1,6 +1,6 @@
 """大范围首页构建进程隔离的执行协议(默认关闭；方案见 docs/ARCHITECTURE.md)。
 
-主进程用 `forkserver` 起一个常驻 builder 子进程，经一条 multiprocessing Pipe 双向通信：
+主进程用 `forkserver` 起一个可在空闲时回收的 builder 子进程，经一条 multiprocessing Pipe 双向通信：
 
 - 主进程 → builder:请求 `{"t": "req", "e": 代次, "rid": 请求编号, "kind", "payload"}`,builder 回 `res`;
 - builder → 主进程：同步调用 `call`(主进程回 `reply`)与单向通知 `note`,另每 5 s 发心跳 `hb`。
@@ -9,7 +9,8 @@
 主进程侧每代连接各有一条发送线程：调用方只把序列化好的消息入队，不在管道上阻塞，请求期限覆盖排队与发送；
 对端不读管道时由回收路径 shutdown 套接字解除阻塞。
 请求有期限：超时或 15 s 无心跳即判卡死，先 SIGTERM、5 s 后 SIGKILL 回收，作废代次，按 5 / 15 / 30 s
-退避重启；进程退出时一次唤醒该代次下全部等待者。本模块只管协议与生命周期，业务处理器由
+退避重启；进程退出时一次唤醒该代次下全部等待者。
+Linux 上空闲满 15 分钟且常驻内存至少 256 MiB 的 builder 正常退出，下次请求直接拉起。本模块只管协议与生命周期，业务处理器由
 `web.services.build_jobs` 在两端分别注册。`FC_BUILD_PROCESS=1` 才启动；未启动时一切照旧在主进程执行。
 """
 import itertools
@@ -36,6 +37,9 @@ HEARTBEAT_SECONDS = 5.0
 HEARTBEAT_STALE_SECONDS = 15.0
 TERMINATE_GRACE_SECONDS = 5.0
 RESTART_BACKOFF_SECONDS = (5.0, 15.0, 30.0)
+IDLE_RECLAIM_SECONDS = 15 * 60
+IDLE_RECLAIM_RSS_KIB = 256 * 1024
+IDLE_CHECK_SECONDS = 30
 CALL_WORKERS = 4
 BUILDER_WORKERS = 3
 
@@ -87,6 +91,21 @@ def min_funds() -> int:
         return max(1, int(os.environ.get(MIN_FUNDS_ENV, DEFAULT_MIN_FUNDS)))
     except ValueError:
         return DEFAULT_MIN_FUNDS
+
+
+def _resident_kib(pid: int) -> int | None:
+    """读取构建进程当前的常驻内存；没有 Linux 进程读数时保留进程。"""
+    try:
+        with (Path("/proc") / str(pid) / "status").open(encoding="ascii", errors="replace") as source:
+            for line in source:
+                if line.startswith("VmRSS:"):
+                    fields = line.split()
+                    if len(fields) == 3 and fields[1].isdigit() and fields[2] == "kB":
+                        return int(fields[1])
+                    break
+    except OSError:
+        pass
+    return None
 
 
 def describe_exception(exc: BaseException) -> dict:
@@ -165,6 +184,7 @@ class BuildProcessClient:
         self._pending = {}
         self._rids = itertools.count(1)
         self._last_seen = 0.0
+        self._last_work = 0.0
         self._ready_epoch = 0
         self._dead_at = None
         self._failures = 0
@@ -176,7 +196,7 @@ class BuildProcessClient:
         self._note_handlers = {}
         self._limits = {}
         self._in_flight = {}
-        self.counters = {"late_messages": 0, "restarts": 0, "killed": 0, "busy": 0}
+        self.counters = {"late_messages": 0, "restarts": 0, "killed": 0, "busy": 0, "idle_reclaims": 0}
 
     # ── 注册 ──────────────────────────────────────────────────────────────
     def register_call(self, name, handler) -> None:
@@ -325,15 +345,30 @@ class BuildProcessClient:
             if epoch != self._epoch or (self._proc is None and self._conn is None):
                 return False
             proc, conn, outbox = self._proc, self._conn, self._outbox
+            if reason == "idle_memory":
+                # 从请求登记到收尾都算在途，包括等待拉起、尚未进入 _pending 的时段。
+                # 与摘下进程同一把锁，新请求只能先占住旧进程或等下一代。
+                idle_seconds = self._clock() - self._last_work
+                if (self._stopping.is_set() or self._ready_epoch != epoch
+                        or any(self._in_flight.values()) or idle_seconds < IDLE_RECLAIM_SECONDS
+                        or not proc.is_alive()):
+                    return False
+                rss_kib = _resident_kib(proc.pid)
+                if rss_kib is None or rss_kib < IDLE_RECLAIM_RSS_KIB:
+                    return False
+                self.counters["idle_reclaims"] += 1
             self._proc = None
             self._conn = None
             self._outbox = None
-            if reason != "stopped":
+            if reason not in ("stopped", "idle_memory"):
                 self._dead_at = self._clock()
                 self._failures += 1
             if killed:
                 self.counters["killed"] += 1
             waiting = [p for p in self._pending.values() if p.epoch == epoch]
+        if reason == "idle_memory":
+            outbox.put(_dumps({"t": "stop", "e": epoch}))
+            proc.join(TERMINATE_GRACE_SECONDS)
         if conn is not None:
             _shutdown(conn)          # 唤醒阻塞的读写，不释放描述符：由接收线程退出时关闭(见 _receive)
         if outbox is not None:
@@ -343,6 +378,9 @@ class BuildProcessClient:
             pending.event.set()
         if proc is not None and proc.is_alive():
             self._reap(proc)
+        if reason == "idle_memory":
+            logger.info("builder 空闲回收 epoch=%d pid=%s 空闲=%.0fs 回收前常驻=%.1f MiB",
+                        epoch, proc.pid, idle_seconds, rss_kib / 1024)
         return True
 
     # ── 请求 ──────────────────────────────────────────────────────────────
@@ -377,6 +415,7 @@ class BuildProcessClient:
                 if rid is not None:
                     self._pending.pop(rid, None)
                 self._in_flight[kind] = max(0, self._in_flight.get(kind, 1) - 1)
+                self._last_work = self._clock()
 
     def pending_context(self, rid):
         with self._lock:
@@ -432,6 +471,7 @@ class BuildProcessClient:
             if kind == "ready":
                 with self._lock:
                     self._ready_epoch = epoch
+                    self._last_work = self._clock()
                 ready.set()
             elif kind == "res":
                 self._deliver(message)
@@ -481,6 +521,7 @@ class BuildProcessClient:
         outbox.put(data)
 
     def _watch(self) -> None:
+        next_idle_check = self._clock() + IDLE_CHECK_SECONDS
         while not self._stopping.wait(1.0):
             if self._watchdog is not threading.current_thread():
                 return           # stop 后又 start:旧看门狗让位给新的一条
@@ -492,6 +533,14 @@ class BuildProcessClient:
                          and self._clock() - self._last_seen > HEARTBEAT_STALE_SECONDS)
             if busy and stale:
                 self._kill(epoch, "heartbeat_stale")
+            elif self._clock() >= next_idle_check:
+                next_idle_check = self._clock() + IDLE_CHECK_SECONDS
+                # 回收期间新请求可登记，但要等旧进程退出才能拉起下一代；拉起中略过本次巡检。
+                if self._spawn_lock.acquire(blocking=False):
+                    try:
+                        self._on_exit(epoch, "idle_memory")
+                    finally:
+                        self._spawn_lock.release()
 
 
 class BuilderServer:

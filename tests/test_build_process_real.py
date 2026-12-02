@@ -8,6 +8,7 @@ import os
 import threading
 import time
 import uuid
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -17,6 +18,8 @@ from core import config
 from core.engine.monitor import observe_funds_writes
 from core.user_store import UserStore
 from core.valuation import display_evidence, evidence_gate
+from core.valuation.constants import _DISPLAY_POLICY_VERSION
+from core.valuation.display_evidence import record_display_batch
 from tests import build_process_entries
 from web import cache_only, cache_state
 from web.services import build_jobs, build_process as bp, monitor_service as ms
@@ -167,6 +170,39 @@ def test_fallback_evidence_is_checked_by_the_parent_writer(real, tmp_path, monke
     assert config.save_cache(view) == set()
     assert call("record_fallback", payload, deadline=10) == {"persisted": False, "reason": "evidence_gate_rejected"}
     assert len(real["evidence"]) == 1
+
+
+def test_idle_reclaim_resumes_evidence_in_new_process(real, tmp_path, monkeypatch):
+    """旧进程的预测已经落盘，新进程送到的官净仍能配回原样本。"""
+    client = real["client"]
+    monkeypatch.setattr(bp, "_resident_kib", lambda _pid: bp.IDLE_RECLAIM_RSS_KIB)
+    monkeypatch.setattr(display_evidence, "record_display_batch", record_display_batch)
+    path = tmp_path / "display_evidence.json"
+    monkeypatch.setattr(display_evidence, "DISPLAY_EVIDENCE_FILE", path)
+    captured = datetime.fromisoformat("2026-01-12T16:00:00+08:00")
+    monkeypatch.setattr(display_evidence, "now_bjt", lambda: captured)
+    code, day = "990091", "2026-01-12"
+
+    def record(source, rate, actual):
+        row = {"code": code, "effective_date": day, "est_source": source, "est_rate": rate, "actual": actual}
+        result = client.request("record_fallback", {"rows": [row], "fallback": None}, deadline=30)
+        assert result["persisted"] is True
+
+    record("拟合", 0.2, {"date": "2026-01-09", "rate": 0.0})
+    assert path.is_file() and code in display_evidence.load_display_evidence()["pending"]
+    old_proc = client._proc
+    monkeypatch.setattr(bp, "IDLE_CHECK_SECONDS", 0)
+    real["clock"].offset += bp.IDLE_RECLAIM_SECONDS + 1
+    # 由真实看门狗回收；下一笔请求走常规入口，既不拨退避时钟也不重试请求。
+    deadline = time.monotonic() + 15
+    while client.counters["idle_reclaims"] == 0 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert client.counters["idle_reclaims"] == 1
+    record("官方", 0.1, {"date": day, "rate": 0.1, "base_nav": "2.0"})
+    assert not old_proc.is_alive() and client._proc.pid != real["child_pid"]
+    assert client.counters["killed"] == 0 and client._failures == 0
+    history = display_evidence.display_histories(display_policy_version=_DISPLAY_POLICY_VERSION)[code]
+    assert [(row["estimate"], row["official"]) for row in history] == [(0.2, 0.1)]
 
 
 def test_hang_and_crash_are_recovered(real):
