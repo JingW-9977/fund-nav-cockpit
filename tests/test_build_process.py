@@ -8,6 +8,7 @@ import multiprocessing
 import queue
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -427,6 +428,80 @@ def test_dead_builder_not_yet_reported_wakes_old_waiters(make_client, gate):
     worker.join(5)
     assert errors and "exited" in errors[0]          # 旧代次的等待者被唤醒，不白等到期限
     assert client._failures == 1 and client._epoch == 1
+
+
+@pytest.mark.parametrize(("elapsed", "rss_kib", "expected"), [
+    (bp.IDLE_RECLAIM_SECONDS - 1, bp.IDLE_RECLAIM_RSS_KIB, False),
+    (bp.IDLE_RECLAIM_SECONDS, bp.IDLE_RECLAIM_RSS_KIB - 1, False),
+    (bp.IDLE_RECLAIM_SECONDS, None, False),
+    (bp.IDLE_RECLAIM_SECONDS, bp.IDLE_RECLAIM_RSS_KIB, True),
+])
+def test_idle_reclaim_limits(make_client, monkeypatch, elapsed, rss_kib, expected):
+    clock = _Clock()
+    monkeypatch.setattr(bp, "IDLE_CHECK_SECONDS", 3600)  # 此例直接触发巡检，精确核边界
+    monkeypatch.setattr(bp, "_resident_kib", lambda _pid: rss_kib)
+    client = make_client({"echo": _echo}, clock=clock)
+    client.request("echo", None, deadline=5)
+    clock.now += elapsed
+    assert client._on_exit(client._epoch, "idle_memory") is expected
+    assert client.procs[0].is_alive() is not expected
+    assert client.counters["killed"] == 0 and client._failures == 0
+
+
+def test_idle_reclaim_protects_request_before_send_and_until_completion(make_client, monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(bp, "IDLE_CHECK_SECONDS", 3600)
+    monkeypatch.setattr(bp, "_resident_kib", lambda _pid: bp.IDLE_RECLAIM_RSS_KIB)
+    def check_during_work(_server, rid, payload):
+        if payload == 7:
+            clock.now += bp.IDLE_RECLAIM_SECONDS
+            assert rid in client._pending and not client._on_exit(client._epoch, "idle_memory")
+        return payload
+
+    client = make_client({"echo": check_during_work}, clock=clock)
+    client.request("echo", None, deadline=5)
+    epoch = client._epoch
+    clock.now += bp.IDLE_RECLAIM_SECONDS
+    ensure = client._ensure_running
+
+    def check_before_send():
+        assert not client._pending and client._in_flight["echo"] == 1
+        assert not client._on_exit(epoch, "idle_memory")
+        return ensure()
+
+    monkeypatch.setattr(client, "_ensure_running", check_before_send)
+    assert client.request("echo", 7, deadline=5) == 7
+    assert not client._on_exit(epoch, "idle_memory")  # 最后一笔刚结束，空闲时长重新起算
+    assert client.procs[0].is_alive() and client._epoch == epoch
+
+
+def test_request_arriving_during_idle_reclaim_waits_for_new_process(make_client, monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(bp, "IDLE_CHECK_SECONDS", 0)
+    monkeypatch.setattr(bp, "_resident_kib", lambda _pid: bp.IDLE_RECLAIM_RSS_KIB)
+    client = make_client({"echo": _echo}, clock=clock)
+    client.request("echo", None, deadline=5)
+    joining, release = threading.Event(), threading.Event()
+    old = client.procs[0]
+    join = old.join
+
+    def delayed_join(timeout):
+        joining.set()
+        release.wait(10)
+        join(timeout)
+
+    monkeypatch.setattr(old, "join", delayed_join)
+    clock.now += bp.IDLE_RECLAIM_SECONDS
+    assert joining.wait(5)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(client.request, "echo", 9, deadline=5)
+        try:
+            assert _wait(lambda: client._in_flight["echo"] == 1)
+            assert len(client.procs) == 1 and not future.done()
+        finally:
+            release.set()
+        assert future.result(timeout=5)["payload"] == 9
+    assert len(client.procs) == 2 and not old.is_alive() and client.counters["idle_reclaims"] == 1
 
 
 def test_heartbeat_not_judged_before_ready(gate, monkeypatch):
