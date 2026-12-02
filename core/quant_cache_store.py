@@ -5,14 +5,20 @@ import json
 import logging
 import os
 import re
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from dataclasses import dataclass
 from core import cache_schema, money_fact_memo, stage_timing
 from core.money import same_persisted
 
 logger = logging.getLogger(__name__)
-_memo = {}
+# 读盘副本只在 _MEMO_TTL 秒内复用(同一分片在一轮里被反复读时省掉重复解析)。过期副本不会再被用到，
+# 每次读盘时从最旧的一头清掉，不能让读过的每个分片都在进程里一直留一份(全表读一次就是整份缓存)。
+_MEMO_TTL = 2.0
+_memo = OrderedDict()   # str(path) -> (文件身份, 存入时刻, 副本);按存入时刻从旧到新排
+_memo_lock = threading.Lock()
 _manifest_memo = {}
 ENTRY_SCHEMA = "5.1"
 _CODE = re.compile(r"[A-Za-z0-9_-]+\Z")
@@ -72,21 +78,41 @@ def identity(path):
     return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
 
 def invalidate(path):
-    _memo.pop(str(path), None)
+    with _memo_lock:
+        _memo.pop(str(path), None)
     _manifest_memo.pop(str(path), None)
+
+def _prune_memo(now):
+    """从最旧的一头摘下过期副本并返回;调用方持 `_memo_lock`,出锁后再丢弃返回值(成批释放不占着锁)。
+
+    存入时都排到末尾，所以遇到第一条未过期的就停。"""
+    expired = []
+    while _memo:
+        stored_at = next(iter(_memo.values()))[1]
+        if now - stored_at < _MEMO_TTL:
+            break
+        expired.append(_memo.popitem(last=False))
+    return expired
 
 def read_json(path):
     path = Path(path)
+    key = str(path)
     stamp = identity(path)
     if stamp is None:
         invalidate(path)
         return None
-    cached = _memo.get(str(path))
-    if cached and cached[0] == stamp and time.monotonic() - cached[1] < 2:
+    with _memo_lock:
+        expired = _prune_memo(time.monotonic())
+        cached = _memo.get(key)
+    del expired
+    if cached and cached[0] == stamp and time.monotonic() - cached[1] < _MEMO_TTL:
         return copy.deepcopy(cached[2])
     with path.open("r", encoding="utf-8") as handle:
         value = json.load(handle)
-    _memo[str(path)] = stamp, time.monotonic(), copy.deepcopy(value)
+    frozen = copy.deepcopy(value)
+    with _memo_lock:
+        _memo.pop(key, None)
+        _memo[key] = stamp, time.monotonic(), frozen
     return value
 
 def read_manifest(cache_file, schema, *, mutable=False):
