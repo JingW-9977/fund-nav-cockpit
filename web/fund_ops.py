@@ -765,6 +765,10 @@ def _take_positions_copy(store, funds, source):
     return None
 
 
+# 视图上没有记下用户文件身份(没经过 `_overlaid_cache`)的哨兵：不能与「用户缓存文件不存在」的 None 混为一谈。
+_NO_USER_CACHE_IDENTITY = object()
+
+
 def _overlaid_cache(store, *, _view=None, _prepared=None):
     """v1.9.0:load_cache() deepcopy 视图 + 该用户私有三字段 overlay(T57:store 必传)。"""
     codes = config.current_cache_read_scope()
@@ -812,9 +816,10 @@ def _prefetch_buy_ljjz_locked(fund_list, fetched, store, *, _view=None, fetched_
     v1.9.0:buy_ljjz_map/info 是用户私有字段 —— 写 user_cache.json,
     全局 cache 文件不再承载(落盘前 extract 剥离,落完 overlay 回视图)。
     """
-    # 锁内仍核验版本及用户文件身份；漂移时重新载入，不能盲复用锁外视图。
+    # 锁内仍核验版本及用户文件身份；漂移时重新载入，不能盲复用锁外视图。没经过 `_overlaid_cache`
+    # (没记下用户文件身份)的视图一律重新载入：哨兵不等于任何文件身份，包括文件不存在时的 None。
     if (_view is not None and config.view_is_current(_view)
-            and getattr(_view, "user_cache_identity", None)
+            and getattr(_view, "user_cache_identity", _NO_USER_CACHE_IDENTITY)
             == dashboard_identity.file_identity(store.user_cache_file)):
         cache = _view
     else:

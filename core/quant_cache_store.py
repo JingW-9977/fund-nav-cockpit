@@ -111,8 +111,11 @@ def read_json(path):
         value = json.load(handle)
     frozen = copy.deepcopy(value)
     with _memo_lock:
-        _memo.pop(key, None)
-        _memo[key] = stamp, time.monotonic(), frozen
+        # 放进副本表前再核一次文件身份：读盘期间文件被改写或删除(随后作废)时本次读到的已是旧版，
+        # 不放进表，也不顶掉别的线程读到新版后放进去的副本;身份没变时本次的副本就是当前版本。
+        if identity(path) == stamp:
+            _memo.pop(key, None)
+            _memo[key] = stamp, time.monotonic(), frozen
     return value
 
 def read_manifest(cache_file, schema, *, mutable=False):
