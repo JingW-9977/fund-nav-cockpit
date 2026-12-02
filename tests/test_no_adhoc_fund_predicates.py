@@ -159,9 +159,9 @@ BASELINE: dict[str, int] = {
     "core/engine/monitor.py::LiveMonitorEngine._try_settle_pending::container_raw": 15,
 
     # ── web ─────────────────────────────────────────────────────────────────
-    # [契约] `build_funds_payload` / `build_positions_payload` 的 fund_list 均来自
+    # [契约] `_build_funds_payload` / `build_positions_payload` 的 fund_list 均来自
     #   `monitor_service._load_fund_list`(FundTable 读取视图,v1.12.23 前为 sanitize 净化视图),code/name 恒可用。
-    "web/fund_ops.py::build_funds_payload::row_subscript": 2,
+    "web/fund_ops.py::_build_funds_payload::row_subscript": 2,
     "web/fund_ops.py::_iter_missing_buy_ljjz::row_subscript": 1,
     # [契约]+[误报] 混合:前 11 条是净化视图上的 `item["code"]/["name"]`(契约成立);
     #   最后 1 条(`booked` 回填段的 `item["code"]`)迭代的是本函数自产的 `positions`,
