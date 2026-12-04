@@ -408,6 +408,68 @@ def test_main_service_readers_swallow_unexpected_errors(lab, monkeypatch, caplog
     champion_state.reset_cache()
 
 
+@pytest.fixture(params=[display_switch, champion_state], ids=["switch", "state"])
+def reader_file(request, tmp_path):
+    reader = request.param
+    path = tmp_path / "example.json"
+    payload = reader.empty_payload()
+    code = "990584"
+    if reader is display_switch:
+        payload["codes"][code] = {"mode": "champion", "segment": 1, "since": "2026-11-18"}
+    else:
+        payload["funds"][code] = {"lab": "cn", "champion": "lab_track_beta", "previous": "", "since": "2026-11-18",
+                                  "cooldown_until": "", "retired": {}, "tries": {}}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    reader.reset_cache()
+    yield reader, path, payload
+    reader.reset_cache()
+
+
+@pytest.mark.parametrize(("operation", "error"), [
+    ("read_bytes", OSError), ("read_bytes", RuntimeError), ("read_bytes", FileNotFoundError),
+    ("stat", OSError), ("stat", RuntimeError),
+])
+def test_config_read_retries_without_file_change(reader_file, operation, error, monkeypatch, caplog):
+    reader, path, payload = reader_file
+    method = getattr(type(path), operation)
+    attempts = []
+    if operation == "stat":
+        assert reader.load(path) == reader.parse(payload)     # 已有成功缓存时，文件状态出错仍须重试
+
+    def intermittent(target, *args, **kwargs):
+        if target == path:
+            attempts.append(1)
+            if len(attempts) <= 2:
+                raise error("temporary")
+        return method(target, *args, **kwargs)
+
+    monkeypatch.setattr(type(path), operation, intermittent)
+    assert reader.load(path) == {}
+    assert reader.load(path) == {}
+    assert reader.load(path) == reader.parse(payload)
+    assert len(attempts) == 3
+    assert sum(r.name == reader.__name__ and error.__name__ in r.getMessage() for r in caplog.records) == 1
+
+
+def test_config_format_error_cached_until_file_changes(reader_file, monkeypatch, caplog):
+    reader, path, payload = reader_file
+    path.write_bytes(b"{")
+    calls = []
+    read = type(path).read_bytes
+
+    def counted(target):
+        calls.append(target)
+        return read(target)
+
+    monkeypatch.setattr(type(path), "read_bytes", counted)
+    assert reader.load(path) == {}
+    assert reader.load(path) == {}
+    assert calls == [path] and caplog.text.count("读不懂") == 1
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    assert reader.load(path) == reader.parse(payload)
+    assert calls == [path, path]
+
+
 def test_contract_constants_used_for_leg_selection_exist():
     assert contract.COMBO_LEG_WEIGHT > contract.FI_LEG_WEIGHT > 0
 
