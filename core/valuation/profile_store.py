@@ -70,12 +70,14 @@ def empty_payload() -> dict:
     return {"schema": SCHEMA, "updated_at": "", "rules": profile.RULES_VERSION, "funds": {}}
 
 
-def read_payload(path: Path | None = None) -> dict:
-    """读出并校验;不存在返回空白。结构不对抛 ``ProfileFormatError``。"""
+def read_payload(path: Path | None = None, *, missing_ok: bool = True) -> dict:
+    """读出并校验；默认允许文件不存在，返回空白。结构不对抛 ``ProfileFormatError``。"""
     target = Path(path) if path is not None else PROFILE_FILE
     try:
         raw = target.read_bytes()
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         return empty_payload()
     except OSError as exc:
         # 路径是个目录、没有权限、磁盘出错……对读的人来说都是「拿不到分类」,与读不懂同样处理;
