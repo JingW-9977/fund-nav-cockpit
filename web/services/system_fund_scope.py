@@ -4,7 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 from threading import RLock
 
-from core.config import DATA_DIR, load_auth_config
+from core.config import DATA_DIR, FUNDS_STATUS_OK, load_auth_config
+from core.money_fact_memo import file_identity
 from core.user_store import UserStore, iter_user_stores
 from web.fund_sanitizer import display_name_or_code, sanitize_fund_list
 
@@ -52,30 +53,40 @@ def writable_owner_stores() -> list[UserStore]:
     return filter_writable_owner_stores(iter_user_stores())
 
 
+def _scope_stamp(paths):
+    """缺文件保留路径以区分账户；查文件状态失败时，本次只能读正文。"""
+    try:
+        return tuple((path, file_identity(path)) for path in paths)
+    except OSError:
+        return None
+
+
 def tracked_funds() -> dict[str, dict]:
     """返回 code -> 最小基金信息；read_only 账号及其 owner 映射不重复计入。"""
     stores = writable_owner_stores()
-    paths = [Path(DATA_DIR) / ".fc_auth.json", *(store.root / "funds.json" for store in stores)]
-    stamp = tuple(
-        (str(path), path.stat().st_mtime_ns, path.stat().st_size) if path.exists()
-        else (str(path), None, None)
-        for path in paths
-    )
+    paths = [Path(DATA_DIR) / ".fc_auth.json", *(store.funds_file for store in stores)]
+    stamp = _scope_stamp(paths)
     with _SCOPE_LOCK:
-        if _SCOPE_CACHE["stamp"] == stamp and isinstance(_SCOPE_CACHE["funds"], dict):
+        if stamp is not None and _SCOPE_CACHE["stamp"] == stamp:
             return dict(_SCOPE_CACHE["funds"])
     result = {}
+    complete = True
     for store in stores:
         try:
-            rows = sanitize_fund_list(
-                store.load_funds(), consumer="system_accuracy", scope=store.username,
-            )
+            funds, status = store.load_funds_with_status()
+            if status != FUNDS_STATUS_OK:
+                complete = False
+                continue
+            rows = sanitize_fund_list(funds, consumer="system_accuracy", scope=store.username)
         except (OSError, ValueError, TypeError):
+            complete = False
             continue
         for row in rows:
             code = row.get("code")
             if code and code not in result:
                 result[code] = {"code": code, "name": display_name_or_code(row)}
-    with _SCOPE_LOCK:
-        _SCOPE_CACHE.update({"stamp": stamp, "funds": dict(result)})
+    # 保留本轮读到的账户，仅整批读取成功且期间文件未变化时才复用。
+    if complete and stamp is not None and _scope_stamp(paths) == stamp:
+        with _SCOPE_LOCK:
+            _SCOPE_CACHE.update({"stamp": stamp, "funds": dict(result)})
     return result

@@ -1,10 +1,13 @@
 """全系统展示误差证据：最终展示采集、跨账户去重和账户金额换算。"""
+import io
 import json
 from datetime import datetime
 import stat
 
 import pytest
 
+from core import config
+from core.user_store import UserStore
 from core.valuation import display_evidence
 from core.timeutil import BJT
 from core.valuation.constants import _DISPLAY_POLICY_VERSION
@@ -458,6 +461,51 @@ def test_owner_scope_missing_auth_fails_closed_when_user_directory_exists(
     with pytest.raises(system_fund_scope.SystemFundScopeError):
         system_fund_scope.filter_writable_owner_stores([FakeStore()])
     assert system_fund_scope.filter_writable_owner_stores([]) == []
+
+
+@pytest.mark.parametrize("failure", ["io", "decode", "structure", "stat"])
+def test_partial_system_scope_retries_unchanged_files(tmp_path, monkeypatch, failure):
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(system_fund_scope, "DATA_DIR", tmp_path)
+    stores = [UserStore("sample_one"), UserStore("sample_two")]
+    codes = ["990621", "990622"]
+    for store, code in zip(stores, codes):
+        store.ensure_dirs()
+        with store.lock:
+            store.save_funds([{
+                "code": code, "name": "示例基金", "shares": "12.50",
+                "cost": "2.4000", "total_cost": "30.00",
+            }])
+    monkeypatch.setattr(system_fund_scope, "writable_owner_stores", lambda: stores)
+    target = stores[1].funds_file
+    reads = []
+    original = type(target).open
+
+    def flaky_open(path, *args, **kwargs):
+        if path == target:
+            reads.append(path)
+            if len(reads) == 1:
+                if failure == "io":
+                    raise PermissionError("temporary")
+                if failure == "decode":
+                    return io.StringIO("{")
+                if failure == "structure":
+                    return io.StringIO('{"funds": 7}')
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(target), "open", flaky_open)
+    if failure == "stat":
+        identity = system_fund_scope.file_identity
+        def flaky_identity(path):
+            if path == target and not reads:
+                raise PermissionError("temporary")
+            return identity(path)
+        monkeypatch.setattr(system_fund_scope, "file_identity", flaky_identity)
+    first = system_fund_scope.tracked_funds()
+    assert set(first) == (set(codes) if failure == "stat" else {codes[0]})
+    assert set(system_fund_scope.tracked_funds()) == set(codes)
+    assert set(system_fund_scope.tracked_funds()) == set(codes)
+    assert len(reads) == 2
 
 
 def test_later_snapshot_clears_old_cross_account_conflict(tmp_path, monkeypatch):
