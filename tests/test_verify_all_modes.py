@@ -135,6 +135,7 @@ def test_main_runs_every_mode_end_to_end_with_stubbed_effects(monkeypatch, argv)
     # 2026-10 回归:删 policy 桶后 main() 仍按三元组解包 _effective_buckets,任何模式一启动就崩;
     # 上面的用例只覆盖 build_steps,没有走 main()。
     ran = []
+    monkeypatch.setattr(verify_all, "release_preflight", lambda: True)
     monkeypatch.setattr(verify_all, "venv_python", lambda: PYTHON)
     monkeypatch.setattr(verify_all, "npm_invocation", lambda: NPM)
     monkeypatch.setattr(verify_all, "enable_node_copyfile_polyfill", lambda: None)
@@ -151,6 +152,7 @@ def test_main_runs_every_mode_end_to_end_with_stubbed_effects(monkeypatch, argv)
 
 def test_release_mode_prints_no_stamp_hint_only_in_release(monkeypatch, capsys):
     """P2 残余:--release 末尾提示本入口不写验证戳、发布走 release_verify.sh;其他模式不提示。"""
+    monkeypatch.setattr(verify_all, "release_preflight", lambda: True)
     monkeypatch.setattr(verify_all, "venv_python", lambda: PYTHON)
     monkeypatch.setattr(verify_all, "npm_invocation", lambda: NPM)
     monkeypatch.setattr(verify_all, "enable_node_copyfile_polyfill", lambda: None)
@@ -169,6 +171,7 @@ def test_release_mode_prints_no_stamp_hint_only_in_release(monkeypatch, capsys):
 def _stub_main_effects(monkeypatch, changed_paths):
     """main() 的外部副作用全部替身；返回实际交给 run_step 的步骤列表。"""
     ran = []
+    monkeypatch.setattr(verify_all, "release_preflight", lambda: True)
     monkeypatch.setattr(verify_all, "venv_python", lambda: PYTHON)
     monkeypatch.setattr(verify_all, "npm_invocation", lambda: NPM)
     monkeypatch.setattr(verify_all, "enable_node_copyfile_polyfill", lambda: None)
@@ -208,6 +211,75 @@ def test_main_skips_xdist_probe_when_no_backend_step_is_planned(monkeypatch, cap
     assert verify_all.main(["--quick"]) == 0
     assert not any(step.name == "backend pytest" for step in ran)
     assert "后端全量" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("system", "kernel", "rc", "listeners", "node", "ok", "message"), [
+    ("darwin", "Darwin", 1, "", None, True, ""),
+    ("darwin", "Darwin", 0, "42", None, False, "手动停止"),
+    ("linux", "Linux", 0, "[::]:8765", None, False, "手动停止"),
+    ("linux", "microsoft-standard-WSL2", 0, "", "/mnt/c/example/node", False, "Linux 版 Node"),
+    ("linux", "microsoft-standard-WSL2", 0, "", "/opt/example-linux-runtime/node", True, ""),
+])
+def test_release_preflight(system, kernel, rc, listeners, node, ok, message, monkeypatch, capsys):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)
+    monkeypatch.setattr(verify_all.sys, "platform", system)
+    monkeypatch.setattr(verify_all.platform, "release", lambda: kernel)
+    monkeypatch.setattr(verify_all.shutil, "which", lambda _: node)
+    calls = []
+
+    def probe(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, rc, listeners, "")
+
+    monkeypatch.setattr(verify_all.subprocess, "run", probe)
+    assert verify_all.main(["--release-preflight"]) == (0 if ok else 1)
+    assert calls == ([["lsof", "-nP", "-t", "-iTCP:8765", "-sTCP:LISTEN"]] if system == "darwin" else
+                     [["ss", "-H", "-ltn", "sport = :8765"]])
+    out = capsys.readouterr()
+    assert out.out == ""
+    if ok:
+        assert out.err == ""
+    else:
+        assert message in out.err
+
+
+@pytest.mark.parametrize("problem", ["missing", "timeout", "error"])
+def test_release_probe_failure_stops_before_verification(problem, monkeypatch, capsys):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(verify_all.sys, "platform", "darwin")
+
+    def fail_probe(cmd, **kwargs):
+        if problem == "missing":
+            raise FileNotFoundError()
+        if problem == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 10)
+        return subprocess.CompletedProcess(cmd, 1, "", "failed")
+
+    monkeypatch.setattr(verify_all.subprocess, "run", fail_probe)
+    monkeypatch.setattr(verify_all, "venv_python", lambda: pytest.fail("预检失败后仍启动验证"))
+    assert verify_all.main(["--release"]) == 1
+    assert capsys.readouterr().err.count("无法检查 8765") == 1
+
+
+def test_github_actions_skips_local_preflight(monkeypatch):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr(verify_all.subprocess, "run", lambda *_a, **_k: pytest.fail("不应探测端口"))
+    monkeypatch.setattr(verify_all.shutil, "which", lambda _: pytest.fail("不应探测 Node"))
+    assert verify_all.main(["--release-preflight"]) == 0
+
+
+def test_release_wrapper_stops_on_preflight_before_git(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    wrapper = scripts / "release_verify.sh"
+    wrapper.write_bytes((verify_all.REPO_ROOT / "scripts" / wrapper.name).read_bytes())
+    python = tmp_path / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text('#!/bin/sh\n[ "$2" = "--release-preflight" ] || exit 2\necho "预检拦截" >&2\nexit 1\n')
+    python.chmod(0o755)
+    result = subprocess.run(["bash", str(wrapper)], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 1 and result.stdout == "" and result.stderr.strip() == "预检拦截"
 
 
 def test_stage_markers_reach_piped_stdout_before_child_output():
