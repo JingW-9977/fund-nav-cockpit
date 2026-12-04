@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -74,9 +75,17 @@ def release_preflight() -> bool:
                          "‘.venv/bin/python run_server.py stop’ 停止，端口释放后重试。\n")
         ok = False
     if sys.platform.startswith("linux") and ("microsoft" in platform.release().lower() or os.getenv("WSL_DISTRO_NAME")):
-        node = shutil.which("node") or shutil.which("node.exe")
-        if node and (Path(node).is_relative_to("/mnt/c") or Path(node).resolve().is_relative_to("/mnt/c")):
-            sys.stderr.write("WSL 找到了 /mnt/c/ 下的 Windows Node。请在当前 shell 启用 Linux 版 Node，"
+        windows_tools = []
+        for name, fallback in (("node", "node.exe"), ("npm", "npm.cmd")):
+            executable = shutil.which(name) or shutil.which(fallback)
+            if not executable:
+                continue
+            # WSL 默认把各 Windows 盘挂在 /mnt/<盘符>；命令本身和符号链接目标都要查。
+            if any(re.match(r"^/mnt/[a-zA-Z](?:/|$)", str(path))
+                   for path in (executable, Path(executable).resolve())):
+                windows_tools.append(name)
+        if windows_tools:
+            sys.stderr.write(f"WSL 的 {'、'.join(windows_tools)} 落在 Windows 盘。请在当前 shell 启用 Linux 版 Node 和 npm，"
                              "核对 command -v node 和 command -v npm 后重试。\n")
             ok = False
     return ok

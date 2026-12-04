@@ -244,6 +244,38 @@ def test_release_preflight(system, kernel, rc, listeners, node, ok, message, mon
         assert message in out.err
 
 
+@pytest.mark.parametrize(("node", "npm", "blocked"), [
+    ("/opt/example/node", "/mnt/d/example/npm", "npm"),
+    ("/mnt/E/example/node", "/opt/example/npm", "node"),
+    ("/mnt/d/example/node", "/mnt/f/example/npm", "node、npm"),
+    ("/mnt/data/example/node", "/opt/example/npm", ""),
+])
+def test_wsl_checks_node_and_npm_independently(monkeypatch, capsys, node, npm, blocked):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setenv("WSL_DISTRO_NAME", "example")
+    monkeypatch.setattr(verify_all.sys, "platform", "linux")
+    monkeypatch.setattr(verify_all.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr(verify_all.shutil, "which", {"node": node, "npm": npm}.get)
+    assert verify_all.release_preflight() is (not blocked)
+    message = capsys.readouterr().err
+    if blocked:
+        assert f"的 {blocked} 落在 Windows 盘" in message
+    else:
+        assert message == ""
+
+
+def test_wsl_checks_windows_fallbacks_and_symlink_targets(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setenv("WSL_DISTRO_NAME", "example")
+    monkeypatch.setattr(verify_all.sys, "platform", "linux")
+    monkeypatch.setattr(verify_all.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    alias = tmp_path / "npm.cmd"
+    alias.symlink_to("/mnt/z/example/npm.cmd")
+    monkeypatch.setattr(verify_all.shutil, "which", {"node.exe": "/mnt/d/example/node.exe", "npm.cmd": str(alias)}.get)
+    assert not verify_all.release_preflight()
+    assert "的 node、npm 落在 Windows 盘" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("problem", ["missing", "timeout", "error"])
 def test_release_probe_failure_stops_before_verification(problem, monkeypatch, capsys):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
