@@ -42,6 +42,7 @@ _FUND_KEYS = frozenset({"lab", "champion", "previous", "since", "cooldown_until"
 
 _LOCK = RLock()
 _CACHE = {"key": None, "funds": {}, "loaded": False}
+_READ_FAILURES: dict[Path, type[Exception]] = {}
 
 
 class StateFormatError(ValueError):
@@ -117,12 +118,14 @@ def empty_payload() -> dict:
     return {"schema": SCHEMA, "seq": 0, "updated_at": "", "as_of": "", "protocol_digest": "", "funds": {}}
 
 
-def read_payload(path: Path | None = None) -> dict:
-    """读出并校验;不存在返回空白状态。结构不对抛 ``StateFormatError``。"""
+def read_payload(path: Path | None = None, *, missing_ok: bool = True) -> dict:
+    """读出并校验;默认在文件不存在时返回空白状态。结构不对抛 ``StateFormatError``。"""
     target = Path(path) if path is not None else STATE_FILE
     try:
         raw = target.read_bytes()
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         return empty_payload()
     if len(raw) > _MAX_BYTES:
         raise StateFormatError("state file is too large")
@@ -134,31 +137,36 @@ def read_payload(path: Path | None = None) -> dict:
     return payload
 
 
+def _stamp(target: Path):
+    try:
+        stat = target.stat()
+    except FileNotFoundError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+
+
 def load(path: Path | None = None) -> dict:
     """主服务用的只读入口:``{代码: 状态}``。读不懂或读不了一律当作「都是现行算法」。"""
     target = Path(path) if path is not None else STATE_FILE
-    try:
-        stat = target.stat()
-        stamp = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
-    except FileNotFoundError:
-        stamp = None
-    except OSError as exc:
-        logger.error("冠军状态文件状态读不出(%s),本轮按现行算法", type(exc).__name__)
-        return {}
-    key = (str(target), stamp)
     with _LOCK:
-        if _CACHE["loaded"] and _CACHE["key"] == key:
-            return _CACHE["funds"]
-        funds = {}
-        if stamp is not None:
+        try:
+            stamp = _stamp(target)
+            key = (str(target), stamp)
+            if _CACHE["loaded"] and _CACHE["key"] == key and target not in _READ_FAILURES:
+                return _CACHE["funds"]
             try:
-                funds = parse(read_payload(target))
+                funds = parse(read_payload(target, missing_ok=False)) if stamp is not None else {}
             except StateFormatError as exc:
-                logger.error("冠军状态文件读不懂(%s),按现行算法展示", exc)
-            except OSError as exc:
-                logger.error("冠军状态文件读不出(%s),按现行算法展示", type(exc).__name__)
-            except Exception as exc:                 # 兜底:这个入口在估值热路径上,任何异常都不许外泄
-                logger.error("冠军状态文件处理出错(%s),按现行算法展示", type(exc).__name__)
+                logger.error("冠军状态文件读不懂(%s)，本轮按现行算法", exc)
+                funds = {}
+        except Exception as exc:
+            # 只记失败类型供连续报错去重；本轮的空结果不进内容缓存。
+            if _READ_FAILURES.get(target) is not type(exc):
+                _READ_FAILURES[target] = type(exc)
+                problem = "读不出" if isinstance(exc, OSError) else "处理出错"
+                logger.error("冠军状态文件%s(%s)，本轮按现行算法，下次重读", problem, type(exc).__name__)
+            return {}
+        _READ_FAILURES.pop(target, None)
         _CACHE.update(key=key, funds=funds, loaded=True)
         return funds
 
@@ -173,4 +181,5 @@ def display_champion(code, path: Path | None = None):
 
 def reset_cache() -> None:
     with _LOCK:
+        _READ_FAILURES.clear()
         _CACHE.update(key=None, funds={}, loaded=False)

@@ -18,7 +18,7 @@ from core import config
 logger = logging.getLogger(__name__)
 
 _LOCK = Lock()
-_CACHE: dict = {"key": None, "names": {}, "purchase": {}}
+_CACHE: dict = {"key": None, "names": {}, "purchase": {}, "failure": None}
 
 
 def _profile_path() -> Path:
@@ -26,38 +26,40 @@ def _profile_path() -> Path:
     return Path(config.DATA_DIR) / "valuation_profile.json"
 
 
-def _load_names() -> dict:
+def _load_names() -> tuple[dict, dict]:
+    """一起读取简称和申购状态；两者只复用同一份已读完的资料。"""
+    from core.valuation import profile_store   # 延迟导入，避免 config 的导入环
     path = _profile_path()
-    try:
-        stat = path.stat()
-    except OSError:
-        with _LOCK:   # 文件没了:清掉上一份缓存,别让旧资料继续生效
-            _CACHE.update(key=None, names={}, purchase={})
-        return {}
-    key = (str(path), stat.st_mtime_ns, stat.st_size)
     with _LOCK:
-        if _CACHE["key"] == key:
-            return _CACHE["names"]
-    from core.valuation import profile_store   # 延迟导入:profile_store 依赖 config,避免 import 环
-    try:
-        funds = profile_store.parse(profile_store.read_payload(path))
-    except (profile_store.ProfileFormatError, OSError, ValueError) as exc:
-        logger.warning("正式分类资料读不懂,产品身份退回展示名: %s", type(exc).__name__)
-        funds = {}
-    names, purchase = {}, {}
-    for code, row in funds.items():
-        facts = row.get("facts") if isinstance(row, dict) else None
-        short = facts.get("short_name") if isinstance(facts, dict) else None
-        if isinstance(short, str) and short.strip():
-            names[code] = short.strip()
-        status = facts.get("sgzt") if isinstance(facts, dict) else None
-        if isinstance(status, str) and status.strip():
-            purchase[code] = status.strip()
-    with _LOCK:
-        _CACHE["key"] = key
-        _CACHE["names"] = names
-        _CACHE["purchase"] = purchase
-    return names
+        key = None
+        try:
+            stat = path.stat()
+            key = (str(path), stat.st_mtime_ns, stat.st_size, stat.st_ino)
+            if _CACHE["key"] == key:
+                return _CACHE["names"], _CACHE["purchase"]
+            funds = profile_store.read_payload(path, missing_ok=False)["funds"]
+        except Exception as exc:
+            if isinstance(exc, profile_store.ProfileFormatError) and not isinstance(exc, profile_store.ProfileUnreadableError):
+                logger.warning("正式分类资料读不懂，产品身份退回展示名：%s", type(exc).__name__)
+                funds = {}
+            else:
+                # stat 时不存在是正常的空状态；查到文件后再读失败，下次仍须重读。
+                failure = None if key is None and isinstance(exc, FileNotFoundError) else (path, type(exc.__cause__ or exc))
+                if failure and _CACHE["failure"] != failure:
+                    logger.warning("正式分类资料暂时读不出，产品身份退回展示名，下次重读：%s", failure[1].__name__)
+                _CACHE.update(key=None, names={}, purchase={}, failure=failure)
+                return {}, {}
+        names, purchase = {}, {}
+        for code, row in funds.items():
+            facts = row.get("facts") if isinstance(row, dict) else None
+            short = facts.get("short_name") if isinstance(facts, dict) else None
+            if isinstance(short, str) and short.strip():
+                names[code] = short.strip()
+            status = facts.get("sgzt") if isinstance(facts, dict) else None
+            if isinstance(status, str) and status.strip():
+                purchase[code] = status.strip()
+        _CACHE.update(key=key, names=names, purchase=purchase, failure=None)
+        return names, purchase
 
 
 def purchase_status(code) -> str | None:
@@ -65,16 +67,16 @@ def purchase_status(code) -> str | None:
     资料按 28 天周期刷新,可能滞后,只用来提醒核对,不用来自动跳过记账。"""
     if not isinstance(code, str) or not code:
         return None
-    _load_names()
-    with _LOCK:
-        return _CACHE["purchase"].get(code)
+    _, purchase = _load_names()
+    return purchase.get(code)
 
 
 def official_name(code) -> str | None:
     """官方简称;没有资料时 None。"""
     if not isinstance(code, str) or not code:
         return None
-    return _load_names().get(code)
+    names, _ = _load_names()
+    return names.get(code)
 
 
 def identity_name(code, display_name):

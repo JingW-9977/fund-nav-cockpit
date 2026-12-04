@@ -53,6 +53,8 @@ for arg in "$@"; do
   esac
 done
 
+# 远端标签检查前先排除本机环境问题。通过时静默；正式验证前仍可发现刚启动的服务。
+"$VENV_PY" "$REPO_ROOT/scripts/verify_all.py" --release-preflight
 enable_node_copyfile_polyfill
 
 say "release verify target"

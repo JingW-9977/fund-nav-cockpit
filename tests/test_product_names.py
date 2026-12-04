@@ -53,3 +53,39 @@ def test_purchase_status_from_profile(data_dir):
     (data_dir / "valuation_profile.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     assert product_names.purchase_status("999001") == "暂停申购"
     assert product_names.purchase_status("999002") is None
+
+
+@pytest.mark.parametrize("failure", [PermissionError, FileNotFoundError, RuntimeError])
+def test_transient_read_retries_both_fields_without_file_change(data_dir, monkeypatch, caplog, failure):
+    code = "990611"
+    _write_profile(data_dir, {code: "示例基金"})
+    path = data_dir / "valuation_profile.json"
+    payload = json.loads(path.read_bytes())
+    payload["funds"][code]["facts"]["sgzt"] = "开放申购"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    original = type(path).read_bytes
+    attempts = []
+
+    def flaky(target):
+        if target == path:
+            attempts.append(target)
+            if len(attempts) <= 2:
+                raise failure("temporary")
+        return original(target)
+
+    monkeypatch.setattr(type(path), "read_bytes", flaky)
+    assert product_names.identity_name(code, "展示名") == "展示名"
+    assert product_names.purchase_status(code) is None
+    assert product_names.purchase_status(code) == "开放申购"
+    assert product_names.official_name(code) == "示例基金"
+    assert len(attempts) == 3 and caplog.text.count("暂时读不出") == 1
+
+
+def test_bad_format_is_cached_until_repaired(data_dir, caplog):
+    code = "990612"
+    (data_dir / "valuation_profile.json").write_text("{", encoding="utf-8")
+    assert product_names.official_name(code) is None
+    assert product_names.purchase_status(code) is None
+    assert caplog.text.count("读不懂") == 1
+    _write_profile(data_dir, {code: "修复的简称"})
+    assert product_names.official_name(code) == "修复的简称"

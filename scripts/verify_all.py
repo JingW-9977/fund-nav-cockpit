@@ -13,6 +13,8 @@ Layered modes:
 import argparse
 import json
 import os
+import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -49,6 +51,44 @@ class VerificationStep:
     name: str
     command: list[str]
     cwd: Path
+
+
+def release_preflight() -> bool:
+    """只读检查本地发版环境；通过时静默，两个入口共用同一套判断。"""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return True
+    mac = sys.platform == "darwin"
+    probe = (["lsof", "-nP", "-t", "-iTCP:8765", "-sTCP:LISTEN"] if mac else
+             ["ss", "-H", "-ltn", "sport = :8765"])
+    try:
+        result = subprocess.run(probe, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        sys.stderr.write(f"无法检查 8765 端口，请确认 {probe[0]} 可用后重试（{type(exc).__name__}）。\n")
+        return False
+    # lsof 无匹配时返回 1，无诊断输出；其它非零退出不能当作端口空闲。
+    if result.returncode and not (mac and result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip()):
+        sys.stderr.write(f"无法检查 8765 端口，请核对 {probe[0]} 的运行结果后重试。\n")
+        return False
+    ok = True
+    if result.stdout.strip():
+        sys.stderr.write("本机 8765 端口有服务监听。请确认进程并手动停止；项目后台服务可用 "
+                         "‘.venv/bin/python run_server.py stop’ 停止，端口释放后重试。\n")
+        ok = False
+    if sys.platform.startswith("linux") and ("microsoft" in platform.release().lower() or os.getenv("WSL_DISTRO_NAME")):
+        windows_tools = []
+        for name, fallback in (("node", "node.exe"), ("npm", "npm.cmd")):
+            executable = shutil.which(name) or shutil.which(fallback)
+            if not executable:
+                continue
+            # WSL 默认把各 Windows 盘挂在 /mnt/<盘符>；命令本身和符号链接目标都要查。
+            if any(re.match(r"^/mnt/[a-zA-Z](?:/|$)", str(path))
+                   for path in (executable, Path(executable).resolve())):
+                windows_tools.append(name)
+        if windows_tools:
+            sys.stderr.write(f"WSL 的 {'、'.join(windows_tools)} 落在 Windows 盘。请在当前 shell 启用 Linux 版 Node 和 npm，"
+                             "核对 command -v node 和 command -v npm 后重试。\n")
+            ok = False
+    return ok
 
 
 def venv_python() -> Path:
@@ -430,6 +470,7 @@ def build_parser() -> argparse.ArgumentParser:
     modes.add_argument("--changed", action="store_true", help="run affected suites, including frontend desktop/build")
     modes.add_argument("--quick", action="store_true", help="run fast affected suites without E2E/build")
     modes.add_argument("--release", action="store_true", help="run the complete clean-tree release gate")
+    modes.add_argument("--release-preflight", action="store_true", help="仅检查本地发版环境")
     parser.add_argument("--lint", action="store_true", help="legacy compatibility; add Ruff and Bandit")
     parser.add_argument("--base", default="main", help="base ref for change detection and diff checks")
     return parser
@@ -438,6 +479,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     _enable_line_buffered_stdio()
     args = build_parser().parse_args(argv)
+    if args.release or args.release_preflight:
+        if not release_preflight():
+            return 1
+        if args.release_preflight:
+            return 0
     mode = "release" if args.release else "quick" if args.quick else "changed" if args.changed else "legacy"
 
     py = venv_python()

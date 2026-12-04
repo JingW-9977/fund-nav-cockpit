@@ -19,7 +19,7 @@ from pathlib import Path
 from core import cache_schema, config, fund_sanitizer, nav_confirm_log, quant_cache_store
 from core.data import FETCHER, is_simple_fund_code
 from core.engine import official_fetch
-from core.engine.monitor import LiveMonitorEngine
+from core.engine.monitor import LiveMonitorEngine, settle_wait_reason
 from core.money import decimal_default
 from core.timeutil import BJT, today_bjt
 from core.valuation import evaluation, official_guard, official_window
@@ -1119,7 +1119,7 @@ class OfficialStream:
             restored_in = {k: list(v) for k, v in st.settle_restored.items()}
             active_in = dict(st.settle_active)
         if regress or deferred:
-            self._reconcile_only(gen, code, now_wall, remember_inputs=deferred)
+            self._reconcile_only(gen, code, now_wall, remember_inputs=deferred, observed_act=act)
             return
         # 两把锁外:只为「要给哪些待结算项取价」看一眼盘面(这一眼读到的东西不进任何状态),再出网取价(逐请求限速)。
         navs = None
@@ -1154,6 +1154,7 @@ class OfficialStream:
                 self._pass_seq += 1
                 seq = self._pass_seq
                 excluded = self._excluded_owners(disk)
+                self._discard_early_removals(st, disk, act)
                 disk_act = disk.actual
                 disk_day = _ymd(disk_act.get("date")) if isinstance(disk_act, Mapping) else ""
                 if disk_day and date_key and date_key < disk_day:
@@ -1205,7 +1206,7 @@ class OfficialStream:
                 self._reconcile_code(code, st, disk, now_wall, fetch_started=started_wall, seq=seq, excluded=excluded,
                                      settle_blind=settle_blind, shadow_act=act)
 
-    def _reconcile_only(self, gen: _Generation, code: str, now_wall: float, *, remember_inputs=False) -> None:
+    def _reconcile_only(self, gen: _Generation, code: str, now_wall: float, *, remember_inputs=False, observed_act=None) -> None:
         """这次抓取没有带来可用的新信息(上游回退或涨跌幅待补)时,只做一次与全量扫描同样的只读对账:推进未结案决定、登记盘上新出现的项,
         不判漏记(没有新的预测机会)。"""
         with self._disk_lock:
@@ -1223,6 +1224,7 @@ class OfficialStream:
                 st = self._codes.get(code)
                 if st is not None:
                     excluded = self._excluded_owners(disk)
+                    self._discard_early_removals(st, disk, observed_act)
                     if remember_inputs:
                         # 重启只还原了 last 的五字段。盘上同笔、同涨幅才能取其完整前态核对累计净值 / 分红。
                         if (st.rate_reference is None and st.last and st.last.get("rate") is not None
@@ -1430,6 +1432,55 @@ class OfficialStream:
             entry["actual"] = copy.deepcopy(act)
             navs[owner] = self._gap_navs(gen, engine, row_copy, {code: entry})
         return navs
+
+    def _discard_early_removals(self, st: _CodeState, disk: _DiskView, observed_act=None) -> None:
+        """第一次看到订单在结算窗前消失时，同步扣掉漏记和补回所用的两份前态。
+        扫描可能先于抓取看到撤单；改过的前态照原格式落盘，隔夜或重启也不会复活。
+        已有补回项保留首次观察的结论，仍按原时限续接。"""
+        today = _ymd(self._today())
+        nav_day = max((_ymd(act.get("date")) for act in (disk.actual, st.last, observed_act)
+                       if isinstance(act, Mapping)), default="")
+        for owner in (st.prev_pending.keys() | st.row_snapshots.keys()) - disk.unreadable:
+            previous = st.prev_pending.get(owner, Counter())
+            snapshot = st.row_snapshots.get(owner)
+            if not previous and not snapshot:
+                continue
+            current = disk.rows.get(owner)
+            counts = _pending_ids(current)
+            missing = (previous | _pending_ids(snapshot)) - counts
+            early = {}
+            for pid in missing:
+                kind, _, rest = pid.partition("|")
+                day = _ymd(rest.partition("|")[0])
+                if kind not in ("buy", "sell") or not day:
+                    continue
+                wait = settle_wait_reason(today, day, nav_day)
+                if wait == "nav_day":
+                    # 正式流程可先写成交流水、后写官净缓存。盘上已有当日成交证据时不能判作撤单。
+                    if any(row.get("type") == kind and _ymd(row.get("applied_date") or row.get("date")) == day
+                           for row in _history_list(current) if isinstance(row, Mapping)):
+                        continue
+                if wait:
+                    early[pid] = counts[pid]
+            if not early:
+                continue
+            for pid, remaining in early.items():
+                if previous[pid] > remaining:
+                    previous[pid] = remaining
+            # 同身份可能有多笔，只去掉内容确实消失的那些，保留仍挂着的原单。
+            gone = _vanished_entries(snapshot, current)
+            removed = {id(entry) for pid in early for _, entry in gone.get(pid, ())}
+            if removed:
+                # 锁外预取可能仍持有旧快照，换新行而不原地改容器。
+                snapshot = dict(snapshot)
+                for container, *_ in _PENDING_CONTAINERS:
+                    queue = snapshot.get(container)
+                    if isinstance(queue, list):
+                        snapshot[container] = [entry for entry in queue if id(entry) not in removed]
+                if id(snapshot.get(_LEGACY_SELL)) in removed:
+                    snapshot.pop(_LEGACY_SELL)
+                st.row_snapshots[owner] = snapshot
+            self._dirty = True
 
     def _decide_settle(self, code, act, disk: _DiskView, st: _CodeState, seq: int, navs: dict, excluded,
                        now_wall: float) -> set:
@@ -2321,6 +2372,7 @@ class OfficialStream:
                         continue
                     self._pass_seq += 1
                     seq = self._pass_seq      # 本 code 这一轮对账的轮次号(基线 / 认领的同轮判定用)
+                    self._discard_early_removals(st, disk)
                     self._reconcile_code(code, st, disk, self._wall(), seq=seq)
         with self._lock:
             if self._live(gen):
