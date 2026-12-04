@@ -2609,31 +2609,86 @@ class TestFinalConsistency:
         assert calls == [(True, False)], "传的是专用会话;停机后回调返回 False → get_nav_raw 不发请求"
 
 
-def test_restored_entry_expires_after_24h(data_root, monkeypatch):
-    """撤单(上次有、这次没有、周期也没出流水):先补回并干跑;24 h 后补回项过期丢弃、不再干跑,missed 仍只 1 条。"""
-    store = _store("alice", [_row(pending_sells=[_sell("2026-10-09")])])
-    _save_cache({CODE: _cache_entry(_disk_act("2026-10-08", base_day="2026-10-07", base_nav="1.0900"))})
-    h = Harness({CODE: _records("2026-10-08", base_day="2026-10-07", base_nav="1.0900")})
-    runs = []
-    real = h.stream._dry_run_settle
-    monkeypatch.setattr(h.stream, "_dry_run_settle", lambda *a, **k: runs.append(1) or real(*a, **k))
-    h.fetch()                                          # 净值未追上:干跑但不结算
-    assert len(runs) == 1
-    _store(store.username, [_row()])                   # 用户撤单
-    h.clock.advance(1)
+@pytest.mark.parametrize("observe", ["scan", "fetch"])
+def test_same_day_buy_edit_survives_restart(data_root, monkeypatch, observe):
+    """当天净值即便已出也不能结算。改金额后只保留新单，跨过零点换进程后只预测新单。"""
+    code = "990581"
+    today = datetime.fromisoformat(TODAY).date()
+    monkeypatch.setattr(monitor_mod, "today_bjt", lambda: today)
+    buy = {"buy_date": TODAY, "buy_amount": "34.00", "fee_rate": "0"}
+    replacement = dict(buy, buy_amount="46.00")
+    store = _store("sample", [_row(code, pending_buys=[buy])])
+    _save_cache({code: _cache_entry(_disk_act())})
+    h = Harness({code: _records()}, codes=(code,))
+    h.fetch(code)
+    _store(store.username, [_row(code, pending_buys=[replacement])])
+    if observe == "scan":
+        h.scan()
+    else:
+        h.fetch(code)
+    assert not h.st(code).settle_restored and not h.st(code).gone_pending
+    assert h.stream._persist(h.gen)
+
+    today = datetime.fromisoformat("2026-10-13").date()
+    resumed = Harness({code: _records()}, codes=(code,))
+    resumed.stream._today_fn = today.isoformat
+    resumed.stream._install(resumed.stream._load_file())
+    resumed.clock.advance(GRACE)
+    resumed.fetch(code)
+    resumed.clock.advance(GRACE)
+    resumed.fetch(code)
+    assert [d["entries"][0]["pid"] for d in resumed.decisions("settle")] == ["buy|20261012|46|"]
+    assert not resumed.st(code).settle_restored and not resumed.st(code).gone_pending
+    assert resumed.counters().get("missed_settle", 0) == 0
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_sell_cancel_before_nav_is_not_restored_after_disclosure(data_root, legacy):
+    code = "990582"
+    pending = _sell("2026-10-09", "17", "example")
+    queue = {"pending_sell": pending} if legacy else {"pending_sells": [pending]}
+    store = _store("sample", [_row(code, **queue)])
+    _save_cache({code: _cache_entry(_disk_act("2026-10-08", base_day="2026-10-07"))})
+    h = Harness({code: _records("2026-10-08", base_day="2026-10-07")}, codes=(code,))
+    h.fetch(code)
+    _store(store.username, [_row(code)])
     h.scan()
-    h.clock.advance(GRACE)
-    h.fetch()
-    assert len(runs) == 2, "第一次:已消失、未预测的那笔补回并干跑"
-    assert h.st().settle_restored, "补回项留着等预测"
-    assert h.counters()["missed_settle"] == 1
-    h.clock.advance(osm.UNCONFIRMED_AFTER_SECONDS)
-    h.fetch()
-    assert len(runs) == 2, "补回项满 24 h 丢弃,不再白干跑"
-    assert h.st().settle_restored == {}
-    assert h.counters()["settle_restored_expired"] == 1
-    assert h.counters()["missed_settle"] == 1, "missed 不多不少"
-    assert h.stream.stats()["settle_restored_expired"] == 1
+    assert not h.st(code).gone_pending
+    assert h.stream._persist(h.gen)
+
+    resumed = Harness({code: _records()}, codes=(code,))
+    resumed.stream._install(resumed.stream._load_file())
+    resumed.clock.advance(GRACE)
+    resumed.fetch(code)
+    resumed.clock.advance(GRACE)
+    resumed.fetch(code)
+    assert not resumed.st(code).settle_restored and not resumed.decisions("settle")
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_old_restored_entry_resumes_with_original_deadline(data_root, expired):
+    """旧文件中的补回项没有首次消失时的官净日，按原来的三元组、原始时限接着处理。"""
+    code, owner = "990583", "sample"
+    pending = _sell("2026-10-09", "17", "example")
+    key = f"{owner}|sell|20261009|17|example"
+    _store(owner, [_row(code)])
+    _save_cache({code: _cache_entry(_disk_act())})
+    h = Harness({code: _records()}, codes=(code,))
+    since = h.clock.w - (osm.UNCONFIRMED_AFTER_SECONDS if expired else 60)
+    legacy = {"schema": 1, "codes": {code: {"settle_restored": {key: [["pending_sells", pending, since]]},
+                                "gone_pending": {key: 1}}}}
+    osm.shadow_file_path().write_text(json.dumps(legacy), encoding="utf-8")
+    h.stream._install(h.stream._load_file())
+    assert h.st(code).settle_restored[key][0][2] == since
+    h.fetch(code)
+    assert not h.st(code).settle_restored
+    if expired:
+        assert not h.decisions("settle") and h.counters()["settle_restored_expired"] == 1
+        h.clock.advance(GRACE)
+        h.fetch(code)
+        assert [d["status"] for d in h.decisions("settle")] == ["missed"]
+    else:
+        assert [d["entries"][0]["pid"] for d in h.decisions("settle")] == [key.split("|", 1)[1]]
 
 
 # ── 持久化 ───────────────────────────────────────────────────────────────────

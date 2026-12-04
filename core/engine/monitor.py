@@ -700,6 +700,15 @@ _SETTLE_WAIT_LOGGED_LIMIT = 4096
 _SETTLE_WAIT_LOCK = Lock()
 
 
+def settle_wait_reason(today: str, trade_day: str, nav_day: str) -> str | None:
+    """按北京日期和已知官净日判断是否尚未到结算窗，日期均为 YYYYMMDD。"""
+    if today <= trade_day:
+        return "trade_day"
+    if nav_day and nav_day < trade_day:
+        return "nav_day"
+    return None
+
+
 def _log_settle_wait(side, code, disp, nav_date, trade_date):
     key = (side, code, trade_date, nav_date)
     with _SETTLE_WAIT_LOCK:
@@ -1277,7 +1286,7 @@ class LiveMonitorEngine:
                     if _sd is None:
                         continue          # R26:非法 pending 日期不预取(结算侧同判拒)
                     sd = _sd.strftime("%Y%m%d")
-                    if today_settle <= sd or nav_date <= sd or (base_date and base_date == sd):
+                    if settle_wait_reason(today_settle, sd, nav_date) or sd in (nav_date, base_date):
                         continue
                     # get_ljjz_at_date 的 30 天 fallback 明确按 %Y-%m-%d 解析；
                     # legacy YYYYMMDD / 带空白日期虽通过 parse_ymd，原样下传会让
@@ -1427,11 +1436,10 @@ class LiveMonitorEngine:
                         raise ValueError(f"sell_date 无法解析: {ps.get('sell_date')!r}")
                     sell_date = sell_date_p.strftime("%Y%m%d")
                     sell_date_dash = sell_date_p.strftime("%Y-%m-%d")
-                    if today_settle <= sell_date:
-                        remaining.append(ps)
-                        continue
-                    if nav_date < sell_date:
-                        _log_settle_wait("sell", code, disp, nav_date, sell_date)
+                    wait = settle_wait_reason(today_settle, sell_date, nav_date)
+                    if wait:
+                        if wait == "nav_day":
+                            _log_settle_wait("sell", code, disp, nav_date, sell_date)
                         remaining.append(ps)
                         continue
                     # v1.6.16(deep-audit):同日→act.nav;紧邻下一发布日(base_date==sell_date)→
@@ -1570,7 +1578,7 @@ class LiveMonitorEngine:
                 continue
             day = day_p.strftime("%Y%m%d")
             landed = day
-            if not (today_settle <= day or nav_date < day):
+            if not settle_wait_reason(today_settle, day, nav_date):
                 try:
                     resolved = self._resolve_settle_nav(act, nav_date, day, code, exact_navs)
                 except Exception:  # noqa: BLE001 — 这里只做预判,出错按落点未知算;结算循环里照常走重试
@@ -1690,11 +1698,10 @@ class LiveMonitorEngine:
                         raise ValueError(f"buy_date 无法解析: {pb.get('buy_date')!r}")
                     buy_date = buy_date_p.strftime("%Y%m%d")
                     buy_date_dash = buy_date_p.strftime("%Y-%m-%d")
-                    if today_settle <= buy_date:
-                        remaining.append(pb)
-                        continue
-                    if nav_date < buy_date:
-                        _log_settle_wait("buy", code, disp, nav_date, buy_date)
+                    wait = settle_wait_reason(today_settle, buy_date, nav_date)
+                    if wait:
+                        if wait == "nav_day":
+                            _log_settle_wait("buy", code, disp, nav_date, buy_date)
                         remaining.append(pb)
                         continue
                     resolved = self._resolve_settle_nav(act, nav_date, buy_date, code, exact_navs)
