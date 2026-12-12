@@ -362,6 +362,22 @@ class TestDecisions:
         assert len(h.decisions("actual")) == 2
         assert h.decisions("actual")[0]["status"] == "superseded"   # 同日修订:旧决策被影子新观测取代
 
+    def test_shadow_uses_cumulative_nav_when_payout_marker_is_missing(self, data_root):
+        prior = _disk_act("2026-10-09", nav="1.00", base_day="2026-10-08", base_nav="1.00")
+        _save_cache({CODE: _cache_entry(prior)})
+        ncl.observe_batch({CODE: prior}, TODAY)
+        rows = _records(nav="0.90", rate="0", base_nav="1.00")
+        rows[0]["LJJZ"] = "1.00"
+        h = Harness({CODE: rows})
+        h.fetch()
+        event = h.decisions("ledger")[0]["events"][-1]
+        assert ncl._per_share_delta(event) * 1000 == 0
+        act, _ = monitor_mod.official_fetch.parse_official_records(rows)
+        ncl.observe_batch({CODE: act}, TODAY)
+        h.clock.advance(1)
+        h.scan()
+        assert h.decisions("ledger")[0]["status"] == "match"
+
     def test_bad_rate_shadow_matches_real_nav_delta(self, data_root):
         prior = _disk_act("2026-10-09", base_day="2026-10-08", base_nav="1.0934")
         _save_cache({CODE: _cache_entry(prior)})

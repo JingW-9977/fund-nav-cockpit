@@ -76,10 +76,22 @@ def _strict_nav(raw, field: str) -> Decimal:
     return value
 
 
+def _event_evidence(record) -> bool | None:
+    """净值接口漏给分红金额时不能断言没有分红。两天使用同一判据。
+
+    仅有事件类型为零不排除现金分红，金额为空且类型缺失时也没有证据。
+    明确的现金金额、折算或接口正常给出的空字段仍按官方记录解析。
+    """
+    value = record.get("FHFCZ")
+    if value is None or (value in ("", "--") and record.get("FHFCBZ") is None):
+        return None
+    return dividend_events.record_has_event(record)
+
+
 def parse_official_records(records) -> tuple[dict | None, dict]:
     """原始 lsjz records → `(result, win_diag)`;records 不足 2 条返回 `(None, {})`。
 
-    除新增的内部前日分红判据，`result` 与 v1.13.8 `get_actual_nav` 网络分支写进 `_nav_cache` 的字典逐键逐值相同
+    分红字段缺失时不写无事件标志；内部前日判据与最新行同源。其余字段沿用原缓存格式
     (v1.15.3 起单位 / 累计净值非法的记录整份拒绝,见模块说明);
     `win_diag` 是 `official_window.build_official_window` 的诊断(含 `unusable` 日期列表),
     供调用方决定要不要打「不可配对日期」日志。
@@ -111,20 +123,22 @@ def parse_official_records(records) -> tuple[dict | None, dict]:
     # v1.12.59 B2:最新那条记录的官方分红 / 折算标记(与 core.dividend_events 同一判据)直接给出当天
     # 有无净值事件。份额折算过的基金累计净值按折算前口径延续，累计净值差几乎每天都偏，不能拿来判事件;
     # 标记读不出时不写，回退下面累计净值差的旧判据。
-    event = dividend_events.record_has_event(records[0])
+    event = _event_evidence(records[0])
     if event is not None:
         result[official_sanity.NAV_EVENT_KEY] = event
     # 相邻行补发或更正时，不能套用今天的分红判据。没有明确字段就不伪造证据。
-    if "FHFCZ" in records[1] or "FHFCBZ" in records[1]:
-        previous_event = dividend_events.record_has_event(records[1])
-        if previous_event is not None:
-            result[official_window.PREV_EVENT_KEY] = previous_event
+    previous_event = _event_evidence(records[1])
+    if previous_event is not None:
+        result[official_window.PREV_EVENT_KEY] = previous_event
     # D 批 B2:base_date 那行的累计净值,用于识别分红 / 拆分(单位净值跳变、累计净值平滑)
     prev_ljjz_raw = records[1].get("LJJZ")
     if prev_ljjz_raw not in (None, "", "--"):
         # v1.15.3(Review R1):有值就必须是正的有限数,非法整份拒绝(同最新行);原先 D() 把「坏值」变成 0,
         # 当前行分红标记也读不出时会被误判成净值事件、跳过涨幅与净值的一致性检查。
-        result["prev_ljjz"] = D(_strict_nav(prev_ljjz_raw, "LJJZ(前一行)"))
+        previous = D(_strict_nav(prev_ljjz_raw, "LJJZ(前一行)"))
+        # 最新累计净值用单位净值兜底时，不得据此计算两日累计差。
+        if ljjz_raw not in (None, ""):
+            result["prev_ljjz"] = previous
     # A 批(方案 §3.1):同一响应整理成有界「净值日 → 官方涨幅」窗口,挂在 actual
     # 内部键下随 NAV 缓存 / 全局 cache 回退 / TTL 一起走;不为 pending 另发请求。
     # 公开 payload 在 result row 处经 official_window.public_actual 剥离。
