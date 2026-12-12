@@ -253,7 +253,7 @@ describe('DailyPnlPanel', () => {
     expect(screen.queryByTestId('holding-pnl-method')).toBeNull()
   })
 
-  it('v1.12.59 已收现金分红:截至日后记录取不到时说明只计填写值;正常时不展示', () => {
+  it('v1.12.59 已收现金分红:记录不全提示原因，正常时显示已计入的合计与对应日期', () => {
     const recorded = { ...basePosition, pnl_method: 'recorded_dividend', cash_dividend: 82.50, cash_dividend_date: '2026-07-08' }
     const { rerender } = render(<DailyPnlPanel position={{ ...recorded, pnl_fallback_reason: 'dividend_records_missing' } as Position} />)
     expect(screen.getByTestId('holding-pnl-method').textContent)
@@ -261,8 +261,17 @@ describe('DailyPnlPanel', () => {
     rerender(<DailyPnlPanel position={{ ...recorded, pnl_fallback_reason: 'share_conversion' } as Position} />)
     expect(screen.getByTestId('holding-pnl-method').textContent)
       .toBe('含已收现金分红 82.50 元(截至 2026-07-08),之后有份额折算、截至日后的分红暂未计入')
-    rerender(<DailyPnlPanel position={{ ...recorded, pnl_fallback_reason: null } as Position} />)
-    expect(screen.queryByTestId('holding-pnl-method')).toBeNull()
+    const counted = { ...recorded, cash_dividend_counted: 99.75, cash_dividend_counted_date: '2026-07-16', pnl_fallback_reason: null } as Position
+    rerender(<DailyPnlPanel position={counted} />)
+    expect(screen.getByTestId('holding-pnl-method').textContent).toBe('含已收现金分红 99.75 元(截至 2026-07-16)')
+    fireEvent.click(screen.getByText('持仓明细'))
+    expect(screen.getByText('每份原始成本')).toBeTruthy()
+    expect(screen.getByText('原始投入')).toBeTruthy()
+    for (const position of [counted, { ...counted, pnl_fallback_reason: 'dividend_records_missing' as const }]) {
+      rerender(<MaskContext.Provider value><DailyPnlPanel position={position} /></MaskContext.Provider>)
+      expect(screen.getByTestId('holding-pnl-method').textContent).toContain('••••')
+      expect(document.body.textContent).not.toMatch(/99\.75|82\.50|1,000\.00/)
+    }
   })
 
   it('v1.12.59 已收现金分红资料异常:持有收益待计算', () => {

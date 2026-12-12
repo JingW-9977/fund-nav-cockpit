@@ -35,14 +35,17 @@ export function summableHoldingPnl(p: Position | undefined): number | null {
 /** v1.10.16 E 批:详情页「持有收益」的轻量方法提示。只陈述后端真实走过的分支,不阻断、不
  *  推测上游故障;今日已卖虚拟行没有 pnl_method → null(不显示)。dividend_adjusted 的文案不得写成
  *  「资料完整 / 已对账」——它只说明本次用了分红修正(§7.1)。 */
-export function holdingPnlMethodHint(p: Position | undefined): string | null {
+export function holdingPnlMethodHint(p: Position | undefined, maskAmount: (text: string) => string): string | null {
   const method = p?.pnl_method
   if (!p || method === undefined) return null
   const reason = p.pnl_fallback_reason ?? null
   if (method === 'dividend_adjusted') return '已按持有期官方分红记录修正'
   if (method === 'recorded_dividend') {
-    // v1.12.59:填写的已收现金分红照常计入;原因只说明截至日之后那段为何没按官方记录加回。
-    const head = `含已收现金分红 ${fmtMoney(p.cash_dividend)} 元(截至 ${p.cash_dividend_date ?? '—'})`
+    // 用本次实际计入的合计及其覆盖日期。旧接口缺少合计时，保留已填写的金额与截至日。
+    const counted = p.cash_dividend_counted != null
+    const amount = counted ? p.cash_dividend_counted : p.cash_dividend
+    const date = counted ? p.cash_dividend_counted_date : p.cash_dividend_date
+    const head = `含已收现金分红 ${maskAmount(fmtMoney(amount))} 元(截至 ${date ?? '—'})`
     switch (reason) {
       case 'dividend_records_missing': return `${head},之后的官方分红记录暂未取到、暂未计入`
       case 'share_conversion': return `${head},之后有份额折算、截至日后的分红暂未计入`

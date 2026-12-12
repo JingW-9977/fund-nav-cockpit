@@ -711,10 +711,10 @@ describe('PortfolioReturnsChart', () => {
     const overview = await screen.findByTestId('portfolio-returns-chart')
     await waitFor(() => expect(within(overview).getByText('+2.31%')).toBeTruthy())
     const official = overview.querySelector('.returns-overview-metrics > .is-official')!
-    expect(official.textContent).toBe('近30日收益（官方）+2.31%+6,284.53')
+    expect(official.textContent).toBe('近30日收益（官方）截至 08-28+2.31%+6,284.53')
     expect(within(official as HTMLElement).getByRole('button', { name: '近30日收益说明' })).toBeTruthy()
     const preview = overview.querySelector('.returns-overview-metrics > .is-preview')!
-    expect(preview.textContent).toBe('含预估+2.32%+6,300.46')
+    expect(preview.textContent).toBe('含预估估算于 08-30 14:30+2.32%+6,300.46')
     // 收益率 0 ~ 2.51%(含预估 2.32%)→ 步长 1%，最多 5 个刻度且必含 0。
     expect(Array.from(overview.querySelectorAll('.returns-overview-yaxis span')).map((tick) => tick.textContent))
       .toEqual(['0%', '1%', '2%', '3%'])
@@ -916,8 +916,8 @@ describe('PortfolioReturnsChart', () => {
     expect(info.classList.contains('has-notes')).toBe(true)
 
     rerender(<PortfolioReturnsChart dataStatus={{ ...dataStatus, tone: 'waiting' }} />)
-    expect(info.textContent).toContain('状态待看')
-    expect(info.classList.contains('has-notes')).toBe(true)
+    expect(info.textContent).toContain('等待更新')
+    expect(info.classList.contains('has-notes')).toBe(false)
 
     rerender(<PortfolioReturnsChart dataStatus={{ ...dataStatus, label: '持仓数据状态 · 正常', tone: 'ok' }} />)
     expect(info.textContent).toContain('正常')
@@ -954,10 +954,47 @@ describe('PortfolioReturnsChart', () => {
     fireEvent.click(within(chart).getByRole('button', { name: /数据说明/ }))
     expect(within(chart).getAllByText('预估缺 1 只').length).toBeGreaterThanOrEqual(2)
     expect(within(chart).getAllByText('盘中预估待更新')).toHaveLength(2)
+    expect(overview.querySelector('.is-preview .metric-asof')).toBeNull()
+    expect(chart.textContent).not.toContain('估算于')
     expect(chart.textContent).not.toContain('截至 —')
     expect(chart.querySelector('.returns-line.is-preview')).toBeNull()
     expect(chart.querySelector('.returns-legend .is-preview')).toBeNull()
     expect(chart.querySelector('.returns-x-label:last-of-type')?.textContent).toBe('08-29')
+  })
+
+  it.each([
+    ['周末', '2026-08-30T09:15:00+08:00', '估算于 08-30 09:15', false],
+    ['缓存时间比周日横轴早', '2026-08-28T17:35:00+08:00', '估算于 08-28 17:35', false],
+    ['跨时区的周一开盘前', '2026-08-30T23:50:00Z', '估算于 08-31 07:50', false],
+    ['混合净值日', '2026-08-30T00:05:00+08:00', '估算于 08-30 00:05', true],
+    ['无时间', null, '', false],
+    ['只有日期', '2026-08-30', '', false],
+    ['无时区', '2026-08-30T15:00:00', '', false],
+    ['无效时间', '2026-08-30T42:00:00+08:00', '', false],
+    ['无效日期', '2026-02-30T14:30:00+08:00', '', false],
+  ] as const)('%s：预估展示北京时间，不能把画图坐标当净值截止日', async (_, asOf, expected, mixed) => {
+    mockPayloads((scope) => {
+      const next = payload(scope)
+      if (next.preview) {
+        next.preview.as_of = asOf
+        next.preview.mixed_nav_dates = mixed
+        if (asOf?.endsWith('Z')) next.preview.date = '2026-08-31'
+      }
+      return next
+    })
+    render(<PortfolioReturnsChart />)
+    const overview = await screen.findByTestId('portfolio-returns-chart')
+    await waitFor(() => expect(within(overview).getByText('+2.32%')).toBeTruthy())
+    expect(overview.querySelector('.is-official .metric-asof')?.textContent).toBe('截至 08-28')
+    expect(overview.querySelector('.is-preview .metric-asof')?.textContent ?? '').toBe(expected)
+    const chart = openDetails()
+    await waitFor(() => expect(within(chart).getByText('+2.32%')).toBeTruthy())
+    const estimate = within(chart).getByText('含最新预估', { selector: '.returns-kpi > span' })
+    expect(estimate.querySelector('em')?.textContent ?? '').toBe(expected)
+    if (mixed) expect(within(chart).getByText('预估日期不一')).toBeTruthy()
+    fireEvent.focus(within(chart).getByRole('img'))
+    expect(chart.querySelector('.returns-tooltip strong')?.textContent).toBe(expected)
+    expect(chart.querySelector('.returns-tooltip')?.textContent).toContain('预估增量')
   })
 
   it('预估基点不在收益点中时不推进横轴，也不进入可选 Tooltip', async () => {
@@ -1000,7 +1037,7 @@ describe('PortfolioReturnsChart', () => {
     fireEvent.click(within(chart).getByRole('button', { name: /数据说明/ }))
     expect(within(chart).getAllByText('官净缺 1 只').length).toBeGreaterThanOrEqual(2)
     expect(within(chart).getAllByText('近似').length).toBeGreaterThanOrEqual(2)
-    expect(within(chart).getAllByText('预估跨 3 日').length).toBeGreaterThanOrEqual(2)
+    expect(within(chart).getAllByText('预估点间隔 3 日').length).toBeGreaterThanOrEqual(2)
   })
 
   it('三个市场摘要统一到共同官方截止日，较晚官方点单独标识', async () => {

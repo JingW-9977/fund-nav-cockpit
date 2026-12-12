@@ -16,7 +16,7 @@ const pos = (code: string, over: Partial<Position> = {}): Position => ({
 } as Position)
 
 describe('deriveSummaryDataStatus', () => {
-  it('缺数 / 低可信 / 待更新互斥计数，同基金按缺数优先(v1.9.40)', () => {
+  it('待更新包含低可信持仓，总数按基金去重', () => {
     const rows = [
       row('LOW_STALE', 'low_confidence'),
       row('MISSING'),
@@ -34,7 +34,7 @@ describe('deriveSummaryDataStatus', () => {
     expect(deriveSummaryDataStatus(rows, positions)).toEqual({
       lowConfidence: 1,
       missing: 1,
-      waitingUpdate: 1,
+      waitingUpdate: 2,
       total: 3,
     })
   })
@@ -65,7 +65,7 @@ describe('deriveSummaryDataStatus', () => {
     const rows = [row('DS')]
     const positions = { DS: pos('DS', { data_status: 'missing', official_daily_pnl_status: 'stale' }) }
     expect(deriveSummaryDataStatus(rows, positions)).toEqual({
-      lowConfidence: 0, missing: 1, waitingUpdate: 0, total: 1,
+      lowConfidence: 0, missing: 1, waitingUpdate: 1, total: 1,
     })
   })
 
@@ -89,7 +89,7 @@ describe('deriveSummaryDataStatus', () => {
     expect(deriveSummaryDataStatus(rows, positions)).toEqual({
       lowConfidence: 1,
       missing: 0,
-      waitingUpdate: 0,
+      waitingUpdate: 1,
       total: 1,
     })
   })

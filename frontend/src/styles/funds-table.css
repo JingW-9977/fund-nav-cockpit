@@ -89,7 +89,13 @@
 .tag-low { background: color-mix(in srgb, var(--state-risk) 14%, transparent); color: var(--state-risk); }
 .tag-qdii { background: rgba(90, 140, 255, 0.16); color: var(--qdii); }
 
-/* 桌面表格保留所有已选字段；超宽时由 .table-wrap 横滚，≤768px 切换紧凑列表。 */
+/* 窄桌面优先保留金额列，选择了持仓成本时将数据来源并入名称下方，不改变用户勾选。 */
+.cell-inline-source { display: none; }
+@media (min-width: 769px) and (max-width: 1050px) {
+  .fund-table:has(.col-total_cost) .col-est_source { display: none; }
+  .cell-inline-source { display: inline; overflow-wrap: anywhere; }
+  .fund-table:has(.col-total_cost) .col-name { max-width: clamp(110px, 100vw - 670px, 220px); }
+}
 
 /* —— 可排序表头 —— */
 /* #7:可排序表头把 padding 从 th 移到内层 button,让按钮(=点击热区)铺满整格,
@@ -196,7 +202,7 @@
 .myret-k { font-size: var(--fs-sm); color: var(--text-faint); }
 .myret-v { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 3px; }
 .myret-pct { font-size: var(--fs-sm); font-weight: 500; margin-left: 4px; }
-/* 持有收益方法提示通栏(双卡下方):只在成本 / 净值资料不足、后端回退时出现,只陈述、不是警示红。 */
+/* 双卡下方说明已计入的现金分红，资料不全时显示回退原因。 */
 .myret-notice {
   display: flex; flex-direction: column; gap: var(--space-half); margin: calc(-1 * var(--space-2)) 0 var(--space-4);
   padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); background: var(--bg-elev-2);

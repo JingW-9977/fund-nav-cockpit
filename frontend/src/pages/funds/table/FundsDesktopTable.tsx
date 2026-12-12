@@ -62,10 +62,11 @@ export default function FundsDesktopTable(p: Props) {
   const sortAvailability = p.sortAvailability ?? {}
   const showTags = p.visibleCols.includes('tags')
   const showStatus = p.visibleCols.includes('status')
+  const compactSource = p.visibleCols.includes('total_cost') && p.visibleCols.includes('est_source')
   const showWeightWithAmount = p.visibleCols.includes('market_val') && p.visibleCols.includes('weight')
   const dataCols = p.visibleCols.filter((k): k is DataColumn => k !== 'tags' && k !== 'status' && !(k === 'weight' && showWeightWithAmount))
   const cellDeps = {
-    showWeightWithAmount,
+    showWeightWithAmount, compactSource,
     watchMeta: p.watchMeta, mask: p.mask, profitAmt: p.profitAmt,
     riskFilter: p.riskFilter, toggleRisk: p.toggleRisk,
     onOpenDailyPnl: p.onOpenDailyPnl,

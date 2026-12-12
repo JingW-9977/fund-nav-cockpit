@@ -18,6 +18,7 @@ test('收益明细摘要 304px:截至日期不被截断，同行数值底部对�
   const kpis = details.locator('.returns-kpi')
   await expect(kpis).toHaveCount(4)
   await expect(kpis.first().locator('em')).toContainText('截至')
+  await expect(kpis.nth(1).locator('em')).toHaveText('估算于 05-28 14:30')
 
   const layout = await kpis.evaluateAll((elements) => elements.map((kpi) => {
     const label = kpi.querySelector(':scope > span') as HTMLElement

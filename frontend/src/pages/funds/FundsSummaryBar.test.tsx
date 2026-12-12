@@ -108,7 +108,7 @@ describe('FundsSummaryBar 数据状态', () => {
     openSummaryDetails()
     const status = screen.getByTestId('data-status-stub')
     expect(status.textContent).toBe('全账户持仓数据状态 · 正常')
-    expect(status.getAttribute('title')).not.toMatch(/诊断/)
+    expect(status.getAttribute('title')).toBe('全账户持仓数据状态 · 全部正常')
     expect(screen.queryByRole('button', { name: /数据状态/ })).toBeNull()
   })
 })
@@ -357,8 +357,24 @@ describe('FundsSummaryBar 首页信号收敛', () => {
     renderBar({ rows, posMap })
     expect(screen.queryByRole('button', { name: /数据状态/ })).toBeNull()
     openSummaryDetails()
-    expect(screen.getByTestId('data-status-stub').textContent).toBe('全账户持仓数据状态 · 留意2 · 待更新1')
+    expect(screen.getByTestId('data-status-stub').textContent).toBe('全账户持仓数据状态 · 待更新1 · 留意2')
     expect(screen.queryByText(/数据风险/)).toBeNull()
+  })
+
+  it('留意与待更新部分重叠时列出交集，已清仓和自选不计入', () => {
+    const rows = ['990001', '990002', '990003', '990004', '990005'].map((code) => ({
+      code, model_confidence: code === '990003' ? 'high' : 'low',
+    })) as FundsRow[]
+    const posMap = {
+      '990001': { official_daily_pnl_status: 'stale' },
+      '990002': { official_daily_pnl_status: 'confirmed_today' },
+      '990003': { official_daily_pnl_status: 'stale' },
+      '990004': { official_daily_pnl_status: 'stale', cleared_today: true },
+    } as unknown as Record<string, Position>
+    renderBar({ rows, posMap })
+    const status = within(openSummaryDetails()).getByTestId('data-status-stub')
+    expect(status.textContent).toBe('全账户持仓数据状态 · 待更新2 · 低可信2 · 重合1')
+    expect(status.title).toContain('有状态的 3 只')
   })
 
   it('数据全正常仍显示单一状态', () => {
@@ -432,8 +448,9 @@ describe('compact 一行条(v1.9.4 M6 移动首屏减法)', () => {
         cached={false} elapsedMs={null} lastFetched={null}
         />,
     )
-    expect(getByText('留意1 · 待更新1')).toBeTruthy()
-    expect(getByText('数据')).toBeTruthy()
+    expect(getByText('低可信1').classList.contains('asset-attention')).toBe(true)
+    expect(getByText('待更新1').classList.contains('asset-attention')).toBe(false)
+    expect(getByText('全账户持仓')).toBeTruthy()
     expect(queryByText(/数据风险/)).toBeNull()
   })
 

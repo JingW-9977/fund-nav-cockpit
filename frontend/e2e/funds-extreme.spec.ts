@@ -126,21 +126,19 @@ test.describe('Funds 极端态', () => {
   //
   // 读 scenarios.allOfficialLag():全部持仓 official_daily_pnl_status='stale' +
   //   official_daily_pnl=null(清官方金额),estimated_daily_pnl 维持 baseline。
-  // 读 FundsSummaryBar.tsx:每只只进一档，baseline 低可信 1 优先，其余 stale 归待更新 2。
-  // 收益质量筛选保留原始维度，全部 off='stale' → 「等待官方更新」筛出 3 只。
-  test('allOfficialLag:首页互斥状态 + 收益质量等待官方更新原始 3 只', async ({ page }, testInfo) => {
+  // 等待官方更新和模型质量分开统计，首页明说两者有重叠。
+  test('allOfficialLag:等待官方更新与筛选都是 3 只，其中 1 只低可信', async ({ page }, testInfo) => {
     desktopOnly(testInfo, 'desktop-only:收益明细弹层桌面态')
     // 161725 设为模型低可信(有估值源);000001 无估值源 → model_confidence=null,不算低可信。
     await page.route('**/api/dashboard', async (route) => {
       await route.fulfill({ json: allOfficialLag(withValuationException(undefined, { code: '161725' })) })
     })
     await page.goto('/')
-    // ① 首页互斥归档:低可信优先 1，其余待更新 2，不再把全部待更新都叫风险。
+    // ① 低可信持仓也在等待官方更新。
     const returnsDetails = await openReturnsDetails(page, testInfo)
     await returnsDetails.getByRole('button', { name: /数据说明/ }).click()
     const status = page.locator('.returns-data-status')
-    await expect(status).toContainText('留意1')
-    await expect(status).toContainText('待更新2')
+    await expect(status).toContainText('待更新3 · 其中低可信1')
     // ② 收益质量「等待官方更新」按原始维度筛选,3 只都在。
     await page.getByRole('dialog', { name: '收益明细' }).getByRole('button', { name: '关闭' }).click()
     await gotoTab(page, testInfo, '持仓')
