@@ -79,7 +79,7 @@ def _strict_nav(raw, field: str) -> Decimal:
 def parse_official_records(records) -> tuple[dict | None, dict]:
     """原始 lsjz records → `(result, win_diag)`;records 不足 2 条返回 `(None, {})`。
 
-    `result` 与 v1.13.8 `get_actual_nav` 网络分支写进 `_nav_cache` 的字典逐键逐值相同
+    除新增的内部前日分红判据，`result` 与 v1.13.8 `get_actual_nav` 网络分支写进 `_nav_cache` 的字典逐键逐值相同
     (v1.15.3 起单位 / 累计净值非法的记录整份拒绝,见模块说明);
     `win_diag` 是 `official_window.build_official_window` 的诊断(含 `unusable` 日期列表),
     供调用方决定要不要打「不可配对日期」日志。
@@ -114,6 +114,11 @@ def parse_official_records(records) -> tuple[dict | None, dict]:
     event = dividend_events.record_has_event(records[0])
     if event is not None:
         result[official_sanity.NAV_EVENT_KEY] = event
+    # 相邻行补发或更正时，不能套用今天的分红判据。没有明确字段就不伪造证据。
+    if "FHFCZ" in records[1] or "FHFCBZ" in records[1]:
+        previous_event = dividend_events.record_has_event(records[1])
+        if previous_event is not None:
+            result[official_window.PREV_EVENT_KEY] = previous_event
     # D 批 B2:base_date 那行的累计净值,用于识别分红 / 拆分(单位净值跳变、累计净值平滑)
     prev_ljjz_raw = records[1].get("LJJZ")
     if prev_ljjz_raw not in (None, "", "--"):

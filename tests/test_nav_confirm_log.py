@@ -1110,3 +1110,26 @@ def test_legacy_revision_keeps_old_calculation_and_never_edits_old_row():
     assert old == saved
     assert _booked_event_delta(old) == Decimal("-0.02")
     assert _booked_event_delta(revision) == Decimal("0.04")
+
+
+def test_next_plain_day_must_not_cancel_prior_dividend_when_previous_rate_missing(log_file):
+    ncl.observe_batch({"A": _act("2026-07-20", "1", "1", 0)}, "2026-07-20")
+    payout = dict(_act("2026-07-21", "0.9", "1", 0, "2026-07-20"), nav_event=True)
+    assert ncl.observe_batch({"A": payout}, "2026-07-21") == 1
+    ncl._reset_mem_cache()
+    plain = dict(_act("2026-07-22", "0.909", "0.9", 1, "2026-07-21"), nav_event=False)
+    assert ncl.observe_batch({"A": plain}, "2026-07-22") == 1
+    events = ncl.load_log()["funds"]["A"]["events"]
+    assert [ncl._per_share_delta(e) for e in events] == [Decimal("0"), Decimal("0.009")]
+
+
+def test_corrected_predecessor_does_not_inherit_old_non_dividend_marker(log_file):
+    # 原本是普通净值占位行。次日披露上日真实除息净值与复权零涨幅。
+    ncl.observe_batch({"A": _act("2026-07-20", "1", "1", 0)}, "2026-07-20")
+    placeholder = dict(_act("2026-07-21", "1.01", "1", 1, "2026-07-20"), nav_event=False)
+    ncl.observe_batch({"A": placeholder}, "2026-07-21")
+    corrected = dict(_act("2026-07-22", "0.909", "0.9", 1, "2026-07-21", 0), nav_event=False)
+    assert ncl.observe_batch({"A": corrected}, "2026-07-22") == 2
+    revision = ncl.load_log()["funds"]["A"]["events"][-2]
+    assert ncl._per_share_delta(revision) == 0
+    assert ncl._per_share_delta(revision["replaces"]) == Decimal("0.01")

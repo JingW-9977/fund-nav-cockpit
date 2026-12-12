@@ -467,3 +467,16 @@ def test_plan_events_invalid_today_is_empty(today):
     _pre, acts = SCENARIOS["first_seen"]
     plan = ncl.plan_events({}, acts, today)
     assert plan.baseline == {} and plan.events_by_code == {} and plan.appended == 0
+
+
+@pytest.mark.parametrize("payout,expected", [("0.10", True), ("", False)])
+def test_corrected_prior_day_has_independent_internal_evidence(payout, expected):
+    rows = [_rec("2026-10-12", "0.91"), _rec("2026-10-09", "0.9", "0", FHFCZ=payout),
+            _rec("2026-10-08", "1")]
+    act, _ = official_fetch.parse_official_records(rows)
+    assert act[official_window.PREV_EVENT_KEY] is expected
+    assert official_window.PREV_EVENT_KEY not in official_window.public_actual(act)
+    funds = {"A": {"last_seen_date": "2026-10-09", "last_seen_nav": "1.01", "last_seen_basis": "nav",
+                   "events": [_ev("2026-10-09", "2026-10-09", "1.01", "1", 1, rate_basis="nav")]}}
+    revision = ncl.plan_events(funds, {"A": act}, TODAY).events_by_code["A"][0]
+    assert ncl._per_share_delta(revision) == (Decimal("0") if expected else Decimal("-0.1"))

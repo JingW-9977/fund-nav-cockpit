@@ -635,6 +635,56 @@ class TestEarningsService:
         finally:
             tasks.stop()
 
+    @pytest.mark.parametrize("bad", [None, {"name": "缺少代码", "shares": 10}, "损坏行"])
+    def test_quarantine_cannot_freeze_or_reuse_filtered_cache(self, store, fetch, bad):
+        tasks = es.MonthlyEarningsTasks()
+        assert tasks.read(store)["state"] == es.STATE_READY
+        original = store.earnings_ledger_file.read_bytes()
+        store.funds.append(bad)
+        for reader in (tasks, es.MonthlyEarningsTasks()):
+            response = reader.read(store)
+            assert response["state"] == es.STATE_FAILED and response["result"] is None
+        assert len(fetch) == 1 and store.earnings_ledger_file.read_bytes() == original
+        store.funds.pop()
+        assert tasks.read(store, force=True)["state"] == es.STATE_READY
+
+    def test_duplicate_holding_cannot_freeze_an_ambiguous_amount(self, store, fetch):
+        store.funds.append(dict(store.funds[0]))
+        assert es.MonthlyEarningsTasks().read(store)["result"] is None
+        assert not fetch and _ledger(store) is None
+
+    def test_broken_file_never_initializes_ledger(self, store, fetch):
+        store.status = "decode_error"
+        result = es.MonthlyEarningsTasks().read(store)
+        assert result["result"] is None and not fetch and _ledger(store) is None
+
+    def test_row_quarantined_after_fetch_cannot_freeze_same_visible_subset(self, store, fetch, monkeypatch):
+        tasks = es.MonthlyEarningsTasks()
+        tasks.read(store)
+        monkeypatch.setattr(es, "today_bjt", lambda: date(2026, 3, 12))
+        records = list(NAV_RECORDS) + _records(("2026-03-10", "1.40", {}), ("2026-03-11", "1.50", {}))
+
+        def change(funds, **kwargs):
+            store.funds.append({"shares": "100", "name": "异常基金"})
+            return OfficialNavFetch(records_by_code={"000001": records})
+
+        monkeypatch.setattr(es, "fetch_official_nav_records", change)
+        assert tasks.read(store, force=True)["result"] is None
+        assert _ledger(store)["days"] == {}
+        store.funds.pop()
+        monkeypatch.setattr(es, "fetch_official_nav_records", lambda *a, **k: OfficialNavFetch(
+            records_by_code={"000001": records}))
+        assert tasks.read(store, force=True)["state"] == es.STATE_READY
+        assert _ledger(store)["days"] == {"2026-03-10": "10.00", "2026-03-11": "10.00"}
+
+    @pytest.mark.parametrize("kind", ["late", "deferred"])
+    def test_cost_review_affects_days_after_buy_and_fingerprint(self, store, kind):
+        original = es.ledger_fingerprint(*es.earnings_snapshot(store))
+        store.funds.append(_fund("000002", 0, cost_review={kind: ["2026-03-08"]}))
+        funds, pending = es.earnings_snapshot(store)
+        assert pending["000002"] == date(2026, 3, 8)
+        assert es.ledger_fingerprint(funds, pending) != original
+
     def test_frozen_ledger_starts_today_without_backfill_and_never_rewrites(self, store, fetch, monkeypatch):
         tasks = es.MonthlyEarningsTasks()
         tasks.read(store)

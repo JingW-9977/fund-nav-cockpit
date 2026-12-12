@@ -33,7 +33,7 @@ from threading import Lock
 from typing import Mapping, Sequence
 
 from core import config as core_config
-from core import funds_schema
+from core import cost_order, funds_schema
 from core.funds_schema import FundViews
 from core.fund_sanitizer import (
     FIELD_FAILED_PENDING,
@@ -98,6 +98,14 @@ def _code_identity() -> str | None:
     return _CODE_FINGERPRINT
 
 
+class _IncompleteHistory(Exception):
+    """本轮持仓不完整；不能展示过滤后的合计，也不能发布、固化或复用上轮结果。"""
+
+
+def _incomplete_response():
+    return {**_response(STATE_FAILED, None), "error": "持仓记录不完整，收益待校准"}
+
+
 def earnings_funds(store) -> FundViews:
     """收益日历的基金集合：与收益走势同一套「相关基金」，共享官净缓存不会互相淘汰。
 
@@ -112,9 +120,12 @@ def earnings_snapshot(store) -> tuple[FundViews, dict[str, date]]:
     未结算买入要看**全部**基金：只有一笔在途申购的新基金还没有份额、没有流水，不在「相关基金」里，
     但它的买入同样让买入日之后的净值日不完整。两者同源于一次读取，指纹与计算不会各看各的。"""
     resolved = require_store(store)
-    clean = funds_schema.read_views(
-        resolved.load_funds_table(), consumer="monthly_earnings", scope=resolved.username,
-    )
+    table = resolved.load_funds_table()
+    clean = funds_schema.read_views(table, consumer="monthly_earnings", scope=resolved.username)
+    # 路由读缓存前、计算前、持仓锁内写永久账本前均走这一处。
+    # 缺名称仍可寻址；整行隔离会让剩余基金凑成一个看似正确的完整日。
+    if not table.ok or any(issue.form == funds_schema.FORM_L7_DUPLICATE_CODE for issue in table.issues):
+        raise _IncompleteHistory
     return _relevant_funds(clean), _unsettled_buy_starts(clean)
 
 
@@ -123,6 +134,13 @@ def _unsettled_buy_starts(funds: FundViews) -> dict[str, date]:
     仍读不出按最早日期处理：宁可多标待确认，不让日子带着缺口固化。"""
     starts: dict[str, date] = {}
     for fund in funds or ():
+        # 整批延迟的定投可能尚无任何持仓。在全部基金上取最早待核日，
+        # 与在途申购走同一条「次日起未完整」路径，并让它参加缓存指纹。
+        if "cost_review" in fund:
+            review = cost_order.review_status(fund)
+            if not review or not (review["late"] or review["deferred"]):
+                raise _IncompleteHistory
+            starts[fund["code"]] = min(parse_ymd(d) for d in review["late"] + review["deferred"])
         for entry, _field in active_buy_entries(fund):
             day = (parse_ymd(entry.get("buy_date"))
                    or parse_ymd(str(entry.get("submitted_at") or "")[:10])
@@ -518,6 +536,9 @@ class MonthlyEarningsTasks:
                 state.retry_at = 0.0
             _save_cached_result(store, result)
             outcome = "published"
+        except _IncompleteHistory:
+            # 读取请求会重新校验原表，修好后不必等待上游取数失败的退避期。
+            outcome = "incomplete"
         except Exception:  # noqa: BLE001 — 单账户计算失败不影响其他账户与已发布结果
             logger.warning("收益日历计算失败(%s)", account[0], exc_info=True)
             with self._lock:
@@ -537,7 +558,10 @@ class MonthlyEarningsTasks:
     def read(self, store, *, force: bool = False) -> dict:
         resolved = require_store(store)
         account = (resolved.username, str(resolved.root))
-        fingerprint = ledger_fingerprint(*earnings_snapshot(resolved))
+        try:
+            fingerprint = ledger_fingerprint(*earnings_snapshot(resolved))
+        except _IncompleteHistory:
+            return _incomplete_response()
         with self._lock:
             result = self._state(account).result
         if not _matches(result, fingerprint):
@@ -553,6 +577,8 @@ class MonthlyEarningsTasks:
                 return _response(STATE_READY, result)
             try:
                 result = self._compute(resolved, account)
+            except _IncompleteHistory:
+                return _incomplete_response()
             except Exception:  # noqa: BLE001
                 logger.warning("收益日历同步计算失败(%s)", resolved.username, exc_info=True)
                 return _response(STATE_FAILED, result)

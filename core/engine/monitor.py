@@ -3216,7 +3216,8 @@ class LiveMonitorEngine:
             # writable 是 ok / repaired 行的**原件引用**(不能用 views:repaired 行是浅拷贝,
             # 在拷贝上结算写盘时会丢)。settle 只 mutate 元素、不改列表结构,变更直接反映到
             # fund_list_fresh;下面 save 的仍是完整原件,隔离行原位保留。
-            settleable_fresh = [row for row in table.writable if row["code"] in current]
+            writable = table.writable
+            settleable_fresh = [row for row in writable if row["code"] in current]
             settled_msgs, dirty = self._settle_pending_sells(settleable_fresh, cache, exact_navs)
             # v1.8.5:同一 fresh 列表上接着结算 pending_buys(选价共用 exact_navs);msgs/dirty 合并。
             buy_msgs, buy_dirty = self._settle_pending_buys(settleable_fresh, cache, exact_navs)
@@ -3236,7 +3237,8 @@ class LiveMonitorEngine:
                 # 仍在 funds 锁内:监听者此刻 stat 到的 funds.json 就是刚写的这一版,
                 # 中间不可能插进别的写者(外部写者同样要过这把 flock)。
                 note_funds_written()
-            for fresh in settleable_fresh:
+            # 同步持仓沿用表的可写原件，冲突行只延后结算，不抹掉期间已提交的交易。
+            for fresh in writable:
                 # 缺 code 的行无法与内存 item 配对;显式跳过,避免 None == None 误匹配
                 # 把一行的结算结果同步到另一行。
                 fresh_code = fresh.get("code")

@@ -15,6 +15,7 @@ from core import config
 from core.config import DATA_DIR, load_json_file, save_json_file
 from core.timeutil import today_bjt
 from core.valuation.official_sanity import pnl_rate_basis
+from core.valuation.official_window import PREV_EVENT_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -384,12 +385,13 @@ def _plan_existing(ent: dict, act: dict, today: str) -> tuple[int, bool]:
         return appended, dirty
     prev_seen_nav = ent.get("last_seen_nav")
     booked = _booked_states(ent.get("events"))
+    # 查询上次涨幅时仍须用上次的事件判据，不能用今天的普通净值误冲昨日分红。
+    prev_seen_rate = _observed_rate(ent, booked.get((last, None)) if _valid_date(last) else None)
     prev_basis = ent.get("last_seen_basis")
     if act["rate_basis"] == "unknown":
         ent.pop("last_seen_basis", None)
     else:
         ent["last_seen_basis"] = act["rate_basis"]
-    prev_seen_rate = _observed_rate(ent, booked.get((last, None)) if _valid_date(last) else None)
     ent["last_seen_date"] = date
     ent["last_seen_nav"] = nav
     ent["last_seen_rate"] = rate
@@ -410,7 +412,7 @@ def _plan_existing(ent: dict, act: dict, today: str) -> tuple[int, bool]:
                 revised = {
                     "nav": base_nav,
                     "base_nav": old_last["base_nav"],
-                    "rate_basis": prev_basis or old_last.get("rate_basis", "unknown"),
+                    "rate_basis": _previous_basis(act, prev_seen_nav, prev_basis or old_last.get("rate_basis")),
                     "rate": _carry_rate(act.get("prev_rate"), prev_seen_nav, prev_seen_rate, base_nav),
                 }
                 if _state_changed(old_last, revised):
@@ -448,6 +450,7 @@ def _plan_existing(ent: dict, act: dict, today: str) -> tuple[int, bool]:
             "booked_date": today,
             "nav": base_nav,
             "base_nav": prev_seen_nav,
+            **_basis_field({"rate_basis": _previous_basis(act)}),
             "rate": _single_step_rate(act.get("prev_rate"), prev_seen_nav, base_nav),
             "gap_from": last,
         })
@@ -639,6 +642,16 @@ def _single_step_rate(rate, prev_nav, nav):
     return None
 
 
+def _previous_basis(act, old_nav=None, old_basis=None):
+    """只沿用同一净值的判据。占位净值被修订时，优先使用新响应里前一行自己的证据。"""
+    marker = act.get(PREV_EVENT_KEY)
+    if isinstance(marker, bool):
+        return "event" if marker else "nav"
+    if old_basis and not _nav_changed(old_nav, act.get("base_nav")):
+        return old_basis
+    return "unknown"
+
+
 def _realign_predecessor(booked: dict, act: dict, today: str, old: dict):
     """同一净值日再观测到前值变了(v1.12.47):返回把前值那天对齐上游的事件列表;对不上返回 None。
 
@@ -666,13 +679,14 @@ def _realign_predecessor(booked: dict, act: dict, today: str, old: dict):
             "booked_date": today,
             "nav": base_nav,
             "base_nav": old["base_nav"],
+            **_basis_field({"rate_basis": _previous_basis(act)}),
             "rate": _single_step_rate(act.get("prev_rate"), old["base_nav"], base_nav),
             "gap_from": latest,
         }]
     revised = {
         "nav": base_nav,
         "base_nav": prev["base_nav"],
-        "rate_basis": prev.get("rate_basis", "unknown"),
+        "rate_basis": _previous_basis(act, prev.get("nav"), prev.get("rate_basis")),
         "rate": _carry_rate(act.get("prev_rate"), prev.get("nav"), prev.get("rate"), base_nav),
     }
     return [_revision_event(base_date, today, revised, prev)] if _state_changed(prev, revised) else []
@@ -748,7 +762,7 @@ def _mem_key(act: dict) -> tuple:
     一个净值日时,本日净值与涨幅都不变、只有前值变)。"""
     return (act.get("date"), _positive_decimal(act.get("nav")), _finite_decimal(act.get("rate")),
             _positive_decimal(act.get("base_nav")), pnl_rate_basis(act), act.get("base_date"),
-            _finite_decimal(act.get("prev_rate")))
+            _finite_decimal(act.get("prev_rate")), act.get(PREV_EVENT_KEY))
 
 
 def _prune(funds: dict, today: str) -> bool:
