@@ -78,6 +78,37 @@ describe('提交发出前记在本地，同内容重提沿用标识与请求体'
     return plan
   }
 
+  it.each(['buy', 'sell'] as const)('%s 跨周末换时段后仍回发首次请求，成功后才能再次记账', (action) => {
+    const first = action === 'buy'
+      ? { amount: '100', date: '2026-11-16', cutoff_mode: 'after15', fee_rate: '0.001' }
+      : { nav: undefined, date: '2026-11-16', cutoff_mode: 'after15', shares: '100' }
+    const soft = action === 'buy' ? FEE : undefined
+    rememberSubmit(action, '000001', planSubmit(action, '000001', first, SAVED, soft))
+    resetSubmitMemory()
+    const next = { ...first, cutoff_mode: 'before15', ...(soft ? { fee_rate: '0.002' } : {}) }
+    const retry = planSubmit(action, '000001', next, OWN, soft)
+    expect(retry).toMatchObject({ key: SAVED, retry: true, body: first })
+    expect(planSubmit(action, '000001', { ...next, date: '2026-11-17' }, OWN, soft).retry).toBe(false)
+    submitSucceeded(action, '000001', retry)
+    expect(planSubmit(action, '000001', next, OWN, soft).retry).toBe(false)
+  })
+
+  it.each(['buy', 'sell'] as const)('%s 自动日期跳到次日时能找回原请求，手动改日则独立', (action) => {
+    const first = { amount: '100', date: '2026-11-16', cutoff_mode: 'before15' }
+    rememberSubmit(action, '000001', planSubmit(action, '000001', first, SAVED, undefined, true))
+    resetSubmitMemory()
+    const next = { ...first, date: '2026-11-17', cutoff_mode: 'after15' }
+    expect(planSubmit(action, '000001', next, OWN, undefined, true)).toMatchObject({ key: SAVED, body: first })
+    expect(planSubmit(action, '000001', next, OWN)).toMatchObject({ key: OWN, retry: false })
+  })
+
+  it('手填成交日期和自动算出的同一日期共用首次请求', () => {
+    const body = { amount: '100', date: '2026-11-16', cutoff_mode: 'after15' }
+    sent(body)
+    const retry = planSubmit('buy', '000001', { ...body, cutoff_mode: undefined }, OWN, FEE)
+    expect(retry).toMatchObject({ key: SAVED, retry: true, body })
+  })
+
   it('没有记录时用弹窗自己的标识和原样的请求体，不算重试', () => {
     expect(planSubmit('buy', '000001', BODY, OWN, FEE)).toMatchObject({ key: OWN, body: BODY, retry: false })
   })

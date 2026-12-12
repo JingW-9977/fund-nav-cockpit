@@ -2,7 +2,7 @@
 //   浏览器超时、断网或网关 / 服务端 5xx 时，服务端可能已经把这笔记进账，只是没收到回应；按提示重提会再记一笔。
 //   每次打开买卖弹窗取一个标识，同一笔重试沿用，服务端据此不重复记账(请求头 Idempotency-Key，
 //   见 web/services/write_requests.py)。
-//   每笔提交在**发出之前**就记在浏览器本地(只存标识、内容摘要、时间与申购费率，不存份额 / 金额):之后同一账户、
+//   每笔提交在**发出之前**就记在浏览器本地(只存标识、内容摘要、时间、自动成交日与申购费率，不存份额 / 金额):之后同一账户、
 //   同一只基金、同一动作、内容相同的提交沿用它的标识和当时发出的请求体 —— 提交途中刷新页面、超时后重开弹窗或重开
 //   App 再原样重提，仍算同一笔。结果明确之后(成功，或这次提交明确没有写入)即清掉。
 //   本地存储写不进去时(隐私模式 / 站点存储被禁 / 配额已满)改记在页面内存里:这个页面内照样沿用并标明重试，刷新即丢。
@@ -20,7 +20,7 @@ const SLOT_CAPACITY = 8
 /** 服务端「上次那笔去核对」的三种 409(已记账但内容不同 / 结果无法确认 / 记录已清掉)都以这几个字开头，见 write_requests.py。 */
 const CHECK_LEDGER_PREFIX = '上一次提交'
 
-interface StoredSubmit { key: string; digest: string; at: number; soft?: string | null }
+interface StoredSubmit { key: string; digest: string; at: number; autoDate?: string; soft?: string | null }
 
 /** 不参与「是不是同一笔」判断的字段:界面会自动预填、留空时服务端按同一口径取默认值(买入的申购费率)。
  *  `edited` = 用户在这次弹窗里亲手改过它。 */
@@ -34,6 +34,7 @@ export interface SubmitPlan {
   body: Record<string, unknown>
   /** 这个标识此前已经发出过、结果未知 → 请求头 Idempotency-Retry: 1。 */
   retry: boolean
+  autoDate?: string
   digest: string
   soft: string | null
 }
@@ -86,6 +87,7 @@ function validEntries(parsed: unknown): StoredSubmit[] {
     const e = entry as StoredSubmit
     return typeof e.key === 'string' && KEY_FORMAT.test(e.key) && typeof e.digest === 'string'
       && typeof e.at === 'number' && e.at <= now && now - e.at < UNCERTAIN_SUBMIT_TTL_MS
+      && (e.autoDate === undefined || (typeof e.autoDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(e.autoDate)))
       && (e.soft === undefined || e.soft === null || typeof e.soft === 'string')
   })
 }
@@ -167,21 +169,34 @@ function changeSlot(action: TradeAction, code: string, change: { add?: StoredSub
 /** 这次提交发什么:内容与本地记着的某笔相同就沿用那笔的标识与当时的请求体，否则用弹窗自己的标识。
  *  软字段不参与「相同」的判断，除非用户这次亲手改过它且与当时发出的不一样(那就是另一笔)。 */
 export function planSubmit(
-  action: TradeAction, code: string, body: Record<string, unknown>, ownKey: string, soft?: SoftField,
+  action: TradeAction, code: string, body: Record<string, unknown>, ownKey: string, soft?: SoftField, automaticDate = false,
 ): SubmitPlan {
   const identity = { ...body }
   if (soft) delete identity[soft.field]
   const digest = contentDigest(action, code, identity)
   const softNow = soft && body[soft.field] != null ? String(body[soft.field]) : null
   const entries = readSlot(action, code)
-  const saved = entries.find((entry) => entry.digest === digest
-    && (!soft || !soft.edited || (entry.soft ?? null) === softNow))
-  if (saved) {
-    const resend = { ...identity }
-    if (soft && saved.soft != null) resend[soft.field] = saved.soft
-    return { key: saved.key, body: resend, retry: true, digest, soft: saved.soft ?? null }
+  // 保留旧摘要和服务端指纹。枚举首次提交可能携带的时段，只有原请求摘要相同才沿用，
+  // 包括升级前已发出的请求。先找本次日期，再检查重新打开弹窗时自动跳到另一交易日的情况。
+  const autoDate = automaticDate && typeof body.date === 'string' ? body.date : undefined
+  const dates = new Set([body.date])
+  if (autoDate) for (const e of entries) if (e.autoDate) dates.add(e.autoDate)
+  const modes = 'cutoff_mode' in body ? new Set([body.cutoff_mode, 'before15', 'after15', undefined]) : [undefined]
+  for (const date of dates) {
+    for (const mode of modes) {
+      const resend = { ...identity }
+      if ('date' in body) resend.date = date
+      if ('cutoff_mode' in body) resend.cutoff_mode = mode
+      const candidate = contentDigest(action, code, resend)
+      const saved = entries.find((entry) => entry.digest === candidate
+        && (date === body.date || entry.autoDate === date)
+        && (!soft || !soft.edited || (entry.soft ?? null) === softNow))
+      if (!saved) continue
+      if (soft && saved.soft != null) resend[soft.field] = saved.soft
+      return { key: saved.key, body: resend, retry: true, digest: candidate, soft: saved.soft ?? null, autoDate: saved.autoDate }
+    }
   }
-  return { key: ownKey, body, retry: entries.some((entry) => entry.key === ownKey), digest, soft: softNow }
+  return { key: ownKey, body, retry: entries.some((entry) => entry.key === ownKey), digest, soft: softNow, autoDate }
 }
 
 /** 发出之前记下这笔提交(已经记着的不动，保留首次的时间与请求体)。本地存储写不进去时记在页面内存里
@@ -189,7 +204,7 @@ export function planSubmit(
 export function rememberSubmit(action: TradeAction, code: string, plan: SubmitPlan): void {
   const entries = readSlot(action, code)
   if (entries.some((entry) => entry.key === plan.key && entry.digest === plan.digest)) return
-  changeSlot(action, code, { add: { key: plan.key, digest: plan.digest, at: Date.now(), soft: plan.soft } })
+  changeSlot(action, code, { add: { key: plan.key, digest: plan.digest, at: Date.now(), soft: plan.soft, autoDate: plan.autoDate } })
 }
 
 /** 这个标识的结果已经明确:不再沿用。 */
