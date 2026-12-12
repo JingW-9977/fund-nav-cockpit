@@ -15,7 +15,6 @@ CRON_TZ=Asia/Shanghai
 # 把报告写进 data/valuation_reports/(不看 FC_VALUATION_CHAMPION:冠军管理关着时报告照样有分类、漂移、区间这些)。
 20 9 * * 1-5 root cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh valuation_weekly_0920 /var/log/fund-cockpit/valuation_champion.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/valuation_weekly.py run --execute
 
-# 正式分类的资料刷新:每周六上午取一部分基金(每次最多 120 只;四类资料各按有效期取——基本资料 28 天、季报占比 100 天、
-# 产品档案 100 天、披露持仓 28 天,一只基金第一次取要 4 个请求),所以「每周的类型复核」「每季的股债占比与持仓刷新」
-# 都由它按新旧程度轮到。要联网(天天基金四个公开接口)。
-30 9 * * 6 root cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh valuation_profile_refresh /var/log/fund-cockpit/valuation_champion.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/valuation_profile.py refresh --execute
+# 每天在周评之前检查正式分类,每次最多 120 只。基本资料按 28 天或净值日距失效只剩 4 天提前取,
+# 其余按各自有效期取(季报占比、产品档案 100 天,披露持仓 28 天)。失败的来源次日重试。
+45 6 * * * root cd /opt/fund-cockpit && /opt/fund-cockpit/scripts/cron_run.sh valuation_profile_refresh /var/log/fund-cockpit/valuation_champion.log -- /opt/fund-cockpit/.venv/bin/python /opt/fund-cockpit/scripts/valuation_profile.py refresh --execute

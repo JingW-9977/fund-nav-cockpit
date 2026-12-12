@@ -6,7 +6,8 @@ import argparse
 import json
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from contextlib import nullcontext
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +32,8 @@ REFERER = "https://fund.eastmoney.com/"
 _MOBILE_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": REFERER}
 _QUERY = {"deviceid": "Wap", "plat": "Wap", "product": "EFund", "version": "2.0.0"}
 BASE_TTL_DAYS = 28
+# 按最近净值日算,留出分批和失败重试的余量。分类本身仍按原来的 30 天判。
+NAV_REFRESH_LEAD_DAYS = 4
 ALLOCATION_TTL_DAYS = 100
 DETAIL_TTL_DAYS = 100               # 产品档案(法定全称、管理人、跟踪标的)很少变
 HOLDINGS_TTL_DAYS = 28              # 披露持仓每季一换,按月看一眼,新一期出来就能发现
@@ -255,6 +258,21 @@ SOURCES = (("base", "fetched_at", BASE_TTL_DAYS), ("allocation", "allocation_fet
            ("holdings", "holdings_fetched_at", HOLDINGS_TTL_DAYS))
 
 
+def _nav_deadline(row: dict, now: datetime) -> int | None:
+    """距净值日有效期最后一天的自然日数。只用于提前补基本资料,不替代正式分类。"""
+    if (row.get("result") or {}).get("decision") == profile.DECISION_NONE:
+        return None  # 明确清盘或终止的仍按正常周期复核
+    facts = row.get("facts") or {}
+    if "latest_nav_date" not in facts:
+        return None
+    today = now.astimezone(_BEIJING).date()
+    try:
+        latest = date.fromisoformat(str(facts["latest_nav_date"]).strip()[:10])
+    except ValueError:
+        return -1  # 接口给了空日期,下次检查再取,不把它当成有效净值
+    return profile.STALE_NAV_DAYS - (today - latest).days
+
+
 def due_sources(row, now: datetime) -> list[str]:
     """这只基金哪几类资料到期了(从没取过也算到期)。"""
     row = row if isinstance(row, dict) else {}
@@ -263,11 +281,17 @@ def due_sources(row, now: datetime) -> list[str]:
         age = _age_days(row.get(key, ""), now)
         if age is None or age >= ttl:
             out.append(name)
+        elif name == "base":
+            remaining = _nav_deadline(row, now)
+            # 可能刚取到的仍是旧净值。同一天多次分批不能让它重复占名额。
+            if (remaining is not None and remaining <= NAV_REFRESH_LEAD_DAYS
+                    and parse_ts(row[key]).astimezone(_BEIJING).date() < now.astimezone(_BEIJING).date()):
+                out.append(name)
     return out
 
 
 def due_order(names: dict, funds: dict, now: datetime) -> list[str]:
-    """这次该取谁:从没取过的在前,然后按到期资料里最旧的那一类从旧到新;都还新鲜的不取。"""
+    """先保快过期的净值日,再补缺失和已过期的资料。同档优先最久没取的,防止旧回包一直占位。"""
     due = []
     for code in sorted(names):
         row = funds.get(code) or {}
@@ -277,11 +301,27 @@ def due_order(names: dict, funds: dict, now: datetime) -> list[str]:
         ages = [_age_days(row.get(key, ""), now) for name, key, _ttl in SOURCES if name in pending]
         never = any(age is None for age in ages)
         oldest = max((age for age in ages if age is not None), default=0.0)
-        due.append((0 if never else 1, -oldest, code))
-    return [code for _rank, _age, code in sorted(due)]
+        remaining = _nav_deadline(row, now) if "base" in pending else None
+        if remaining is not None and 0 <= remaining <= NAV_REFRESH_LEAD_DAYS:
+            priority = (0, remaining)
+        elif never:
+            priority = (1, 0)
+        elif remaining is not None and remaining < 0:
+            priority = (2, 0)
+        else:
+            priority = (3, 0)
+        due.append((priority, -oldest, code))
+    return [code for _priority, _age, code in sorted(due)]
 
 
 def cmd_refresh(args, *, clock=lambda: datetime.now(timezone.utc), session=None, sleep=time.sleep) -> int:
+    """定时检查和手工补取共用一把锁。后到的进程先重读成功时间,试运行不建锁文件。"""
+    lock = core_config.state_file_lock(args.data_dir / "valuation_profile.json") if args.execute else nullcontext()
+    with lock:
+        return _refresh(args, clock=clock, session=session, sleep=sleep)
+
+
+def _refresh(args, *, clock, session, sleep) -> int:
     now = clock()
     today = now.astimezone(_BEIJING).date()
     data_dir = args.data_dir
@@ -294,7 +334,7 @@ def cmd_refresh(args, *, clock=lambda: datetime.now(timezone.utc), session=None,
     due = due_order(names, funds, now)
     picked = due[:max(0, args.max)]
     summary = {"command": "refresh", "execute": bool(args.execute), "funds": len(names), "due": len(due),
-               "picked": len(picked)}
+               "picked": len(picked), "deferred": len(due) - len(picked)}
     fetched, failed = [], {}
     if args.execute and not args.no_network and picked:
         session = session or base._session()
@@ -400,6 +440,9 @@ def main(argv=None) -> int:
     except profile_store.ProfileFormatError as exc:
         print(f"valuation_profile: 分类文件读不懂,没有写入: {exc}", file=sys.stderr)
         return EXIT_FORMAT
+    except (OSError, RuntimeError) as exc:
+        print(f"valuation_profile: 读取、加锁或保存失败: {type(exc).__name__}", file=sys.stderr)
+        return EXIT_INPUT
 
 
 if __name__ == "__main__":

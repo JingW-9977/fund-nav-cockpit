@@ -241,6 +241,88 @@ ALLOCATION = {"000001": [{"FSRQ": "2026-09-30", "GP": "78.21", "ZQ": "20.82", "J
 FUNDS = [("110020", "易方达沪深300ETF联接A", "sh510300", "INDEX"), ("000001", "华夏成长混合", "sh000300", "INDEX")]
 
 
+class TestDailyProfileRefresh:
+    @staticmethod
+    def row(nav_age, fetched_days=10):
+        stamp = vp.format_ts(NOW - timedelta(days=fetched_days))
+        return {**{key: stamp for _, key, _ in vp.SOURCES},
+                "facts": {"latest_nav_date": (AS_OF - timedelta(days=nav_age)).isoformat()}}
+
+    def test_nav_date_has_a_head_start_without_changing_the_cutoff(self):
+        row = self.row(25)
+        assert vp.due_sources(row, NOW) == []
+        # 北京零点进入第 26 天,基本资料的抓取时间还远没到 28 天。
+        midnight = NOW.replace(hour=16)
+        assert vp.due_sources(row, midnight - timedelta(seconds=1)) == []
+        assert vp.due_sources(row, midnight) == ["base"]
+        for age in (26, 29, 30, 31):
+            row = self.row(age)
+            assert vp.due_sources(row, NOW) == ["base"]
+            assert decide("股票型", **row["facts"])[0] == ("combination" if age <= 30 else "pending")
+        assert vp.due_sources({**row, "result": {"decision": "none"}}, NOW) == []
+
+    def test_nearest_expiry_first_and_daily_batches_drain_a_cluster(self):
+        rows = {"990001": self.row(26), "990002": self.row(30), "990003": self.row(31),
+                "990004": self.row(28), "990005": self.row(10)}
+        rows["990005"]["allocation_fetched_at"] = vp.format_ts(NOW - timedelta(days=101))
+        assert vp.due_order(rows, rows, NOW) == ["990002", "990004", "990001", "990003", "990005"]
+        # 同一天到期的四批资料,首日整批失败后仍有四次机会。
+        rows = {str(990000 + n): self.row(26) for n in range(4 * vp.DEFAULT_MAX_FUNDS)}
+        for day in range(1, 5):
+            now = NOW + timedelta(days=day)
+            due = vp.due_order(rows, rows, now)
+            assert len(due) == (5 - day) * vp.DEFAULT_MAX_FUNDS
+            for code in due[:vp.DEFAULT_MAX_FUNDS]:
+                rows[code]["facts"]["latest_nav_date"] = now.date().isoformat()
+                rows[code]["fetched_at"] = vp.format_ts(now)
+        assert vp.due_order(rows, rows, NOW + timedelta(days=5)) == []
+
+    @pytest.mark.parametrize("value", ["", "不是日期", "2026-09-01"])
+    def test_old_reply_waits_for_the_next_local_day(self, value):
+        row = self.row(29, fetched_days=0)
+        row["facts"]["latest_nav_date"] = value
+        assert vp.due_sources(row, NOW + timedelta(hours=14)) == []
+        assert vp.due_sources(row, NOW + timedelta(hours=15)) == ["base"]
+
+    def test_retry_after_restart_only_fetches_the_missing_source(self, tmp_path, capsys):
+        codes = ["990011", "990012"]
+        _seed(tmp_path, [(code, "测试指数", "sh000300", "INDEX") for code in codes])
+        base = {code: {"FCODE": code, "FTYPE": "指数型-股票", "SHORTNAME": "测试指数",
+                       "FSRQ": (AS_OF - timedelta(days=2)).isoformat()} for code in codes}
+        path = tmp_path / "valuation_profile.json"
+        vp.cmd_refresh(_args(tmp_path), clock=lambda: NOW, session=FakeSession(base), sleep=lambda _: None)
+        capsys.readouterr()
+        before = profile_store.read_payload(path)["funds"]
+        later = NOW + timedelta(days=24)
+        failed = FakeSession(base, broken={codes[0]})
+        vp.cmd_refresh(_args(tmp_path, max=1), clock=lambda: later, session=failed, sleep=lambda _: None)
+        result = json.loads(capsys.readouterr().out)
+        assert result["deferred"] == 1 and list(result["failed"]) == [codes[0]]
+        assert failed.calls == [("FundBaseTypeInformation.ashx", codes[0])]
+        for code, row in profile_store.read_payload(path)["funds"].items():
+            assert row["fetched_at"] == before[code]["fetched_at"]
+            assert row["facts"]["latest_nav_date"] == base[code]["FSRQ"]
+        # 新进程只靠落盘的成功时间与净值日续跑,不需要内存中的失败队列。
+        updated = {code: {**base[code], "FSRQ": later.date().isoformat()} for code in codes}
+        retry = FakeSession(updated)
+        vp.cmd_refresh(_args(tmp_path), clock=lambda: later + timedelta(days=1),
+                       session=retry, sleep=lambda _: None)
+        result = json.loads(capsys.readouterr().out)
+        assert result["fetched"] == 2 and result["deferred"] == 0
+        assert retry.calls == [("FundBaseTypeInformation.ashx", code) for code in codes]
+        for code, row in profile_store.read_payload(path)["funds"].items():
+            assert row["facts"]["latest_nav_date"] == later.date().isoformat()
+            assert row["holdings_fetched_at"] == before[code]["holdings_fetched_at"]
+
+    def test_lock_failure_stops_before_fetching_or_rewriting(self, tmp_path, capsys):
+        path = tmp_path / "valuation_profile.json"
+        path.write_bytes(b"{}")
+        (tmp_path / "valuation_profile.json.lock").mkdir()
+        assert vp.main(["--data-dir", str(tmp_path), "refresh", "--execute"]) == vp.EXIT_INPUT
+        assert "加锁" in capsys.readouterr().err
+        assert path.read_bytes() == b"{}"
+
+
 class TestRefreshScript:
     def test_dry_run_neither_fetches_nor_writes(self, tmp_path, capsys):
         _seed(tmp_path, FUNDS)
@@ -249,6 +331,7 @@ class TestRefreshScript:
         out = json.loads(capsys.readouterr().out)
         assert code == 0 and out["result"] == "dry_run" and out["due"] == 2 and out["would_fetch"] == ["000001", "110020"]
         assert session.calls == [] and not (tmp_path / "valuation_profile.json").exists()
+        assert not (tmp_path / "valuation_profile.json.lock").exists()
 
     def test_execute_fetches_classifies_and_writes(self, tmp_path, capsys):
         _seed(tmp_path, FUNDS)
