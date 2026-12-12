@@ -252,6 +252,21 @@ def _cache_actual(cache, code):
     return actual if isinstance(actual, Mapping) else None
 
 
+@contextmanager
+def _current_nav_codes(cache, codes):
+    """出网结束再核本轮读取的分片身份，锁持有到入账或持仓保存结束。
+
+    估值缓存末尾的版本校验无法撤销已经写出的流水。只跳过并发变动的基金，
+    保留其在途队列，下一轮用新视图重新取价。普通字典只用于离线计算。
+    """
+    if not isinstance(cache, _core_config.CacheSnapshot):
+        yield set(codes)
+        return
+    with _core_config.state_file_lock(_core_config.CACHE_FILE):
+        stamps = _core_config.cache_entry_file_identities(codes)
+        yield {code for code, stamp in stamps if cache.file_identities.get(code) == stamp}
+
+
 def _contract(v, kind, what, *, preserve_nonzero=False):
     """结算链的契约解析:core.money.contract_decimal 的抛异常包装 —— None 一律
     抛 ValueError 进外层 except 走 retry → failed_pending 归档(不可逆落账前拦死)。
@@ -1172,8 +1187,12 @@ class LiveMonitorEngine:
         '官净候选写回前的日期单调守卫。'
         entry = cache.setdefault(code, {})
         current = entry.get("actual")
+        # 缺涨幅时网络历史窗口允许借同一份盘上最新涨幅，保留刚补全的历史标签。
+        merged_disk = (source == official_guard.SOURCE_DISK_FALLBACK
+                       and official_fetch.same_nav_with_rate(current, act)
+                       and current.get("rate") == act.get("rate"))
         decision = official_guard.decide(
-            current, act, from_network=(source == official_guard.SOURCE_NETWORK), today=today,
+            current, act, from_network=source == official_guard.SOURCE_NETWORK or merged_disk, today=today,
         )
         if decision.accept:
             cache_schema.put_ttl_value(entry, cache_schema.ACTUAL, act, time.time())
@@ -1187,7 +1206,7 @@ class LiveMonitorEngine:
         if self._official_guard_logged.get(code) != key:
             self._official_guard_logged[code] = key
             logger.warning(
-                "官净日期守卫拒绝写回 %s:候选 %s(来源 %s)早于盘上 %s,保留盘上值(%s)",
+                "官净日期守卫拒绝写回 %s:候选 %s(来源 %s)与盘上 %s 冲突,保留盘上值(%s)",
                 code, key[0], source or "unknown", key[1], decision.reason,
             )
         if source == official_guard.SOURCE_PROCESS_CACHE or source is None:
@@ -3096,7 +3115,8 @@ class LiveMonitorEngine:
                     self._apply_official_candidate(cache, code, act, rest[0] if rest else None, guard_today, latest_acts)
 
 
-        nav_confirm_log.observe_batch(latest_acts)
+        with _current_nav_codes(cache, latest_acts) as current:
+            nav_confirm_log.observe_batch({k: v for k, v in latest_acts.items() if k in current})
         self._cycle_holding_map = self._collect_holding_results()
         self._cycle_holding_v2_map = self._collect_holding_v2_rows()
         if prices_future is not None:
@@ -3162,7 +3182,8 @@ class LiveMonitorEngine:
         # v1.8.5:_prefetch_settle_navs 已同时扫 pending_sells + pending_buys,buy/sell 共用此预取表。
         exact_navs = self._prefetch_settle_navs(settleable, cache)
         store = require_store(store)
-        with store.lock:
+        codes = {row["code"] for row in settleable}
+        with _current_nav_codes(cache, codes) as current, store.lock:
             # v1.12.19(T11 第①组):锁内重读改走加载边界 FundTable,判据只此一次分类。
             # 损坏文件(非 ok)一律不进写入链:不结算、不写盘,与旧实现读到空表的结果相同,
             # 但不再依赖「空表恰好什么也不做」这一隐含前提。
@@ -3173,7 +3194,7 @@ class LiveMonitorEngine:
             # writable 是 ok / repaired 行的**原件引用**(不能用 views:repaired 行是浅拷贝,
             # 在拷贝上结算写盘时会丢)。settle 只 mutate 元素、不改列表结构,变更直接反映到
             # fund_list_fresh;下面 save 的仍是完整原件,隔离行原位保留。
-            settleable_fresh = table.writable
+            settleable_fresh = [row for row in table.writable if row["code"] in current]
             settled_msgs, dirty = self._settle_pending_sells(settleable_fresh, cache, exact_navs)
             # v1.8.5:同一 fresh 列表上接着结算 pending_buys(选价共用 exact_navs);msgs/dirty 合并。
             buy_msgs, buy_dirty = self._settle_pending_buys(settleable_fresh, cache, exact_navs)

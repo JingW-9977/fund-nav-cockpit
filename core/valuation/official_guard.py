@@ -47,6 +47,10 @@ def decide(current, candidate, *, from_network: bool, today: date) -> GuardDecis
         return GuardDecision(True, "candidate_date_unparseable")
     if cur_day is None:
         return GuardDecision(True, "baseline_date_unparseable")
+    if (cand_day == cur_day and not from_network
+            and not cache_schema.same_persisted(current, candidate)):
+        # 同日没有上游修订序号。进程旧副本不能推翻已经提交的修订。
+        return GuardDecision(False, "same_day_cache_conflict")
     if cand_day >= cur_day:
         return GuardDecision(True, "not_older")
     if from_network:

@@ -1302,7 +1302,11 @@ class OfficialStream:
                               if isinstance(e, Mapping) and _sig(e) not in on_disk)
         mirror = dict(base or {})
         mirror.update({"last_seen_date": wm.get("d"), "last_seen_nav": wm.get("n"),
-                       "last_seen_rate": wm.get("r"), "last_seen_basis": wm.get("basis"), "events": events})
+                       "last_seen_rate": wm.get("r"), "events": events})
+        if wm.get("basis"):
+            mirror["last_seen_basis"] = wm["basis"]
+        else:
+            mirror.pop("last_seen_basis", None)
         return mirror
 
     def _decide_ledger(self, code, act, disk: _DiskView, st: _CodeState):

@@ -297,7 +297,8 @@ def plan_events(funds: dict, acts: dict, today: str) -> PlanResult:
             # 首见:只记 baseline(date + nav),不产事件(防部署首日存量净值全量入账)。
             # baseline nav 供后续跨多日批量披露的桥接事件(round-3 P1-a)算中间段 Δ。
             result.baseline[code] = {"last_seen_date": date, "last_seen_nav": act.get("nav"),
-                                     "last_seen_rate": act.get("rate"), "last_seen_basis": basis, "events": []}
+                                     "last_seen_rate": act.get("rate"), "events": [],
+                                     **({"last_seen_basis": basis} if basis != "unknown" else {})}
             continue
         ent = dict(original)
         events = original.get("events")
@@ -369,7 +370,7 @@ def _plan_existing(ent: dict, act: dict, today: str) -> tuple[int, bool]:
         if (ent.get("last_seen_basis") == "nav" and act["rate_basis"] != "nav"
                 and _finite_decimal(rate) is None):
             ent["last_seen_rate"] = None
-        if ent.get("last_seen_basis") != act["rate_basis"]:
+        if ent.get("last_seen_basis", "unknown") != act["rate_basis"]:
             ent["last_seen_basis"] = act["rate_basis"]
             dirty = True
         if _update_seen(ent, nav, rate, old):
@@ -384,7 +385,10 @@ def _plan_existing(ent: dict, act: dict, today: str) -> tuple[int, bool]:
     prev_seen_nav = ent.get("last_seen_nav")
     booked = _booked_states(ent.get("events"))
     prev_basis = ent.get("last_seen_basis")
-    ent["last_seen_basis"] = act["rate_basis"]
+    if act["rate_basis"] == "unknown":
+        ent.pop("last_seen_basis", None)
+    else:
+        ent["last_seen_basis"] = act["rate_basis"]
     prev_seen_rate = _observed_rate(ent, booked.get((last, None)) if _valid_date(last) else None)
     ent["last_seen_date"] = date
     ent["last_seen_nav"] = nav
@@ -455,7 +459,7 @@ def _plan_existing(ent: dict, act: dict, today: str) -> tuple[int, bool]:
         "nav": nav,
         "base_nav": base_nav,
         "rate": rate,
-        "rate_basis": act["rate_basis"],
+        **_basis_field(act),
     })
     appended += 1
     return appended, dirty
@@ -684,7 +688,8 @@ def _state_changed(old: dict, new: dict) -> bool:
 
 def _basis_field(state: dict) -> dict:
     """旧账及其冲销保留原结构；新账在重建与修订时不能丢失原判据。"""
-    return {"rate_basis": state["rate_basis"]} if "rate_basis" in state else {}
+    # 没有证据时缺字段即为未知，保持旧格式逐字节兼容。
+    return {"rate_basis": state["rate_basis"]} if state.get("rate_basis") in ("nav", "event") else {}
 
 
 def _booked_states(events) -> dict:

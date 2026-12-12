@@ -3357,6 +3357,19 @@ class TestUpstreamRegress:
         day = h.stream.days()[osm._day_of(h.clock.w)]
         assert day["regress"] == 1
 
+    def test_shadow_same_day_correction_requires_fresh_observation(self, data_root):
+        h = Harness({CODE: _records()})
+        h.fetch()
+        old = dict(h.st().last)
+        h.clock.advance(300)
+        h.records[CODE] = _records(nav="1.1010", rate="0.59")
+        h.fetch()
+        assert h.st().last["nav"] == "1.1010"
+        engine = monitor_mod.LiveMonitorEngine()
+        cache = {CODE: {"actual": dict(h.st().last)}}
+        assert not engine._apply_official_candidate(cache, CODE, old, "process_cache", datetime.fromisoformat(TODAY).date(), {})
+        assert cache[CODE]["actual"]["nav"] == "1.1010"
+
     def test_same_guard_as_cycle_invalid_baseline_is_corrected(self, data_root):
         """与正式流程的日期守卫同一判据:已记下的那份基础无效(净值日晚于今天)时,更早的有效响应可以纠正它。"""
         h = Harness({CODE: _records("2026-10-20", base_day="2026-10-19")})     # TODAY = 2026-10-12

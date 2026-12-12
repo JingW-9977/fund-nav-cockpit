@@ -46,13 +46,14 @@ class TestDecide:
         assert og.decide(None, _act("2026-10-29"), from_network=False, today=TODAY).accept
         assert og.decide("junk", _act("2026-10-29"), from_network=True, today=TODAY).accept
 
-    def test_newer_or_same_day_accepts_both_sources(self):
+    def test_same_day_corrections_require_network(self):
         cur = _act("2026-10-29")
         for from_network in (True, False):
             assert og.decide(cur, _act("2026-10-30"), from_network=from_network, today=TODAY).accept
-            # 同日净值修订 / base_nav 修订:日期相同 → 放行
-            assert og.decide(cur, _act("2026-10-29", nav="1.1010"), from_network=from_network, today=TODAY).accept
-            assert og.decide(cur, _act("2026-10-29", base="1.0950"), from_network=from_network, today=TODAY).accept
+            assert og.decide(cur, dict(cur), from_network=from_network, today=TODAY).accept
+            for changes in ({"nav": "1.1010"}, {"base": "1.0950"}, {"rate": -1}, {"nav_event": True}):
+                updated = _act("2026-10-29", **changes)
+                assert og.decide(cur, updated, from_network=from_network, today=TODAY).accept is from_network
 
     def test_process_cache_older_rejected_even_if_baseline_odd(self):
         got = og.decide(_act("2026-10-30"), _act("2026-10-29"), from_network=False, today=TODAY)
@@ -138,7 +139,11 @@ class TestApplyOfficialCandidate:
         cache = {"000001": {"actual": _act("2026-10-29")}}
         latest = {}
         revised = _act("2026-10-29", nav="1.1010")
-        assert eng._apply_official_candidate(cache, "000001", revised, og.SOURCE_PROCESS_CACHE, TODAY, latest)
+        assert eng._apply_official_candidate(cache, "000001", revised, og.SOURCE_NETWORK, TODAY, latest)
+        for source in (og.SOURCE_PROCESS_CACHE, None):
+            assert not eng._apply_official_candidate(cache, "000001", _act("2026-10-29"), source, TODAY, latest)
+            assert latest["000001"] == revised
+            assert "000001" not in eng._nav_cache
         assert cache["000001"]["actual"] == revised
         newer = _act("2026-10-30")
         assert eng._apply_official_candidate(cache, "000001", newer, None, TODAY, latest)
