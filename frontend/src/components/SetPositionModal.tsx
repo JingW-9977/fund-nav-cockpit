@@ -631,7 +631,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
       </div>
       {review ? <div className="form-hint" role="status">
         {review.deferred.length ? <p>以下定投暂未记账，保存后不再重复补记这些日期，其他到期日由下次对账继续处理。{review.deferred.join('、')}</p> : null}
-        {review.late.length ? <p>以下延迟确认的买入已计入份额，历史卖出金额保持原样。{review.late.join('、')}</p> : null}
+        {review.late.length ? <p>{review.late.join('、')} 的买入已计入份额，无需重复添加。核对卖出收益和剩余持仓成本后再保存，历史卖出金额保持原样。</p> : null}
         <label><input type="checkbox" checked={checked} onChange={e => setChecked(e.target.checked)} />
           已逐日核对扣款，保存后的份额和总成本与渠道一致
         </label>

@@ -1309,7 +1309,7 @@ def append_history(item, row):
     item["history"] = hist
 
 
-def buy_fund(item, shares, nav, fee_rate=None, buy_date=None, src=None):
+def buy_fund(item, shares, nav, fee_rate=None, buy_date=None, src=None, *, scheduled_dca=False):
     """买入并加权更新 shares/cost,追加 history 一笔。
 
     src:买入来源标记(如 "dca" = 定投对账脚本自动生成),非空时写入 history 条目的 "src" 字段,
@@ -1331,7 +1331,11 @@ def buy_fund(item, shares, nav, fee_rate=None, buy_date=None, src=None):
     require_writable_containers(item, "history")   # ← 任何 mutation 之前
     require_usable_holding(item, "shares", "cost")  # R22:脏基数拒绝加权覆写
     buy_date = buy_date or str(today_bjt())
-    if cost_order.crosses_cost(item, buy_date):
+    # 专用入口只给境内定投补记。手工补录、仅带来源名的调用都不能绕过日期校验。
+    late = cost_order.crosses_cost(item, buy_date)
+    if scheduled_dca and (src != "dca" or not ymd_dash(buy_date) or not cost_order.can_backfill_dca(item)):
+        raise HTTPException(status_code=409, detail="定投日期或卖出成本记录不完整，无法自动补记")
+    if late and not scheduled_dca:
         raise HTTPException(status_code=409, detail="这笔买入早于已分摊成本的卖出，无法按现有成本补录，请核对持仓")
     old_shares = D(item.get("shares"))
     old_total_cost, total_why = holding_total_cost(item)
@@ -1369,6 +1373,8 @@ def buy_fund(item, shares, nav, fee_rate=None, buy_date=None, src=None):
     if src is not None:
         entry["src"] = src
     append_history(item, entry)
+    if scheduled_dca:
+        cost_order.finish_backfill(item, buy_date, late=late)
     return item
 
 

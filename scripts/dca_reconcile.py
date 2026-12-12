@@ -370,8 +370,8 @@ def _segment_fires(segments, last, upper, shift):
 
 
 def _deferred_dates(item, result):
-    """同一游标不能跳过冲突日。把受影响的整批日期列出，供持仓页逐日核对。"""
-    due = sorted({row["date"] for row in result["planned"] + (result.get("pending") or [])})
+    """仅海外扣款预判仍需在入队前核对。境内已披露净值的定投逐笔补记。"""
+    due = sorted({row["date"] for row in result.get("pending") or []})
     if due and (cost_order.review_invalid(item) or item.get("cost_review", {}).get("deferred")
                 or cost_order.crosses_cost(item, due[0])):
         return due
@@ -773,6 +773,12 @@ def _process_user(store, args) -> int:
         if not planned and not pending:
             print(f"[{code} {name}] 无新到期交易日(游标 {item.get('dca_last')} → {result['new_last']})")
             continue
+        if planned and not cost_order.can_backfill_dca(item):
+            _fail(code, "卖出成本记录不完整")
+            logger.warning("%s 卖出成本记录不完整，暂缓定投补记", code)
+            continue
+        if planned and cost_order.crosses_cost(item, planned[0]["date"]):
+            logger.info("%s 境内定投将照常补记，受影响的卖出收益和剩余持仓成本待核对", code)
         opening_note = "(并注入期初买入)" if result["need_opening"] else ""
         status = product_names.purchase_status(code)
         if status and "暂停" in status:
@@ -931,7 +937,8 @@ def _process_user(store, args) -> int:
                             raise _FundRollback() from e
                         logger.info("%s 注入期初买入 date=%s shares=%s", code, item["created"], item["shares"])
                     for b in planned:
-                        buy_fund(item, shares=b["shares"], nav=b["dwjz"], fee_rate=fee_rate, buy_date=b["date"], src="dca")
+                        buy_fund(item, shares=b["shares"], nav=b["dwjz"], fee_rate=fee_rate,
+                                 buy_date=b["date"], src="dca", scheduled_dca=True)
                         logger.info("%s 定投买入 %s %s 申购费率 %s", code, b["date"], b["shares"],
                                     _fee_text(fees, code))
                         applied_total += 1

@@ -104,7 +104,9 @@ def get_fund_history_payload(code, store):
     fund_list = _load(store)
     _, item = get_fund_or_404(fund_list, code)
     # v1.9.23 codex R5-P1:history 为显式 null / 非 list 时 list() 会抛 → 交易历史抽屉 500
-    history = list(history_rows(item))
+    affected = cost_order.affected_sale_ids(item)
+    history = [{**row, "cost_review_pending": True} if id(row) in affected else row
+               for row in history_rows(item)]
     # v1.6.63:复用 snapshot_service._iter_pending_sells 的权威迭代口径 —— 含 isinstance(dict)
     #   防御(挡跨版本写入的非 dict / pending_sells 非 list 脏数据导致历史抽屉 500)、legacy
     #   单值 pending_sell、以及 failed_pending(结算重试超限归档、份额已扣但永不进 history 的
@@ -145,6 +147,7 @@ def get_fund_history_payload(code, store):
             "pnl": None,
             "pending": True,
             "reference_amount": reference_amount,
+            **({"cost_review_pending": True} if id(ps) in affected else {}),
             **pending_meta(ps, sell_date, failed=id(ps) in failed_sell_ids),
         })
     # v1.8.5:待结算买入(pending_buys + 归档 failed_pending_buys)同样注入交易记录 —— 录入后

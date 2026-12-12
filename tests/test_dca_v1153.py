@@ -175,31 +175,49 @@ def test_voided_day_is_never_rebooked(env, monkeypatch):
     assert row["dca_last"] == "2026-05-21"
 
 
-def test_cost_conflict_survives_restart_and_only_confirmed_days_are_skipped(env, monkeypatch):
+@pytest.mark.parametrize("state", ["pending_sells", "failed_pending", "history"])
+def test_domestic_late_dca_books_all_days_and_checks_only_impacted_sales(env, monkeypatch, state):
     from fastapi import HTTPException
     from core import cost_order
     from web.schemas import FundUpdatePayload
     from web.services import fund_service
 
     days = ["2026-05-20", "2026-05-21", "2026-05-22"]
-    monkeypatch.setattr(dca, "FETCHER", SimpleNamespace(get_nav_range=lambda *a, **k: _nav(*days)))
-    rows = _two_funds()
-    rows[0]["history"] = rows[0]["history"] + [dict(type="sell", date=days[2], shares="10", nav="3")]
-    store = _store(rows)
+    monkeypatch.setattr(dca, "FETCHER", SimpleNamespace(get_nav_range=lambda *a, **k: _nav(*days, value="2")))
+    monkeypatch.setattr(dca.purchase_fee, "default_buy_fee", lambda code: {"fee_rate": D("0"), "basis": "test"})
+    row = _two_funds()[0]
+    row.update(shares="50", cost="1.0000", total_cost="50.00000000", dca={"amount": "200.00", "freq": "daily"})
+    row["history"][0]["nav"] = "1.0000"
+    if state == "history":
+        row["history"].append(dict(type="sell", date=days[2], shares="50", nav="2", pnl="50", cost_seq=1))
+    else:
+        row[state] = [dict(sell_date=days[2], submitted_at="2026-05-21T15:30:00+08:00",
+                           sell_shares="50", old_shares="100", old_cost="1", allocated_cost="50",
+                           fee_rate="0", is_clear=False, cost_seq=1)]
+    store = _store([row])
     args = SimpleNamespace(execute=False, code=None, user=None)
-    assert dca._process_user(store, args) == 1
+    assert dca._process_user(store, args) == 0
     assert "cost_review" not in _rows(store)["000001"]
     args.execute = True
-    assert dca._process_user(store, args) == 1
+    assert dca._process_user(store, args) == 0
     store = UserStore("alice")
-    first, other = _rows(store).values()
-    assert first["dca_last"] == days[0] and other["dca_last"] == days[2]
-    assert first["cost_review"]["deferred"] == days[1:]
+    first = _rows(store)["000001"]
+    assert first["dca_last"] == days[2]
+    assert first["cost_review"] == {"late": [days[1]]}
+    assert D(first["shares"]) == 250 and D(first["total_cost"]) == 450
+    assert [h["date"] for h in first["history"] if h.get("src") == "dca"] == days[1:]
+    if state != "history":
+        assert D(first[state][0]["allocated_cost"]) == 50
+    else:
+        assert D(first["history"][1]["pnl"]) == 50
+    history = fund_service.get_fund_history_payload("000001", store)["history"]
+    flagged = [r for r in history if r.get("cost_review_pending")]
+    assert len(flagged) == 1 and flagged[0]["type"] == "sell" and flagged[0]["date"] == days[2]
     status = cost_order.review_status(first)
-    assert dca._process_user(store, args) == 1
+    assert dca._process_user(store, args) == 0
     assert _rows(store)["000001"] == first
     monkeypatch.setattr(fund_service, "normalize_fund", lambda *a, **kw: {})
-    payload = FundUpdatePayload(expected={"shares": "100", "total_cost": "300"},
+    payload = FundUpdatePayload(expected={"shares": "250", "total_cost": "450"},
                                 cost_review_revision=status["revision"])
     fund_service.update_fund_entry("000001", payload, store=store)
     with pytest.raises(HTTPException, match="持仓已在别处变化"):
@@ -208,7 +226,23 @@ def test_cost_conflict_survives_restart_and_only_confirmed_days_are_skipped(env,
     assert dca._process_user(store, args) == 0
     latest = _rows(store)["000001"]
     assert "cost_review" not in latest and latest["dca_last"] == days[-1]
-    assert [h["date"] for h in latest["history"] if h.get("src") == "dca"] == [days[-1]]
+    assert "dca_accounted" not in latest
+    assert [h["date"] for h in latest["history"] if h.get("src") == "dca"] == days[1:]
+
+
+def test_dca_same_day_sell_does_not_warn_and_manual_buy_is_still_guarded(env, monkeypatch):
+    from fastapi import HTTPException
+
+    rows = _two_funds()[:1]
+    rows[0]["pending_sells"] = [{"sell_date": "2026-05-21", "sell_shares": "50", "old_cost": "3"}]
+    store = _store(rows)
+    monkeypatch.setattr(dca, "FETCHER", SimpleNamespace(
+        get_nav_range=lambda *a, **k: _nav("2026-05-20", "2026-05-21")))
+    assert dca._process_user(store, SimpleNamespace(execute=True, code=None, user=None)) == 0
+    row = store.load_funds()[0]
+    assert "cost_review" not in row and row["dca_last"] == "2026-05-21"
+    with pytest.raises(HTTPException, match="成本"):
+        dca.buy_fund(row, "100", "1", 0, "2026-05-20")
 
 
 @pytest.mark.parametrize("damaged", [None, [], "bad", {}, {"late": "bad"}, {"deferred": [None]}])
@@ -230,3 +264,25 @@ def test_invalid_cost_review_only_holds_one_fund(env, monkeypatch, damaged):
     first_view, other_view = api_service.get_watchlist_payload(store)["funds"]
     assert first_view["cost_review_invalid"] is True and "cost_review" not in first_view
     assert not other_view.get("cost_review_invalid")
+
+
+def test_previous_deferred_dates_resume_without_consuming_later_payments(env, monkeypatch):
+    from core import cost_order
+
+    rows = _two_funds()[:1]
+    row = rows[0]
+    row["cost_review"] = {"deferred": ["2026-05-21", "2026-05-22"]}
+    row["pending_sells"] = [{"sell_date": "2026-05-22", "sell_shares": "50", "old_cost": "3"}]
+    store = _store(rows)
+    days = ["2026-05-20", "2026-05-21", "2026-05-22"]
+    monkeypatch.setattr(dca, "FETCHER", SimpleNamespace(get_nav_range=lambda *a, **k: _nav(*days)))
+    args = SimpleNamespace(execute=True, code=None, user=None)
+    assert dca._process_user(store, args) == 0
+    days += ["2026-05-25", "2026-05-26"]
+    assert dca._process_user(UserStore("alice"), args) == 0
+    saved = _rows(store)["000001"]
+    assert saved["dca_last"] == days[-1]
+    assert saved["cost_review"] == {"late": ["2026-05-21"]}
+    assert [h["date"] for h in saved["history"] if h.get("src") == "dca"] == days[1:]
+    cost_order.confirm_review(saved)
+    assert "dca_accounted" not in saved

@@ -48,6 +48,25 @@ test.describe('DetailDrawer 交易记录 details(v1.6.37)', () => {
     await expect(page.getByRole('button', { name: '核对持仓' })).toHaveCount(0)
   })
 
+  test('延迟定投显示已记账，只有相关的卖出带核对提示', async ({ page }, info) => {
+    const payload = structuredClone(dashboardPayload)
+    const watch = payload.watchlist.funds.find(row => row.code === '000001')!
+    Object.assign(watch, { cost_review: { deferred: [], late: ['2026-06-04'], revision: 'a'.repeat(64) } })
+    await page.route('**/api/dashboard*', route => route.fulfill({ json: payload }))
+    const history = structuredClone(HISTORY_FIXTURE)
+    Object.assign(history.history[1], { cost_review_pending: true })
+    await page.route('**/api/funds/000001/history', route => route.fulfill({ json: history }))
+    await page.goto('/')
+    await expect(page.getByText(/买入份额已入账，相关卖出收益和剩余持仓成本待核对/)).toBeVisible()
+    await expect(page.getByText(/暂缓自动记账/)).toHaveCount(0)
+    if (isMobileProject(info)) await page.locator('.mrow').filter({ hasText: '华夏成长' }).click()
+    else await page.getByRole('button', { name: '华夏成长 详情' }).click()
+    const drawer = page.getByRole('dialog', { name: '基金估值详情' })
+    await drawer.locator('summary').filter({ hasText: '交易记录' }).click()
+    await expect(drawer.getByText('卖出收益待核对')).toHaveCount(1)
+    await expect(drawer.locator('tr').filter({ hasText: '卖出收益待核对' })).toContainText('✓ 卖出')
+  })
+
   test('定投补记冲突在持仓页持续可见，打开核对仍需明确确认', async ({ page }) => {
     const payload = structuredClone(dashboardPayload)
     const watch = payload.watchlist.funds.find(row => row.code === '000001')!

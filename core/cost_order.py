@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 
-from core.funds_schema import history_rows, pending_sell_rows, rows_of
+from core.funds_schema import container_entries, history_rows, pending_sell_rows, rows_of
 from core.timeutil import parse_ymd
 
 
@@ -22,6 +22,28 @@ def next_sequence(item):
     return max((sequence(row) for row in history_rows(item) + _sales(item)), default=0) + 1
 
 
+def _sale_day(row):
+    """已结算赎回顺延后仍以最初扣减日定位；未结算记录使用申请的成交日。"""
+    return parse_ymd(row.get("sell_date") or row.get("applied_date") or row.get("date"))
+
+
+def _all_sales(item):
+    return [row for row in history_rows(item) if row.get("type") == "sell"] + _sales(item)
+
+
+def can_backfill_dca(item):
+    """定投例外只适用于日期清楚的交易，损坏的卖出资料不能当作一般入账延迟。"""
+    if review_invalid(item):
+        return False
+    for field in ("history", "pending_sells", "failed_pending"):
+        entries, ok = container_entries(item, field)
+        if not ok or any(not isinstance(row, dict) for row in entries):
+            return False
+    if item.get("pending_sell") is not None and not isinstance(item["pending_sell"], dict):
+        return False
+    return all(_sale_day(row) is not None for row in _all_sales(item))
+
+
 def crosses_cost(item, day, *, selling=False):
     """只检查已经改变成本的反向交易；同日按实际顺序，不拿分红排序来重排成本。
 
@@ -31,20 +53,46 @@ def crosses_cost(item, day, *, selling=False):
     target = parse_ymd(day)
     if target is None:
         return True
-    opposite = "buy" if selling else "sell"
-    for row in history_rows(item):
-        if row.get("type") != opposite:
-            continue
-        value = row.get("date") if selling else row.get("applied_date") or row.get("date")
-        other = parse_ymd(value)
-        if other is None or other > target:
-            return True
     if not selling:
-        for row in _sales(item):
-            other = parse_ymd(row.get("sell_date"))
+        return any(day is None or day > target for day in map(_sale_day, _all_sales(item)))
+    for row in history_rows(item):
+        if row.get("type") == "buy":
+            other = parse_ymd(row.get("date"))
             if other is None or other > target:
                 return True
     return False
+
+
+def affected_sale_ids(item):
+    """只标出买入实际加回之前已经扣了成本、且成交归属日晚于该买入的卖出。
+
+    返回同一份持仓对象中的原件身份，不在旧交易上补写标记。后续新增卖出即使
+    日期也较晚，分摊时已含这笔买入，不能仅凭成交日期把它标成冲突。
+    """
+    if not item.get("cost_review") or review_invalid(item):
+        return set()
+    late = set(map(parse_ymd, item["cost_review"].get("late", [])))
+    buys = [(parse_ymd(row.get("date")), sequence(row)) for row in history_rows(item)
+            if row.get("type") == "buy" and parse_ymd(row.get("date")) in late]
+    affected = set()
+    for sale in _all_sales(item):
+        sold = _sale_day(sale)
+        if sold and any(bought < sold and sequence(sale) < seq for bought, seq in buys):
+            affected.add(id(sale))
+    return affected
+
+
+def finish_backfill(item, day, *, late):
+    """一笔境内补记已成功，保留受影响的日期；不再让旧待补清单吞掉已入账的交易。"""
+    if late:
+        note_review(item, "late", [day])
+    review = item.get("cost_review")
+    if review and day in review.get("deferred", ()):
+        review["deferred"] = [d for d in review["deferred"] if d != day]
+        if not review["deferred"]:
+            review.pop("deferred")
+        if not review.get("late") and not review.get("deferred"):
+            item.pop("cost_review")
 
 
 def may_reverse(item, history, settled, day):

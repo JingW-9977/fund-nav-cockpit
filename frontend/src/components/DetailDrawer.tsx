@@ -126,7 +126,7 @@ export default function DetailDrawer({ fund, position, costReview, pendingDelete
         <div className="drawer-scroll">
         {costReview ? <div className="form-error" role="status">
           {costReview.deferred.length ? `定投记账待核对 · ${costReview.deferred.join('、')}。后续记账暂缓，不影响渠道扣款。` : null}
-          {costReview.late.length ? `延迟买入已确认 · ${costReview.late.join('、')}。卖出成本可能有偏差。` : null}
+          {costReview.late.length ? `${costReview.late.join('、')} 的买入已入账。相关卖出收益和剩余持仓成本待核对，受影响的卖出已在交易记录里标出。` : null}
         </div> : null}
         {/* v1.6.14 P0 #5:可操作内容(我的收益/业绩/重仓 tabs)提到顶,误差与交易记录默认折叠,
             不再首屏压一大段候选源/误差(移动端尤其压迫)。 */}

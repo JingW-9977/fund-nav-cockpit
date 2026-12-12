@@ -96,3 +96,35 @@ def test_unreadable_review_never_exhausts_pending_retries(invalid):
         assert engine._settle_pending_buys([row], cache) == ([], False)
         assert engine._settle_pending_sells([row], cache) == ([], False)
     assert row == before
+
+
+def test_only_costs_already_allocated_when_dca_arrives_need_review():
+    from web.services.fund_service import get_fund_history_payload
+    from tests.store_helpers import FakeStore
+
+    item = holding()
+    sell(item, "2026-01-12", None)
+    buy_fund(item, "100", "2", 0, "2026-01-09", src="dca", scheduled_dca=True)
+    assert item["shares"] == 150 and item["total_cost"] == 250
+    assert item["pending_sells"][0]["allocated_cost"] == 50
+    assert item["cost_review"] == {"late": ["2026-01-09"]}
+    # 同一个成交日的第二笔卖出已经计入补买，只有第一笔有待核对标记。
+    sell(item, "2026-01-12")
+    cache = {"000001": {"actual": {"date": "2026-01-12", "nav": "2"}}}
+    assert LiveMonitorEngine()._settle_pending_sells([item], cache)[0]
+    sales = [r for r in get_fund_history_payload("000001", FakeStore([item]))["history"] if r["type"] == "sell"]
+    assert len(sales) == 2
+    assert [row["cost_seq"] for row in sales if row.get("cost_review_pending")] == [1]
+    assert all("cost_review_pending" not in row for row in item["history"])
+
+
+def test_dca_exception_cannot_be_used_for_a_manual_buy_or_bad_sale_date():
+    item = holding()
+    sell(item, "2026-01-12")
+    with pytest.raises(HTTPException):
+        buy_fund(item, "100", "2", 0, "2026-01-09", scheduled_dca=True)
+    item["history"][-1]["date"] = "坏日期"
+    before = deepcopy(item)
+    with pytest.raises(HTTPException):
+        buy_fund(item, "100", "2", 0, "2026-01-09", src="dca", scheduled_dca=True)
+    assert item == before
