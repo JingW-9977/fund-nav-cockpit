@@ -836,3 +836,27 @@ describe('SetPositionModal 折算依据(v1.14.2)', () => {
     expect(apiPutBasis).not.toHaveBeenCalled()
   })
 })
+
+
+it('定投成本待核对需主动确认，原值未变只提交清单版本和持仓依据', async () => {
+  const costReview = { deferred: ['2026-11-10'], late: ['2026-11-09'], revision: 'a'.repeat(64) }
+  await renderModal(vi.fn(), { position: HELD, officialNav: HELD_NAV, costReview })
+  expect(screen.getByText(/2026-11-10/)).toBeTruthy()
+  const save = screen.getByRole('button', { name: '保存' })
+  fireEvent.click(save)
+  expect(apiPut).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('checkbox', { name: /已逐日核对/ }))
+  await act(async () => { fireEvent.click(save) })
+  expect(apiPut).toHaveBeenCalledWith('/api/funds/000001', { cost_review_revision: costReview.revision })
+  expect(apiPutBasis).toHaveBeenCalledWith('/api/funds/000001', expect.objectContaining({ shares: '1250.75' }))
+})
+
+
+it('没有持仓且核对后仍为零时，不造买入也能恢复定投', async () => {
+  const costReview = { deferred: ['2026-11-10'], late: [], revision: 'c'.repeat(64) }
+  await renderModal(vi.fn(), { officialNav: HELD_NAV, costReview })
+  fireEvent.click(screen.getByRole('checkbox', { name: /已逐日核对/ }))
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /仍为零份额/ })) })
+  expect(apiPut).toHaveBeenCalledWith('/api/funds/000001', { cost_review_revision: costReview.revision })
+  expect(apiPutBasis).toHaveBeenCalledWith('/api/funds/000001', { shares: '0' })
+})

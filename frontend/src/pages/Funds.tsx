@@ -325,6 +325,17 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
         </div>
       ) : null}
 
+      {Object.entries(watchMeta).map(([code, meta]) => meta.cost_review ? (
+        <div key={code} className="form-error" role="status">
+          <b>{meta.name || code} · 成本待核对</b>{' '}
+          {meta.cost_review.deferred.length ? `从 ${meta.cost_review.deferred[0]} 起定投补记与卖出冲突，这只基金暂缓自动记账，不影响渠道扣款。` : null}
+          {meta.cost_review.late.length ? '在途买入晚于卖出入账，份额已确认，成本分摊可能有偏差。' : null}
+          {canWrite ? <button type="button" className="btn" onClick={() => setPosForm({
+            code, name: meta.name || code, create: false,
+          })}>核对持仓</button> : null}
+        </div>
+      ) : null)}
+
       {/* 桌面导航回到行情条下方，与正文左侧对齐；手机仍使用底栏。 */}
       {!isMobile ? <FundsTabs tab={tab} setTab={setTab} groups={groups} marketActive={isMarketTab(tab)} /> : null}
 

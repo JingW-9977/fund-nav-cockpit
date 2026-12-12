@@ -69,7 +69,7 @@ from core.money import (
     stored_decimal, subscription_shares, usable_decimal,
 )
 from core.pending_projection import BUY_ORIGIN_DCA_PREDICTION, buy_origin
-from core import dca_records
+from core import cost_order, dca_records
 from core.safe_num import finite_mean, safe_finite, strict_finite
 # now_bjt 取别名:本模块多处函数内已有同名**局部变量**(_anchor_traded_today /
 # _is_overnight_carry_window / _compute_market_times 的钟快照),直接同名导入会被遮蔽。
@@ -1521,6 +1521,8 @@ class LiveMonitorEngine:
                     # (ValueError 子类)进下面的 retry / 归档,且必须早于 any_clear、消息与落账。
                     history_row = {"type": "sell", "date": trade_date_dash, "shares": sell_shares_d,
                                    "nav": sell_nav, "pnl": pnl, "fee_rate": fee_rate}
+                    if cost_order.sequence(ps):
+                        history_row["cost_seq"] = ps["cost_seq"]
                     if trade_date_dash != sell_date_dash:
                         history_row["applied_date"] = sell_date_dash
                     fee_basis = ps.get("fee_basis")
@@ -1809,6 +1811,7 @@ class LiveMonitorEngine:
                     history_entry = funds_schema.checked(
                         funds_schema.HistoryRow,
                         {"type": "buy", "date": trade_date_dash, "shares": buy_shares,
+                         "cost_seq": cost_order.next_sequence(item),
                          "nav": settle_nav, "fee_rate": fee_rate, "src": history_src,
                          **({"applied_date": buy_date_dash} if trade_date_dash != buy_date_dash else {}),
                          # v1.15.3(Review R1):定投预判结算时记下实际扣款总额(撤销时按它精确减回成本),
@@ -1820,6 +1823,9 @@ class LiveMonitorEngine:
                         what="买入结算 history",
                     )
                     # 所有计算与自检走完再提交:mutate 前无抛异常点(与 sell 结算同纪律)
+                    # 入队时尚未生效。跨日卖出已扣过成本，仍确认真实份额，但提示核对分摊。
+                    if cost_order.crosses_cost(item, trade_date_dash):
+                        cost_order.note_review(item, "late", [trade_date_dash])
                     item["shares"] = new_shares_valid
                     item["cost"] = new_cost_q
                     item["total_cost"] = new_total_cost_q
@@ -3249,6 +3255,8 @@ class LiveMonitorEngine:
                             item["cost"] = fresh["cost"]
                         if "total_cost" in fresh:
                             item["total_cost"] = fresh["total_cost"]
+                        if "cost_review" in fresh:
+                            item["cost_review"] = fresh["cost_review"]
                         if "history" in fresh:
                             item["history"] = fresh["history"]
                         if "failed_pending" in fresh:

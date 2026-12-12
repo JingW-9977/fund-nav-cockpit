@@ -173,3 +173,39 @@ def test_voided_day_is_never_rebooked(env, monkeypatch):
     row = _rows(s)["000001"]
     assert [h.get("src") for h in row["history"]] == [None], "撤销过的 05-21 不再补记"
     assert row["dca_last"] == "2026-05-21"
+
+
+def test_cost_conflict_survives_restart_and_only_confirmed_days_are_skipped(env, monkeypatch):
+    from fastapi import HTTPException
+    from core import cost_order
+    from web.schemas import FundUpdatePayload
+    from web.services import fund_service
+
+    days = ["2026-05-20", "2026-05-21", "2026-05-22"]
+    monkeypatch.setattr(dca, "FETCHER", SimpleNamespace(get_nav_range=lambda *a, **k: _nav(*days)))
+    rows = _two_funds()
+    rows[0]["history"] = rows[0]["history"] + [dict(type="sell", date=days[2], shares="10", nav="3")]
+    store = _store(rows)
+    args = SimpleNamespace(execute=False, code=None, user=None)
+    assert dca._process_user(store, args) == 1
+    assert "cost_review" not in _rows(store)["000001"]
+    args.execute = True
+    assert dca._process_user(store, args) == 1
+    store = UserStore("alice")
+    first, other = _rows(store).values()
+    assert first["dca_last"] == days[0] and other["dca_last"] == days[2]
+    assert first["cost_review"]["deferred"] == days[1:]
+    status = cost_order.review_status(first)
+    assert dca._process_user(store, args) == 1
+    assert _rows(store)["000001"] == first
+    monkeypatch.setattr(fund_service, "normalize_fund", lambda *a, **kw: {})
+    payload = FundUpdatePayload(expected={"shares": "100", "total_cost": "300"},
+                                cost_review_revision=status["revision"])
+    fund_service.update_fund_entry("000001", payload, store=store)
+    with pytest.raises(HTTPException, match="持仓已在别处变化"):
+        fund_service.update_fund_entry("000001", payload, store=store)
+    days.append("2026-05-25")
+    assert dca._process_user(store, args) == 0
+    latest = _rows(store)["000001"]
+    assert "cost_review" not in latest and latest["dca_last"] == days[-1]
+    assert [h["date"] for h in latest["history"] if h.get("src") == "dca"] == [days[-1]]

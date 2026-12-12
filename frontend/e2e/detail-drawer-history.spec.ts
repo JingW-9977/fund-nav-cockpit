@@ -39,6 +39,23 @@ test.describe('DetailDrawer 交易记录 details(v1.6.37)', () => {
     })
   })
 
+  test('定投补记冲突在持仓页持续可见，打开核对仍需明确确认', async ({ page }) => {
+    const payload = structuredClone(dashboardPayload)
+    const watch = payload.watchlist.funds.find(row => row.code === '000001')!
+    Object.assign(watch, { cost_review: { deferred: ['2026-10-13'], late: [], revision: 'b'.repeat(64) } })
+    await page.route('**/api/dashboard*', route => route.fulfill({ json: payload }))
+    await page.goto('/')
+    await expect(page.getByText(/从 2026-10-13 起定投补记/)).toBeVisible()
+    await page.getByRole('button', { name: '核对持仓' }).click()
+    const checkbox = page.getByRole('checkbox', { name: /已逐日核对/ })
+    await expect(checkbox).toBeVisible()
+    await expect(checkbox).not.toBeChecked()
+    await page.getByRole('button', { name: '保存', exact: true }).click()
+    await expect(page.getByText(/核对实际扣款、份额和成本后/)).toBeVisible()
+    await page.reload()
+    await expect(page.getByRole('button', { name: '核对持仓' })).toBeVisible()
+  })
+
   test('撤销最后一笔定投后保留回执，金额脱敏也覆盖回执', async ({ page }, info) => {
     await page.addInitScript(() => localStorage.setItem('fc-mask', '1'))
     let removed = false

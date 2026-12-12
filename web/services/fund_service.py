@@ -7,7 +7,7 @@ from fastapi import HTTPException
 
 from core import anchor_overrides
 from core import config as _core_config
-from core import dca_plan, dca_records, funds_schema, purchase_fee, redeem_fee, user_cache_guard
+from core import cost_order, dca_plan, dca_records, funds_schema, purchase_fee, redeem_fee, user_cache_guard
 from core.user_store import require_store
 from core.config import FUNDS_STATUS_OK, is_valid_anchor
 from core import disclosure_timing
@@ -668,6 +668,18 @@ def update_fund_entry(code, payload, allow_anchor=False, *, store):
         _, item = get_fund_or_404(fund_list, code)
         if payload.expected is not None:
             _require_expected_holding(item, payload.expected)   # 任何 mutation 之前
+        revision = getattr(payload, "cost_review_revision", None)
+        if revision is not None:
+            status = cost_order.review_status(item)
+            if not status or status["revision"] != revision or "shares" not in (payload.expected or {}):
+                raise HTTPException(status_code=409, detail=_HOLDING_CHANGED_DETAIL)
+            if payload.expected["shares"] != 0 and "total_cost" not in payload.expected:
+                raise HTTPException(status_code=409, detail=_HOLDING_CHANGED_DETAIL)
+            if payload.shares is None:
+                # 仅核对时不允许把「读不出」当成已确认零持仓。
+                actual, _why = stored_decimal(item.get("shares", 0), "holding_shares")
+                if actual is None or actual < 0 or (actual > 0 and payload.expected.get("total_cost") is None):
+                    raise HTTPException(status_code=409, detail="持仓数据不完整，请先核实并填写份额与成本")
         # ★ v1.9.23 codex R7-P2:改建仓日期是**唯一**要读 history 才能校验的写操作
         # (created ≤ 最早买入日)。R6 把取值换成 `history_rows` 后不再 500,但 history
         # 为显式 null / 非 list 时它返回空列表 → `earliest_buy=None` → 业务约束被当成
@@ -817,11 +829,13 @@ def update_fund_entry(code, payload, allow_anchor=False, *, store):
             # 存量残留:单用户时代 strategy 写在 funds item 上,顺手清掉(迁移脚本已批量剥,
             # 这里兜漏网);monitor 已不读该字段。
             item.pop("strategy", None)
+        if revision is not None:
+            cost_order.confirm_review(item)
         # 只改名称 / 标签 / 分组 / 市场归属 / 定投计划不动资金事实：保留已发布首页。
         # 份额、成本、建仓日、手动锚任一出现都照旧硬失效。
         metadata_only = all(value is None for value in (
             payload.shares, payload.cost, payload.total_cost, payload.created, payload.anchor,
-            payload.cash_dividend,
+            payload.cash_dividend, revision,
         ))
         soft_before = _soft_write_token(store) if metadata_only else None
         # v1.13.x 阶段 B:份额 / 成本 / 建仓日 / 已收分红是硬资金写入,登记首页资金事件;手动锚(全用户失效)不登记。

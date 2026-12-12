@@ -1511,6 +1511,14 @@ def load_cache_raw_view(codes):
         })
 
 
+def _legacy_snapshot(data):
+    """旧单文件的全表视图也绑定锁内文件身份，结算前才能识别跨进程替换。"""
+    view = CacheSnapshot(data)
+    stamp = quant_cache_store.identity(CACHE_FILE)
+    view.file_identities = {code: (stamp, None) for code in data if code not in {"_version", "_entry_versions"}}
+    return view
+
+
 def load_cache():
     scoped_codes = _CACHE_READ_SCOPE.get()
     if scoped_codes is not None:
@@ -1531,7 +1539,7 @@ def load_cache():
             return load_cache()
         if (_mem_cache["data"] is not None and now - _mem_cache["ts"] < _MEM_CACHE_TTL
                 and _mem_cache.get("stamp") == _cache_file_stamp()):
-            return CacheSnapshot(_mem_cache["data"])
+            return _legacy_snapshot(_mem_cache["data"])
         if CACHE_FILE.exists():
             try:
                 with CACHE_FILE.open("r", encoding="utf-8") as f:
@@ -1543,7 +1551,7 @@ def load_cache():
                     _mem_cache["data"] = result
                     _mem_cache["ts"] = now
                     _mem_cache["stamp"] = _cache_file_stamp()
-                    return CacheSnapshot(result)
+                    return _legacy_snapshot(result)
             except json.JSONDecodeError as e:
                 # 缓存损坏:v1.8.11 起 save_cache 维护 .bak/.bak.1 滚动备份(每 ~20h 一轮),
                 # 先按 .bak → .bak.1 恢复;全不可用才退回删除重建(误差历史丢失,重攒)。
@@ -1554,7 +1562,7 @@ def load_cache():
                     _mem_cache["data"] = result
                     _mem_cache["ts"] = now
                     _mem_cache["stamp"] = _cache_file_stamp()
-                    return CacheSnapshot(result)
+                    return _legacy_snapshot(result)
                 logger.warning("无可用 cache 备份,删除损坏文件并重建")
                 try:
                     CACHE_FILE.unlink()

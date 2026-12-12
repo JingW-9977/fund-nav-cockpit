@@ -1,0 +1,101 @@
+"""成本分摊顺序。按持仓锁内成本实际变化编号，晚写的赎回流水继承提交时的编号。"""
+from __future__ import annotations
+
+import hashlib
+import json
+
+from core.funds_schema import history_rows, pending_sell_rows, rows_of
+from core.timeutil import parse_ymd
+
+
+def _sales(item):
+    return pending_sell_rows(item) + rows_of(item, "failed_pending")
+
+
+def sequence(row):
+    value = row.get("cost_seq")
+    return value if type(value) is int and value > 0 else 0
+
+
+def next_sequence(item):
+    """仅在增加或扣除成本时分配。在途申购尚未入账，不参与；旧流水不补号。"""
+    return max((sequence(row) for row in history_rows(item) + _sales(item)), default=0) + 1
+
+
+def crosses_cost(item, day, *, selling=False):
+    """只检查已经改变成本的反向交易；同日按实际顺序，不拿分红排序来重排成本。
+
+    赎回顺延时，成本在原申请时已经分摊。在途、失败赎回也已扣减。
+    不用已结算流水的列表下标推断分摊先后。
+    """
+    target = parse_ymd(day)
+    if target is None:
+        return True
+    opposite = "buy" if selling else "sell"
+    for row in history_rows(item):
+        if row.get("type") != opposite:
+            continue
+        value = row.get("date") if selling else row.get("applied_date") or row.get("date")
+        other = parse_ymd(value)
+        if other is None or other > target:
+            return True
+    if not selling:
+        for row in _sales(item):
+            other = parse_ymd(row.get("sell_date"))
+            if other is None or other > target:
+                return True
+    return False
+
+
+def may_reverse(item, history, settled, day):
+    """只允许撤销最后一次成本增加。旧流水无可靠顺序时保留日期保护，额外拒绝倒序。"""
+    seq = min(map(sequence, settled))
+    checked = item.get("cost_checked_seq")
+    if item.get("cost_review") or (checked is not None and (type(checked) is not int or seq <= checked)):
+        return False
+    pending = _sales(item)
+    if any(not sequence(row) or sequence(row) >= seq for row in pending):
+        return False
+    target_seen = False
+    for row in history:
+        if any(row is buy for buy in settled):
+            target_seen = True
+            continue
+        prior = sequence(row)
+        if seq and prior:
+            if prior >= seq:
+                return False
+        elif target_seen or parse_ymd(row.get("date")).isoformat() >= day:
+            # 遗留数据只有先后存疑时拒绝，不用流水顺序放行同日撤销。
+            return False
+    return True
+
+
+def note_review(item, kind, days):
+    """记录待核对的日期。只保存事实，不在重新扫描时自动抹除提示。"""
+    review = item.setdefault("cost_review", {})
+    review[kind] = sorted(set(review.get(kind, ())).union(days))
+
+
+def review_status(item):
+    """给持仓页和调整弹窗的同一份日期清单。校验值防止用旧弹窗确认新问题。"""
+    review = item.get("cost_review")
+    if not isinstance(review, dict):
+        return None
+    result = {}
+    for kind in ("deferred", "late"):
+        days = review.get(kind, [])
+        if not isinstance(days, list) or any(not parse_ymd(day) for day in days):
+            return None
+        result[kind] = days
+    raw = json.dumps([item.get("code"), result, next_sequence(item)], sort_keys=True).encode()
+    return {**result, "revision": hashlib.sha256(raw).hexdigest()}
+
+
+def confirm_review(item):
+    """用户已显式核对列出的日期和当前持仓。只占用这些日期，不替用户造流水或跳过游标。"""
+    dates = item["cost_review"].get("deferred", [])
+    if dates:
+        item["dca_accounted"] = sorted(set(item.get("dca_accounted", ())).union(dates))
+    item["cost_checked_seq"] = next_sequence(item) - 1
+    item.pop("cost_review")

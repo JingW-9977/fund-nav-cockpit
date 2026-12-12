@@ -17,7 +17,7 @@ from core import user_cache_guard
 from core.config import CACHE_LOCK, load_cache, save_cache
 from core.user_store import extract_user_fields, overlay_user_cache, require_store
 from core.data import FETCHER, GLOBAL_FETCH_POOL, NavHistoryPolicy
-from core import funds_schema
+from core import cost_order, funds_schema
 from core.funds_schema import FundViews
 from core.fund_sanitizer import (
     container_entries,
@@ -1330,6 +1330,9 @@ def buy_fund(item, shares, nav, fee_rate=None, buy_date=None, src=None):
     cost_nav = nav * (_D_ONE + fee_rate)
     require_writable_containers(item, "history")   # ← 任何 mutation 之前
     require_usable_holding(item, "shares", "cost")  # R22:脏基数拒绝加权覆写
+    buy_date = buy_date or str(today_bjt())
+    if cost_order.crosses_cost(item, buy_date):
+        raise HTTPException(status_code=409, detail="这笔买入早于已分摊成本的卖出，无法按现有成本补录，请核对持仓")
     old_shares = D(item.get("shares"))
     old_total_cost, total_why = holding_total_cost(item)
     if old_total_cost is None:
@@ -1361,7 +1364,8 @@ def buy_fund(item, shares, nav, fee_rate=None, buy_date=None, src=None):
     item["shares"] = new_shares_valid
     item["total_cost"] = new_total_cost_q
     item["cost"] = new_cost_q
-    entry = {"type": "buy", "date": buy_date or str(today_bjt()), "shares": shares, "nav": nav, "fee_rate": fee_rate}
+    entry = {"type": "buy", "date": buy_date, "shares": shares, "nav": nav, "fee_rate": fee_rate,
+             "cost_seq": cost_order.next_sequence(item)}
     if src is not None:
         entry["src"] = src
     append_history(item, entry)
@@ -1409,6 +1413,8 @@ def _enqueue_pending_buy(item, amount, fee_rate, buy_date, *, src=None,
     #   任一坏掉都会让结算拿到 ([], False) → 队列进得去、永远出不来(静默不结算)。
     #   实测漏检 history / failed_pending_buys 时请求被接受但结算恒 ([], False)。
     require_writable_containers(item, "pending_buys", "history", "failed_pending_buys")
+    if cost_order.crosses_cost(item, entry["buy_date"]):
+        raise HTTPException(status_code=409, detail="申购日期早于已分摊成本的卖出，无法按现有成本补录，请核对持仓")
     funds_schema.checked(funds_schema.PendingBuy, entry, what="pending_buys 条目")   # T11 §3.4 c
     queue, _ = container_entries(item, "pending_buys")
     queue.append(entry)
@@ -1584,6 +1590,9 @@ def sell_fund(item, payload, *, schedule=None, submitted=None):
     today = submitted.date() if submitted is not None else today_bjt()
     sell_date = (payload.date or str(today)) if hasattr(payload, 'date') else str(today)
     _validate_sell_date(payload, sell_date, today=today)
+    if cost_order.crosses_cost(item, sell_date, selling=True):
+        raise HTTPException(status_code=409, detail="这笔卖出早于已计入成本的买入，无法按当前均价补录，请核对持仓")
+    cost_seq = cost_order.next_sequence(item)
     # 先进先出批次按卖出前的持仓重放，必须在任何 mutation 之前算
     fee = _resolve_redeem_fee(item, payload, sell_date, sell_shares, schedule)
     fee_rate = fee.fee_rate
@@ -1604,13 +1613,14 @@ def sell_fund(item, payload, *, schedule=None, submitted=None):
         legacy_pending = item.pop("pending_sell", None)
         if legacy_pending:
             item.setdefault("pending_sells", []).insert(0, legacy_pending)
-        append_history(item, {"type": "sell", "date": sell_date, "shares": sell_shares, "nav": nav, "pnl": pnl,
+        append_history(item, {"type": "sell", "cost_seq": cost_seq, "date": sell_date, "shares": sell_shares, "nav": nav, "pnl": pnl,
                               "fee_rate": fee_rate, "fee_basis": fee.basis})
         return {"pending": False, "pnl": pnl, "fee": fee}
     # pending sell:把卖出时的 fee_rate / fee_basis 存进 entry,_settle_pending_sells 直接读用并把依据带进 history。
     # old_shares 仅作创建时刻快照(诊断用),settlement 不读;多次 pending 时各 entry 的
     # old_shares 自然反映各自创建时刻可用份额(已扣除前序 pending 的份额)。
     pending_entry = {
+        "cost_seq": cost_seq,
         "sell_shares": sell_shares,
         "old_shares": old_shares,
         "old_cost": old_cost,

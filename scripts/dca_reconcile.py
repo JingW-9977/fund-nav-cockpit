@@ -14,7 +14,7 @@ from pathlib import Path
 # 先把它插进 sys.path[0] 才能 from core/web import(其余 scripts/*.py 同模式)。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from core import anchor_overrides, config, dca_plan, dca_records, purchase_fee, quant_cache_store  # noqa: E402
+from core import anchor_overrides, config, cost_order, dca_plan, dca_records, purchase_fee, quant_cache_store  # noqa: E402
 from core.config import DEFAULT_BUY_FEE_RATE  # noqa: E402
 from core.migrate_multi_user import ensure_multi_user_layout  # noqa: E402
 from core.user_store import iter_user_stores  # noqa: E402
@@ -178,6 +178,12 @@ def _occupied_dates(item):
     # 入队失败时游标保留),不占位的话下一轮会把那天实际没扣款的定投重新补回来。字段读不懂同样 fail-closed。
     voided, voided_ok = dca_records.voided_days(item)
     taken |= voided
+    # 持仓已按实扣结果整体校准，不能把用户明确核过的几天再加一遍。
+    accounted = item.get("dca_accounted", [])
+    if not isinstance(accounted, list) or any(parse_ymd(d) is None for d in accounted):
+        containers_ok = False
+    else:
+        taken.update(parse_ymd(d).isoformat() for d in accounted)
     if not voided_ok:
         containers_ok = False
     return taken, containers_ok
@@ -367,6 +373,14 @@ def _segment_fires(segments, last, upper, shift):
         prev_done = until
         lo = max(lo, until)
     return sorted(fires.items()), prev_done, (min(carry) if carry else None)
+
+
+def _deferred_dates(item, result):
+    """同一游标不能跳过冲突日。把受影响的整批日期列出，供持仓页逐日核对。"""
+    due = sorted({row["date"] for row in result["planned"] + (result.get("pending") or [])})
+    if due and (item.get("cost_review", {}).get("deferred") or cost_order.crosses_cost(item, due[0])):
+        return due
+    return []
 
 
 def _held_back(new_last, prev_done, hold_before, last):
@@ -745,6 +759,11 @@ def _process_user(store, args) -> int:
             print(f"[{code} {name}] ⚠ 交易日历没覆盖 {years} 年,这几天先不预判扣款(游标停在前一天),"
                   "日历补上后下轮照常补记")
             _fail(code, f"交易日历没覆盖 {years} 年")
+        if _deferred_dates(item, result):
+            logger.warning("%s 定投补记与已经扣减的卖出成本冲突，等待持仓核对", code)
+            if not args.execute:
+                _fail(code, "定投成本待核对")
+            continue
         if result["anchor_only"]:
             print(f"[{code} {name}] 首次锚定 dca_last={result['new_last']}(forward-only,不回填)")
             continue
@@ -873,6 +892,12 @@ def _process_user(store, args) -> int:
             try:
 
 
+                deferred = _deferred_dates(item, result)
+                if deferred:
+                    cost_order.note_review(item, "deferred", deferred)
+                    changed = changed or item != snapshot
+                    _fail(code, "定投成本待核对")
+                    continue
                 cur_last, _cursor_bad = normalized_cursor(item, today_str)
                 if result["anchor_only"]:
                     if not cur_last:

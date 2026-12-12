@@ -397,7 +397,7 @@ _SETTLED_SELL_HIST = {"type": "sell", "date": _SELL_DATE, "shares": Decimal("10"
                       "nav": Decimal("2.5000"), "pnl": Decimal("10.00"),
                       "fee_rate": Decimal("0")}
 # buy:net = 100 / (1+0) = 100;shares = 100 / 2.5 = 40.00;src 标记延迟结算
-_SETTLED_BUY_HIST = {"type": "buy", "date": _SELL_DATE, "shares": Decimal("40.00"),
+_SETTLED_BUY_HIST = {"type": "buy", "cost_seq": 1, "date": _SELL_DATE, "shares": Decimal("40.00"),
                      "nav": Decimal("2.5000"), "fee_rate": Decimal("0"), "src": "pending"}
 
 

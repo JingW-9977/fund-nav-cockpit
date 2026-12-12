@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { ApiError, api } from '../api/client'
-import type { NavHistoryPayload, Position } from '../api/types'
+import type { CostReview, NavHistoryPayload, Position } from '../api/types'
 import { dirClass, fmtMoney, fmtNav, fmtPct, toNum } from '../format'
 import { bjtDateDaysAgo } from '../businessDate'
 import { holdingPnlRate, pnlAmount, signed } from '../pages/funds/utils'
@@ -19,6 +19,7 @@ import Modal from './Modal'
 interface Props {
   code: string
   name: string
+  costReview?: CostReview | null
   position?: Position | null // 调整时回填份额/成本
   /** 基金尚未加入:保存时 POST /api/funds 建行;否则 PUT 更新已有行。 */
   create?: boolean
@@ -313,7 +314,7 @@ function holdingView(sharesText: string, totalText: string, dividendText: string
   }
 }
 
-export default function SetPositionModal({ code, name, position: livePosition, create = false, group, officialNav, onClose, onDone }: Props) {
+export default function SetPositionModal({ code, name, position: livePosition, costReview, create = false, group, officialNav, onClose, onDone }: Props) {
   // a11y(v1.6.28 #10):label↔input 显式关联(htmlFor/id),读屏点 label 聚焦对应输入框。
   const uid = useId()
   // v1.14.2:折算依据只取一次、此后固定 —— 打开弹窗时的完整持仓;打开时正在重建(refresh_pending)则取重建
@@ -324,6 +325,9 @@ export default function SetPositionModal({ code, name, position: livePosition, c
   //     一致，用户按旧持仓敲的值照样覆盖新持仓。固定之后这类保存由后端 409 拦下，弹窗关闭并刷新页面。
   const livePending = !!livePosition?.refresh_pending
   const [basis, setBasis] = useState<Position | null | undefined>(livePending ? null : livePosition)
+  // 与折算依据一起冻结；轮询新增的待核对日期不能被旧弹窗确认。
+  const [review] = useState(costReview)
+  const [checked, setChecked] = useState(false)
   const [basisPending, setBasisPending] = useState(livePending)
   const position = basis
   const hasPosition = (toNum(position?.shares) ?? 0) > 0
@@ -469,8 +473,23 @@ export default function SetPositionModal({ code, name, position: livePosition, c
   // 按天数换算的日期随北京日期走,渲染与提交各算一次,不缓存。
   const createdPreview = resolveCreated(dateOpen, dateMode, date, days)
 
+  // 已经清仓且当天实际没扣款，也要能核对并恢复后续定投，不能要求造一笔正份额。
+  const confirmEmpty = async () => {
+    if (!review || !checked || hasPosition || basisPending || submitting) return
+    setSubmitting(true)
+    try {
+      await api.put(`/api/funds/${code}`, { expected: { shares: '0' }, cost_review_revision: review.revision })
+      onDone(`✓ 已核对 ${name} 当前无持仓`)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '核对失败')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   const submit = useCallback(async () => {
     if (basisPending) { setError('持仓数据更新中，稍候再保存'); return }
+    if (review && !checked) { setError('核对实际扣款、份额和成本后再勾选确认。'); return }
     if (!resolved) {
       setError(mode === 'value' ? '请填写持有金额' : '请填写持仓份额和成本价')
       return
@@ -480,7 +499,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
     if (createdResult.error) { setError(createdResult.error); return }
     const created = createdResult.created
     // 调整时什么都没改:直接关闭,不发请求、不报「已更新」。
-    if (unchanged && !created) { onClose(); return }
+    if (unchanged && !created && !review) { onClose(); return }
     const { shares: sharesValue, totalCost: totalCostValue } = resolved.target
     setSubmitting(true)
     setError(null)
@@ -520,8 +539,10 @@ export default function SetPositionModal({ code, name, position: livePosition, c
           ...(current.dividend !== null ? { cash_dividend: current.dividend, cash_dividend_date: current.storedAsOf } : {}),
         } : hasPosition && basisShares ? { shares: basisShares, total_cost: null }
           : { shares: '0' }
-        const expectedBody = { expected }
-        await api.put(`/api/funds/${code}`, { shares: sharesValue, total_cost: totalCostValue, created, ...dividendBody, ...expectedBody })
+        const expectedBody = { expected, ...(review ? { cost_review_revision: review.revision } : {}) }
+        // 只核对不改数字时，不把显示精度写回持仓。
+        await api.put(`/api/funds/${code}`, unchanged && !created ? expectedBody
+          : { shares: sharesValue, total_cost: totalCostValue, created, ...dividendBody, ...expectedBody })
         onDone(`✓ 已更新持仓 ${name}`)
       }
     } catch (e) {
@@ -535,7 +556,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
     } finally {
       setSubmitting(false)
     }
-  }, [code, name, fundName, displayName, create, group, mode, resolved, unchanged, dividendChanged, dateOpen, dateMode, date, days, onClose, onDone, basisPending, current, position, hasPosition])
+  }, [code, name, fundName, displayName, create, group, review, checked, mode, resolved, unchanged, dividendChanged, dateOpen, dateMode, date, days, onClose, onDone, basisPending, current, position, hasPosition])
 
   const doClear = useCallback(async () => {
     setClearing(true)
@@ -608,6 +629,18 @@ export default function SetPositionModal({ code, name, position: livePosition, c
           ? `最新净值 ${fmtNav(official.nav)} · 净值日 ${official.date.slice(5)}`
           : navState === 'loading' ? '正在获取最新净值…' : '暂取不到最新净值，可用份额填写'}
       </div>
+      {review ? <div className="form-hint" role="status">
+        {review.deferred.length ? <p>以下定投暂未记账，保存后不再重复补记这些日期，其他到期日由下次对账继续处理。{review.deferred.join('、')}</p> : null}
+        {review.late.length ? <p>以下延迟确认的买入已计入份额，历史卖出金额保持原样。{review.late.join('、')}</p> : null}
+        <label><input type="checkbox" checked={checked} onChange={e => setChecked(e.target.checked)} />
+          已逐日核对扣款，保存后的份额和总成本与渠道一致
+        </label>
+        {!hasPosition && !basisPending ? (
+          <button type="button" className="btn" disabled={!checked || submitting} onClick={() => void confirmEmpty()}>
+            核对后仍为零份额，不录入持仓
+          </button>
+        ) : null}
+      </div> : null}
       {basisPending ? (
         <div className="form-hint muted" role="status" data-testid="setpos-basis-pending">持仓数据更新中，更新完成后才能保存</div>
       ) : null}

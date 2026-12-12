@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from core import cost_order
 from core.fund_sanitizer import rows_of
 from core.funds_schema import container_entries
 from core.money import contract_decimal, holding_total_cost, stored_decimal
@@ -140,13 +141,6 @@ def _require_readable(item) -> list:
     return history
 
 
-def _has_sell_on_or_after(history, item, day: str) -> bool:
-    if any(row.get("type") == "sell" and _day(row.get("date")) >= day for row in history):
-        return True
-    # 在途 / 失败的卖出(含不是对象的条目)份额已经先扣了,任何一笔都会让倒推失真
-    return bool(container_entries(item, "pending_sells")[0] or container_entries(item, "failed_pending")[0])
-
-
 def _fee(raw):
     """费率严格解析:走 `stored_decimal(…, "fee_rate")`,能认出加载器把非法值兜成的 DirtyDecimal(0)(Review R2),
     布尔、非数字、非有限、超出 [0, 1] 都返回 None。"""
@@ -213,11 +207,10 @@ def void(item, day, today: str | None = None) -> dict:
     slack = Decimal("0")
     if settled:
         history = _require_readable(item)
-        if _has_sell_on_or_after(history, item, target):
-            raise DcaRecordError("这笔之后已有卖出(或在途 / 结算失败的卖出),不能直接撤销;请用「调整持仓」更正份额和成本")
-        days = [_day(row.get("date")) for row in history]
-        if max(days) != target or days.count(target) != len(settled):
-            raise DcaRecordError("这笔之后或同一天还有别的交易,不能直接撤销;请用「调整持仓」更正份额和成本")
+        if (any(not isinstance(entry, dict) for field in ("pending_sells", "failed_pending")
+                for entry in container_entries(item, field)[0])
+                or not cost_order.may_reverse(item, history, settled, target)):
+            raise DcaRecordError("这笔之后或同一天还有别的交易、已有卖出或成本待核对，不能直接撤销；请用「调整持仓」更正")
         for row in settled:
             shares, added, row_slack = _cost_added(row)
             if shares is None or added is None:
