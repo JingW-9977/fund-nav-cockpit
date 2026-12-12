@@ -250,7 +250,10 @@ class TestWeeklyScript:
         cron = (ROOT / "scripts" / "valuation-champion.cron").read_text(encoding="utf-8")
         lines = [line for line in cron.splitlines() if line and not line.startswith("#") and "cron_run.sh" in line]
         assert sum(line.endswith("scripts/valuation_weekly.py run --execute") for line in lines) == 1
-        assert sum(line.endswith("scripts/valuation_profile.py refresh --execute") for line in lines) == 1
+        refresh = [line for line in lines if "scripts/valuation_profile.py" in line]
+        assert len(refresh) == 1 and refresh[0].endswith("scripts/valuation_profile.py refresh --execute")
+        assert "CRON_TZ=Asia/Shanghai" in cron.splitlines()
+        assert refresh[0].split()[:6] == ["45", "6", "*", "*", "*", "root"]
         assert sum(line.endswith("scripts/valuation_champion.py run --execute") for line in lines) == 3
 
 
