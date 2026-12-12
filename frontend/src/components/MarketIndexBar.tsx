@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { MarketTimes } from '../api/types'
 import { dirClass, fmtMD, fmtPct, fmtQuote, fmtSignedNum } from '../format'
@@ -133,6 +133,46 @@ function fitsOnOneLine(meta: HTMLElement): boolean {
   return boxes.every((box) => Math.abs(box.top - boxes[0].top) < line / 2 && box.height < line * 1.5)
 }
 
+/** 箭头只在对应一侧还有内容时出现，覆盖在边缘，不挤压行情或改变首屏高度。 */
+function MarketScroller({ children, groupKeys }: { children: ReactNode; groupKeys: string }) {
+  const ref = useRef<HTMLDivElement>(null)
+  const [edges, setEdges] = useState({ left: false, right: false })
+  // 同组报价变化由尺寸监听处理，只有分组节点变化才重新订阅。
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!el) return
+    const update = () => {
+      const left = el.scrollLeft > 1
+      const right = el.scrollWidth - el.clientWidth - el.scrollLeft > 1
+      setEdges((prev) => prev.left === left && prev.right === right ? prev : { left, right })
+    }
+    update()
+    el.addEventListener('scroll', update, { passive: true })
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null
+    observer?.observe(el)
+    for (const group of el.children) observer?.observe(group)
+    return () => {
+      el.removeEventListener('scroll', update)
+      observer?.disconnect()
+    }
+  }, [groupKeys])
+
+  // 键盘直接用方向键横滚，触屏可滑动，边缘按钮只补鼠标入口。
+  const slide = (direction: number) => {
+    const el = ref.current
+    if (el) el.scrollBy({ left: direction * Math.max(1, el.clientWidth - 64) })
+  }
+  return (
+    <div className="mkt-viewport">
+      <div ref={ref} className="mkt-groups" role="region" tabIndex={0} aria-label="市场行情，可横向滚动">
+        {children}
+      </div>
+      {edges.left && <button type="button" tabIndex={-1} className="mkt-scroll is-left" aria-label="向左查看行情" onClick={() => slide(-1)}>‹</button>}
+      {edges.right && <button type="button" tabIndex={-1} className="mkt-scroll is-right" aria-label="向右查看行情" onClick={() => slide(1)}>›</button>}
+    </div>
+  )
+}
+
 interface Props {
   marketTimes?: MarketTimes | null
   relevantMarkets?: MarketKey[]
@@ -184,7 +224,7 @@ export default function MarketIndexBar({ marketTimes, relevantMarkets, lastFetch
 
   return (
     <div className="mkt-bar">
-      <div className="mkt-groups" role="region" tabIndex={0} aria-label="市场行情，可横向滚动">
+      <MarketScroller groupKeys={groups.map((group) => group.key).join(',')}>
         {groups.map((group) => (
           <div key={group.key} className={`mkt-group${group.trading ? ' is-live' : ''}`}>
             <span className="mkt-group-head">
@@ -216,7 +256,7 @@ export default function MarketIndexBar({ marketTimes, relevantMarkets, lastFetch
             })}
           </div>
         ))}
-      </div>
+      </MarketScroller>
       <div className="mkt-ctrl">
         {alert || lastFetched || undatedNote ? (
           <span ref={metaRef} className={`mkt-meta${hintsOpen ? ' is-open' : ''}`}>

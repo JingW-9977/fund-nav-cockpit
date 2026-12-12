@@ -55,8 +55,9 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
   const modelConf = position.pnl_model_confidence ?? null
   const statusFacts = previewStatusFacts(position)
   const briefStatus = [modelConf === 'low' ? '模型低可信' : null, statusFacts].filter(Boolean).join(' · ')
-  // 正常计算方法不再占界面；成本／净值资料不足时保留后端回退原因。
-  const methodHint = position.pnl_fallback_reason ? holdingPnlMethodHint(position) : null
+  // 已收分红会让持有收益与「市值减成本」不同，正常计入时也显示，不必进入编辑页核对。
+  const hasDividend = position.pnl_method === 'recorded_dividend'
+  const methodHint = hasDividend || position.pnl_fallback_reason ? holdingPnlMethodHint(position, mm) : null
   // 入账逐只:金额原样取后端行级值(零份额「今日已卖」行也按后端给的值),null/缺字段不显示。
   const booked = typeof position.booked_daily_pnl === 'number' && Number.isFinite(position.booked_daily_pnl)
     ? position.booked_daily_pnl : null
@@ -142,7 +143,8 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
       <Row label="持仓份额">{fmtNum(position.shares, 2)}</Row>
       <DetailGroup title="持仓明细">
         <Row label="持有天数">{position.holding_days == null ? '—' : `${position.holding_days} 天`}</Row>
-        <Row label="成本净值">{fmtNav(position.cost)}</Row>
+        {hasDividend ? <Row label="原始投入">{mm(fmtMoney(position.total_cost))}</Row> : null}
+        <Row label={hasDividend ? '每份原始成本' : '成本净值'}>{fmtNav(position.cost)}</Row>
       </DetailGroup>
     </div>
   )

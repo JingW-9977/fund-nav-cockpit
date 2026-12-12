@@ -342,6 +342,7 @@ test.describe('Funds summary visual regression', () => {
     await page.locator('.asset-bar').waitFor()
     // 首页概览异步取数，等官方简线挂载后再截图，避免加载骨架造成时序差异。
     await page.getByTestId('portfolio-returns-chart').locator('.returns-overview-line.is-official').waitFor()
+    await expect(page.locator('.returns-overview-metrics .metric-asof')).toHaveText(['截至 05-27', '估算于 05-28 14:30'])
     await expect(page.locator('.asset-bar')).toHaveScreenshot('desktop-portfolio-returns.png', { maxDiffPixelRatio: 0.05 })
   })
 
@@ -354,6 +355,9 @@ test.describe('Funds summary visual regression', () => {
     await assetBar.locator('.returns-overview-line.is-official').waitFor()
     await expect(assetBar.getByRole('button', { name: '收益明细' })).toBeVisible()
     await expect(assetBar.locator('.returns-footer')).toHaveCount(0)
+    await expect(assetBar.locator('.returns-overview-metrics .metric-asof')).toHaveText(['截至 05-27', '估算于 05-28 14:30'])
+    // 将卡片移到视口中间，避免底栏覆盖曲线和日期，截图比对完整卡片。
+    await assetBar.evaluate((el) => el.scrollIntoView({ block: 'center' }))
     await expect(assetBar).toHaveScreenshot('mobile-portfolio-returns.png', { maxDiffPixelRatio: 0.03 })
   })
 

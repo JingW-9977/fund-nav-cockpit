@@ -204,6 +204,21 @@ function md(value: string | null | undefined): string {
   return value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value.slice(5) : (value ?? '—')
 }
 
+// 曲线终点的 date 只负责横轴定位。估算时间来自同一份预览，不用终点或浏览器当前时钟补缺。
+const previewClock = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+})
+
+function previewTimeLabel(value: string | null | undefined): string | null {
+  if (!value || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null
+  // Date.parse 会把 2 月 30 日等无效日期自动滚到下个月，不能展示这样的时间。
+  const day = value.slice(0, 10)
+  const midnight = parseDate(day)
+  if (midnight == null || new Date(midnight).toISOString().slice(0, 10) !== day) return null
+  const time = Date.parse(value)
+  return Number.isFinite(time) ? `估算于 ${previewClock.format(time).replace('/', '-')}` : null
+}
+
 /** 收益图纵轴收益率：最多两位小数，去掉末尾 0(「2.5%」「0%」)。 */
 function axisPct(value: number): string {
   return `${Number(value.toFixed(2))}%`
@@ -782,6 +797,7 @@ export default function PortfolioReturnsChart({
     ? (officialPoint?.cumulative_pnl ?? null)
     : (visiblePayload?.summary.period_pnl ?? null)
   const latestEstimatedReturn = visiblePayload?.preview?.cumulative_return ?? null
+  const detailTimeLabel = previewTimeLabel(visiblePayload?.preview?.as_of)
   const isAfterCommonCutoff = useCallback((point: PortfolioReturnPoint) => point.quality === 'official'
     && Boolean(commonOfficialAsOf && point.date > commonOfficialAsOf), [commonOfficialAsOf])
 
@@ -876,7 +892,7 @@ export default function PortfolioReturnsChart({
           y2: yOf(previewValue),
         }
       : null
-    // 横轴日期：首尾必出，中间按等距目标取最近的数据日；预估点画出时末端是预估日。
+    // 横轴日期：首尾必出，中间按等距目标取最近的数据日；预估点画出时末端是画图坐标，不代表贡献净值日。
     const tickCandidates = [...new Set([
       ...timeline.map((item) => item.point.date),
       ...(preview && overviewPayload.preview ? [overviewPayload.preview.date] : []),
@@ -1175,8 +1191,8 @@ export default function PortfolioReturnsChart({
   if ((visiblePayload?.preview?.base_age_days ?? 0) > 1) {
     notes.push({
       key: 'preview-span',
-      label: `预估跨 ${visiblePayload?.preview?.base_age_days} 日`,
-      detail: '预估目标日距最后一个可见官方或部分披露累计点超过一个自然日。',
+      label: `预估点间隔 ${visiblePayload?.preview?.base_age_days} 日`,
+      detail: '预估点与曲线基点的间隔按自然日计算，期间可能包含休市日。',
     })
   }
   if (scopesAligned && distinctOfficialDates.length > 1) {
@@ -1212,8 +1228,8 @@ export default function PortfolioReturnsChart({
     notes.push({ key: 'common-point-incomplete', label: '共同日期收益不完整', detail: '共同官方截止日的服务端累计收益率或收益金额缺失，对应顶部指标保持留空。' })
   }
   const dataNoteCount = notes.length
-  const dataStatusNeedsAttention = Boolean(dataStatus && dataStatus.tone !== 'ok')
-  let dataNoteLabel = dataStatusNeedsAttention ? '状态待看' : '正常'
+  const dataStatusNeedsAttention = dataStatus?.tone === 'risk'
+  let dataNoteLabel = dataStatusNeedsAttention ? '状态待看' : dataStatus?.tone === 'waiting' ? '等待更新' : '正常'
   if (!visiblePayload) dataNoteLabel = error ? '未能加载' : '加载中'
   else if (dataNoteCount > 0) dataNoteLabel = `${dataNoteCount}项`
   else if (error || visiblePayload.refresh?.state === 'error') dataNoteLabel = '上次数据'
@@ -1291,6 +1307,7 @@ export default function PortfolioReturnsChart({
   const overviewOfficialPnl = overviewPayload?.summary.period_pnl ?? null
   const overviewEstimatedReturn = overviewPayload?.preview?.cumulative_return ?? null
   const overviewEstimatedPnl = overviewPayload?.preview?.cumulative_pnl ?? null
+  const overviewTimeLabel = previewTimeLabel(overviewPayload?.preview?.as_of)
   // 近30日收益率与金额成对显示(收益率在前，与纵轴同口径)；两者都缺时只出一个「—」。金额随脱敏隐藏，收益率照常显示。
   const overviewMetric = (pnl: number | null, rate: number | null, emptyTitle?: string) => (
     pnl == null && rate == null ? (
@@ -1337,10 +1354,16 @@ export default function PortfolioReturnsChart({
                   <span>近30日收益<span className="official-suffix">（官方）</span></span>
                   <InfoTip label="近30日收益" text={'资金流调整后的时间加权收益率与累计收益金额，只用官方净值。' + (overviewGeom?.lineGuide ?? '')} />
                 </span>
+                {overviewPayload?.as_of && (overviewOfficialPnl != null || overviewOfficialReturn != null) && (
+                  <small className="metric-asof">截至 {md(overviewPayload.as_of)}</small>
+                )}
                 {overviewMetric(overviewOfficialPnl, overviewOfficialReturn)}
               </div>
-              <div className={overviewGeom?.preview ? 'is-preview has-line' : 'is-preview'} title="近30日累计收益加上最新预估">
+              <div className={overviewGeom?.preview ? 'is-preview has-line' : 'is-preview'} title="在最近的累计收益上加计预估，起点可能包含部分披露的收益">
                 <span>含预估</span>
+                {overviewTimeLabel && (overviewEstimatedPnl != null || overviewEstimatedReturn != null) && (
+                  <small className="metric-asof">{overviewTimeLabel}</small>
+                )}
                 {overviewMetric(overviewEstimatedPnl, overviewEstimatedReturn, overviewPayload ? '暂无新增预估' : undefined)}
               </div>
               {overviewGeom?.hasPartial && <span className="returns-overview-partial">部分披露</span>}
@@ -1493,7 +1516,7 @@ export default function PortfolioReturnsChart({
                   <strong className={officialPeriodReturn == null ? 'returns-kpi-empty' : dirClass(officialPeriodReturn)}>{fmtPct(officialPeriodReturn)}</strong>
                 </div>
                 <div className="returns-kpi">
-                  <span>含最新预估 {latestEstimatedReturn != null ? <em>截至 {md(visiblePayload?.preview?.date)}</em> : null}</span>
+                  <span>含最新预估 {latestEstimatedReturn != null && detailTimeLabel ? <em>{detailTimeLabel}</em> : null}</span>
                   <strong className={latestEstimatedReturn == null ? 'returns-kpi-empty' : dirClass(latestEstimatedReturn)}>
                     {!visiblePayload ? '—' : latestEstimatedReturn == null ? '盘中预估待更新' : fmtPct(latestEstimatedReturn)}
                   </strong>
@@ -1604,7 +1627,7 @@ export default function PortfolioReturnsChart({
                       role="status"
                     >
                       <div>
-                        <strong>{active.preview?.date ?? active.point?.date}</strong>
+                        <strong>{active.preview ? detailTimeLabel : active.point?.date}</strong>
                         <span>{activeLabel}</span>
                       </div>
                       <dl>
@@ -1643,6 +1666,7 @@ export default function PortfolioReturnsChart({
                   <summary>计算说明</summary>
                   <ul>
                     <li title={`公式版本 ${visiblePayload.formula_version}`}>按资金流调整的时间加权收益，只用官方净值</li>
+                    <li>估算时间按北京时间显示。虚线终点是画图位置，所含基金可能对应不同净值日。</li>
                     <li>曲线预估增量只计入所选范围内尚未进入曲线的预估收益。首页按预计入账日汇总。</li>
                     <li>当日官方净值覆盖 ≥{visiblePayload.coverage_thresholds.official_min_pct}% 计为官方点，≥{visiblePayload.coverage_thresholds.partial_min_pct}% 标为部分披露</li>
                     <li>区间内 {eventDateCount} 个交易事件日(买入 / 卖出 / 现金分红 / 份额折算)</li>

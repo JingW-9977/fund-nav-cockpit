@@ -71,10 +71,24 @@ test.describe('市场行情条:按市场分组', () => {
     await expect(region).toHaveCSS('overflow-x', 'auto')
     const tops = await region.locator('.mkt-group').evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().top)))
     expect(new Set(tops).size).toBe(1)
+    const left = page.getByRole('button', { name: '向左查看行情' })
+    const right = page.getByRole('button', { name: '向右查看行情' })
+    await expect(left).toHaveCount(0)
+    await right.click()
+    await expect(left).toBeVisible()
+    await left.click()
+    await expect(left).toHaveCount(0)
     await region.focus()
     await expect(region).toBeFocused()
     await page.keyboard.press('ArrowRight')
     await expect.poll(() => region.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0)
+    // 宽屏版心有上限，五个指数也可能超宽，根据实测滚动余量核对两个方向。
+    await page.setViewportSize({ width: 1920, height: 800 })
+    await expect.poll(() => region.evaluate((el) => {
+      const wrap = el.parentElement!
+      return !!wrap.querySelector('.is-left') === (el.scrollLeft > 1)
+        && !!wrap.querySelector('.is-right') === (el.scrollWidth - el.clientWidth - el.scrollLeft > 1)
+    })).toBe(true)
   })
 
   test('指数设置抽屉打开后不改变主页面布局高度', async ({ page }) => {
@@ -126,6 +140,23 @@ test.describe('市场行情条:按市场分组', () => {
     await expect(status).toHaveText('交易中')
     const box = await status.boundingBox()
     expect(box!.width).toBeLessThanOrEqual(1)
+  })
+
+  test('触屏行情可横滑，保留边缘提示且不叠加小按钮', async ({ page }, info) => {
+    mobileOnly(info, '触屏专属')
+    await page.setViewportSize({ width: 320, height: 844 })
+    await page.addInitScript(() => localStorage.setItem('fc-mkt-ticker', JSON.stringify(['上证指数', '深证成指', '恒生指数', '纳斯达克', '黄金'])))
+    await page.goto('/')
+    const region = page.getByRole('region', { name: '市场行情，可横向滚动' })
+    await expect(region).toHaveCSS('overflow-x', 'auto')
+    await expect(page.locator('.mkt-scroll.is-right')).toHaveCount(1)
+    await expect(page.locator('.mkt-scroll.is-right')).toBeHidden()
+    await expect.poll(() => region.evaluate((el) => getComputedStyle(el).maskImage)).toContain('gradient')
+    await region.evaluate((el) => { el.scrollLeft = el.scrollWidth })
+    await expect(page.locator('.mkt-scroll.is-left')).toHaveCount(1)
+    await expect(page.locator('.mkt-scroll.is-left')).toBeHidden()
+    await expect(page.locator('.mkt-scroll.is-right')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '指数设置' })).toBeVisible()
   })
 
   test('混合报价日期时窄屏保留第二只指数点位和缺日期提示', async ({ page }, info) => {

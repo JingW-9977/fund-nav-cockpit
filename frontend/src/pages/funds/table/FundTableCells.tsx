@@ -16,6 +16,7 @@ const FIXED_NUMBER_COLS = new Set<ColKey>([
 
 interface CellDeps {
   showWeightWithAmount?: boolean
+  compactSource?: boolean
   watchMeta: Record<string, WatchMeta>
   mask: boolean
   profitAmt: boolean
@@ -82,6 +83,7 @@ export function renderFundIdentity(f: FundsRow, pos: Position | undefined, deps:
       </div>
       <div className="cell-identity">
         <span className="cell-code">{f.code}</span>
+        {deps.compactSource && <span className="cell-inline-source" title={f.est_source ?? ''}>{srcShort(f.est_source) || '—'}</span>}
         {tags.length > 0 ? <span className="cell-identity-tags" title={tags.join(' ')}>{tags.slice(0, 3).join(' · ')}</span> : null}
         {badges.length > 0 ? (
           <span className="col-status">

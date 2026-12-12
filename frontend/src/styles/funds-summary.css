@@ -42,14 +42,31 @@
   background: var(--bg-elev);
   border: 1px solid var(--border); box-shadow: none;
 }
-/* 分组区:可横向滚动(触屏左右滑 / 键盘横滚),隐藏滚动条,右缘渐隐提示还有内容。
+.mkt-viewport { position: relative; min-width: 0; flex: 1 1 auto; }
+.mkt-scroll {
+  position: absolute; inset-block: 0; width: 24px; padding: 0; border: 0;
+  background: linear-gradient(to right, transparent, var(--bg-elev) 42%); color: var(--accent-text);
+  font-size: 20px; line-height: 1; cursor: pointer; text-align: right;
+}
+.mkt-scroll.is-right { right: 0; }
+.mkt-scroll.is-left { left: 0; text-align: left; background: linear-gradient(to left, transparent, var(--bg-elev) 42%); }
+.mkt-scroll:focus-visible { outline-offset: -2px; }
+/* 触屏整条行情都可滑动，边缘渐隐提示还有内容，不叠小按钮挡住手势。 */
+@media (pointer: coarse) {
+  .mkt-scroll { display: none; }
+  .mkt-viewport:has(.is-left) { --mkt-left: transparent; }
+  .mkt-viewport:has(.is-right) { --mkt-right: transparent; }
+  .mkt-viewport .mkt-groups {
+    mask-image: linear-gradient(to right, var(--mkt-left, black), black 20px, black calc(100% - 20px), var(--mkt-right, black));
+  }
+}
+/* 分组区:可横向滚动(触屏左右滑 / 键盘横滚),隐藏滚动条。
    position:relative 让组头里视觉隐藏的绝对定位状态文字以滚动区为参照、随它裁剪 ——
    否则参照 body,行情多选时这些文字落在屏幕外几百像素,把整页撑宽(手机可左右拖、可缩小出界)。 */
 .mkt-groups {
   position: relative;
   flex: 1 1 auto; min-width: 0; display: flex; align-items: center; overflow-x: auto; white-space: nowrap;
-  scrollbar-width: none; -webkit-mask-image: linear-gradient(to right, black calc(100% - 20px), transparent);
-  mask-image: linear-gradient(to right, black calc(100% - 20px), transparent);
+  scrollbar-width: none;
 }
 .mkt-groups::-webkit-scrollbar { display: none; }
 .mkt-groups:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
@@ -86,7 +103,7 @@
 
 @media (max-width: 900px) {
   .mkt-bar, .mkt-bar-placeholder { display: grid; grid-template-columns: minmax(0, 1fr) 34px; gap: 2px 8px; padding: 5px 10px; }
-  .mkt-groups { grid-column: 1; grid-row: 1; }
+  .mkt-viewport, .mkt-bar-placeholder > .mkt-groups { grid-column: 1; grid-row: 1; }
   .mkt-ctrl { display: contents; }
   .mkt-cfg-btn { grid-column: 2; grid-row: 1 / span 2; }
   .mkt-meta { grid-column: 1; grid-row: 2; overflow: hidden; }
@@ -410,7 +427,7 @@ button.asset-status:hover { border-color: currentColor; }
   color: var(--text);
 }
 .returns-data-status.is-risk { border-color: color-mix(in srgb, var(--state-risk) 36%, var(--border)); }
-.returns-data-status.is-waiting { border-color: color-mix(in srgb, var(--state-wait) 36%, var(--border)); }
+.returns-data-status.is-waiting { border-color: var(--border); }
 .returns-data-status small { margin-top: 2px; color: var(--text-faint); }
 .returns-data-status small.asset-refresh-live { color: var(--accent-2-text); }
 .returns-data-status small.asset-refresh-cache { color: var(--text-dim); }
@@ -595,8 +612,9 @@ button.asset-status:hover { border-color: currentColor; }
 .asset-bar-compact .asset-val-sm { font-size: 16px; }
 .asset-compact-today { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; overflow: hidden; }
 .asset-compact-today .asset-k { flex-shrink: 0; }
-.asset-compact-status { flex-shrink: 0; padding: 2px 7px; font-size: var(--fs-sm); }
-/* 「数据」前缀：标明这是持仓数据状态，不是净值披露的计数。 */
-.asset-compact-status-k { margin-right: 4px; font-weight: 500; opacity: .75; }
+.asset-compact-status { flex-wrap: wrap; justify-content: flex-start; gap: 2px 8px; padding: 2px 7px; font-size: var(--fs-sm); }
+.asset-compact-status > span { white-space: nowrap; }
+.asset-compact-status-k { font-weight: 500; }
+.asset-attention { color: var(--state-risk); }
 .asset-compact-fresh { color: var(--text-faint); font-size: var(--fs-sm); flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .asset-compact-arrow { margin-left: auto; color: var(--text-faint); font-size: 16px; line-height: 1; }

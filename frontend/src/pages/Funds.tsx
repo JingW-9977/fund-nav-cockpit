@@ -287,6 +287,11 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
     () => marketsFromRegions((valuation?.funds ?? []).map((f) => f.region)),
     [valuation],
   )
+  // 手机只保留自定义分组。列表页放在标题旁，汇总与市场页保留原有独立入口。
+  const inlineGroups = isMobile && tab !== 'summary' && !isMarketTab(tab)
+  const mobileGroups = isMobile ? (
+    <FundsTabs tab={tab} setTab={setTab} groups={groups} marketActive={isMarketTab(tab)} hideSystemTabs />
+  ) : null
   const marketAlert = formatMarketAlert(valuation?.snapshot, marketStatusAt(valuation?.market_times), relevantQuotesLive(valuation?.market_times, relevantMarkets))
   return (
     // v1.9.4 #2 → codex R2-P2:MaskProvider 已提升到 App 壳层(useFundsPreferences.mask 同源),
@@ -357,9 +362,11 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
           <div>
             <h1>{tab === 'summary' ? '资产总览' : tab === 'holding' ? '我的持仓' : tab === 'watch' ? '自选观察' : isMarketTab(tab) ? `${groupFromMarketTab(tab)}账户` : tab}</h1>
           </div>
-          <div className="row-actions">
-            {canWrite && tab === 'summary' ? <button type="button" className="btn btn-primary" onClick={() => ov.setShowAdd(true)}>＋ 添加基金</button> : null}
-          </div>
+          {inlineGroups ? mobileGroups : (
+            <div className="row-actions">
+              {canWrite && tab === 'summary' ? <button type="button" className="btn btn-primary" onClick={() => ov.setShowAdd(true)}>＋ 添加基金</button> : null}
+            </div>
+          )}
         </div>
       )}
 
@@ -377,8 +384,7 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
         />
       ) : null}
 
-      {/* v1.9.40 UI-RESP:手机顶部只留自定义分组 tab,系统三格交给底栏(不重复导航) */}
-      {isMobile ? <FundsTabs tab={tab} setTab={setTab} groups={groups} marketActive={isMarketTab(tab)} hideSystemTabs /> : null}
+      {!inlineGroups && mobileGroups}
 
       {!isMarketTab(tab) && (summary || (hasLoaded && tab === 'summary')) ? (
         <FundsSummaryBar
