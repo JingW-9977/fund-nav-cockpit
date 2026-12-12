@@ -134,9 +134,10 @@ function fitsOnOneLine(meta: HTMLElement): boolean {
 }
 
 /** 箭头只在对应一侧还有内容时出现，覆盖在边缘，不挤压行情或改变首屏高度。 */
-function MarketScroller({ children }: { children: ReactNode }) {
+function MarketScroller({ children, groupKeys }: { children: ReactNode; groupKeys: string }) {
   const ref = useRef<HTMLDivElement>(null)
   const [edges, setEdges] = useState({ left: false, right: false })
+  // 同组报价变化由尺寸监听处理，只有分组节点变化才重新订阅。
   useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
@@ -154,9 +155,9 @@ function MarketScroller({ children }: { children: ReactNode }) {
       el.removeEventListener('scroll', update)
       observer?.disconnect()
     }
-  }, [children])
+  }, [groupKeys])
 
-  // 键盘直接在行情区用方向键横滚；边缘按钮只补鼠标和触摸入口，避免重复停靠。
+  // 键盘直接用方向键横滚，触屏可滑动，边缘按钮只补鼠标入口。
   const slide = (direction: number) => {
     const el = ref.current
     if (el) el.scrollBy({ left: direction * Math.max(1, el.clientWidth - 64) })
@@ -223,7 +224,7 @@ export default function MarketIndexBar({ marketTimes, relevantMarkets, lastFetch
 
   return (
     <div className="mkt-bar">
-      <MarketScroller>
+      <MarketScroller groupKeys={groups.map((group) => group.key).join(',')}>
         {groups.map((group) => (
           <div key={group.key} className={`mkt-group${group.trading ? ' is-live' : ''}`}>
             <span className="mkt-group-head">

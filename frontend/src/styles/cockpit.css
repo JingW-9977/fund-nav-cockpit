@@ -243,8 +243,8 @@ button.tf-mkt:hover { background: var(--bg-elev-2); }
   /* 手机按第 5 / 6 张稿不写「（官方）」后缀(口径仍在 ⓘ 与悬停说明里)，窄卡标签不折行。 */
   .official-suffix { display: none; }
 }
-/* 两卡并排时总资产卡也可能只有手机宽度，图例区沿用手机内边距。 */
-@container (max-width: 420px) {
+/* 两卡并排时给估算时刻留出空间，避免部分披露图例另占一行。 */
+@container (max-width: 510px) {
   .returns-overview-panel { padding: 10px 12px 6px; }
   /* 部分披露图例借用明细入口下方的空位，保持手机绘图区高度。 */
   .summary-cockpit .returns-overview-metrics:has(> .returns-overview-partial) { display: contents; }

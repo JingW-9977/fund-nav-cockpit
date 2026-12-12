@@ -103,6 +103,36 @@ describe('MarketIndexBar 按市场分组', () => {
     expect(groupByLabel(container, '黄金')!.querySelector('.mkt-group-dot')!.classList.contains('live')).toBe(false)
   })
 
+  it('同组行情刷新不重建监听，分组换序后重新观察，卸载时释放', () => {
+    const disconnect = vi.fn()
+    const observe = vi.fn()
+    vi.stubGlobal('ResizeObserver', class {
+      observe = observe
+      disconnect = disconnect
+    })
+    try {
+      const { rerender, unmount } = render(<MarketIndexBar marketTimes={MT} />)
+      const region = screen.getByRole('region', { name: '市场行情，可横向滚动' })
+      const observed = () => observe.mock.calls.filter(([el]) => el === region).length
+      const initial = observed()
+      expect(initial).toBeGreaterThan(0)
+      const remove = vi.spyOn(region, 'removeEventListener')
+      const refreshed = structuredClone(MT)
+      refreshed.cn!.indices![0].price += 1
+      rerender(<MarketIndexBar marketTimes={refreshed} />)
+      expect(observed()).toBe(initial)
+      expect(remove.mock.calls.some(([event]) => event === 'scroll')).toBe(false)
+      rerender(<MarketIndexBar marketTimes={MT_ALL_CLOSED} />)
+      expect(observed()).toBe(initial + 1)
+      expect(remove.mock.calls.filter(([event]) => event === 'scroll')).toHaveLength(1)
+      unmount()
+      expect(remove.mock.calls.filter(([event]) => event === 'scroll')).toHaveLength(2)
+      expect(disconnect).toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('分组区可键盘横滚(一行放不下时左右滑动)', () => {
     render(<MarketIndexBar marketTimes={MT} />)
     const region = screen.getByRole('region', { name: '市场行情，可横向滚动' })

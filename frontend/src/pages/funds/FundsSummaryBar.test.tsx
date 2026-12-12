@@ -108,7 +108,7 @@ describe('FundsSummaryBar 数据状态', () => {
     openSummaryDetails()
     const status = screen.getByTestId('data-status-stub')
     expect(status.textContent).toBe('全账户持仓数据状态 · 正常')
-    expect(status.getAttribute('title')).not.toMatch(/诊断/)
+    expect(status.getAttribute('title')).toBe('全账户持仓数据状态 · 全部正常')
     expect(screen.queryByRole('button', { name: /数据状态/ })).toBeNull()
   })
 })

@@ -51,6 +51,15 @@
 .mkt-scroll.is-right { right: 0; }
 .mkt-scroll.is-left { left: 0; text-align: left; background: linear-gradient(to left, transparent, var(--bg-elev) 42%); }
 .mkt-scroll:focus-visible { outline-offset: -2px; }
+/* 触屏整条行情都可滑动，边缘渐隐提示还有内容，不叠小按钮挡住手势。 */
+@media (pointer: coarse) {
+  .mkt-scroll { display: none; }
+  .mkt-viewport:has(.is-left) { --mkt-left: transparent; }
+  .mkt-viewport:has(.is-right) { --mkt-right: transparent; }
+  .mkt-viewport .mkt-groups {
+    mask-image: linear-gradient(to right, var(--mkt-left, black), black 20px, black calc(100% - 20px), var(--mkt-right, black));
+  }
+}
 /* 分组区:可横向滚动(触屏左右滑 / 键盘横滚),隐藏滚动条。
    position:relative 让组头里视觉隐藏的绝对定位状态文字以滚动区为参照、随它裁剪 ——
    否则参照 body,行情多选时这些文字落在屏幕外几百像素,把整页撑宽(手机可左右拖、可缩小出界)。 */

@@ -77,8 +77,10 @@ export default function FundsSummaryBar(p: Props) {
     ? `${overlap === needsAttentionN ? '其中' : ''}${missing ? '留意' : '低可信'}${needsAttentionN}` : ''
   const overlapText = overlap > 0 && overlap < needsAttentionN ? `重合${overlap}` : ''
   const dataStatusText = `持仓数据状态 · ${[waitingText, attentionText, overlapText].filter(Boolean).join(' · ') || '正常'}`
-  const dataStatusTitle = `全账户持仓中有状态的 ${total} 只，等待官方更新 ${waitingUpdate} 只，缺数 ${missing} 只，模型低可信 ${lowConfidence} 只。`
-    + (overlap ? `需留意的基金中有 ${overlap} 只也在等待更新。` : '')
+  const dataStatusTitle = total === 0
+    ? '全账户持仓数据状态 · 全部正常'
+    : `全账户持仓中有状态的 ${total} 只，等待官方更新 ${waitingUpdate} 只，缺数 ${missing} 只，模型低可信 ${lowConfidence} 只。`
+      + (overlap ? `需留意的基金中有 ${overlap} 只也在等待更新。` : '')
   const dataStatusTone = needsAttentionN > 0 ? 'risk' : dataStatus.waitingUpdate > 0 ? 'waiting' : 'ok'
 
 
