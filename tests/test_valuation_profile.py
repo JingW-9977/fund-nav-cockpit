@@ -310,6 +310,56 @@ class TestDailyProfileRefresh:
         assert set(today[:51]) == set(tomorrow[:51]) == set(normal)
         assert set(today[51:120]) | set(tomorrow[51:120]) == set(retry)
 
+    @pytest.mark.parametrize("size", [0, 1, 2, 3, 7, 119, 120, 121])
+    def test_retry_order_covers_every_code_with_one_slot_and_with_half(self, size):
+        codes = list(range(size))
+        orders = [vp._retry_order(codes, AS_OF + timedelta(days=i)) for i in range(size + 1)]
+        assert all(sorted(order) == codes for order in orders)
+        assert orders[-1] == orders[0]
+        assert sorted(order[0] for order in orders[:-1]) == codes
+        half = (size + 1) // 2
+        assert all(set(a[:half] + b[:half]) == set(codes) for a, b in zip(orders, orders[1:]))
+
+    def test_variable_budget_changes_only_the_length_of_the_retry_prefix(self):
+        rows = {str(990000 + i): {"fetched_at": "", "classified_on": "2026-11-11"} for i in range(120)}
+        reference = vp.due_order(rows, rows, NOW)
+        for limit in (0, 1, 2, 3, 59, 60, 61, 119, 120):
+            order, stats = vp._refresh_plan(rows, rows, NOW, limit)
+            assert order == reference and stats["by_priority"]["retry"]["picked"] == limit
+        # 名单不变,即使每天只有 1～3 个名额,连续 120 天内每只至少轮到一次。
+        seen = set()
+        for day in range(len(rows)):
+            limit = 1 + day % 3
+            order, _ = vp._refresh_plan(rows, rows, NOW + timedelta(days=day), limit)
+            seen.update(order[:limit])
+        assert seen == set(rows)
+        assert vp.due_order(rows, rows, NOW + timedelta(hours=14)) == reference
+        assert vp.due_order(rows, rows, NOW + timedelta(hours=15)) == vp.due_order(rows, rows, NOW + timedelta(days=1))
+
+    def test_same_day_old_replies_still_count_without_duplicate_requests(self, tmp_path, capsys):
+        codes = ["990031", "990032", "990033"]
+        _seed(tmp_path, [(c, "测试指数", "sh000300", "INDEX") for c in codes])
+        response = {c: {"FCODE": c, "FTYPE": "指数型-股票", "SHORTNAME": "测试指数",
+                        "FSRQ": (AS_OF - timedelta(days=age)).isoformat()}
+                    for c, age in zip(codes, (35, 35, 200))}
+        session = FakeSession(response)
+
+        def run(at, limit):
+            session.calls.clear()
+            assert vp.cmd_refresh(_args(tmp_path, max=limit), clock=lambda: at, session=session,
+                                  sleep=lambda _: None) == 0
+            return json.loads(capsys.readouterr().out)
+
+        run(NOW - timedelta(days=1), 3)
+        first = run(NOW, 2)
+        assert first["expired_total"] == first["due"] == 3 and first["picked"] == 2
+        second = run(NOW, 120)
+        assert second["expired_total"] == 3 and second["due"] == second["picked"] == 1
+        assert session.calls == [("FundBaseTypeInformation.ashx", codes[2])]
+        third = run(NOW, 120)
+        assert third["expired_total"] == 3 and third["due"] == 0 and not session.calls
+        assert sum(group["due"] for group in third["by_priority"].values()) == 0
+
     def test_deadlines_and_counts_use_the_same_selection(self):
         rows = {str(990000 + i): self.row(age)
                 for i, age in enumerate([30, 26, 31, 60, 61, 200, 29, 29, 29, 8])}

@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 import time
+from collections import deque
 from contextlib import ExitStack
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -293,12 +294,37 @@ def due_sources(row, now: datetime) -> list[str]:
     return out
 
 
+def _retry_order(rows: list, today: date) -> list:
+    """按代码排好的重试名单每天前进一位。名额只决定截取长度,不影响起点或次序。"""
+    if len(rows) < 2:
+        return rows
+    start = today.toordinal() % len(rows)
+    rotated = rows[start:] + rows[:start]
+    # 先隔一个取一个,名单固定且每天有至少一半名额(向上取整)时两天就能覆盖。
+    # 每组先取首项,再逐层平分间隔,让少量名额也分散在整组,避免连续多天只取相邻代码。
+    result = []
+    for group in (rotated[::2], rotated[1::2]):
+        result.append(group[0])
+        gaps = deque([(0, len(group))])
+        while gaps:
+            left, right = gaps.popleft()
+            if right - left > 1:
+                mid = (left + right) // 2
+                result.append(group[mid])
+                gaps.extend(((left, mid), (mid, right)))
+    return result
+
+
 def _refresh_plan(names: dict, funds: dict, now: datetime, limit: int) -> tuple[list[str], dict]:
     """临期最先,刚过期的优先恢复。长期停更、坏日期和之前未取成的来源用剩余名额轮转。"""
     groups = {name: [] for name in ("expiring", "expired", "initial", "routine", "retry")}
     expired_total = never_fetched = 0
     for code in names:
         row = funds.get(code) or {}
+        # 总数看本轮取数前的全部在跟踪基金。当天取到旧净值的仍过期,但不重复入队。
+        deadline = _nav_deadline(row, now)
+        expired_total += int(deadline is not None and deadline < 0)
+        never_fetched += int(_age_days(row.get("fetched_at", ""), now) is None)
         pending = due_sources(row, now)
         if not pending:
             continue
@@ -307,11 +333,9 @@ def _refresh_plan(names: dict, funds: dict, now: datetime, limit: int) -> tuple[
         oldest = max((age for age, _ in ages if age is not None), default=0.0)
         # 某来源过了正常周期又拖了一个净值有效期,也不靠时间越来越旧抢占例行名额。
         long_overdue = any(age is not None and age > ttl + profile.STALE_NAV_DAYS for age, ttl in ages)
-        remaining = _nav_deadline(row, now) if "base" in pending else None
+        remaining = deadline if "base" in pending else None
         bad_date = "base" in pending and _check_nav(row) and remaining is None
         missing_before = missing and bool(row) and ("base" in pending or bool(row.get("classified_on")))
-        expired_total += int(remaining is not None and remaining < 0)
-        never_fetched += int(_age_days(row.get("fetched_at", ""), now) is None)
         if remaining is not None and 0 <= remaining <= NAV_REFRESH_LEAD_DAYS:
             groups["expiring"].append((remaining, code))
         elif remaining is not None and -profile.STALE_NAV_DAYS <= remaining < 0:
@@ -326,11 +350,9 @@ def _refresh_plan(names: dict, funds: dict, now: datetime, limit: int) -> tuple[
     order, counts = [], {}
     for name, rows in groups.items():
         rows.sort()
+        if name == "retry":
+            rows = _retry_order(rows, now.astimezone(_BEIJING).date())
         picked = min(len(rows), max(0, limit - len(order)))
-        if name == "retry" and 0 < picked < len(rows):
-            # 用北京日期和剩余名额轮转,重启顺序不变,无需新增尝试时间或改分类文件格式。
-            start = now.astimezone(_BEIJING).date().toordinal() * picked % len(rows)
-            rows = rows[start:] + rows[:start]
         order.extend(code for _, code in rows)
         counts[name] = {"due": len(rows), "picked": picked, "deferred": len(rows) - picked}
     return order, {"by_priority": counts, "expired_total": expired_total, "never_fetched": never_fetched}
