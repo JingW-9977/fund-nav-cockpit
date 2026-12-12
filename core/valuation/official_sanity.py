@@ -94,6 +94,20 @@ def nav_event(act) -> bool | None:
     return abs((ljjz - prev_ljjz) - (nav - base_nav)) > EPS_EVENT
 
 
+def pnl_rate_basis(act) -> str:
+    """保存金额计算依据。明确没有分红/折算时，一律按净值差算，异常涨幅只留作证据。
+
+    与 A2 共用净值事件判定。旧入账事件缺少依据，沿用原来的差额阈值，
+    不拿今天的证据重新解释旧金额。涨幅缺失与能否使用涨幅分开判断。
+    """
+    if "rate_basis" in act:
+        return act["rate_basis"]
+    event = nav_event(act)
+    if event is None:
+        return "unknown"
+    return "event" if event else "nav"
+
+
 def b1_threshold(act, nav_date: str, window=None) -> float:
     'B1 阈值:min(T_abs, max(k×P90, 下限)),窗口不足只用 T_abs。'
     window = official_window.window_from_actual(act) if window is None else window

@@ -14,6 +14,7 @@ from threading import Lock
 from core import config
 from core.config import DATA_DIR, load_json_file, save_json_file
 from core.timeutil import today_bjt
+from core.valuation.official_sanity import pnl_rate_basis
 
 logger = logging.getLogger(__name__)
 
@@ -286,11 +287,17 @@ def plan_events(funds: dict, acts: dict, today: str) -> PlanResult:
         if date > today:
             continue  # round-4 P2 补闸:净值日不可能晚于观测日,未来日期=上游脏值
         original = funds.get(code)
+        basis = pnl_rate_basis(act)
+        if (basis == "unknown" and isinstance(original, dict) and original.get("last_seen_date") == date
+                and not _nav_changed(original.get("last_seen_nav"), act.get("nav"))):
+            # 上游暂缺证据，不能让已排除的涨幅经缺值沿用路径再次生效。
+            basis = original.get("last_seen_basis") or basis
+        act = {**act, "rate_basis": basis}
         if not isinstance(original, dict):
             # 首见:只记 baseline(date + nav),不产事件(防部署首日存量净值全量入账)。
             # baseline nav 供后续跨多日批量披露的桥接事件(round-3 P1-a)算中间段 Δ。
             result.baseline[code] = {"last_seen_date": date, "last_seen_nav": act.get("nav"),
-                                     "last_seen_rate": act.get("rate"), "events": []}
+                                     "last_seen_rate": act.get("rate"), "last_seen_basis": basis, "events": []}
             continue
         ent = dict(original)
         events = original.get("events")
@@ -338,25 +345,33 @@ def _plan_existing(ent: dict, act: dict, today: str) -> tuple[int, bool]:
             # Review R3:缺涨幅时沿用的是「上次看到的」净值 / 涨幅(last_seen_*),不是当初入账那一笔 ——
             # 入账 Δ 不变的观测(占位 0 元 → 真值除息复权 0)不产事件,入账那笔仍是占位值,拿它比会把
             # 之后的 "--" 抖动误判成净值变了、记出假亏损。
-            carried = _carry_rate(rate, ent.get("last_seen_nav"), _observed_rate(ent, old), nav)
+            seen_rate = _observed_rate(ent, old)
+            carried = _carry_rate(rate, ent.get("last_seen_nav"), seen_rate, nav)
             base_moved = _nav_changed(old["base_nav"], base_nav)
             realigned = _realign_predecessor(booked, act, today, old) if base_moved else None
             if realigned is not None:
                 # Review P1(v1.12.47):不能只修本日 —— 本日留着旧前值、涨幅置空,下次前进核对「前一净值日
                 # 就是上次看到的那天」时会拿该行自己的涨幅配旧前值,背离被当成分红,补记的金额又被冲回。
-                new = {"nav": nav, "base_nav": base_nav, "rate": carried}
+                new = {"nav": nav, "base_nav": base_nav, "rate": carried, "rate_basis": act["rate_basis"]}
                 events = _events_of(ent)
                 events.extend(realigned)
                 events.append(_revision_event(date, today, new, old))
                 dirty = True
                 appended += len(realigned) + 1
             else:
-                new = {"nav": nav, "base_nav": old["base_nav"], "rate": None if base_moved else carried}
+                new = {"nav": nav, "base_nav": old["base_nav"], "rate": None if base_moved else carried,
+                       "rate_basis": act["rate_basis"]}
                 if _state_changed(old, new):
                     _events_of(ent).append(_revision_event(date, today, new, old))
                     dirty = True
                     appended += 1
         # 入账 Δ 变没变都记下这次看到的净值 / 涨幅(首见基线从未入账:只换基线、不产事件)。
+        if (ent.get("last_seen_basis") == "nav" and act["rate_basis"] != "nav"
+                and _finite_decimal(rate) is None):
+            ent["last_seen_rate"] = None
+        if ent.get("last_seen_basis") != act["rate_basis"]:
+            ent["last_seen_basis"] = act["rate_basis"]
+            dirty = True
         if _update_seen(ent, nav, rate, old):
             dirty = True
         return appended, dirty
@@ -368,6 +383,8 @@ def _plan_existing(ent: dict, act: dict, today: str) -> tuple[int, bool]:
         return appended, dirty
     prev_seen_nav = ent.get("last_seen_nav")
     booked = _booked_states(ent.get("events"))
+    prev_basis = ent.get("last_seen_basis")
+    ent["last_seen_basis"] = act["rate_basis"]
     prev_seen_rate = _observed_rate(ent, booked.get((last, None)) if _valid_date(last) else None)
     ent["last_seen_date"] = date
     ent["last_seen_nav"] = nav
@@ -389,6 +406,7 @@ def _plan_existing(ent: dict, act: dict, today: str) -> tuple[int, bool]:
                 revised = {
                     "nav": base_nav,
                     "base_nav": old_last["base_nav"],
+                    "rate_basis": prev_basis or old_last.get("rate_basis", "unknown"),
                     "rate": _carry_rate(act.get("prev_rate"), prev_seen_nav, prev_seen_rate, base_nav),
                 }
                 if _state_changed(old_last, revised):
@@ -437,6 +455,7 @@ def _plan_existing(ent: dict, act: dict, today: str) -> tuple[int, bool]:
         "nav": nav,
         "base_nav": base_nav,
         "rate": rate,
+        "rate_basis": act["rate_basis"],
     })
     appended += 1
     return appended, dirty
@@ -544,7 +563,7 @@ def _per_share_delta(state: dict):
         return None
     delta = nav - base
     rate = _finite_decimal(state.get("rate"))
-    if rate is None:
+    if rate is None or pnl_rate_basis(state) == "nav":
         return delta
     try:
         if abs(delta / base * Decimal("100") - rate) > _DISTRIBUTION_GAP_PP:
@@ -568,6 +587,9 @@ def _carry_rate(new_rate, seen_nav, seen_rate, new_nav):
 def _observed_rate(ent: dict, booked):
     """上次看到的涨幅。老账本(v1.12.44 前)没有 last_seen_rate:当初入账那一笔与上次看到的净值一致时借它的涨幅,
     否则未知(None)。"""
+    # 明确没有净值事件时，原始涨幅仅供追溯。不得把它借给后补的分红记录。
+    if ent.get("last_seen_basis") == "nav":
+        return None
     if "last_seen_rate" in ent:
         return ent.get("last_seen_rate")
     if isinstance(booked, dict) and _positive_decimal(booked.get("nav")) is not None \
@@ -588,7 +610,7 @@ def _update_seen(ent: dict, nav, rate, booked) -> bool:
         ent["last_seen_rate"] = rate
         return True
     new_rate = _finite_decimal(rate)
-    if new_rate is not None and new_rate != _finite_decimal(_observed_rate(ent, booked)):
+    if new_rate is not None and new_rate != _finite_decimal(ent.get("last_seen_rate")):
         ent["last_seen_rate"] = rate
         return True
     if "last_seen_rate" not in ent:
@@ -646,6 +668,7 @@ def _realign_predecessor(booked: dict, act: dict, today: str, old: dict):
     revised = {
         "nav": base_nav,
         "base_nav": prev["base_nav"],
+        "rate_basis": prev.get("rate_basis", "unknown"),
         "rate": _carry_rate(act.get("prev_rate"), prev.get("nav"), prev.get("rate"), base_nav),
     }
     return [_revision_event(base_date, today, revised, prev)] if _state_changed(prev, revised) else []
@@ -657,6 +680,11 @@ def _state_changed(old: dict, new: dict) -> bool:
     只是涨幅数字变而 Δ 不变,不产 0 元修订事件。任一笔要素不可用 → 不算(不补记)。"""
     old_delta, new_delta = _per_share_delta(old), _per_share_delta(new)
     return old_delta is not None and new_delta is not None and old_delta != new_delta
+
+
+def _basis_field(state: dict) -> dict:
+    """旧账及其冲销保留原结构；新账在重建与修订时不能丢失原判据。"""
+    return {"rate_basis": state["rate_basis"]} if "rate_basis" in state else {}
 
 
 def _booked_states(events) -> dict:
@@ -676,6 +704,7 @@ def _booked_states(events) -> dict:
             "nav": event["nav"],
             "base_nav": event["base_nav"],
             "rate": event.get("rate"),
+            **_basis_field(event),
             "gap_from": gap_from,
         }
     return states
@@ -689,12 +718,14 @@ def _revision_event(nav_date, today, new, old) -> dict:
         "nav_date": nav_date,
         "booked_date": today,
         "revision_of": nav_date,
-        "replaces": {"nav": old["nav"], "base_nav": old["base_nav"], "rate": old.get("rate")},
+        "replaces": {"nav": old["nav"], "base_nav": old["base_nav"], "rate": old.get("rate"),
+                     **_basis_field(old)},
     }
     if old.get("gap_from"):
         event["gap_from"] = old["gap_from"]
     if new is not None:
-        event.update({"nav": new["nav"], "base_nav": new["base_nav"], "rate": new.get("rate")})
+        event.update({"nav": new["nav"], "base_nav": new["base_nav"], "rate": new.get("rate"),
+                      **_basis_field(new)})
     return event
 
 
@@ -711,7 +742,8 @@ def _mem_key(act: dict) -> tuple:
     净值、涨幅或前值任一变化都必须走慢路径,修订事件才不会被快路径挡掉(v1.12.47 加前值:上游补出缺的
     一个净值日时,本日净值与涨幅都不变、只有前值变)。"""
     return (act.get("date"), _positive_decimal(act.get("nav")), _finite_decimal(act.get("rate")),
-            _positive_decimal(act.get("base_nav")))
+            _positive_decimal(act.get("base_nav")), pnl_rate_basis(act), act.get("base_date"),
+            _finite_decimal(act.get("prev_rate")))
 
 
 def _prune(funds: dict, today: str) -> bool:
