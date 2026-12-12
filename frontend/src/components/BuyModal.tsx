@@ -189,7 +189,16 @@ export default function BuyModal({ code, name, onClose, onDone }: Props) {
     feeTouchedRef.current = true
     // 内容与本地记着的某笔提交相同就沿用那笔的标识和当时的请求体(提交途中刷新、超时后重开弹窗再原样重提，仍算同一笔);
     //   发出之前先记下，请求返回前页面没了也认得回来。
-    const plan = planSubmit('buy', code, body, requestKey, { field: 'fee_rate', edited: feeEditedRef.current })
+    const plan = planSubmit('buy', code, body, requestKey, { field: 'fee_rate', edited: feeEditedRef.current },
+      isPending && pendingDateState === 'auto_ready')
+    if (isPending && plan.body.date !== date) {
+      // 不能将本次页面显示的日期悄悄换成上次日期。恢复原日期，等再次确认再发。
+      manualDateRef.current = true
+      setDate(String(plan.body.date))
+      setPendingDateState('manual')
+      setError(`上次 ${plan.body.date} 的同额买入结果未知，已恢复原日期。再次确认会先核对上次记录。`)
+      return
+    }
     rememberSubmit('buy', code, plan)
     setSubmitting(true)
     setError(null)

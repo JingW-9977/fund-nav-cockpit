@@ -155,16 +155,23 @@ export default function SellModal({ code, name, shares: held, onClose, onDone }:
         setError('卖出份额需为大于 0 的数字')
         return
       }
-      // v1.6.12:卖出份额上限保护。允许 1e-6 误差,处理快捷份额(curShares*0.5).toFixed(2) 反向微超。
-      if (curShares !== null && sN > curShares + 1e-6) {
-        setError(`卖出份额 ${shares} 超过当前持仓 ${fmtNum(curShares, 2)} 份;请点「全部」或调小份额`)
-        return
-      }
       body.shares = shares
     }
     // 内容与本地记着的某笔提交相同就沿用那笔的标识(提交途中刷新、超时后重开弹窗再原样重提，仍算同一笔);
     //   发出之前先记下，请求返回前页面没了也认得回来。
-    const plan = planSubmit('sell', code, body, requestKey)
+    const plan = planSubmit('sell', code, body, requestKey, undefined, dateResolveState === 'auto_ready')
+    if (plan.body.date !== date) {
+      manualDateRef.current = true
+      setDate(String(plan.body.date))
+      setDateResolveState('manual_ready')
+      setError(`上次 ${plan.body.date} 的相同卖出结果未知，已恢复原日期。再次确认会先核对上次记录。`)
+      return
+    }
+    // 已落账的卖出会使可用份额减少。先让服务端核对原请求，新卖出仍在本地检查上限。
+    if (!plan.retry && !all && !picked && curShares !== null && Number(shares) > curShares + 1e-6) {
+      setError(`卖出份额 ${shares} 超过当前持仓 ${fmtNum(curShares, 2)} 份;请点「全部」或调小份额`)
+      return
+    }
     rememberSubmit('sell', code, plan)
     setSubmitting(true)
     setError(null)

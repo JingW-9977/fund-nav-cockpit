@@ -362,6 +362,37 @@ class TestDecisions:
         assert len(h.decisions("actual")) == 2
         assert h.decisions("actual")[0]["status"] == "superseded"   # 同日修订:旧决策被影子新观测取代
 
+    def test_shadow_uses_cumulative_nav_when_payout_marker_is_missing(self, data_root):
+        prior = _disk_act("2026-10-09", nav="1.00", base_day="2026-10-08", base_nav="1.00")
+        _save_cache({CODE: _cache_entry(prior)})
+        ncl.observe_batch({CODE: prior}, TODAY)
+        rows = _records(nav="0.90", rate="0", base_nav="1.00")
+        rows[0]["LJJZ"] = "1.00"
+        h = Harness({CODE: rows})
+        h.fetch()
+        event = h.decisions("ledger")[0]["events"][-1]
+        assert ncl._per_share_delta(event) * 1000 == 0
+        act, _ = monitor_mod.official_fetch.parse_official_records(rows)
+        ncl.observe_batch({CODE: act}, TODAY)
+        h.clock.advance(1)
+        h.scan()
+        assert h.decisions("ledger")[0]["status"] == "match"
+
+    def test_bad_rate_shadow_matches_real_nav_delta(self, data_root):
+        prior = _disk_act("2026-10-09", base_day="2026-10-08", base_nav="1.0934")
+        _save_cache({CODE: _cache_entry(prior)})
+        ncl.observe_batch({CODE: prior}, TODAY)
+        rows = _records(nav="1.0100", rate="-2.00", base_nav="1.0000")
+        h = Harness({CODE: rows})
+        h.fetch()
+        event = h.decisions("ledger")[0]["events"][-1]
+        assert ncl._per_share_delta(event) == D("0.01")
+        act, _ = monitor_mod.official_fetch.parse_official_records(rows)
+        ncl.observe_batch({CODE: act}, TODAY)
+        h.clock.advance(1)
+        h.scan()
+        assert h.decisions("ledger")[0]["status"] == "match"
+
     def test_ledger_matches_real_observe_batch(self, data_root):
         _save_cache({CODE: _cache_entry(_disk_act("2026-10-09", base_day="2026-10-08", base_nav="1.0934"))})
         ncl.observe_batch({CODE: _disk_act("2026-10-09", base_day="2026-10-08", base_nav="1.0934")}, TODAY)
@@ -2906,6 +2937,27 @@ class TestSettleVanish:
         return {"buy_amount": amount, "fee_rate": "0.0012", "buy_date": day, "src": "dca_prediction",
                 "submitted_at": f"{day}T06:30:00+08:00", "retry_count": 0, "last_error": None, "cutoff_mode": None}
 
+    def test_voided_landing_matches_real_settlement(self, data_root, monkeypatch):
+        monkeypatch.setattr(monitor_mod.FETCHER, "get_settle_nav",
+                            lambda code, settle_date, *, session=None, on_request=None: (
+                                ("2026-10-08", Decimal("1.0934")) if on_request is None or on_request() else None))
+        row = _row(pending_buys=[self._prediction("2026-10-06")], dca_voided=["2026-10-08"])
+        store = _store("alice", [row])
+        _save_cache({CODE: _cache_entry(_disk_act())})
+        h = Harness({CODE: _records()})
+        h.fetch()
+        decision = h.decisions("settle")[0]
+        assert decision["entries"][0]["vanish"]
+        engine = monitor_mod.LiveMonitorEngine()
+        assert engine._try_settle_pending(store.load_funds(), {CODE: _cache_entry(_disk_act())}, store) == []
+        after = store.load_funds()[0]
+        assert not after.get("pending_buys") and not after.get("history")
+        h.clock.advance(1)
+        h.scan()
+        h.clock.advance(1)
+        h.fetch()
+        assert decision["status"] == "match"
+
     def test_dropped_dca_prediction_is_predicted_and_matched_not_missed(self, data_root, monkeypatch):
         # 10-06 休市那天的定投预判 + 10-08 自己的预判;10-06 顺延到 10-08,那天已有申购 → 不记
         monkeypatch.setattr(monitor_mod.FETCHER, "get_settle_nav",
@@ -3341,6 +3393,19 @@ class TestUpstreamRegress:
         assert len(h.decisions("actual")) == 1 and h.counters()["regress_ignored"] == 1
         day = h.stream.days()[osm._day_of(h.clock.w)]
         assert day["regress"] == 1
+
+    def test_shadow_same_day_correction_requires_fresh_observation(self, data_root):
+        h = Harness({CODE: _records()})
+        h.fetch()
+        old = dict(h.st().last)
+        h.clock.advance(300)
+        h.records[CODE] = _records(nav="1.1010", rate="0.59")
+        h.fetch()
+        assert h.st().last["nav"] == "1.1010"
+        engine = monitor_mod.LiveMonitorEngine()
+        cache = {CODE: {"actual": dict(h.st().last)}}
+        assert not engine._apply_official_candidate(cache, CODE, old, "process_cache", datetime.fromisoformat(TODAY).date(), {})
+        assert cache[CODE]["actual"]["nav"] == "1.1010"
 
     def test_same_guard_as_cycle_invalid_baseline_is_corrected(self, data_root):
         """与正式流程的日期守卫同一判据:已记下的那份基础无效(净值日晚于今天)时,更早的有效响应可以纠正它。"""

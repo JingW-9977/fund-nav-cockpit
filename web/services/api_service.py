@@ -10,7 +10,7 @@
 import logging
 import time
 
-from core import cache_schema, config, funds_schema
+from core import cache_schema, config, cost_order, funds_schema
 from core.funds_schema import FundViews
 from core.config import load_cache_readonly
 from core.user_store import require_store
@@ -558,6 +558,8 @@ def get_watchlist_payload(store, *, _snapshot=None):
             "tags": merged_tags(item, strategy=strat),
             "group": item.get("group") or "",
             "dca": item.get("dca"),
+            **({"cost_review_invalid": True} if cost_order.review_invalid(item) else
+               {"cost_review": cost_order.review_status(item)} if "cost_review" in item else {}),
         })
     record_stage("watchlist_project", stage_elapsed_ms(projection_started))
     return {"funds": funds}

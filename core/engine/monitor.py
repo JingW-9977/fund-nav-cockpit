@@ -69,7 +69,7 @@ from core.money import (
     stored_decimal, subscription_shares, usable_decimal,
 )
 from core.pending_projection import BUY_ORIGIN_DCA_PREDICTION, buy_origin
-from core import dca_records
+from core import cost_order, dca_records
 from core.safe_num import finite_mean, safe_finite, strict_finite
 # now_bjt 取别名:本模块多处函数内已有同名**局部变量**(_anchor_traded_today /
 # _is_overnight_carry_window / _compute_market_times 的钟快照),直接同名导入会被遮蔽。
@@ -250,6 +250,21 @@ def _cache_actual(cache, code):
         return None
     actual = entry.get("actual")
     return actual if isinstance(actual, Mapping) else None
+
+
+@contextmanager
+def _current_nav_codes(cache, codes):
+    """出网结束再核本轮读取的分片身份，锁持有到入账或持仓保存结束。
+
+    估值缓存末尾的版本校验无法撤销已经写出的流水。只跳过并发变动的基金，
+    保留其在途队列，下一轮用新视图重新取价。普通字典只用于离线计算。
+    """
+    if not isinstance(cache, _core_config.CacheSnapshot):
+        yield set(codes)
+        return
+    with _core_config.state_file_lock(_core_config.CACHE_FILE):
+        stamps = _core_config.cache_entry_file_identities(codes)
+        yield {code for code, stamp in stamps if cache.file_identities.get(code) == stamp}
 
 
 def _contract(v, kind, what, *, preserve_nonzero=False):
@@ -1172,8 +1187,12 @@ class LiveMonitorEngine:
         '官净候选写回前的日期单调守卫。'
         entry = cache.setdefault(code, {})
         current = entry.get("actual")
+        # 缺涨幅时网络历史窗口允许借同一份盘上最新涨幅，保留刚补全的历史标签。
+        merged_disk = (source == official_guard.SOURCE_DISK_FALLBACK
+                       and official_fetch.same_nav_with_rate(current, act)
+                       and current.get("rate") == act.get("rate"))
         decision = official_guard.decide(
-            current, act, from_network=(source == official_guard.SOURCE_NETWORK), today=today,
+            current, act, from_network=source == official_guard.SOURCE_NETWORK or merged_disk, today=today,
         )
         if decision.accept:
             cache_schema.put_ttl_value(entry, cache_schema.ACTUAL, act, time.time())
@@ -1187,7 +1206,7 @@ class LiveMonitorEngine:
         if self._official_guard_logged.get(code) != key:
             self._official_guard_logged[code] = key
             logger.warning(
-                "官净日期守卫拒绝写回 %s:候选 %s(来源 %s)早于盘上 %s,保留盘上值(%s)",
+                "官净日期守卫拒绝写回 %s:候选 %s(来源 %s)与盘上 %s 冲突,保留盘上值(%s)",
                 code, key[0], source or "unknown", key[1], decision.reason,
             )
         if source == official_guard.SOURCE_PROCESS_CACHE or source is None:
@@ -1237,6 +1256,9 @@ class LiveMonitorEngine:
         # 先扫出 gap 情形需要精确取价的 (code, sd_digits, sd_dash) 去重列表(纯判断、不抓网络)
         need = {}  # (code, sd) -> 规范 YYYY-MM-DD,去重
         for item in fund_list:
+            if cost_order.review_invalid(item):
+                # 核对记录需要人工修复，保留原队列，不消耗行情失败重试次数。
+                continue
             # v1.9.23 R5 codex R3:pending 容器在磁盘上可以是任意 JSON 类型(行级 sanitizer
             #   只管到 dict + code/name,管不到子容器)。旧写法 `item.get("pending_sells") or [...]`
             #   在容器为 int 时直接 TypeError,把整轮预取(继而整轮结算)打挂。
@@ -1352,6 +1374,9 @@ class LiveMonitorEngine:
         dirty = False
         today_settle = re.sub(r"\D", "", str(today_bjt()))[:8]
         for item in fund_list:
+            if cost_order.review_invalid(item):
+                # 核对记录需要人工修复，保留原队列，不消耗行情失败重试次数。
+                continue
             # ☠ v1.9.23 R5 codex R3(本轮唯一**数据损坏**风险,不只是 500):
             #   pending 容器在磁盘上可以是任意 JSON 类型。旧写法 `item.get("pending_sells", [])`
             #   在容器是 **dict** 时,`for ps in pending_list` 迭代出的是 **key 字符串** →
@@ -1502,6 +1527,8 @@ class LiveMonitorEngine:
                     # (ValueError 子类)进下面的 retry / 归档,且必须早于 any_clear、消息与落账。
                     history_row = {"type": "sell", "date": trade_date_dash, "shares": sell_shares_d,
                                    "nav": sell_nav, "pnl": pnl, "fee_rate": fee_rate}
+                    if cost_order.sequence(ps):
+                        history_row["cost_seq"] = ps["cost_seq"]
                     if trade_date_dash != sell_date_dash:
                         history_row["applied_date"] = sell_date_dash
                     fee_basis = ps.get("fee_basis")
@@ -1589,7 +1616,12 @@ class LiveMonitorEngine:
 
     @staticmethod
     def _buy_day_taken(item, pending_list, entry, day, landing):
-        '这只基金在 `day`(YYYYMMDD)这天是否已经有别的买入 → True / False。'
+        """顺延净值日已被占用或已人工撤销返回 True；资料不全返回 None。"""
+        excluded, valid = dca_records.excluded_days(item)
+        if not valid:
+            return None
+        if f"{day[:4]}-{day[4:6]}-{day[6:]}" in excluded:
+            return True
         for row in fund_sanitizer.container_entries(item, fund_sanitizer.FIELD_HISTORY)[0]:
             if isinstance(row, dict) and row.get("type") == "buy":
                 row_day = parse_ymd(row.get("date"))
@@ -1642,6 +1674,9 @@ class LiveMonitorEngine:
         dirty = False
         today_settle = re.sub(r"\D", "", str(today_bjt()))[:8]
         for item in fund_list:
+            if cost_order.review_invalid(item):
+                # 核对记录需要人工修复，保留原队列，不消耗行情失败重试次数。
+                continue
             # ☠ 同 _settle_pending_sells 的 fail-closed 口径(见那里的长注释):容器非 list
             #   一律跳过该基金结算、原样保留字段、不归档其内容。
             #   买入侧的数据损坏面更大 —— history 追加在 shares/cost 提交**之后**,
@@ -1679,6 +1714,7 @@ class LiveMonitorEngine:
             # v1.14.3:本轮要归档进 failed_pending_buys 的条目先收在这里,循环结束后一次写入(容器合法性已在上面校验)
             archived = []
             # 各条在途申购会落在哪一天(顺延之后):定投预判遇休市时用它判断「那天有没有别的申购」,不随队列先后而变
+            excluded, exclusions_valid = dca_records.excluded_days(item)
             landing = self._buy_landing_days(pending_list, act, nav_date, code, exact_navs, today_settle)
             for pb in pending_list:
                 if not isinstance(pb, dict):
@@ -1698,6 +1734,16 @@ class LiveMonitorEngine:
                         raise ValueError(f"buy_date 无法解析: {pb.get('buy_date')!r}")
                     buy_date = buy_date_p.strftime("%Y%m%d")
                     buy_date_dash = buy_date_p.strftime("%Y-%m-%d")
+                    if dca_records.is_dca_pending_row(pb):
+                        if not exclusions_valid:
+                            # 撤销证据损坏不能猜测成功或失败，不消耗重试次数。
+                            remaining.append(pb)
+                            continue
+                        if buy_date_dash in excluded:
+                            dirty = True
+                            if dropped is not None:
+                                dropped.append(pb)
+                            continue
                     wait = settle_wait_reason(today_settle, buy_date, nav_date)
                     if wait:
                         if wait == "nav_day":
@@ -1728,7 +1774,7 @@ class LiveMonitorEngine:
                             dirty = True
                             if dropped is not None:
                                 dropped.append(pb)
-                            logger.info("定投预判 %s 的扣款日 %s 没有净值,顺延日 %s 已有买入,这一笔不记",
+                            logger.info("定投预判 %s 的扣款日 %s 没有净值,顺延日 %s 已有买入或已人工处理,这一笔不记",
                                         disp, buy_date_dash, trade_date_dash)
                             continue
                     # buy_amount / fee_rate 严格解析,失败抛异常进 except 走重试归档(不被 D() 静默兜底成 0)
@@ -1790,6 +1836,7 @@ class LiveMonitorEngine:
                     history_entry = funds_schema.checked(
                         funds_schema.HistoryRow,
                         {"type": "buy", "date": trade_date_dash, "shares": buy_shares,
+                         "cost_seq": cost_order.next_sequence(item),
                          "nav": settle_nav, "fee_rate": fee_rate, "src": history_src,
                          **({"applied_date": buy_date_dash} if trade_date_dash != buy_date_dash else {}),
                          # v1.15.3(Review R1):定投预判结算时记下实际扣款总额(撤销时按它精确减回成本),
@@ -1801,6 +1848,9 @@ class LiveMonitorEngine:
                         what="买入结算 history",
                     )
                     # 所有计算与自检走完再提交:mutate 前无抛异常点(与 sell 结算同纪律)
+                    # 入队时尚未生效。跨日卖出已扣过成本，仍确认真实份额，但提示核对分摊。
+                    if cost_order.crosses_cost(item, trade_date_dash):
+                        cost_order.note_review(item, "late", [trade_date_dash])
                     item["shares"] = new_shares_valid
                     item["cost"] = new_cost_q
                     item["total_cost"] = new_total_cost_q
@@ -3096,7 +3146,8 @@ class LiveMonitorEngine:
                     self._apply_official_candidate(cache, code, act, rest[0] if rest else None, guard_today, latest_acts)
 
 
-        nav_confirm_log.observe_batch(latest_acts)
+        with _current_nav_codes(cache, latest_acts) as current:
+            nav_confirm_log.observe_batch({k: v for k, v in latest_acts.items() if k in current})
         self._cycle_holding_map = self._collect_holding_results()
         self._cycle_holding_v2_map = self._collect_holding_v2_rows()
         if prices_future is not None:
@@ -3162,7 +3213,8 @@ class LiveMonitorEngine:
         # v1.8.5:_prefetch_settle_navs 已同时扫 pending_sells + pending_buys,buy/sell 共用此预取表。
         exact_navs = self._prefetch_settle_navs(settleable, cache)
         store = require_store(store)
-        with store.lock:
+        codes = {row["code"] for row in settleable}
+        with _current_nav_codes(cache, codes) as current, store.lock:
             # v1.12.19(T11 第①组):锁内重读改走加载边界 FundTable,判据只此一次分类。
             # 损坏文件(非 ok)一律不进写入链:不结算、不写盘,与旧实现读到空表的结果相同,
             # 但不再依赖「空表恰好什么也不做」这一隐含前提。
@@ -3173,7 +3225,8 @@ class LiveMonitorEngine:
             # writable 是 ok / repaired 行的**原件引用**(不能用 views:repaired 行是浅拷贝,
             # 在拷贝上结算写盘时会丢)。settle 只 mutate 元素、不改列表结构,变更直接反映到
             # fund_list_fresh;下面 save 的仍是完整原件,隔离行原位保留。
-            settleable_fresh = table.writable
+            writable = table.writable
+            settleable_fresh = [row for row in writable if row["code"] in current]
             settled_msgs, dirty = self._settle_pending_sells(settleable_fresh, cache, exact_navs)
             # v1.8.5:同一 fresh 列表上接着结算 pending_buys(选价共用 exact_navs);msgs/dirty 合并。
             buy_msgs, buy_dirty = self._settle_pending_buys(settleable_fresh, cache, exact_navs)
@@ -3193,7 +3246,8 @@ class LiveMonitorEngine:
                 # 仍在 funds 锁内:监听者此刻 stat 到的 funds.json 就是刚写的这一版,
                 # 中间不可能插进别的写者(外部写者同样要过这把 flock)。
                 note_funds_written()
-            for fresh in settleable_fresh:
+            # 同步持仓沿用表的可写原件，冲突行只延后结算，不抹掉期间已提交的交易。
+            for fresh in writable:
                 # 缺 code 的行无法与内存 item 配对;显式跳过,避免 None == None 误匹配
                 # 把一行的结算结果同步到另一行。
                 fresh_code = fresh.get("code")
@@ -3228,6 +3282,8 @@ class LiveMonitorEngine:
                             item["cost"] = fresh["cost"]
                         if "total_cost" in fresh:
                             item["total_cost"] = fresh["total_cost"]
+                        if "cost_review" in fresh:
+                            item["cost_review"] = fresh["cost_review"]
                         if "history" in fresh:
                             item["history"] = fresh["history"]
                         if "failed_pending" in fresh:

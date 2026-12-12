@@ -10,7 +10,7 @@
     之后没有卖出(含在途 / 结算失败的卖出)时允许撤销:删掉这条流水,并把它当初加上的份额与成本减回去。
     之后已有别的交易时,金额已经和后面的交易摊在一起,不能精确倒推,拒绝并提示用「调整持仓」更正。
 
-纯函数、零 IO;调用方持用户锁读改写 funds.json。撤销掉的日期(成交日与顺延前的原定扣款日)记进行级 `dca_voided`(只删已被定投游标越过的旧日期),定投对账把它
+纯函数、零 IO;调用方持用户锁读改写 funds.json。撤销掉的日期(成交日与顺延前的原定扣款日)记进行级 `dca_voided`(只清理游标已越过且没有更早在途预判的日期),定投对账把它
 当作已占用(`scripts/dca_reconcile.py::_occupied_dates`),不会因为游标还没越过(如同只基金另一笔入队失败、游标保留)
 而把这天重新补记。收益日历已固化的日子不改写(固化账本的更正规则另议)。
 
@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from core import cost_order
 from core.fund_sanitizer import rows_of
 from core.funds_schema import container_entries
 from core.money import contract_decimal, holding_total_cost, stored_decimal
@@ -92,6 +93,38 @@ def voided_days(item) -> tuple[set, bool]:
     return days, ok
 
 
+def excluded_days(item) -> tuple[set, bool]:
+    """自动定投不能再次记入的日期。手工申购独立，不受这张表影响。"""
+    days, ok = voided_days(item)
+    accounted = item.get("dca_accounted", [])
+    if not isinstance(accounted, list):
+        return days, False
+    for value in accounted:
+        day = _day(value)
+        if day is None:
+            return days, False
+        days.add(day)
+    return days, ok
+
+
+def _earliest_prediction(item):
+    """失败归档也可能重新入队。日期或容器读不出时保留全部撤销证据。"""
+    earliest = None
+    for field in _PENDING_FIELDS:
+        entries, ok = container_entries(item, field)
+        if not ok:
+            return ""
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return ""
+            if is_dca_pending_row(entry):
+                day = _day(entry.get("buy_date"))
+                if day is None:
+                    return ""
+                earliest = min(earliest, day) if earliest else day
+    return earliest
+
+
 def _valid_cursor(item, today: str):
     """定投游标(与对账 `normalized_cursor` 同判据):读得出且不在未来才算有效;否则 None。"""
     raw = item.get("dca_last")
@@ -102,14 +135,13 @@ def _valid_cursor(item, today: str):
 
 
 def _remember_voided(item, days, today: str) -> None:
-    """撤销过的日期并进 `dca_voided`(升序去重)。只删已被**有效**定投游标越过的旧日期 —— 对账只补游标之后的
-    日子,这些已不可能被重新补记;游标读不出或在未来(对账会判非法、之后可能被改正)时一个都不删(Review R3)。
-    调用前已由 `void` 核过原值可读。"""
+    """定投游标只约束生成新记录。较早入队的预判仍可能顺延到被撤销的净值日。"""
     existing, _ok = voided_days(item)
     merged = existing | set(days)
     cursor = _valid_cursor(item, today)
     if cursor is not None:
-        merged = {d for d in merged if d > cursor}
+        floor = _earliest_prediction(item)
+        merged = {d for d in merged if d > cursor or (floor is not None and d >= floor)}
     item[VOIDED_KEY] = sorted(merged)
 
 
@@ -138,13 +170,6 @@ def _require_readable(item) -> list:
         if not isinstance(row, dict) or _day(row.get("date")) is None:
             raise DcaRecordError("交易流水里有读不懂的条目或日期,不能自动撤销;请用「调整持仓」更正")
     return history
-
-
-def _has_sell_on_or_after(history, item, day: str) -> bool:
-    if any(row.get("type") == "sell" and _day(row.get("date")) >= day for row in history):
-        return True
-    # 在途 / 失败的卖出(含不是对象的条目)份额已经先扣了,任何一笔都会让倒推失真
-    return bool(container_entries(item, "pending_sells")[0] or container_entries(item, "failed_pending")[0])
 
 
 def _fee(raw):
@@ -194,6 +219,8 @@ def void(item, day, today: str | None = None) -> dict:
         raise DcaRecordError(f"{target} 没有定投自动记下的记录", 404)
     settled = [row for field, row in rows if field == "history"]
     pending = [(field, row) for field, row in rows if field != "history"]
+    if cost_order.review_invalid(item):
+        raise DcaRecordError("成本核对记录异常，不能自动撤销")
     # 撤销记录本身读不懂(显式 null / 不是列表 / 有坏日期)时,任何修改之前整体拒绝(Review R2),不覆盖它
     if not voided_days(item)[1]:
         raise DcaRecordError("撤销记录 dca_voided 读不懂,不能自动撤销;需先人工修好该字段")
@@ -213,11 +240,10 @@ def void(item, day, today: str | None = None) -> dict:
     slack = Decimal("0")
     if settled:
         history = _require_readable(item)
-        if _has_sell_on_or_after(history, item, target):
-            raise DcaRecordError("这笔之后已有卖出(或在途 / 结算失败的卖出),不能直接撤销;请用「调整持仓」更正份额和成本")
-        days = [_day(row.get("date")) for row in history]
-        if max(days) != target or days.count(target) != len(settled):
-            raise DcaRecordError("这笔之后或同一天还有别的交易,不能直接撤销;请用「调整持仓」更正份额和成本")
+        if (any(not isinstance(entry, dict) for field in ("pending_sells", "failed_pending")
+                for entry in container_entries(item, field)[0])
+                or not cost_order.may_reverse(item, history, settled, target)):
+            raise DcaRecordError("这笔之后或同一天还有别的交易、已有卖出或成本待核对，不能直接撤销；请用「调整持仓」更正")
         for row in settled:
             shares, added, row_slack = _cost_added(row)
             if shares is None or added is None:

@@ -14,7 +14,7 @@ from pathlib import Path
 # 先把它插进 sys.path[0] 才能 from core/web import(其余 scripts/*.py 同模式)。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from core import anchor_overrides, config, dca_plan, dca_records, purchase_fee, quant_cache_store  # noqa: E402
+from core import anchor_overrides, config, cost_order, dca_plan, dca_records, purchase_fee, quant_cache_store  # noqa: E402
 from core.config import DEFAULT_BUY_FEE_RATE  # noqa: E402
 from core.migrate_multi_user import ensure_multi_user_layout  # noqa: E402
 from core.user_store import iter_user_stores  # noqa: E402
@@ -176,7 +176,7 @@ def _occupied_dates(item):
                 _add(e.get("buy_date"))
     # v1.15.3(Review R1 P0):网页上「撤销这笔」撤掉的日子同样占位 —— 游标可能还没越过它(同只基金另一笔
     # 入队失败时游标保留),不占位的话下一轮会把那天实际没扣款的定投重新补回来。字段读不懂同样 fail-closed。
-    voided, voided_ok = dca_records.voided_days(item)
+    voided, voided_ok = dca_records.excluded_days(item)
     taken |= voided
     if not voided_ok:
         containers_ok = False
@@ -369,6 +369,15 @@ def _segment_fires(segments, last, upper, shift):
     return sorted(fires.items()), prev_done, (min(carry) if carry else None)
 
 
+def _deferred_dates(item, result):
+    """仅海外扣款预判仍需在入队前核对。境内已披露净值的定投逐笔补记。"""
+    due = sorted({row["date"] for row in result.get("pending") or []})
+    if due and (cost_order.review_invalid(item) or item.get("cost_review", {}).get("deferred")
+                or cost_order.crosses_cost(item, due[0])):
+        return due
+    return []
+
+
 def _held_back(new_last, prev_done, hold_before, last):
     """还有计划日没等到执行日时,游标停在其中最早一天的前一天(不早于原游标),旧计划段也只删到游标为止。"""
     if hold_before is None:
@@ -459,6 +468,8 @@ def compute_planned(item, nav_records, fee_rate=_FEE, today_str=None, anchor=Non
         return {"anchor_only": False, "planned": [], "pending": [], "new_last": last, "need_opening": False,
                 "gap": False, "invalid": why}
 
+    if cost_order.review_invalid(item):
+        return _invalid("成本核对记录异常，保留原记录和定投进度")
     prev, prev_bad = _prev_segments(item)
     if prev_bad:
         return _invalid(prev_bad)
@@ -732,6 +743,10 @@ def _process_user(store, args) -> int:
     for code, (item, _nav, result) in plans.items():
         # 展示名走真源兜底:name 缺失 / 全空白 / 非字符串时回落 code,不在报告里糊一串空白
         name = display_name_or_code(item)
+        if cost_order.review_invalid(item):
+            logger.warning("%s 成本核对记录异常，仅跳过这只基金", code)
+            _fail(code, "成本核对记录异常")
+            continue
         if result.get("invalid"):
             print(f"[{code} {name}] ⚠ 定投计划无效:{result['invalid']} —— 跳过(请在「定投计划」补全后再跑)")
             _fail(code, "定投计划无效")
@@ -745,6 +760,11 @@ def _process_user(store, args) -> int:
             print(f"[{code} {name}] ⚠ 交易日历没覆盖 {years} 年,这几天先不预判扣款(游标停在前一天),"
                   "日历补上后下轮照常补记")
             _fail(code, f"交易日历没覆盖 {years} 年")
+        if _deferred_dates(item, result):
+            logger.warning("%s 定投补记与已经扣减的卖出成本冲突，等待持仓核对", code)
+            if not args.execute:
+                _fail(code, "定投成本待核对")
+            continue
         if result["anchor_only"]:
             print(f"[{code} {name}] 首次锚定 dca_last={result['new_last']}(forward-only,不回填)")
             continue
@@ -753,6 +773,12 @@ def _process_user(store, args) -> int:
         if not planned and not pending:
             print(f"[{code} {name}] 无新到期交易日(游标 {item.get('dca_last')} → {result['new_last']})")
             continue
+        if planned and not cost_order.can_backfill_dca(item):
+            _fail(code, "卖出成本记录不完整")
+            logger.warning("%s 卖出成本记录不完整，暂缓定投补记", code)
+            continue
+        if planned and cost_order.crosses_cost(item, planned[0]["date"]):
+            logger.info("%s 境内定投将照常补记，受影响的卖出收益和剩余持仓成本待核对", code)
         opening_note = "(并注入期初买入)" if result["need_opening"] else ""
         status = product_names.purchase_status(code)
         if status and "暂停" in status:
@@ -873,6 +899,12 @@ def _process_user(store, args) -> int:
             try:
 
 
+                deferred = _deferred_dates(item, result)
+                if deferred:
+                    cost_order.note_review(item, "deferred", deferred)
+                    changed = changed or item != snapshot
+                    _fail(code, "定投成本待核对")
+                    continue
                 cur_last, _cursor_bad = normalized_cursor(item, today_str)
                 if result["anchor_only"]:
                     if not cur_last:
@@ -905,7 +937,8 @@ def _process_user(store, args) -> int:
                             raise _FundRollback() from e
                         logger.info("%s 注入期初买入 date=%s shares=%s", code, item["created"], item["shares"])
                     for b in planned:
-                        buy_fund(item, shares=b["shares"], nav=b["dwjz"], fee_rate=fee_rate, buy_date=b["date"], src="dca")
+                        buy_fund(item, shares=b["shares"], nav=b["dwjz"], fee_rate=fee_rate,
+                                 buy_date=b["date"], src="dca", scheduled_dca=True)
                         logger.info("%s 定投买入 %s %s 申购费率 %s", code, b["date"], b["shares"],
                                     _fee_text(fees, code))
                         applied_total += 1

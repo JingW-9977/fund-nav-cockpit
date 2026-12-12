@@ -1070,3 +1070,66 @@ class TestRevisionEvents:
         assert ncl.observe_batch({"000001": _act("2026-10-17", "2.10", "2.13", rate=-1.41,
                                                  base_date="2026-10-16")}, today_iso="2026-10-18") == 0
         assert len(self._all_events()) == 2
+
+
+def test_bad_rate_survives_restart_and_only_evidence_change_revises(log_file):
+    from web.services.daily_pnl_service import _booked_event_delta, _official_per_share_delta
+
+    prior, day = "2026-07-20", "2026-07-21"
+    ncl.observe_batch({"A": _act(prior, "1", "1", 0)}, prior)
+    act = dict(_act(day, "1.01", "1", -2, prior), nav_event=False)
+    assert _official_per_share_delta(act) * 10000 == 100
+    assert _official_per_share_delta(act, nav_override="1.02") == Decimal("0.02")
+    assert ncl.observe_batch({"A": act}, day) == 1
+    event = ncl.load_log()["funds"]["A"]["events"][0]
+    assert ncl._per_share_delta(event) * 10000 == _booked_event_delta(event) * 10000 == 100
+    ncl._reset_mem_cache()
+    assert ncl.observe_batch({"A": dict(act, rate=None)}, day) == 0
+    assert ncl.observe_batch({"A": dict(act, rate=None, nav_event=True)}, day) == 0
+    ncl._reset_mem_cache()
+    assert ncl.observe_batch({"A": dict(act, rate=None, nav_event=True)}, day) == 0
+    assert ncl.observe_batch({"A": act}, day) == 0
+    # 只有证据变了，进程缓存也要重新判；前后两笔各用各的判据。
+    assert ncl.observe_batch({"A": dict(act, nav_event=True)}, day) == 1
+    revised = ncl.load_log()["funds"]["A"]["events"][-1]
+    assert _booked_event_delta(revised) * 10000 == -300
+    assert ncl.observe_batch({"A": act}, day) == 1
+    nxt = _act("2026-07-22", "1.02", "1.01", 0.99, day, prev_rate=-2)
+    assert ncl.observe_batch({"A": nxt}, nxt["date"]) == 1
+
+
+def test_legacy_revision_keeps_old_calculation_and_never_edits_old_row():
+    from web.services.daily_pnl_service import _booked_event_delta
+
+    day = "2026-07-21"
+    old = {"nav_date": day, "nav": "1.01", "base_nav": "1", "rate": -2, "booked_date": day}
+    saved = dict(old)
+    baseline = {"A": {"last_seen_date": day, "last_seen_nav": "1.01", "events": [old]}}
+    act = dict(_act(day, "1.02", "1", -2), ljjz="1.22", prev_ljjz="1.20")
+    revision = ncl.plan_events(baseline, {"A": act}, day).events_by_code["A"][0]
+    assert old == saved
+    assert _booked_event_delta(old) == Decimal("-0.02")
+    assert _booked_event_delta(revision) == Decimal("0.04")
+
+
+def test_next_plain_day_must_not_cancel_prior_dividend_when_previous_rate_missing(log_file):
+    ncl.observe_batch({"A": _act("2026-07-20", "1", "1", 0)}, "2026-07-20")
+    payout = dict(_act("2026-07-21", "0.9", "1", 0, "2026-07-20"), nav_event=True)
+    assert ncl.observe_batch({"A": payout}, "2026-07-21") == 1
+    ncl._reset_mem_cache()
+    plain = dict(_act("2026-07-22", "0.909", "0.9", 1, "2026-07-21"), nav_event=False)
+    assert ncl.observe_batch({"A": plain}, "2026-07-22") == 1
+    events = ncl.load_log()["funds"]["A"]["events"]
+    assert [ncl._per_share_delta(e) for e in events] == [Decimal("0"), Decimal("0.009")]
+
+
+def test_corrected_predecessor_does_not_inherit_old_non_dividend_marker(log_file):
+    # 原本是普通净值占位行。次日披露上日真实除息净值与复权零涨幅。
+    ncl.observe_batch({"A": _act("2026-07-20", "1", "1", 0)}, "2026-07-20")
+    placeholder = dict(_act("2026-07-21", "1.01", "1", 1, "2026-07-20"), nav_event=False)
+    ncl.observe_batch({"A": placeholder}, "2026-07-21")
+    corrected = dict(_act("2026-07-22", "0.909", "0.9", 1, "2026-07-21", 0), nav_event=False)
+    assert ncl.observe_batch({"A": corrected}, "2026-07-22") == 2
+    revision = ncl.load_log()["funds"]["A"]["events"][-2]
+    assert ncl._per_share_delta(revision) == 0
+    assert ncl._per_share_delta(revision["replaces"]) == Decimal("0.01")

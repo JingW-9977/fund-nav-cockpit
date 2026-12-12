@@ -227,7 +227,8 @@ def _mirror_wm(mirror):
     """账本镜像的水位:镜像「上次看到」的净值日 / 净值 / 涨幅。重启后据此从盘上账本还原镜像(见 `_rebuild_mirror`)。"""
     if not isinstance(mirror, Mapping) or not isinstance(mirror.get("last_seen_date"), str):
         return None
-    return {"d": mirror.get("last_seen_date"), "n": mirror.get("last_seen_nav"), "r": mirror.get("last_seen_rate")}
+    return {"d": mirror.get("last_seen_date"), "n": mirror.get("last_seen_nav"), "r": mirror.get("last_seen_rate"),
+            "basis": mirror.get("last_seen_basis")}
 
 
 def _dated(rows, day: str) -> bool:
@@ -1302,6 +1303,10 @@ class OfficialStream:
         mirror = dict(base or {})
         mirror.update({"last_seen_date": wm.get("d"), "last_seen_nav": wm.get("n"),
                        "last_seen_rate": wm.get("r"), "events": events})
+        if wm.get("basis"):
+            mirror["last_seen_basis"] = wm["basis"]
+        else:
+            mirror.pop("last_seen_basis", None)
         return mirror
 
     def _decide_ledger(self, code, act, disk: _DiskView, st: _CodeState):

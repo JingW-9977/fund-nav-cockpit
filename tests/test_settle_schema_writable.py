@@ -169,3 +169,27 @@ def test_settled_history_entries_pass_through_schema_check(monkeypatch):
     ]
     assert sell["history"][0]["type"] == "sell" and buy["history"][0]["type"] == "buy"
     assert buy["shares"] == D("600.00")
+
+
+def test_concurrent_correction_during_preload_defers_only_changed_fund(tmp_path, monkeypatch):
+    from core import config
+    import time
+
+    monkeypatch.setattr(config, "CACHE_FILE", tmp_path / "quant.json")
+    config.save_cache({c: {"actual": _act(), "actual_ts": time.time()} for c in ("S1", "B1", "B2")})
+    cache = config.load_cache_view(("S1", "B1", "B2"))
+    rows = [_sell_row(), _buy_row(), _buy_row(code="B2")]
+    store = FakeStore(rows)
+    engine = LiveMonitorEngine()
+
+    def revise(*args):
+        config.save_cache({c: {"actual": _act(base_nav="2.5000"), "actual_ts": time.time()} for c in ("S1", "B1")})
+        return {}
+
+    monkeypatch.setattr(engine, "_prefetch_settle_navs", revise)
+    assert len(engine._try_settle_pending(rows, cache, store)) == 1
+    assert rows[0]["pending_sells"] and rows[1]["pending_buys"]
+    assert rows[2]["shares"] == D("600")
+    monkeypatch.setattr(engine, "_prefetch_settle_navs", lambda *args: {})
+    assert len(engine._try_settle_pending(rows, config.load_cache_view(("S1", "B1", "B2")), store)) == 2
+    assert rows[1]["shares"] == D("500")

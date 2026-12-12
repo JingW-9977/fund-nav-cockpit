@@ -23,6 +23,7 @@ from core.timeutil import parse_ymd
 from core.valuation import nav_alignment, session_schedule
 
 OFFICIAL_WINDOW_KEY = "official_window"
+PREV_EVENT_KEY = "_prev_nav_event"
 # 与 `FETCHER.get_nav_raw` 实际请求的 pageSize(max(page_size, 20))对齐;不分页、不为
 # pending 单独发请求(方案 §3.1.1)。
 OFFICIAL_WINDOW_MAX_DATES = 20
@@ -220,7 +221,7 @@ def known_dates(act) -> frozenset[str]:
 
 
 def public_actual(act):
-    """公开 payload 用的 actual:剥离内部窗口字段;无窗口键时原对象返回(形状逐字不变)。"""
-    if not isinstance(act, Mapping) or OFFICIAL_WINDOW_KEY not in act:
+    """公开 payload 用的 actual:剥离内部窗口和前日事件判据;无内部字段时原对象返回(形状逐字不变)。"""
+    if not isinstance(act, Mapping) or (OFFICIAL_WINDOW_KEY not in act and PREV_EVENT_KEY not in act):
         return act
-    return {key: value for key, value in act.items() if key != OFFICIAL_WINDOW_KEY}
+    return {key: value for key, value in act.items() if key not in (OFFICIAL_WINDOW_KEY, PREV_EVENT_KEY)}

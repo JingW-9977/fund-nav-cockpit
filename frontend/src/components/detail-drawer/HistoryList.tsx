@@ -56,6 +56,7 @@ interface HistoryItem {
   /** v1.14.3:原定成交日。有值 = 那天这只基金没有净值，结算顺延到 date(其后最早的净值日)。 */
   applied_date?: string | null
   /** v1.15.3:定投自动记下的记录 —— 待核对 / 已与券商核对；其它行没有。 */
+  cost_review_pending?: boolean
   dca_status?: 'checked' | 'unchecked'
 }
 
@@ -234,6 +235,9 @@ export default function HistoryList({
                         <span className="pending-next">下一步：{h.next_action ?? '官方净值公布后系统自动结算'}</span>
                       </div>
                     ) : h.type === 'buy' ? '✓ 买入' : '✓ 卖出'}
+                    {h.type === 'sell' && h.cost_review_pending ? (
+                      <div className="dca-check"><span className="tag tag-pending">卖出收益待核对</span></div>
+                    ) : null}
                     {h.dca_status ? (
                       <div className="dca-check" title="定投是系统按净值或交易日自动记下的，公布净值不能证明那天真的扣了款">
                         <span className={h.dca_status === 'checked' ? 'tag' : 'tag tag-pending'}>

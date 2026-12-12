@@ -1189,7 +1189,8 @@ class TestR26FinalClosure:
 
         item = {"code": "000001", "name": "微量尾仓", "shares": Decimal("0.001"),
                 "cost": Decimal("1"), "total_cost": Decimal("0.00100000"), "history": []}
-        buy_fund(item, shares=Decimal("0.01"), nav=Decimal("1"), fee_rate=Decimal("0"))
+        # 这条测同日清仓精度；固定买入日，否则测试时钟越过卖出日就变成倒序补录。
+        buy_fund(item, shares=Decimal("0.01"), nav=Decimal("1"), fee_rate=Decimal("0"), buy_date="2026-07-20")
         assert item["total_cost"] == Decimal("0.01100000")
         sell_fund(item, SimpleNamespace(
             all=True, percent=None, shares=None, nav=Decimal("1"),

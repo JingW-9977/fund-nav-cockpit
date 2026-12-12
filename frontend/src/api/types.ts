@@ -215,6 +215,12 @@ export interface DcaPlan {
   day?: number
 }
 
+export interface CostReview {
+  deferred: string[]
+  late: string[]
+  revision: string
+}
+
 /** dashboard.watchlist 的单只基金(轻量,不跑估值)。 */
 export interface WatchlistFund {
   code: string
@@ -235,6 +241,8 @@ export interface WatchlistFund {
   tags: string[]
   group: string
   dca: DcaPlan | null
+  cost_review?: CostReview | null
+  cost_review_invalid?: boolean
 }
 
 export interface WatchlistPayload {

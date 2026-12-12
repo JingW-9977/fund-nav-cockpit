@@ -180,6 +180,8 @@ class FundUpdatePayload(BaseModel):
     # 依据的「当前持仓」。保存时与盘上不一致(别处买卖、定投 / 在途落账、另一设备改过)即 409,不拿旧依据
     # 覆盖新持仓。不传 = 不校验(旧客户端照常)。
     expected: dict | None = None
+    # 只在用户核对过延迟记账清单、明确确认本次持仓已包括实际扣款时传入。
+    cost_review_revision: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
 
     @model_validator(mode='after')
     def check_cost_source(self):

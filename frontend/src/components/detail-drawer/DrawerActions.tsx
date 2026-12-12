@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, api } from '../../api/client'
-import type { Position } from '../../api/types'
+import type { CostReview, Position } from '../../api/types'
 import { useAuth } from '../AuthContext'
 import BuyModal from '../BuyModal'
 import SellModal from '../SellModal'
@@ -14,6 +14,7 @@ interface Props {
   code: string
   name: string
   position: Position | null
+  costReview?: CostReview | null
   /** v1.15.3:删除会一并移除的在途申购 / 赎回(没有在途为 null)。 */
   pendingNote?: string | null
   /** 买/卖/调整/编辑完成后通知父组件 reload —— v1.6.18 #10:父组件原地刷新数据,抽屉保持打开。 */
@@ -30,7 +31,7 @@ interface Props {
 }
 
 /** 基金详情底部记账操作与弹窗；系统级基准维护仅向已确认的管理员开放。 */
-export default function DrawerActions({ code, name, position, pendingNote = null, onChanged, onDeleted, groups, currentAnchor = '', officialNav }: Props) {
+export default function DrawerActions({ code, name, position, costReview, pendingNote = null, onChanged, onDeleted, groups, currentAnchor = '', officialNav }: Props) {
   // v1.9.4 #3:read_only 隐藏全部写操作(后端 web/auth.py 一律 403,入口留着是死路)
   const { canWrite, ready, isAdmin } = useAuth()
   const [action, setAction] = useState<'buy' | 'sell' | 'adjust' | 'delete' | 'edit' | 'anchor' | null>(null)
@@ -137,7 +138,7 @@ export default function DrawerActions({ code, name, position, pendingNote = null
         <SellModal code={code} name={name} shares={position?.shares ?? null} onClose={() => setAction(null)} onDone={handleDone} />
       ) : null}
       {action === 'adjust' ? (
-        <SetPositionModal code={code} name={name} position={position} officialNav={officialNav} onClose={() => setAction(null)} onDone={(summary) => handleDone(summary)} />
+        <SetPositionModal costReview={costReview} code={code} name={name} position={position} officialNav={officialNav} onClose={() => setAction(null)} onDone={(summary) => handleDone(summary)} />
       ) : null}
       {action === 'edit' ? (
         <FundMetaModal code={code} name={name} groups={groups} onClose={() => setAction(null)} onSaved={() => handleDone(`✓ 已更新基金信息 ${name}`)} />

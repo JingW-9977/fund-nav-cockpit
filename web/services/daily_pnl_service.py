@@ -26,7 +26,7 @@ from core.safe_num import safe_finite, strict_finite
 # Decimal 算术不溢出(1e310 份额是合法有限值),但 float(Decimal) 会静默成 inf,再到
 # DecimalJSONResponse(allow_nan=False)炸成 500。非有限 → None(缺值留空,不按 0)。
 from core.timeutil import parse_ymd
-from core.valuation import display_evidence, holding_basket, nav_alignment, overnight_identity, regions
+from core.valuation import display_evidence, holding_basket, nav_alignment, official_sanity, overnight_identity, regions
 from core.valuation import overseas_sessions as osx
 from core.valuation import shadow as valuation_shadow
 from web.decimal_utils import D
@@ -800,7 +800,7 @@ def _official_per_share_delta(act, *, nav_override=None):
     delta = actual_nav - base_nav
     rate = strict_decimal(act.get("rate")) if act.get("rate") is not None else None
     distribution_adjustment = _D_ZERO
-    if rate is not None:
+    if rate is not None and official_sanity.pnl_rate_basis(act) != "nav":
         try:
             implied_pct = delta / base_nav * _D_HUNDRED
             if abs(implied_pct - rate) > Decimal("0.05"):

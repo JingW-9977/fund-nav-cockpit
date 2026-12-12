@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from fastapi import HTTPException
 
 from core import funds_schema, redeem_fee
 from core.engine.monitor import LiveMonitorEngine
@@ -230,11 +231,12 @@ def test_pending_entry_locks_rate_and_basis_and_passes_schema():
     funds_schema.checked(funds_schema.PendingSell, entry, what="pending_sells 条目")
 
 
-def test_backdated_sell_before_later_buy_falls_back():
-    # 补录 10-10 的卖出，但老批次不够、要动用 10-16 才买的份额 → 批次晚于成交日，整笔兜底
+def test_backdated_sell_before_later_buy_is_rejected_before_fee_calculation():
+    # 后发生的买入已影响平均成本，不能靠兜底费率放行。
     item = _item([_buy("2026-10-01", "10"), _buy("2026-10-16", "100")], "110", created="2026-10-01")
-    fee = sell_fund(item, _payload("2026-10-10", shares="50"), schedule=S_990101)["fee"]
-    assert fee.basis == "generic_first_buy"
+    with pytest.raises(HTTPException, match="成本") as exc:
+        sell_fund(item, _payload("2026-10-10", shares="50"), schedule=S_990101)
+    assert exc.value.status_code == 409 and item["shares"] == D("110")
 
 
 # ── 服务层：锁外取表、出网前锁定提交时刻、响应字段 ────────────────────────────

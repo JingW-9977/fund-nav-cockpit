@@ -99,6 +99,7 @@ export default function FundsModals(p: Props) {
         <DetailDrawer
           key={p.selected.code}
           fund={p.selected}
+          costReview={p.watchMeta?.[p.selected.code]?.cost_review}
           position={p.posMap[p.selected.code] ?? null}
           pendingDeleteNote={pendingDeleteNote(p.posMap[p.selected.code], p.watchMeta?.[p.selected.code])}
           onClose={p.onCloseDrawer}
@@ -130,6 +131,7 @@ export default function FundsModals(p: Props) {
           code={posForm.code}
           name={posForm.name}
           create={posForm.create}
+          costReview={posForm.create ? null : p.watchMeta?.[posForm.code]?.cost_review}
           group={posForm.group}
           officialNav={posForm.officialNav}
           position={posForm.create ? null : p.posMap[posForm.code] ?? null}

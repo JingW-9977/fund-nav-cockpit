@@ -106,8 +106,11 @@ class TestServicesReadFundTableViews:
         assert out == expected
         assert out[0] is rows[0]                      # ok 行仍是原对象(就地语义不变)
 
-    def test_earnings_funds_matches_retired_chain(self, no_row_predicates):
-        rows = _raw()
+    def test_earnings_funds_matches_retired_chain_only_for_complete_input(self, no_row_predicates):
+        # 收益日历会永久记账：保留缺名兜底，但不能把隔离后的子集当成完整输入。
+        with pytest.raises(earnings_service._IncompleteHistory):
+            earnings_service.earnings_funds(FakeStore(funds=_raw()))
+        rows = _raw()[:3]
         expected = official_nav_history._relevant_funds(fund_sanitizer.project_fund_list(rows))
         assert expected, "相关基金为空 = 用例空跑"
         assert earnings_service.earnings_funds(FakeStore(funds=rows)) == expected

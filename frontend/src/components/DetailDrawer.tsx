@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { Position, ValuationFund } from '../api/types'
+import type { CostReview, Position, ValuationFund } from '../api/types'
 import NavChart from './NavChart'
 import HoldingsPanel from './HoldingsPanel'
 import EstimateDecisionSection from './detail-drawer/EstimateDecisionSection'
@@ -20,6 +20,7 @@ type InitialTab = DrawerTab | 'auto'
 interface Props {
   fund: ValuationFund | null
   position?: Position | null
+  costReview?: CostReview | null
   /** v1.15.3:删除确认里的在途提示(没有在途为 null)。 */
   pendingDeleteNote?: string | null
   onClose: () => void
@@ -43,7 +44,7 @@ interface Props {
  *  v1.6.8 P1-4:从 541 行薄到 ~80 行 —— 子组件全部在 ./detail-drawer/ 目录,
  *  本组件负责抽屉结构、报价、标签切换，以及误差和交易记录入口，
  *  其它内容委托给 EstimateDecisionSection / DailyPnlPanel / DrawerActions / FundErrorHistory。 */
-export default function DetailDrawer({ fund, position, pendingDeleteNote = null, onClose, onChanged, onDeleted, refreshVersion = 0, fundsRevision = null, initialTab = 'auto', groups, bookedDate }: Props) {
+export default function DetailDrawer({ fund, position, costReview, pendingDeleteNote = null, onClose, onChanged, onDeleted, refreshVersion = 0, fundsRevision = null, initialTab = 'auto', groups, bookedDate }: Props) {
   // v1.6.14 P0 #5 / codex P0 #1:默认 tab 持仓→「我的收益」、自选→「业绩走势」= 'auto'(详情入口缺省)。
   //   卡片「走势」显式传 'chart' → 即便持仓也直达业绩走势(不被 auto 改写);「重仓」传 'hold' 同理。
   const [dtab, setDtab] = useState<DrawerTab>(() => (initialTab === 'auto' ? (position ? 'mine' : 'chart') : initialTab))
@@ -120,9 +121,13 @@ export default function DetailDrawer({ fund, position, pendingDeleteNote = null,
           ) : null}
         </div>
 
-        <DrawerActions code={fund.code} name={fund.name} position={position ?? null} pendingNote={pendingDeleteNote ?? null} currentAnchor={fund.anchor_code ?? ''} onChanged={handleChanged} onDeleted={onDeleted} groups={groups} officialNav={officialNavOf(fund)} />
+        <DrawerActions costReview={costReview} code={fund.code} name={fund.name} position={position ?? null} pendingNote={pendingDeleteNote ?? null} currentAnchor={fund.anchor_code ?? ''} onChanged={handleChanged} onDeleted={onDeleted} groups={groups} officialNav={officialNavOf(fund)} />
 
         <div className="drawer-scroll">
+        {costReview ? <div className="form-error" role="status">
+          {costReview.deferred.length ? `定投记账待核对 · ${costReview.deferred.join('、')}。后续记账暂缓，不影响渠道扣款。` : null}
+          {costReview.late.length ? `${costReview.late.join('、')} 的买入已入账。相关卖出收益和剩余持仓成本待核对，受影响的卖出已在交易记录里标出。` : null}
+        </div> : null}
         {/* v1.6.14 P0 #5:可操作内容(我的收益/业绩/重仓 tabs)提到顶,误差与交易记录默认折叠,
             不再首屏压一大段候选源/误差(移动端尤其压迫)。 */}
         <div className="dt-tabs">

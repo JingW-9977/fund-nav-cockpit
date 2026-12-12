@@ -1,6 +1,6 @@
 """v1.13.9 阶段 C 第一批 C1:子步抽取行为逐字不变。
 
-- `official_fetch.parse_official_records` 与 v1.13.8 `get_actual_nav` 内联整理逻辑逐键逐值一致
+- `official_fetch.parse_official_records` 除缺失的分红证据外，与 v1.13.8 `get_actual_nav` 内联整理逻辑逐键逐值一致
   (下方 `_legacy_parse` 是 main `b46ad613` 的原样副本,只为对照;不要随实现改它);
 - `get_actual_nav` 的缓存 / 去重日志 / 磁盘回退顺序不变;
 - `nav_confirm_log.plan_events` 不改传入账本,且 plan + apply 与 v1.13.8 `observe_batch` 写盘结果逐字节一致
@@ -86,6 +86,11 @@ _RECORD_CASES = {
 def test_parse_matches_legacy_inline_logic(name):
     records = _RECORD_CASES[name]
     expected = _legacy_parse(copy.deepcopy(records))
+    # 旧对照组保持原样，仅明确剔除旧逻辑从缺失字段推断的两种证据。
+    if "FHFCZ" not in records[0]:
+        expected[0].pop(official_sanity.NAV_EVENT_KEY, None)
+    if "LJJZ" not in records[0]:
+        expected[0].pop("prev_ljjz", None)
     actual = official_fetch.parse_official_records(copy.deepcopy(records))
     assert actual == expected
     # 键顺序也一致(下游 json 落盘与 same_persisted 依赖它)
@@ -177,7 +182,10 @@ def fake_nav(monkeypatch):
 def test_get_actual_nav_returns_parsed_result_and_caches(fake_nav):
     engine = LiveMonitorEngine()
     got = engine.get_actual_nav("000001")
-    assert got == _legacy_parse(copy.deepcopy(fake_nav["records"]))[0]
+    expected, _ = _legacy_parse(copy.deepcopy(fake_nav["records"]))
+    assert expected.pop(official_sanity.NAV_EVENT_KEY) is False
+    assert got == expected
+    assert official_sanity.nav_event(got) is False  # 两日累计净值仍可核实普通日
     assert engine._nav_cache.get("000001") is got
     # 5 min 短 TTL 内第二次直接命中进程缓存,不再出网
     assert engine.get_actual_nav("000001") is got
@@ -467,3 +475,42 @@ def test_plan_events_invalid_today_is_empty(today):
     _pre, acts = SCENARIOS["first_seen"]
     plan = ncl.plan_events({}, acts, today)
     assert plan.baseline == {} and plan.events_by_code == {} and plan.appended == 0
+
+
+@pytest.mark.parametrize("payout,expected", [("0.10", True), ("", False)])
+def test_corrected_prior_day_has_independent_internal_evidence(payout, expected):
+    rows = [_rec("2026-10-12", "0.91"), _rec("2026-10-09", "0.9", "0", FHFCZ=payout, FHFCBZ=""),
+            _rec("2026-10-08", "1")]
+    act, _ = official_fetch.parse_official_records(rows)
+    assert act[official_window.PREV_EVENT_KEY] is expected
+    assert official_window.PREV_EVENT_KEY not in official_window.public_actual(act)
+    funds = {"A": {"last_seen_date": "2026-10-09", "last_seen_nav": "1.01", "last_seen_basis": "nav",
+                   "events": [_ev("2026-10-09", "2026-10-09", "1.01", "1", 1, rate_basis="nav")]}}
+    revision = ncl.plan_events(funds, {"A": act}, TODAY).events_by_code["A"][0]
+    assert ncl._per_share_delta(revision) == (Decimal("0") if expected else Decimal("-0.1"))
+
+
+@pytest.mark.parametrize("fields", [{}, {"FHFCZ": None, "FHFCBZ": None}, {"FHFCBZ": "0"}])
+def test_missing_distribution_fields_use_real_cumulative_nav(fields):
+    from web.services.daily_pnl_service import _official_per_share_delta
+
+    rows = [_rec("2026-10-12", "0.90", "0", ljjz="1", **fields),
+            _rec("2026-10-09", "1", "0", ljjz="1", **fields)]
+    act, _ = official_fetch.parse_official_records(rows)
+    assert official_sanity.NAV_EVENT_KEY not in act and official_window.PREV_EVENT_KEY not in act
+    assert official_sanity.nav_event(act) is True
+    assert _official_per_share_delta(act) * 1000 == 0
+    prior = {"A": {"last_seen_date": "2026-10-09", "last_seen_nav": "1", "events": []}}
+    plan = ncl.plan_events(prior, {"A": act}, TODAY)
+    assert ncl._per_share_delta(plan.events_by_code["A"][0]) == 0
+    rows[0].update(FHFCZ="0.10", FHFCBZ="")
+    confirmed, _ = official_fetch.parse_official_records(rows)
+    assert ncl.plan_events(plan.baseline, {"A": confirmed}, TODAY).appended == 0
+
+
+def test_no_synthetic_cumulative_evidence_when_latest_ljjz_missing():
+    records = [_rec("2026-10-12", "0.90", "0"), _rec("2026-10-09", "1", "0", ljjz="1")]
+    records[0].pop("LJJZ")
+    act, _ = official_fetch.parse_official_records(records)
+    assert official_sanity.nav_event(act) is None
+    assert act["ljjz"] == act["nav"]
