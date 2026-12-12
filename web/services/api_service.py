@@ -558,7 +558,8 @@ def get_watchlist_payload(store, *, _snapshot=None):
             "tags": merged_tags(item, strategy=strat),
             "group": item.get("group") or "",
             "dca": item.get("dca"),
-            **({"cost_review": cost_order.review_status(item)} if item.get("cost_review") else {}),
+            **({"cost_review_invalid": True} if cost_order.review_invalid(item) else
+               {"cost_review": cost_order.review_status(item)} if "cost_review" in item else {}),
         })
     record_stage("watchlist_project", stage_elapsed_ms(projection_started))
     return {"funds": funds}

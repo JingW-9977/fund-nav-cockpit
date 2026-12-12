@@ -39,6 +39,15 @@ test.describe('DetailDrawer 交易记录 details(v1.6.37)', () => {
     })
   })
 
+  test('损坏的核对记录显示异常原因并保留其他基金页面', async ({ page }) => {
+    const payload = structuredClone(dashboardPayload)
+    Object.assign(payload.watchlist.funds[0], { cost_review_invalid: true })
+    await page.route('**/api/dashboard*', route => route.fulfill({ json: payload }))
+    await page.goto('/')
+    await expect(page.getByText(/成本核对记录异常/)).toBeVisible()
+    await expect(page.getByRole('button', { name: '核对持仓' })).toHaveCount(0)
+  })
+
   test('定投补记冲突在持仓页持续可见，打开核对仍需明确确认', async ({ page }) => {
     const payload = structuredClone(dashboardPayload)
     const watch = payload.watchlist.funds.find(row => row.code === '000001')!

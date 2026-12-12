@@ -219,6 +219,8 @@ def void(item, day, today: str | None = None) -> dict:
         raise DcaRecordError(f"{target} 没有定投自动记下的记录", 404)
     settled = [row for field, row in rows if field == "history"]
     pending = [(field, row) for field, row in rows if field != "history"]
+    if cost_order.review_invalid(item):
+        raise DcaRecordError("成本核对记录异常，不能自动撤销")
     # 撤销记录本身读不懂(显式 null / 不是列表 / 有坏日期)时,任何修改之前整体拒绝(Review R2),不覆盖它
     if not voided_days(item)[1]:
         raise DcaRecordError("撤销记录 dca_voided 读不懂,不能自动撤销;需先人工修好该字段")

@@ -1256,6 +1256,9 @@ class LiveMonitorEngine:
         # 先扫出 gap 情形需要精确取价的 (code, sd_digits, sd_dash) 去重列表(纯判断、不抓网络)
         need = {}  # (code, sd) -> 规范 YYYY-MM-DD,去重
         for item in fund_list:
+            if cost_order.review_invalid(item):
+                # 核对记录需要人工修复，保留原队列，不消耗行情失败重试次数。
+                continue
             # v1.9.23 R5 codex R3:pending 容器在磁盘上可以是任意 JSON 类型(行级 sanitizer
             #   只管到 dict + code/name,管不到子容器)。旧写法 `item.get("pending_sells") or [...]`
             #   在容器为 int 时直接 TypeError,把整轮预取(继而整轮结算)打挂。
@@ -1371,6 +1374,9 @@ class LiveMonitorEngine:
         dirty = False
         today_settle = re.sub(r"\D", "", str(today_bjt()))[:8]
         for item in fund_list:
+            if cost_order.review_invalid(item):
+                # 核对记录需要人工修复，保留原队列，不消耗行情失败重试次数。
+                continue
             # ☠ v1.9.23 R5 codex R3(本轮唯一**数据损坏**风险,不只是 500):
             #   pending 容器在磁盘上可以是任意 JSON 类型。旧写法 `item.get("pending_sells", [])`
             #   在容器是 **dict** 时,`for ps in pending_list` 迭代出的是 **key 字符串** →
@@ -1668,6 +1674,9 @@ class LiveMonitorEngine:
         dirty = False
         today_settle = re.sub(r"\D", "", str(today_bjt()))[:8]
         for item in fund_list:
+            if cost_order.review_invalid(item):
+                # 核对记录需要人工修复，保留原队列，不消耗行情失败重试次数。
+                continue
             # ☠ 同 _settle_pending_sells 的 fail-closed 口径(见那里的长注释):容器非 list
             #   一律跳过该基金结算、原样保留字段、不归档其内容。
             #   买入侧的数据损坏面更大 —— history 追加在 shares/cost 提交**之后**,

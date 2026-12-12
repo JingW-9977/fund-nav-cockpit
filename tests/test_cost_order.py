@@ -80,3 +80,19 @@ def test_old_out_of_order_history_cannot_reverse_cost():
     item["history"].append({"type": "sell", "date": "2026-01-09", "shares": "10", "nav": "1"})
     with pytest.raises(dca_records.DcaRecordError):
         dca_records.void(item, "2026-01-12")
+
+
+@pytest.mark.parametrize("invalid", [None, [], {"late": ["bad"]}])
+def test_unreadable_review_never_exhausts_pending_retries(invalid):
+    row = holding()
+    _enqueue_pending_buy(row, "100", 0, "2026-01-09")
+    sell(row, "2026-01-12", None)
+    row["cost_review"] = invalid
+    before = deepcopy(row)
+    engine = LiveMonitorEngine()
+    cache = {"000001": {"actual": {"date": "2026-01-12", "base_date": "2026-01-09",
+                                    "nav": "2", "base_nav": "2"}}}
+    for _ in range(10):
+        assert engine._settle_pending_buys([row], cache) == ([], False)
+        assert engine._settle_pending_sells([row], cache) == ([], False)
+    assert row == before

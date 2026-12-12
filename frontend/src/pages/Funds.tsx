@@ -325,7 +325,12 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
         </div>
       ) : null}
 
-      {Object.entries(watchMeta).map(([code, meta]) => meta.cost_review ? (
+      {Object.entries(watchMeta).map(([code, meta]) => meta.cost_review_invalid ? (
+        <div key={code} className="form-error" role="alert">
+          <b>{meta.name || code} · 成本核对记录异常</b>{' '}
+          这只基金的定投记账和在途结算暂缓，原记录已保留。修复核对记录后会继续处理，不影响渠道扣款。
+        </div>
+      ) : meta.cost_review ? (
         <div key={code} className="form-error" role="status">
           <b>{meta.name || code} · 成本待核对</b>{' '}
           {meta.cost_review.deferred.length ? `从 ${meta.cost_review.deferred[0]} 起定投补记与卖出冲突，这只基金暂缓自动记账，不影响渠道扣款。` : null}

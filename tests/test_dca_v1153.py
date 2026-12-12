@@ -209,3 +209,24 @@ def test_cost_conflict_survives_restart_and_only_confirmed_days_are_skipped(env,
     latest = _rows(store)["000001"]
     assert "cost_review" not in latest and latest["dca_last"] == days[-1]
     assert [h["date"] for h in latest["history"] if h.get("src") == "dca"] == [days[-1]]
+
+
+@pytest.mark.parametrize("damaged", [None, [], "bad", {}, {"late": "bad"}, {"deferred": [None]}])
+def test_invalid_cost_review_only_holds_one_fund(env, monkeypatch, damaged):
+    from web.services import api_service
+
+    rows = _two_funds()
+    rows[0]["dca"] = {"amount": "300.00", "freq": "daily"}
+    rows[0]["cost_review"] = damaged
+    store = _store(rows)
+    before = _rows(store)["000001"]
+    monkeypatch.setattr(dca, "FETCHER", SimpleNamespace(
+        get_nav_range=lambda *a, **k: _nav("2026-05-20", "2026-05-21", value="3.1")))
+    for execute in (False, True):
+        assert dca._process_user(store, SimpleNamespace(execute=execute, code=None, user=None)) == 1
+    first, other = _rows(store).values()
+    assert first == before
+    assert other["dca_last"] == "2026-05-21" and len(other["history"]) == 2
+    first_view, other_view = api_service.get_watchlist_payload(store)["funds"]
+    assert first_view["cost_review_invalid"] is True and "cost_review" not in first_view
+    assert not other_view.get("cost_review_invalid")

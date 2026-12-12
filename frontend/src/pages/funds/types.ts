@@ -9,6 +9,7 @@ export interface WatchMeta {
   group: string
   dca: DcaPlan | null
   cost_review?: CostReview | null
+  cost_review_invalid?: boolean
   /** 估值行缺失时给 fallbackRow 保留区域/QDII 语义。 */
   region?: string | null
   // v1.8.3:市场分组视图系统桶(全量自选口径)—— 给估值缺失的兜底行回退落桶,见 market.ts marketGroupOf。

@@ -113,6 +113,7 @@ export function useFundsData() {
           name: w.name, has_position: w.has_position, desc: w.desc,
           tags: w.tags ?? [], group: w.group ?? '', dca: w.dca ?? null,
           cost_review: w.cost_review,
+          cost_review_invalid: w.cost_review_invalid,
           region: w.region ?? null,
           market_group: w.market_group ?? undefined,
           pending_buy_count: w.pending_buy_count ?? undefined,

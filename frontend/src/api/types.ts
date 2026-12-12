@@ -242,6 +242,7 @@ export interface WatchlistFund {
   group: string
   dca: DcaPlan | null
   cost_review?: CostReview | null
+  cost_review_invalid?: boolean
 }
 
 export interface WatchlistPayload {

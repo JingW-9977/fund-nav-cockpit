@@ -51,7 +51,7 @@ def may_reverse(item, history, settled, day):
     """只允许撤销最后一次成本增加。旧流水无可靠顺序时保留日期保护，额外拒绝倒序。"""
     seq = min(map(sequence, settled))
     checked = item.get("cost_checked_seq")
-    if item.get("cost_review") or (checked is not None and (type(checked) is not int or seq <= checked)):
+    if "cost_review" in item or (checked is not None and (type(checked) is not int or seq <= checked)):
         return False
     pending = _sales(item)
     if any(not sequence(row) or sequence(row) >= seq for row in pending):
@@ -71,29 +71,43 @@ def may_reverse(item, history, settled, day):
     return True
 
 
+def review_invalid(item):
+    """字段缺失表示无需核对。显式空值、非列表、未知键及无有效日期的记录都不能覆盖。"""
+    if not isinstance(item, dict):
+        return True
+    if "cost_review" not in item:
+        return False
+    review = item["cost_review"]
+    if not isinstance(review, dict) or set(review) - {"deferred", "late"}:
+        return True
+    for days in review.values():
+        if not isinstance(days, list) or any(not parse_ymd(day) for day in days):
+            return True
+    return not any(review.values())
+
+
 def note_review(item, kind, days):
     """记录待核对的日期。只保存事实，不在重新扫描时自动抹除提示。"""
+    if review_invalid(item):
+        raise ValueError("成本核对记录异常")
     review = item.setdefault("cost_review", {})
     review[kind] = sorted(set(review.get(kind, ())).union(days))
 
 
 def review_status(item):
     """给持仓页和调整弹窗的同一份日期清单。校验值防止用旧弹窗确认新问题。"""
-    review = item.get("cost_review")
-    if not isinstance(review, dict):
+    if "cost_review" not in item or review_invalid(item):
         return None
-    result = {}
-    for kind in ("deferred", "late"):
-        days = review.get(kind, [])
-        if not isinstance(days, list) or any(not parse_ymd(day) for day in days):
-            return None
-        result[kind] = days
+    review = item["cost_review"]
+    result = {kind: review.get(kind, []) for kind in ("deferred", "late")}
     raw = json.dumps([item.get("code"), result, next_sequence(item)], sort_keys=True).encode()
     return {**result, "revision": hashlib.sha256(raw).hexdigest()}
 
 
 def confirm_review(item):
     """用户已显式核对列出的日期和当前持仓。只占用这些日期，不替用户造流水或跳过游标。"""
+    if review_invalid(item):
+        raise ValueError("成本核对记录异常")
     dates = item["cost_review"].get("deferred", [])
     if dates:
         item["dca_accounted"] = sorted(set(item.get("dca_accounted", ())).union(dates))

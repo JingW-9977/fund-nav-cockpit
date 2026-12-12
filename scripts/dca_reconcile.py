@@ -372,7 +372,8 @@ def _segment_fires(segments, last, upper, shift):
 def _deferred_dates(item, result):
     """同一游标不能跳过冲突日。把受影响的整批日期列出，供持仓页逐日核对。"""
     due = sorted({row["date"] for row in result["planned"] + (result.get("pending") or [])})
-    if due and (item.get("cost_review", {}).get("deferred") or cost_order.crosses_cost(item, due[0])):
+    if due and (cost_order.review_invalid(item) or item.get("cost_review", {}).get("deferred")
+                or cost_order.crosses_cost(item, due[0])):
         return due
     return []
 
@@ -467,6 +468,8 @@ def compute_planned(item, nav_records, fee_rate=_FEE, today_str=None, anchor=Non
         return {"anchor_only": False, "planned": [], "pending": [], "new_last": last, "need_opening": False,
                 "gap": False, "invalid": why}
 
+    if cost_order.review_invalid(item):
+        return _invalid("成本核对记录异常，保留原记录和定投进度")
     prev, prev_bad = _prev_segments(item)
     if prev_bad:
         return _invalid(prev_bad)
@@ -740,6 +743,10 @@ def _process_user(store, args) -> int:
     for code, (item, _nav, result) in plans.items():
         # 展示名走真源兜底:name 缺失 / 全空白 / 非字符串时回落 code,不在报告里糊一串空白
         name = display_name_or_code(item)
+        if cost_order.review_invalid(item):
+            logger.warning("%s 成本核对记录异常，仅跳过这只基金", code)
+            _fail(code, "成本核对记录异常")
+            continue
         if result.get("invalid"):
             print(f"[{code} {name}] ⚠ 定投计划无效:{result['invalid']} —— 跳过(请在「定投计划」补全后再跑)")
             _fail(code, "定投计划无效")
