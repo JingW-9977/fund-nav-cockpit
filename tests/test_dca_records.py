@@ -231,3 +231,36 @@ def test_unreadable_applied_date_refuses_void():
     with pytest.raises(dca_records.DcaRecordError, match="原定扣款日"):
         dca_records.void(item, "2026-11-12", today="2026-11-13")
     assert len(item["history"]) == 2 and "dca_voided" not in item
+
+
+@pytest.mark.parametrize("field", ["pending_buys", "failed_pending_buys"])
+def test_void_protects_landing_while_earlier_prediction_exists(field):
+    from core.engine.monitor import LiveMonitorEngine
+
+    older = {"src": "dca_prediction", "buy_date": "2026-10-06", "buy_amount": "100", "fee_rate": "0"}
+    current = dict(older, buy_date="2026-10-08")
+    item = _item(dca_last="2026-10-12", pending_buys=[current])
+    item.setdefault(field, []).append(older)
+    dca_records.void(item, "2026-10-08", today="2026-10-12")
+    assert item["dca_voided"] == ["2026-10-08"]
+    row = json.loads(json.dumps(item, default=str))
+    row["pending_buys"] += row.pop("failed_pending_buys", [])
+    cache = {"000001": {"actual": {"date": "2026-10-12", "nav": "1.1"}}}
+    exact = {("000001", "20261006"): ("20261008", Decimal("1"))}
+    before = row["history"][:]
+    drops = []
+    assert LiveMonitorEngine()._settle_pending_buys([row], cache, exact, dropped=drops) == ([], True)
+    assert row["history"] == before and drops == [older] and "pending_buys" not in row
+    assert LiveMonitorEngine()._settle_pending_buys([row], cache, exact) == ([], False)
+
+
+def test_invalid_exclusions_hold_only_predictions_and_manual_buy_can_settle():
+    from core.engine.monitor import LiveMonitorEngine
+
+    manual = {"buy_date": "2026-10-08", "buy_amount": "100", "fee_rate": "0"}
+    pred = dict(manual, src="dca_prediction")
+    row = _item(pending_buys=[pred, manual], dca_voided=["坏日期"])
+    cache = {"000001": {"actual": {"date": "2026-10-08", "nav": "1"}}}
+    msgs, dirty = LiveMonitorEngine()._settle_pending_buys([row], cache)
+    assert dirty and len(msgs) == 1 and row["pending_buys"] == [pred]
+    assert row["shares"] == 300 and "retry_count" not in pred

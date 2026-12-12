@@ -1610,7 +1610,12 @@ class LiveMonitorEngine:
 
     @staticmethod
     def _buy_day_taken(item, pending_list, entry, day, landing):
-        '这只基金在 `day`(YYYYMMDD)这天是否已经有别的买入 → True / False。'
+        """顺延净值日已被占用或已人工撤销返回 True；资料不全返回 None。"""
+        excluded, valid = dca_records.excluded_days(item)
+        if not valid:
+            return None
+        if f"{day[:4]}-{day[4:6]}-{day[6:]}" in excluded:
+            return True
         for row in fund_sanitizer.container_entries(item, fund_sanitizer.FIELD_HISTORY)[0]:
             if isinstance(row, dict) and row.get("type") == "buy":
                 row_day = parse_ymd(row.get("date"))
@@ -1700,6 +1705,7 @@ class LiveMonitorEngine:
             # v1.14.3:本轮要归档进 failed_pending_buys 的条目先收在这里,循环结束后一次写入(容器合法性已在上面校验)
             archived = []
             # 各条在途申购会落在哪一天(顺延之后):定投预判遇休市时用它判断「那天有没有别的申购」,不随队列先后而变
+            excluded, exclusions_valid = dca_records.excluded_days(item)
             landing = self._buy_landing_days(pending_list, act, nav_date, code, exact_navs, today_settle)
             for pb in pending_list:
                 if not isinstance(pb, dict):
@@ -1719,6 +1725,16 @@ class LiveMonitorEngine:
                         raise ValueError(f"buy_date 无法解析: {pb.get('buy_date')!r}")
                     buy_date = buy_date_p.strftime("%Y%m%d")
                     buy_date_dash = buy_date_p.strftime("%Y-%m-%d")
+                    if dca_records.is_dca_pending_row(pb):
+                        if not exclusions_valid:
+                            # 撤销证据损坏不能猜测成功或失败，不消耗重试次数。
+                            remaining.append(pb)
+                            continue
+                        if buy_date_dash in excluded:
+                            dirty = True
+                            if dropped is not None:
+                                dropped.append(pb)
+                            continue
                     wait = settle_wait_reason(today_settle, buy_date, nav_date)
                     if wait:
                         if wait == "nav_day":
@@ -1749,7 +1765,7 @@ class LiveMonitorEngine:
                             dirty = True
                             if dropped is not None:
                                 dropped.append(pb)
-                            logger.info("定投预判 %s 的扣款日 %s 没有净值,顺延日 %s 已有买入,这一笔不记",
+                            logger.info("定投预判 %s 的扣款日 %s 没有净值,顺延日 %s 已有买入或已人工处理,这一笔不记",
                                         disp, buy_date_dash, trade_date_dash)
                             continue
                     # buy_amount / fee_rate 严格解析,失败抛异常进 except 走重试归档(不被 D() 静默兜底成 0)

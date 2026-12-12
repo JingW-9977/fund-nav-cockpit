@@ -2921,6 +2921,27 @@ class TestSettleVanish:
         return {"buy_amount": amount, "fee_rate": "0.0012", "buy_date": day, "src": "dca_prediction",
                 "submitted_at": f"{day}T06:30:00+08:00", "retry_count": 0, "last_error": None, "cutoff_mode": None}
 
+    def test_voided_landing_matches_real_settlement(self, data_root, monkeypatch):
+        monkeypatch.setattr(monitor_mod.FETCHER, "get_settle_nav",
+                            lambda code, settle_date, *, session=None, on_request=None: (
+                                ("2026-10-08", Decimal("1.0934")) if on_request is None or on_request() else None))
+        row = _row(pending_buys=[self._prediction("2026-10-06")], dca_voided=["2026-10-08"])
+        store = _store("alice", [row])
+        _save_cache({CODE: _cache_entry(_disk_act())})
+        h = Harness({CODE: _records()})
+        h.fetch()
+        decision = h.decisions("settle")[0]
+        assert decision["entries"][0]["vanish"]
+        engine = monitor_mod.LiveMonitorEngine()
+        assert engine._try_settle_pending(store.load_funds(), {CODE: _cache_entry(_disk_act())}, store) == []
+        after = store.load_funds()[0]
+        assert not after.get("pending_buys") and not after.get("history")
+        h.clock.advance(1)
+        h.scan()
+        h.clock.advance(1)
+        h.fetch()
+        assert decision["status"] == "match"
+
     def test_dropped_dca_prediction_is_predicted_and_matched_not_missed(self, data_root, monkeypatch):
         # 10-06 休市那天的定投预判 + 10-08 自己的预判;10-06 顺延到 10-08,那天已有申购 → 不记
         monkeypatch.setattr(monitor_mod.FETCHER, "get_settle_nav",

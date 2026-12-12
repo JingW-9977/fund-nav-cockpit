@@ -10,7 +10,7 @@
     之后没有卖出(含在途 / 结算失败的卖出)时允许撤销:删掉这条流水,并把它当初加上的份额与成本减回去。
     之后已有别的交易时,金额已经和后面的交易摊在一起,不能精确倒推,拒绝并提示用「调整持仓」更正。
 
-纯函数、零 IO;调用方持用户锁读改写 funds.json。撤销掉的日期(成交日与顺延前的原定扣款日)记进行级 `dca_voided`(只删已被定投游标越过的旧日期),定投对账把它
+纯函数、零 IO;调用方持用户锁读改写 funds.json。撤销掉的日期(成交日与顺延前的原定扣款日)记进行级 `dca_voided`(只清理游标已越过且没有更早在途预判的日期),定投对账把它
 当作已占用(`scripts/dca_reconcile.py::_occupied_dates`),不会因为游标还没越过(如同只基金另一笔入队失败、游标保留)
 而把这天重新补记。收益日历已固化的日子不改写(固化账本的更正规则另议)。
 
@@ -93,6 +93,38 @@ def voided_days(item) -> tuple[set, bool]:
     return days, ok
 
 
+def excluded_days(item) -> tuple[set, bool]:
+    """自动定投不能再次记入的日期。手工申购独立，不受这张表影响。"""
+    days, ok = voided_days(item)
+    accounted = item.get("dca_accounted", [])
+    if not isinstance(accounted, list):
+        return days, False
+    for value in accounted:
+        day = _day(value)
+        if day is None:
+            return days, False
+        days.add(day)
+    return days, ok
+
+
+def _earliest_prediction(item):
+    """失败归档也可能重新入队。日期或容器读不出时保留全部撤销证据。"""
+    earliest = None
+    for field in _PENDING_FIELDS:
+        entries, ok = container_entries(item, field)
+        if not ok:
+            return ""
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return ""
+            if is_dca_pending_row(entry):
+                day = _day(entry.get("buy_date"))
+                if day is None:
+                    return ""
+                earliest = min(earliest, day) if earliest else day
+    return earliest
+
+
 def _valid_cursor(item, today: str):
     """定投游标(与对账 `normalized_cursor` 同判据):读得出且不在未来才算有效;否则 None。"""
     raw = item.get("dca_last")
@@ -103,14 +135,13 @@ def _valid_cursor(item, today: str):
 
 
 def _remember_voided(item, days, today: str) -> None:
-    """撤销过的日期并进 `dca_voided`(升序去重)。只删已被**有效**定投游标越过的旧日期 —— 对账只补游标之后的
-    日子,这些已不可能被重新补记;游标读不出或在未来(对账会判非法、之后可能被改正)时一个都不删(Review R3)。
-    调用前已由 `void` 核过原值可读。"""
+    """定投游标只约束生成新记录。较早入队的预判仍可能顺延到被撤销的净值日。"""
     existing, _ok = voided_days(item)
     merged = existing | set(days)
     cursor = _valid_cursor(item, today)
     if cursor is not None:
-        merged = {d for d in merged if d > cursor}
+        floor = _earliest_prediction(item)
+        merged = {d for d in merged if d > cursor or (floor is not None and d >= floor)}
     item[VOIDED_KEY] = sorted(merged)
 
 

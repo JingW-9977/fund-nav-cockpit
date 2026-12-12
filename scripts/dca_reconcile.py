@@ -176,14 +176,8 @@ def _occupied_dates(item):
                 _add(e.get("buy_date"))
     # v1.15.3(Review R1 P0):网页上「撤销这笔」撤掉的日子同样占位 —— 游标可能还没越过它(同只基金另一笔
     # 入队失败时游标保留),不占位的话下一轮会把那天实际没扣款的定投重新补回来。字段读不懂同样 fail-closed。
-    voided, voided_ok = dca_records.voided_days(item)
+    voided, voided_ok = dca_records.excluded_days(item)
     taken |= voided
-    # 持仓已按实扣结果整体校准，不能把用户明确核过的几天再加一遍。
-    accounted = item.get("dca_accounted", [])
-    if not isinstance(accounted, list) or any(parse_ymd(d) is None for d in accounted):
-        containers_ok = False
-    else:
-        taken.update(parse_ymd(d).isoformat() for d in accounted)
     if not voided_ok:
         containers_ok = False
     return taken, containers_ok
