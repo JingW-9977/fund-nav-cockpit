@@ -354,6 +354,8 @@ test.describe('Funds summary visual regression', () => {
     await assetBar.locator('.returns-overview-line.is-official').waitFor()
     await expect(assetBar.getByRole('button', { name: '收益明细' })).toBeVisible()
     await expect(assetBar.locator('.returns-footer')).toHaveCount(0)
+    // 将卡片移到视口中间，避免底栏覆盖曲线和日期，截图比对完整卡片。
+    await assetBar.evaluate((el) => el.scrollIntoView({ block: 'center' }))
     await expect(assetBar).toHaveScreenshot('mobile-portfolio-returns.png', { maxDiffPixelRatio: 0.03 })
   })
 

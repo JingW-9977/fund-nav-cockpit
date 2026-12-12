@@ -711,10 +711,10 @@ describe('PortfolioReturnsChart', () => {
     const overview = await screen.findByTestId('portfolio-returns-chart')
     await waitFor(() => expect(within(overview).getByText('+2.31%')).toBeTruthy())
     const official = overview.querySelector('.returns-overview-metrics > .is-official')!
-    expect(official.textContent).toBe('近30日收益（官方）+2.31%+6,284.53')
+    expect(official.textContent).toBe('近30日收益（官方）截至 08-28+2.31%+6,284.53')
     expect(within(official as HTMLElement).getByRole('button', { name: '近30日收益说明' })).toBeTruthy()
     const preview = overview.querySelector('.returns-overview-metrics > .is-preview')!
-    expect(preview.textContent).toBe('含预估+2.32%+6,300.46')
+    expect(preview.textContent).toBe('含预估截至 08-30+2.32%+6,300.46')
     // 收益率 0 ~ 2.51%(含预估 2.32%)→ 步长 1%，最多 5 个刻度且必含 0。
     expect(Array.from(overview.querySelectorAll('.returns-overview-yaxis span')).map((tick) => tick.textContent))
       .toEqual(['0%', '1%', '2%', '3%'])
@@ -916,8 +916,8 @@ describe('PortfolioReturnsChart', () => {
     expect(info.classList.contains('has-notes')).toBe(true)
 
     rerender(<PortfolioReturnsChart dataStatus={{ ...dataStatus, tone: 'waiting' }} />)
-    expect(info.textContent).toContain('状态待看')
-    expect(info.classList.contains('has-notes')).toBe(true)
+    expect(info.textContent).toContain('等待更新')
+    expect(info.classList.contains('has-notes')).toBe(false)
 
     rerender(<PortfolioReturnsChart dataStatus={{ ...dataStatus, label: '持仓数据状态 · 正常', tone: 'ok' }} />)
     expect(info.textContent).toContain('正常')

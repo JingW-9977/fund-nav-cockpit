@@ -67,24 +67,18 @@ export default function FundsSummaryBar(p: Props) {
     <span className="tag tag-pending asset-partial" title={pnlCoverageTitle({ pnlAmt: totalPnl, pnlMissingCount: coverage.pnlMissing })}>部分确认</span>
   ) : null
 
-  // 首页信号收敛:每只持仓在低可信 / 两端缺 / 待更新中最多出现一次。官方滞后本身是
-  // 海外披露的正常等待态,不再笼统叫「风险」。
+  // 「待更新」与工具栏同口径。留意项中的重叠部分明说，不能当作额外的基金相加。
   const dataStatus = deriveSummaryDataStatus(p.rows, p.posMap)
-  const needsAttentionN = dataStatus.lowConfidence + dataStatus.missing
-  const dataStatusParts = [
-    needsAttentionN > 0 ? `留意${needsAttentionN}` : '',
-    dataStatus.waitingUpdate > 0 ? `待更新${dataStatus.waitingUpdate}` : '',
-  ].filter(Boolean)
-  // 标签直接写明统计范围(持仓);紧凑条加「数据」前缀并写全「待更新」，与首页「净值待披露」区分。
-  const dataStatusText = dataStatus.total === 0
-    ? '持仓数据状态 · 正常'
-    : `持仓数据状态 · ${dataStatusParts.join(' · ')}`
-  const compactDataStatusText = `${needsAttentionN > 0 ? `留意${needsAttentionN}` : ''}${needsAttentionN > 0 && dataStatus.waitingUpdate > 0 ? ' · ' : ''}${dataStatus.waitingUpdate > 0 ? `待更新${dataStatus.waitingUpdate}` : ''}`
-  // v1.9.40 UI-SEMANTICS:把统计集合与三档含义写进 tooltip —— 这里只数**当前持仓**
-  // (已清仓虚拟行与未持仓自选不计),每只最多进一档,所以三档相加 = total。
-  const dataStatusTitle = `统计范围:当前持仓 ${dataStatus.total > 0 ? `中有状态的 ${dataStatus.total} 只` : '全部正常'}(每只只计一档)`
-    + ` — 两端缺数 ${dataStatus.missing} 只 · 模型低可信 ${dataStatus.lowConfidence} 只 · 等待官方更新 ${dataStatus.waitingUpdate} 只。`
-  const dataStatusClass = needsAttentionN > 0 ? ' is-risk' : dataStatus.waitingUpdate > 0 ? ' is-waiting' : ' is-ok'
+  const { lowConfidence, missing, waitingUpdate, total } = dataStatus
+  const needsAttentionN = lowConfidence + missing
+  const overlap = needsAttentionN + waitingUpdate - total
+  const waitingText = waitingUpdate ? `待更新${waitingUpdate}` : ''
+  const attentionText = needsAttentionN
+    ? `${overlap === needsAttentionN ? '其中' : ''}${missing ? '留意' : '低可信'}${needsAttentionN}` : ''
+  const overlapText = overlap > 0 && overlap < needsAttentionN ? `重合${overlap}` : ''
+  const dataStatusText = `持仓数据状态 · ${[waitingText, attentionText, overlapText].filter(Boolean).join(' · ') || '正常'}`
+  const dataStatusTitle = `全账户持仓中有状态的 ${total} 只，等待官方更新 ${waitingUpdate} 只，缺数 ${missing} 只，模型低可信 ${lowConfidence} 只。`
+    + (overlap ? `需留意的基金中有 ${overlap} 只也在等待更新。` : '')
   const dataStatusTone = needsAttentionN > 0 ? 'risk' : dataStatus.waitingUpdate > 0 ? 'waiting' : 'ok'
 
 
@@ -150,8 +144,11 @@ export default function FundsSummaryBar(p: Props) {
           </span>
         </span>
         {dataStatus.total > 0 ? (
-          <span className={`asset-status asset-compact-status${dataStatusClass}`} title={dataStatusTitle}>
-            <span className="asset-compact-status-k">数据</span>{compactDataStatusText}
+          <span className="asset-status asset-compact-status" title={dataStatusTitle}>
+            <span className="asset-compact-status-k">全账户持仓</span>
+            {waitingText && <span>{waitingText}</span>}
+            {attentionText && <span className="asset-attention">{attentionText}</span>}
+            {overlapText && <span>{overlapText}</span>}
           </span>
         ) : (
           <span
@@ -226,7 +223,7 @@ export default function FundsSummaryBar(p: Props) {
           refreshVersion={p.refreshVersion}
           dataStatus={p.pending ? undefined : {
             label: `全账户${dataStatusText}`,
-            detail: `全账户 · ${dataStatusTitle}`,
+            detail: dataStatusTitle,
             tone: dataStatusTone,
             freshness: `${p.cached ? '缓存' : '实时'}${p.lastFetched ? ` ${fmtHMS(p.lastFetched)}` : ''}${p.elapsedMs != null ? ` · 服务端 ${p.elapsedMs}ms` : ''}`,
             freshnessKind: p.cached ? 'cache' : 'live',

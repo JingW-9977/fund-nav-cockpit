@@ -1212,8 +1212,8 @@ export default function PortfolioReturnsChart({
     notes.push({ key: 'common-point-incomplete', label: '共同日期收益不完整', detail: '共同官方截止日的服务端累计收益率或收益金额缺失，对应顶部指标保持留空。' })
   }
   const dataNoteCount = notes.length
-  const dataStatusNeedsAttention = Boolean(dataStatus && dataStatus.tone !== 'ok')
-  let dataNoteLabel = dataStatusNeedsAttention ? '状态待看' : '正常'
+  const dataStatusNeedsAttention = dataStatus?.tone === 'risk'
+  let dataNoteLabel = dataStatusNeedsAttention ? '状态待看' : dataStatus?.tone === 'waiting' ? '等待更新' : '正常'
   if (!visiblePayload) dataNoteLabel = error ? '未能加载' : '加载中'
   else if (dataNoteCount > 0) dataNoteLabel = `${dataNoteCount}项`
   else if (error || visiblePayload.refresh?.state === 'error') dataNoteLabel = '上次数据'
@@ -1337,10 +1337,16 @@ export default function PortfolioReturnsChart({
                   <span>近30日收益<span className="official-suffix">（官方）</span></span>
                   <InfoTip label="近30日收益" text={'资金流调整后的时间加权收益率与累计收益金额，只用官方净值。' + (overviewGeom?.lineGuide ?? '')} />
                 </span>
+                {overviewPayload?.as_of && (overviewOfficialPnl != null || overviewOfficialReturn != null) && (
+                  <small className="metric-asof">截至 {md(overviewPayload.as_of)}</small>
+                )}
                 {overviewMetric(overviewOfficialPnl, overviewOfficialReturn)}
               </div>
-              <div className={overviewGeom?.preview ? 'is-preview has-line' : 'is-preview'} title="近30日累计收益加上最新预估">
+              <div className={overviewGeom?.preview ? 'is-preview has-line' : 'is-preview'} title="在最近的累计收益上加计预估，起点可能包含部分披露的收益">
                 <span>含预估</span>
+                {overviewPayload?.preview?.date && (overviewEstimatedPnl != null || overviewEstimatedReturn != null) && (
+                  <small className="metric-asof">截至 {md(overviewPayload.preview.date)}</small>
+                )}
                 {overviewMetric(overviewEstimatedPnl, overviewEstimatedReturn, overviewPayload ? '暂无新增预估' : undefined)}
               </div>
               {overviewGeom?.hasPartial && <span className="returns-overview-partial">部分披露</span>}

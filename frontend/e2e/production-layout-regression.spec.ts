@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { dashboardPayload, fund, mockApi, position } from './fixtures/funds'
-import { isMobileProject } from './fixtures/nav'
+import { gotoSummary, gotoTab, isMobileProject } from './fixtures/nav'
 
 // 只量文字行盒，避免把按钮外框的 padding 错判为另一行文字。
 function readTableLayout(table: Element) {
@@ -54,7 +54,8 @@ test('手机摘要：长状态与大额收益同时完整显示', async ({ page 
       await page.goto('/')
       const summary = page.getByRole('button', { name: '资产摘要(精简),点击进入汇总' })
       await expect(summary).toContainText('286,123.45')
-      await expect(summary.locator('.asset-compact-status')).toContainText('数据留意3 · 待更新17')
+      await expect(summary.locator('.asset-compact-status')).toContainText('全账户持仓待更新20其中低可信3')
+      await expect(summary.locator('.asset-attention')).toHaveText('其中低可信3')
       await expect(summary.locator('.asset-compact-today')).toContainText('今日收益(入账)')
       await expect(summary.locator('.asset-compact-today > span').last()).toHaveText(expected)
       // 整页没有横向滚动不等于内容完整：逐个检查摘要中的金额、标签与状态自身及其父级边界。
@@ -74,6 +75,88 @@ test('手机摘要：长状态与大额收益同时完整显示', async ({ page 
       await testInfo.attach(`summary-${width}-${Math.round(amount)}.png`, { body: await page.screenshot(), contentType: 'image/png' })
     }
   }
+  // 给状态、在途和行情都留位置，未选筛选条件时，计数与操作仍共用一行。
+  payload.valuation.market_times!.cn!.indices = [{ name: '上证指数', price: 3234.56, change_pct: 0.12 }]
+  Object.assign(payload.portfolio.summary, { pending_buy_market: 325.78, pending_buy_count: 1 })
+  await page.goto('/')
+  await expect(page.locator('.mkt-bar')).toBeVisible()
+  await expect(page.getByTestId('asset-pending-summary')).toBeVisible()
+  await expect(page.locator('.mrow').nth(4)).toBeVisible()
+  const bottom = (await page.locator('.mobilebar').boundingBox())!.y
+  const fifth = (await page.locator('.mrow').nth(4).boundingBox())!
+  expect(fifth.y + fifth.height).toBeLessThanOrEqual(bottom)
+  await testInfo.attach('mobile-held-compact', { body: await page.screenshot(), contentType: 'image/png' })
+  await gotoTab(page, testInfo, '自选')
+  await expect(page.locator('.asset-compact-status')).toContainText('全账户持仓')
+})
+
+test('入账日标题、说明按钮和长来源标签互不遮挡', async ({ page }, info) => {
+  await mockApi(page)
+  await page.clock.setFixedTime(new Date('2026-04-14T14:30:00+08:00'))
+  const payload = structuredClone(dashboardPayload)
+  Object.assign(payload.portfolio.summary, { booking_preview: {
+    amount: 7, pct: 0.1, date: '2026-04-14', as_of: '2026-04-14T14:30:00+08:00',
+    missing_count: 0, learning_count: 0, complete: true, counts: { official: 1, closed: 23 },
+  } })
+  await page.route('**/api/dashboard', (route) => route.fulfill({ json: payload }))
+  await page.goto('/')
+  await gotoSummary(page, info)
+  const focus = page.getByTestId('today-focus')
+  const help = focus.getByRole('button', { name: '今日预估（按入账日）说明' })
+  await expect(focus.locator('.tf-st-closed')).toContainText('无待确认收益')
+  for (const width of isMobileProject(info) ? [320, 360, 375, 390, 412] : [700, 1100, 1366]) {
+    await page.setViewportSize({ width, height: 844 })
+    await expect.poll(() => focus.evaluate((el) => {
+      const bounds = el.getBoundingClientRect()
+      const occupied = Array.from(el.querySelectorAll('.today-focus-label, .info-tip-btn, .today-focus-asof'))
+        .map((item) => item.getBoundingClientRect())
+      return Array.from(el.querySelectorAll('.tf-st')).every((item) => {
+        const rect = item.getBoundingClientRect()
+        return rect.left >= bounds.left && rect.right <= bounds.right && occupied.every((box) =>
+          rect.left >= box.right || rect.right <= box.left || rect.top >= box.bottom || rect.bottom <= box.top)
+      })
+    }), { message: `卡片标题与状态不重叠 ${width}px` }).toBe(true)
+    await help.click()
+    await expect(help).toHaveAttribute('aria-expanded', 'true')
+    await help.click()
+  }
+})
+
+test('桌面同时开启来源和成本，金额完整显示且保留用户勾选', async ({ page }, info) => {
+  test.skip(isMobileProject(info), '桌面表格')
+  await mockApi(page)
+  const columns = ['est_rate', 'today', 'pnl', 'market_val', 'tags', 'est_source', 'total_cost']
+  await page.addInitScript((value) => {
+    localStorage.setItem('fc-view-d', 'list')
+    localStorage.setItem('fc-listcols3', JSON.stringify(value))
+  }, columns)
+  const payload = structuredClone(dashboardPayload)
+  const name = '布局测试长名称全球成长主题联接基金人民币份额'
+  payload.valuation.funds[0] = fund('991806', name, { est_source: '拟合(海外)' })
+  payload.portfolio.positions[0] = position('991806', name, {
+    total_cost: 34782.56, market_val: 33987.34,
+    booking_preview: {
+      amount: 15.68, kind: 'official', date: '2026-05-27', nav_dates: ['2026-05-26'], target_nav_date: '2026-05-26',
+      complete: true, reason: null, policy: { lag: 1, status: 'identified', sample_count: 20 },
+    },
+  })
+  payload.watchlist.funds[0] = { ...payload.watchlist.funds[0], code: '991806', name }
+  await page.route('**/api/dashboard', (route) => route.fulfill({ json: payload }))
+  await page.goto('/')
+  const row = page.locator('tr.fund-row').filter({ hasText: '991806' })
+  await expect(row.locator('.col-total_cost')).toHaveText('34,782.56')
+  await expect(row.locator('.cell-pnl-secondary')).toHaveCSS('font-size', '13px')
+  for (const width of [940, 820, 769, 1024, 1366]) {
+    await page.setViewportSize({ width, height: 820 })
+    await expect(row.locator(width > 1050 ? '.cell-src' : '.cell-inline-source')).toBeVisible()
+    await expect.poll(() => row.evaluate((el) => {
+      const right = el.querySelector('.col-act')!.getBoundingClientRect().left
+      const amounts = el.querySelectorAll('.col-market_val .cell-number, .col-total_cost .cell-number')
+      return amounts.length === 2 && Array.from(amounts).every((cell) => cell.clientWidth > 0
+        && cell.getBoundingClientRect().right <= right && cell.scrollWidth <= cell.clientWidth + 1)
+    }), { message: `成本与持仓金额完整 ${width}px` }).toBe(true)
+  }
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('fc-listcols3')!))).toEqual(columns)
 })
 
 test('桌面排序：矮屏及缩放后菜单末项可达，菜单内部滚动', async ({ page }, testInfo) => {
