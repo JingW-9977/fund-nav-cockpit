@@ -1,6 +1,11 @@
 """正式分类(v1.15.2):画像各维度 + 方案 4.2 的 10 步判定;结果文件;刷新脚本(取数全部打桩)。"""
+import errno
 import importlib.util
 import json
+import os
+import select
+import subprocess
+import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -284,6 +289,94 @@ class TestDailyProfileRefresh:
         assert vp.due_sources(row, NOW + timedelta(hours=14)) == []
         assert vp.due_sources(row, NOW + timedelta(hours=15)) == ["base"]
 
+    @pytest.mark.parametrize("failure", ["stale", "never", "blank", "holdings"])
+    def test_failed_funds_do_not_displace_routine_work(self, failure):
+        retry = {str(990000 + i): self.row(92, fetched_days=90) for i in range(120)}
+        if failure == "never":
+            retry = {c: {"fetched_at": "", "classified_on": "2026-11-11"} for c in retry}
+        if failure == "blank":
+            for row in retry.values():
+                row["facts"]["latest_nav_date"] = ""
+        if failure == "holdings":
+            retry = {c: {**self.row(8), "holdings_fetched_at": vp.format_ts(NOW - timedelta(days=90))}
+                     for c in retry}
+        normal = {str(991000 + i): self.row(8) for i in range(51)}
+        for row in normal.values():
+            row["holdings_fetched_at"] = vp.format_ts(NOW - timedelta(days=29))
+        rows = {**retry, **normal}
+        today = vp.due_order(rows, rows, NOW)
+        assert today == vp.due_order(dict(reversed(list(rows.items()))), rows, NOW)
+        tomorrow = vp.due_order(rows, rows, NOW + timedelta(days=1))
+        assert set(today[:51]) == set(tomorrow[:51]) == set(normal)
+        assert set(today[51:120]) | set(tomorrow[51:120]) == set(retry)
+
+    def test_deadlines_and_counts_use_the_same_selection(self):
+        rows = {str(990000 + i): self.row(age)
+                for i, age in enumerate([30, 26, 31, 60, 61, 200, 29, 29, 29, 8])}
+        for i, value in enumerate(["", None, "坏日期"], 6):
+            rows[str(990000 + i)]["facts"]["latest_nav_date"] = value
+        rows["990009"]["detail_fetched_at"] = vp.format_ts(NOW - timedelta(days=102))
+        rows["990010"] = {"fetched_at": "", "classified_on": "2026-11-11"}
+        names = {**rows, "990011": {}}
+        order, stats = vp._refresh_plan(names, rows, NOW, 3)
+        assert order[:6] == ["990000", "990001", "990002", "990003", "990011", "990009"]
+        assert stats["expired_total"] == 4 and stats["never_fetched"] == 2
+        counts = stats["by_priority"]
+        assert counts["expiring"] == {"due": 2, "picked": 2, "deferred": 0}
+        assert counts["expired"] == {"due": 2, "picked": 1, "deferred": 1}
+        assert counts["initial"] == counts["routine"] == {"due": 1, "picked": 0, "deferred": 1}
+        assert counts["retry"] == {"due": 6, "picked": 0, "deferred": 6}
+        assert len(set(order)) == len(names) == sum(v["due"] for v in counts.values())
+
+    def test_waiter_reads_updated_file_after_process_lock(self, tmp_path, monkeypatch, capsys):
+        """另一个进程持锁发布新资料。明确测到锁冲突后才放行,不用耗时猜先后顺序。"""
+        fcntl = pytest.importorskip("fcntl")
+        code = "990021"
+        _seed(tmp_path, [(code, "测试指数", "sh000300", "INDEX")])
+        response = {code: {"FCODE": code, "FTYPE": "指数型-股票", "SHORTNAME": "测试指数",
+                           "FSRQ": "2026-11-11"}}
+        vp.cmd_refresh(_args(tmp_path), clock=lambda: NOW, session=FakeSession(response), sleep=lambda _: None)
+        capsys.readouterr()
+        path = tmp_path / "valuation_profile.json"
+        lock = tmp_path / "valuation_profile.json.lock"
+        staged = tmp_path / "fresh.json"
+        path.replace(staged)
+        holder = """
+import fcntl, select, sys
+from pathlib import Path
+lock, staged, target = map(Path, sys.argv[1:])
+with lock.open("a+b") as stream:
+    fcntl.flock(stream, fcntl.LOCK_EX)
+    sys.stdout.write("ready\\n")
+    sys.stdout.flush()
+    if not select.select([sys.stdin], [], [], 10)[0] or sys.stdin.read(1) != "1":
+        raise SystemExit(1)
+    staged.replace(target)
+"""
+        session = FakeSession(response)
+        flock = fcntl.flock
+        contended = []
+        with subprocess.Popen([sys.executable, "-I", "-B", "-c", holder, lock, staged, path],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+            assert select.select([process.stdout], [], [], 10)[0]
+            assert process.stdout.readline() == b"ready\n"
+
+            def probe(fd, mode):
+                if mode == fcntl.LOCK_EX and os.fstat(fd).st_ino == lock.stat().st_ino:
+                    with pytest.raises(BlockingIOError):
+                        flock(fd, mode | fcntl.LOCK_NB)
+                    contended.append(True)
+                    process.stdin.write(b"1")
+                    process.stdin.flush()
+                return flock(fd, mode)
+
+            monkeypatch.setattr(fcntl, "flock", probe)
+            assert vp.cmd_refresh(_args(tmp_path), clock=lambda: NOW, session=session) == 0
+            assert process.wait(timeout=10) == 0
+        assert contended == [True] and session.calls == []
+        assert json.loads(capsys.readouterr().out)["due"] == 0
+        assert profile_store.read_payload(path)["funds"][code]["facts"]["latest_nav_date"] == "2026-11-11"
+
     def test_retry_after_restart_only_fetches_the_missing_source(self, tmp_path, capsys):
         codes = ["990011", "990012"]
         _seed(tmp_path, [(code, "测试指数", "sh000300", "INDEX") for code in codes])
@@ -298,6 +391,7 @@ class TestDailyProfileRefresh:
         vp.cmd_refresh(_args(tmp_path, max=1), clock=lambda: later, session=failed, sleep=lambda _: None)
         result = json.loads(capsys.readouterr().out)
         assert result["deferred"] == 1 and list(result["failed"]) == [codes[0]]
+        assert result["by_priority"]["expiring"] == {"due": 2, "picked": 1, "deferred": 1}
         assert failed.calls == [("FundBaseTypeInformation.ashx", codes[0])]
         for code, row in profile_store.read_payload(path)["funds"].items():
             assert row["fetched_at"] == before[code]["fetched_at"]
@@ -319,8 +413,28 @@ class TestDailyProfileRefresh:
         path.write_bytes(b"{}")
         (tmp_path / "valuation_profile.json.lock").mkdir()
         assert vp.main(["--data-dir", str(tmp_path), "refresh", "--execute"]) == vp.EXIT_INPUT
-        assert "加锁" in capsys.readouterr().err
+        error = capsys.readouterr().err
+        assert "加锁" in error and f"errno={errno.EISDIR}" in error
         assert path.read_bytes() == b"{}"
+
+    def test_save_error_reports_errno_and_unexpected_errors_propagate(self, tmp_path, monkeypatch, capsys):
+        _seed(tmp_path, [("990022", "测试指数", "sh000300", "INDEX")])
+        args = ["--data-dir", str(tmp_path), "refresh", "--execute", "--no-network"]
+
+        def full(*_args):
+            raise OSError(errno.ENOSPC, "空间不足")
+
+        monkeypatch.setattr(profile_store, "write_payload", full)
+        assert vp.main(args) == vp.EXIT_INPUT
+        message = capsys.readouterr().err
+        assert "保存" in message and f"errno={errno.ENOSPC}" in message and "空间不足" in message
+
+        def bug(*_args):
+            raise NotImplementedError("未覆盖的逻辑")
+
+        monkeypatch.setattr(profile_store, "write_payload", bug)
+        with pytest.raises(NotImplementedError, match="未覆盖的逻辑"):
+            vp.main(args)
 
 
 class TestRefreshScript:
@@ -330,6 +444,7 @@ class TestRefreshScript:
         code = vp.cmd_refresh(_args(tmp_path, execute=False), clock=lambda: NOW, session=session, sleep=lambda s: None)
         out = json.loads(capsys.readouterr().out)
         assert code == 0 and out["result"] == "dry_run" and out["due"] == 2 and out["would_fetch"] == ["000001", "110020"]
+        assert out["by_priority"]["initial"] == {"due": 2, "picked": 2, "deferred": 0}
         assert session.calls == [] and not (tmp_path / "valuation_profile.json").exists()
         assert not (tmp_path / "valuation_profile.json.lock").exists()
 

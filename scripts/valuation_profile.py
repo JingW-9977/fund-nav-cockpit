@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -258,18 +258,21 @@ SOURCES = (("base", "fetched_at", BASE_TTL_DAYS), ("allocation", "allocation_fet
            ("holdings", "holdings_fetched_at", HOLDINGS_TTL_DAYS))
 
 
+def _check_nav(row: dict) -> bool:
+    """已取过净值日字段才做额外检查。清盘或终止的仍按正常周期复核。"""
+    return ("latest_nav_date" in (row.get("facts") or {})
+            and (row.get("result") or {}).get("decision") != profile.DECISION_NONE)
+
+
 def _nav_deadline(row: dict, now: datetime) -> int | None:
-    """距净值日有效期最后一天的自然日数。只用于提前补基本资料,不替代正式分类。"""
-    if (row.get("result") or {}).get("decision") == profile.DECISION_NONE:
-        return None  # 明确清盘或终止的仍按正常周期复核
-    facts = row.get("facts") or {}
-    if "latest_nav_date" not in facts:
+    """距有效期最后一天的自然日数。空日期或坏日期不能算成刚过期一天。"""
+    if not _check_nav(row):
         return None
     today = now.astimezone(_BEIJING).date()
     try:
-        latest = date.fromisoformat(str(facts["latest_nav_date"]).strip()[:10])
+        latest = date.fromisoformat(str(row["facts"]["latest_nav_date"]).strip()[:10])
     except ValueError:
-        return -1  # 接口给了空日期,下次检查再取,不把它当成有效净值
+        return None
     return profile.STALE_NAV_DAYS - (today - latest).days
 
 
@@ -281,43 +284,81 @@ def due_sources(row, now: datetime) -> list[str]:
         age = _age_days(row.get(key, ""), now)
         if age is None or age >= ttl:
             out.append(name)
-        elif name == "base":
+        elif name == "base" and _check_nav(row):
             remaining = _nav_deadline(row, now)
             # 可能刚取到的仍是旧净值。同一天多次分批不能让它重复占名额。
-            if (remaining is not None and remaining <= NAV_REFRESH_LEAD_DAYS
+            if ((remaining is None or remaining <= NAV_REFRESH_LEAD_DAYS)
                     and parse_ts(row[key]).astimezone(_BEIJING).date() < now.astimezone(_BEIJING).date()):
                 out.append(name)
     return out
 
 
-def due_order(names: dict, funds: dict, now: datetime) -> list[str]:
-    """先保快过期的净值日,再补缺失和已过期的资料。同档优先最久没取的,防止旧回包一直占位。"""
-    due = []
-    for code in sorted(names):
+def _refresh_plan(names: dict, funds: dict, now: datetime, limit: int) -> tuple[list[str], dict]:
+    """临期最先,刚过期的优先恢复。长期停更、坏日期和之前未取成的来源用剩余名额轮转。"""
+    groups = {name: [] for name in ("expiring", "expired", "initial", "routine", "retry")}
+    expired_total = never_fetched = 0
+    for code in names:
         row = funds.get(code) or {}
         pending = due_sources(row, now)
         if not pending:
             continue
-        ages = [_age_days(row.get(key, ""), now) for name, key, _ttl in SOURCES if name in pending]
-        never = any(age is None for age in ages)
-        oldest = max((age for age in ages if age is not None), default=0.0)
+        ages = [(_age_days(row.get(key, ""), now), ttl) for name, key, ttl in SOURCES if name in pending]
+        missing = any(age is None for age, _ in ages)
+        oldest = max((age for age, _ in ages if age is not None), default=0.0)
+        # 某来源过了正常周期又拖了一个净值有效期,也不靠时间越来越旧抢占例行名额。
+        long_overdue = any(age is not None and age > ttl + profile.STALE_NAV_DAYS for age, ttl in ages)
         remaining = _nav_deadline(row, now) if "base" in pending else None
+        bad_date = "base" in pending and _check_nav(row) and remaining is None
+        missing_before = missing and bool(row) and ("base" in pending or bool(row.get("classified_on")))
+        expired_total += int(remaining is not None and remaining < 0)
+        never_fetched += int(_age_days(row.get("fetched_at", ""), now) is None)
         if remaining is not None and 0 <= remaining <= NAV_REFRESH_LEAD_DAYS:
-            priority = (0, remaining)
-        elif never:
-            priority = (1, 0)
-        elif remaining is not None and remaining < 0:
-            priority = (2, 0)
+            groups["expiring"].append((remaining, code))
+        elif remaining is not None and -profile.STALE_NAV_DAYS <= remaining < 0:
+            groups["expired"].append((-remaining, code))
+        elif bad_date or long_overdue or missing_before or (remaining is not None and remaining < 0):
+            groups["retry"].append((0, code))
+        elif missing:
+            groups["initial"].append((-oldest, code))
         else:
-            priority = (3, 0)
-        due.append((priority, -oldest, code))
-    return [code for _priority, _age, code in sorted(due)]
+            groups["routine"].append((-oldest, code))
+
+    order, counts = [], {}
+    for name, rows in groups.items():
+        rows.sort()
+        picked = min(len(rows), max(0, limit - len(order)))
+        if name == "retry" and 0 < picked < len(rows):
+            # 用北京日期和剩余名额轮转,重启顺序不变,无需新增尝试时间或改分类文件格式。
+            start = now.astimezone(_BEIJING).date().toordinal() * picked % len(rows)
+            rows = rows[start:] + rows[:start]
+        order.extend(code for _, code in rows)
+        counts[name] = {"due": len(rows), "picked": picked, "deferred": len(rows) - picked}
+    return order, {"by_priority": counts, "expired_total": expired_total, "never_fetched": never_fetched}
+
+
+def due_order(names: dict, funds: dict, now: datetime) -> list[str]:
+    """默认批量下的完整顺序,包含本批名额以外的基金。"""
+    return _refresh_plan(names, funds, now, DEFAULT_MAX_FUNDS)[0]
+
+
+def _io_error(operation: str, exc: OSError) -> base.InputError:
+    """保留出错环节和系统错误号,不输出路径或远程响应正文。"""
+    return base.InputError(f"{operation}失败: {type(exc).__name__} errno={exc.errno} {exc.strerror or ''}")
 
 
 def cmd_refresh(args, *, clock=lambda: datetime.now(timezone.utc), session=None, sleep=time.sleep) -> int:
     """定时检查和手工补取共用一把锁。后到的进程先重读成功时间,试运行不建锁文件。"""
-    lock = core_config.state_file_lock(args.data_dir / "valuation_profile.json") if args.execute else nullcontext()
-    with lock:
+    with ExitStack() as stack:
+        if args.execute:
+            try:
+                stack.enter_context(core_config.state_file_lock(args.data_dir / "valuation_profile.json"))
+            except OSError as exc:
+                raise _io_error("分类资料加锁", exc) from exc
+            except RuntimeError as exc:
+                # 严格文件锁只包装底层加锁异常,程序自身的错误仍保留原始调用栈。
+                if type(exc) is not RuntimeError or not isinstance(exc.__cause__, OSError):
+                    raise
+                raise _io_error("分类资料加锁", exc.__cause__) from exc
         return _refresh(args, clock=clock, session=session, sleep=sleep)
 
 
@@ -331,10 +372,11 @@ def _refresh(args, *, clock, session, sleep) -> int:
     names = universe.fund_names(data_dir)
     histories = _nav_histories(data_dir)
     funds = {code: dict(row) for code, row in payload["funds"].items() if code in names}
-    due = due_order(names, funds, now)
-    picked = due[:max(0, args.max)]
+    limit = max(0, args.max)
+    due, stats = _refresh_plan(names, funds, now, limit)
+    picked = due[:limit]
     summary = {"command": "refresh", "execute": bool(args.execute), "funds": len(names), "due": len(due),
-               "picked": len(picked), "deferred": len(due) - len(picked)}
+               "picked": len(picked), "deferred": len(due) - len(picked), **stats}
     fetched, failed = [], {}
     if args.execute and not args.no_network and picked:
         session = session or base._session()
@@ -404,8 +446,11 @@ def _refresh(args, *, clock, session, sleep) -> int:
     if not args.execute:
         _emit({**summary, "result": "dry_run", "would_fetch": picked[:20]})
         return EXIT_OK
-    profile_store.write_payload({"schema": profile_store.SCHEMA, "updated_at": format_ts(now),
-                                 "rules": profile.RULES_VERSION, "funds": funds}, path)
+    try:
+        profile_store.write_payload({"schema": profile_store.SCHEMA, "updated_at": format_ts(now),
+                                     "rules": profile.RULES_VERSION, "funds": funds}, path)
+    except OSError as exc:
+        raise _io_error("分类资料保存", exc) from exc
     _emit({**summary, "result": "written"})
     return EXIT_OK
 
@@ -440,9 +485,6 @@ def main(argv=None) -> int:
     except profile_store.ProfileFormatError as exc:
         print(f"valuation_profile: 分类文件读不懂,没有写入: {exc}", file=sys.stderr)
         return EXIT_FORMAT
-    except (OSError, RuntimeError) as exc:
-        print(f"valuation_profile: 读取、加锁或保存失败: {type(exc).__name__}", file=sys.stderr)
-        return EXIT_INPUT
 
 
 if __name__ == "__main__":
