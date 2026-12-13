@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, api } from '../api/client'
 import type { BenchmarkPoint, NavHistoryPayload, NavPoint } from '../api/types'
 import { dirClass, fmtNav, fmtPct, fmtSignedNum } from '../format'
@@ -59,6 +59,16 @@ export default function NavChart({ code, showTable = false, active = true, offic
   const svgRef = useRef<SVGSVGElement>(null)
   const rafRef = useRef<number | null>(null)   // pointermove rAF 节流句柄
   const touchActive = useRef(false)
+  const cancelPointer = useCallback(() => {
+    if (rafRef.current != null) cancelAnimationFrame(rafRef.current)
+    rafRef.current = null
+    touchActive.current = false
+  }, [])
+  // 取数期间旧图仍可交互。新序列真正替换时清掉旧索引和排队中的指针回调。
+  useLayoutEffect(() => {
+    setHover(null)
+    return cancelPointer
+  }, [displayed, cancelPointer])
   const pendingFrac = useRef(0)                 // 最近一次指针的 x 比例,留给 rAF 取用
 
   useEffect(() => {
@@ -200,8 +210,21 @@ export default function NavChart({ code, showTable = false, active = true, offic
 
   const handleMore = useCallback(() => setRows((n) => n + 12), [])
 
-  // 卸载时清掉可能在途的 rAF
-  useEffect(() => () => { if (rafRef.current != null) cancelAnimationFrame(rafRef.current) }, [])
+  const lastIndex = navList.length - 1
+  const index = hover ?? lastIndex
+  const onChartKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    let next: number
+    switch (e.key) {
+      case 'Home': next = 0; break
+      case 'End': next = lastIndex; break
+      case 'ArrowLeft': case 'ArrowDown': next = index - 1; break
+      case 'ArrowRight': case 'ArrowUp': next = index + 1; break
+      default: return
+    }
+    e.preventDefault()
+    cancelPointer()
+    setHover(Math.max(0, Math.min(lastIndex, next)))
+  }
 
   // 悬停时各线取悬停点值,否则取末值
   const hv = geom && hover != null ? geom.fundPct[hover] : geom?.fundLast
@@ -250,7 +273,11 @@ export default function NavChart({ code, showTable = false, active = true, offic
               </span>
             )}
           </div>
-          <div className="navchart-plot">
+          <div className="navchart-plot" role="slider" tabIndex={0}
+            aria-label="逐日比较基金和基准收益" aria-valuemin={0} aria-valuemax={lastIndex} aria-valuenow={index}
+            aria-valuetext={`${navList[index]?.date}，本基金 ${fmtPct(hv)}` + (payload.benchmark
+              ? `，${payload.benchmark.name} ${fmtPct(hvBench)}${benchPoint ? '，截至 ' + benchPoint.date : ''}` : '')}
+            onKeyDown={onChartKey} onBlur={() => { cancelPointer(); setHover(null) }}>
             <svg
               ref={svgRef}
               viewBox={`0 0 ${VB_W} ${VB_H}`}

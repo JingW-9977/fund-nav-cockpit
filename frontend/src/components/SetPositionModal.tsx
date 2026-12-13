@@ -1,3 +1,4 @@
+import { useMask } from './MaskContext'
 import { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { ApiError, api } from '../api/client'
 import type { CostReview, NavHistoryPayload, Position } from '../api/types'
@@ -454,7 +455,19 @@ export default function SetPositionModal({ code, name, position: livePosition, c
     }
   }
 
+  // 调整与清空共用打开时的快照。清空还会删除分红记录，连原先未填写也要核对。
+  const expected = useMemo(() => {
+    if (!hasPosition) return { shares: '0' }
+    const shares = decimalText(position?.shares)
+    if (!shares) return null
+    return {
+      shares, total_cost: current?.totalCost ?? null,
+      ...(current?.dividend != null ? { cash_dividend: current.dividend, cash_dividend_date: current.storedAsOf } : {}),
+    }
+  }, [position, current, hasPosition])
   const submit = useCallback(async () => {
+    if (submitting || clearing) return
+    if (!expected) { setError('持仓份额无法核对，刷新后再试'); return }
     if (basisPending) { setError('持仓数据更新中，稍候再保存'); return }
     if (review && !checked) { setError('核对实际扣款、份额和成本后再勾选确认。'); return }
     if (!resolved) {
@@ -491,21 +504,6 @@ export default function SetPositionModal({ code, name, position: livePosition, c
         const { dividend: dividendValue, dividendAsOf } = resolved.target
         const dividendBody = !dividendChanged ? {}
           : { cash_dividend: dividendValue === null ? {} : { amount: dividendValue, date: dividendAsOf ?? bjtDateDaysAgo(0) } }
-        // 写入前提:折算所依据的持仓(打开弹窗时固定下来的那一份)。盘上已变(别处买卖 / 定投落账 / 另一设备改过)时
-        // 后端 409，不拿旧依据覆盖。按依据的情况分四种(v1.15.5):
-        //   - 份额、总成本都可用:带份额与总成本;已收现金分红只在依据里有合法填写值时带上(资料异常的行两个字段
-        //     都是 null，要允许在这里重填)。
-        //   - 有份额但总成本读不出(资料异常，正要在这里补正):带份额，并声明「总成本读不出」(total_cost: null)——
-        //     别处已经把成本补上(另一设备刚保存)时后端 409，不拿这里敲的值覆盖。`current` 为空不等于没有持仓。
-        //   - 其余(没有持仓数据、份额为 0、份额本身读不出):带「份额为 0」。后端把它当作「盘上没有可用的正份额」来核
-        //     (0 份、没有份额字段、读不出的脏值都算一致，脏值可以照常在这里修复);编辑期间别处已经建了持仓或把份额
-        //     补上(另一设备录入、定投 / 在途买入落账，页面还没轮询到)时 409，不按这里敲的绝对值覆盖。
-        const basisShares = decimalText(position?.shares)
-        const expected = current ? {
-          shares: current.shares, total_cost: current.totalCost,
-          ...(current.dividend !== null ? { cash_dividend: current.dividend, cash_dividend_date: current.storedAsOf } : {}),
-        } : hasPosition && basisShares ? { shares: basisShares, total_cost: null }
-          : { shares: '0' }
         const expectedBody = { expected, ...(review ? { cost_review_revision: review.revision } : {}) }
         // 只核对不改数字时，不把显示精度写回持仓。
         await api.put(`/api/funds/${code}`, unchanged && !created ? expectedBody
@@ -523,22 +521,35 @@ export default function SetPositionModal({ code, name, position: livePosition, c
     } finally {
       setSubmitting(false)
     }
-  }, [code, name, fundName, displayName, create, group, review, checked, mode, resolved, unchanged, dividendChanged, dateOpen, dateMode, date, days, onClose, onDone, basisPending, current, position, hasPosition])
+  }, [code, name, fundName, displayName, create, group, review, checked, mode, resolved, unchanged, dividendChanged, dateOpen, dateMode, date, days, onClose, onDone, basisPending, expected, submitting, clearing])
 
   const doClear = useCallback(async () => {
+    if (!hasPosition || basisPending || submitting || clearing) return
+    if (!expected) { setError('持仓份额无法核对，刷新后再试'); return }
+    if (review && !checked) { setError('核对实际扣款、份额和成本后再勾选确认。'); return }
     setClearing(true)
     setError(null)
     try {
-      await api.put(`/api/funds/${code}`, { shares: '0', total_cost: '0' })
+      await api.put(`/api/funds/${code}`, {
+        shares: '0', total_cost: '0',
+        expected: {
+          ...expected,
+          cash_dividend: decimalText(position?.cash_dividend),
+          cash_dividend_date: position?.cash_dividend_date ?? null,
+        },
+        ...(review ? { cost_review_revision: review.revision } : {}),
+      })
       onDone(`✓ 已清空持仓 ${name}`)
     } catch (e) {
-      if (!(e instanceof ApiError && e.status === 401)) {
+      if (e instanceof ApiError && e.status === 409 && e.message.startsWith(HOLDING_CHANGED_PREFIX)) {
+        onDone(`⚠ ${name} 的持仓已在别处变化，未清空，正在重新加载`)
+      } else if (!(e instanceof ApiError && e.status === 401)) {
         setError(e instanceof Error ? e.message : '清空失败')
       }
     } finally {
       setClearing(false)
     }
-  }, [code, name, onDone])
+  }, [code, name, onDone, expected, position, hasPosition, basisPending, submitting, clearing, review, checked])
 
   const title = create ? `加入持仓 · ${displayName}` : hasPosition ? `调整持仓 · ${name}` : `录入持仓 · ${name}`
   const before = current
@@ -575,6 +586,19 @@ export default function SetPositionModal({ code, name, position: livePosition, c
   const pendingBuys = position?.pending_buy_count ?? 0
   const pendingBuyAmount = toNum(position?.pending_buy_amount)
   const pendingSells = position?.pending_sell_count ?? 0
+  const mask = useMask()
+  const [revealed, setRevealed] = useState(false)
+  if (mask && !revealed && !create) {
+    return (
+      <Modal title={title} onClose={onClose} footer={<>
+        <button type="button" className="btn" onClick={onClose}>关闭</button>
+        <button type="button" className="btn btn-primary" onClick={() => setRevealed(true)}>仅在本次编辑显示金额</button>
+      </>}>
+        <p>金额已隐藏。编辑时会显示持仓成本、收益和分红等金额，关闭后恢复隐藏。</p>
+        {pendingBuys || pendingSells ? <p>在途买入 {pendingBuys} 笔，待确认卖出 {pendingSells} 笔</p> : null}
+      </Modal>
+    )
+  }
 
   return (
     <Modal
@@ -673,7 +697,12 @@ export default function SetPositionModal({ code, name, position: livePosition, c
           <div className="form-note">App 分红记录里的现金分红合计(红利再投资不算),截至今天;成本价照 App 的摊薄成本价填</div>
         </div>
       ) : null}
-      {createPreview ? <div className="form-note" data-testid="setpos-preview">{createPreview}</div> : null}
+      {create && createPreview && mask ? (
+        <button type="button" className="btn btn-sm" aria-expanded={revealed} onClick={() => setRevealed(v => !v)}>
+          {revealed ? '隐藏折算预览' : '仅本次显示折算预览'}
+        </button>
+      ) : null}
+      {createPreview && (!mask || revealed) ? <div className="form-note" data-testid="setpos-preview">{createPreview}</div> : null}
       {pendingBuys > 0 ? (
         <div className="form-note" data-testid="setpos-pending">
           另有 {pendingBuys} 笔买入在途{pendingBuyAmount ? ` ${fmtMoney(pendingBuyAmount)} 元` : ''}，确认后自动加进份额，这里不用算上
@@ -707,7 +736,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
               : '留空沿用原日期'}
         </div>
       </div>
-      {error ? <div className="form-error">{error}</div> : null}
+      {error ? <div className="form-error" role="alert">{error}</div> : null}
       {!create && hasPosition ? (
         <div className="form-danger">
           {confirmClear ? (
@@ -715,7 +744,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
               <span>清空后份额/成本归零(仍保留关注),不可撤销?</span>
               <div className="form-danger-acts">
                 <button type="button" className="btn btn-sm" onClick={() => setConfirmClear(false)} disabled={clearing}>取消清空</button>
-                <button type="button" className="btn btn-sm btn-danger" onClick={() => void doClear()} disabled={clearing}>{clearing ? '清空中…' : '确认清空'}</button>
+                <button type="button" className="btn btn-sm btn-danger" onClick={() => void doClear()} disabled={submitting || clearing || basisPending}>{clearing ? '清空中…' : '确认清空'}</button>
               </div>
             </div>
           ) : (

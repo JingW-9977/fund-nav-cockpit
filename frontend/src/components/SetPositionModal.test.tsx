@@ -1,4 +1,5 @@
 /** @vitest-environment jsdom */
+import { MaskContext } from './MaskContext'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import SetPositionModal, { convertHoldingValue, convertUnitCost, expandExponent } from './SetPositionModal'
@@ -808,6 +809,20 @@ describe('SetPositionModal 折算依据(v1.14.2)', () => {
     await waitFor(() => expect(onDone).toHaveBeenCalledWith('⚠ 华夏成长 的持仓已在别处变化，页面已刷新，请核对后重新调整'))
   })
 
+  it('清空遇到异常核对记录时保留输入，提示修复记录，不触发重新加载', async () => {
+    const message = '成本核对记录异常，持仓未清空。请先修复核对记录。'
+    apiPut.mockRejectedValue(conflict(message))
+    const onDone = vi.fn()
+    renderHeld(HELD, { onDone })
+    fireEvent.change(screen.getByLabelText('持仓份额'), { target: { value: '1400' } })
+    fireEvent.click(screen.getByRole('button', { name: '清空持仓' }))
+    fireEvent.click(screen.getByRole('button', { name: '确认清空' }))
+    expect((await screen.findByRole('alert')).textContent).toBe(message)
+    expect((screen.getByLabelText('持仓份额') as HTMLInputElement).value).toBe('1400')
+    expect(apiPut).toHaveBeenCalledTimes(1)
+    expect(onDone).not.toHaveBeenCalled()
+  })
+
   it('其它 409(如持仓资料异常)照旧留在弹窗里显示原因', async () => {
     apiPut.mockRejectedValue(conflict('当前持仓份额缺失,已阻止修改成本'))
     const onDone = vi.fn()
@@ -819,7 +834,7 @@ describe('SetPositionModal 折算依据(v1.14.2)', () => {
   })
 
   // v1.15.5:录入持仓也带依据(盘上仍没有持仓才写)；此前不带，编辑期间别处建了持仓会被按绝对值覆盖。
-  it('录入持仓(原来没有持仓)带依据「份额为 0」；清空持仓不带依据', async () => {
+  it('录入持仓(原来没有持仓)带依据「份额为 0」；清空前核对打开弹窗时的份额、成本和分红', async () => {
     renderHeld({ shares: 0, total_cost: 0, nav: 1.25 }, {}, { nav: '1.25', date: '2026-10-09' })
     fireEvent.change(screen.getByLabelText('持有金额(元)'), { target: { value: '1000' } })
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
@@ -833,7 +848,9 @@ describe('SetPositionModal 折算依据(v1.14.2)', () => {
     fireEvent.click(screen.getByRole('button', { name: '清空持仓' }))
     fireEvent.click(screen.getByRole('button', { name: '确认清空' }))
     await waitFor(() => expect(apiPut).toHaveBeenCalledWith('/api/funds/000001', { shares: '0', total_cost: '0' }))
-    expect(apiPutBasis).not.toHaveBeenCalled()
+    expect(apiPutBasis).toHaveBeenCalledWith(expect.any(String), {
+      shares: '1250.75', total_cost: '4323.57884175', cash_dividend: null, cash_dividend_date: null,
+    })
   })
 })
 
@@ -859,4 +876,45 @@ it('没有持仓且核对后仍为零时，不造买入也能恢复定投', asyn
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: /仍为零份额/ })) })
   expect(apiPut).toHaveBeenCalledWith('/api/funds/000001', { cost_review_revision: costReview.revision })
   expect(apiPutBasis).toHaveBeenCalledWith('/api/funds/000001', { shares: '0' })
+})
+
+it('脱敏下调整表不渲染金额和编辑输入，单次揭示后可编辑', () => {
+  render(<MaskContext.Provider value>
+    <SetPositionModal code="990001" name="模拟持仓" onClose={vi.fn()} onDone={vi.fn()}
+      position={{ ...HELD, pending_buy_count: 1, pending_buy_amount: 871.25 } as never} officialNav={HELD_NAV} />
+  </MaskContext.Provider>)
+  expect(screen.queryByTestId('setpos-compare')).toBeNull()
+  expect(document.body.textContent).not.toContain('871.25')
+  expect(document.querySelector('input')).toBeNull()
+  fireEvent.click(screen.getByText('仅在本次编辑显示金额'))
+  expect(screen.getByTestId('setpos-compare')).toBeTruthy()
+  expect(screen.getByTestId('setpos-pending').textContent).toContain('871.25')
+})
+
+it('清空不能跳过定投核对，冲突时提示未清空并触发刷新', async () => {
+  const costReview = { deferred: ['2026-11-10'], late: [], revision: 'c'.repeat(64) }
+  const done = vi.fn()
+  await renderModal(done, { position: HELD, officialNav: HELD_NAV, costReview })
+  fireEvent.click(screen.getByRole('button', { name: '清空持仓' }))
+  const clear = screen.getByRole('button', { name: '确认清空' })
+  fireEvent.click(clear)
+  expect(apiPut).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('checkbox', { name: /已逐日核对/ }))
+  apiPut.mockRejectedValue(new ApiError(409, '持仓已在别处变化'))
+  fireEvent.click(clear)
+  await waitFor(() => expect(done).toHaveBeenCalledWith(expect.stringContaining('未清空')))
+  expect(apiPut).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ cost_review_revision: costReview.revision }))
+})
+
+it('脱敏下新建持仓仅主动显示本次折算结果，并可再次隐藏', () => {
+  render(<MaskContext.Provider value>
+    <SetPositionModal create code="990001" name="模拟基金" onClose={vi.fn()} onDone={vi.fn()} officialNav={HELD_NAV} />
+  </MaskContext.Provider>)
+  fireEvent.change(screen.getByLabelText('持有金额(元)'), { target: { value: '1400' } })
+  fireEvent.change(screen.getByLabelText('持有收益(元)'), { target: { value: '200' } })
+  expect(screen.queryByTestId('setpos-preview')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '仅本次显示折算预览' }))
+  expect(screen.getByTestId('setpos-preview').textContent).toContain('1,200.00')
+  fireEvent.click(screen.getByRole('button', { name: '隐藏折算预览' }))
+  expect(screen.queryByTestId('setpos-preview')).toBeNull()
 })

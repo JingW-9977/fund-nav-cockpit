@@ -120,3 +120,19 @@
 .detail-group-toggle:hover { color: var(--text); }
 .detail-group-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .detail-group > [role="region"] { padding-bottom: 8px; }
+
+/* 常规窗口保留固定操作区，矮屏把标题以外的内容放进同一个滚动区。 */
+.drawer-content { display: contents; }
+@media (max-height: 520px) {
+  .fund-detail-drawer > .drawer-head { flex: none; margin-bottom: 8px; }
+  .drawer .drawer-content {
+    display: block; flex: 1 1 auto; min-height: 0; overflow-y: auto;
+    margin: 0 -20px; padding: 0 20px; overscroll-behavior: contain;
+  }
+  .drawer-content .drawer-scroll { overflow: visible; }
+  .drawer-content .drawer-scroll .dt-tabs { position: static; }
+  .drawer-content .drawer-more-menu {
+    max-height: max(96px, calc(88dvh - 132px)); overflow-y: auto; overscroll-behavior: contain;
+  }
+}
+.navchart-plot:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

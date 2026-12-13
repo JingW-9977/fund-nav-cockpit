@@ -140,7 +140,12 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
   // v1.6.7:批量删/移动 + 行内删用 Modal-based confirm/prompt(替代 window.confirm/prompt)
   const { confirm, prompt, dialog: confirmDialog } = useConfirmDialog()
   // 用户动作(演示 / 批量 / 拖拽 / 行内删)
-  const { demoBusy, loadDemo, selCodes, dragCode, setDragCode, bulkBusy, allSelected, toggleSel, toggleSelAll, clearSel, bulkDelete, bulkMove, reorderTo, rowDelete } = useFundsActions({ sorted, reload, onToast: ov.setToast, confirm, prompt, groups, onRemoved: pending.markRemoved, onReorder: pending.markReordered, pendingInfoOf: (code) => pendingDeleteInfo(posMap[code], watchMeta[code]) })
+  const { demoBusy, loadDemo, selCodes, dragCode, setDragCode, bulkBusy, batchWaiting, allSelected, toggleSel, toggleSelAll, clearSel, bulkDelete, bulkMove, reorderTo, rowDelete } = useFundsActions({
+    sorted, fundsRevision, fetching, batchUpdating: refreshState === 'refreshing',
+    refreshFailed: !!error || refreshState === 'error', reload, onToast: ov.setToast, confirm, prompt, groups,
+    onRemoved: pending.markRemoved, onReorder: pending.markReordered,
+    pendingInfoOf: (code) => pendingDeleteInfo(posMap[code], watchMeta[code]),
+  })
 
   const reorderBlocked = Boolean(q || activeTag || riskFilter || pnlQualityFilter || sort.key)
   // 拖拽排序门控:仅在「持仓 + 无筛选 + 默认序 + 列表视图」下允许。
@@ -468,12 +473,12 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
 
           {selCodes.size > 0 ? (
             <div className="bulk-bar">
-              <span>已选 <b>{selCodes.size}</b> 只</span>
+              <span>已选 <b>{selCodes.size}</b> 只{batchWaiting ? ' · 正在核对' : ''}</span>
               {/* v1.9.4 #3:read_only 隐藏批量写操作(移动分组/删除必 403),清空选择保留 */}
               {canWrite ? (
                 <>
-                  <button className="btn btn-sm" onClick={() => void bulkMove()} disabled={bulkBusy}>移动分组</button>
-                  <button className="btn btn-sm btn-danger" onClick={() => void bulkDelete()} disabled={bulkBusy}>{bulkBusy ? '处理中…' : '删除'}</button>
+                  <button className="btn btn-sm" onClick={() => void bulkMove()} disabled={bulkBusy || batchWaiting}>移动分组</button>
+                  <button className="btn btn-sm btn-danger" onClick={() => void bulkDelete()} disabled={bulkBusy || batchWaiting}>{bulkBusy ? '处理中…' : '删除'}</button>
                 </>
               ) : null}
               <button className="btn btn-sm" onClick={clearSel} disabled={bulkBusy}>清空</button>
@@ -535,7 +540,7 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
       )}
 
       <FundsModals
-        selected={ov.selected} selectedDrawerTab={ov.selectedDrawerTab} onCloseDrawer={() => ov.setSelected(null)}
+        holdingUnavailable={hasLoaded && !valuation} selected={ov.selected} selectedDrawerTab={ov.selectedDrawerTab} onCloseDrawer={() => ov.setSelected(null)}
         onDrawerChanged={() => void reload()}
         onDrawerDeleted={() => {
           if (ov.selected) markRemoved([ov.selected.code])

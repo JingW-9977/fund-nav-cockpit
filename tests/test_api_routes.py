@@ -318,6 +318,7 @@ class TestPortfolioPayload:
         fake = {
             "positions": [{"code": "600000", "shares": 100, "market_val": 150, "pnl_rate": 1.2}],
             "total_market": 150, "total_cost": 148, "total_rate": 1.35,
+            "holding_pnl_cost": 148, "holding_pnl_count": 1,
             "estimated_daily_pnl": 0.75, "estimated_daily_pnl_pct": 0.5068,
             "official_daily_pnl": 0.8, "official_daily_pnl_pct": 0.5405,
             "actual_daily_pnl": 0.8, "actual_daily_pnl_pct": 0.5405,
@@ -336,6 +337,7 @@ class TestPortfolioPayload:
         assert payload["positions"] == fake["positions"]
         assert payload["summary"] == {
             "total_market": 150, "total_cost": 148, "total_rate": 1.35,
+            "holding_pnl_cost": 148, "holding_pnl_count": 1,
             "estimated_daily_pnl": 0.75, "estimated_daily_pnl_pct": 0.5068,
             "official_daily_pnl": 0.8, "official_daily_pnl_pct": 0.5405,
             "actual_daily_pnl": 0.8, "actual_daily_pnl_pct": 0.5405,

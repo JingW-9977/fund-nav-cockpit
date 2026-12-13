@@ -502,3 +502,12 @@ button.tf-mkt:hover { background: var(--bg-elev-2); }
   .input { font-size: 16px; }
   .cal-cell { padding: 12px 4px; }
 }
+
+@media (max-width: 768px) {
+  .cockpit-mrow .mrow-multiday {
+    font-size: var(--fs-sm); color: var(--text-dim); white-space: normal; overflow-wrap: anywhere;
+  }
+}
+@media (min-width: 641px) and (max-width: 768px) {
+  .cockpit-mrow .mrow-more::after { content: ""; position: absolute; inset: -3px; }
+}

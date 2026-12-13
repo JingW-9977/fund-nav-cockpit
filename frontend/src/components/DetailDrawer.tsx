@@ -23,6 +23,8 @@ interface Props {
   costReview?: CostReview | null
   /** v1.15.3:删除确认里的在途提示(没有在途为 null)。 */
   pendingDeleteNote?: string | null
+  holdingUnavailable?: boolean
+  onRetry?: () => void
   onClose: () => void
   /** v1.6.18 #10:买/卖/调整/编辑后通知父组件原地刷新(抽屉保持打开)。 */
   onChanged?: () => void
@@ -44,7 +46,7 @@ interface Props {
  *  v1.6.8 P1-4:从 541 行薄到 ~80 行 —— 子组件全部在 ./detail-drawer/ 目录,
  *  本组件负责抽屉结构、报价、标签切换，以及误差和交易记录入口，
  *  其它内容委托给 EstimateDecisionSection / DailyPnlPanel / DrawerActions / FundErrorHistory。 */
-export default function DetailDrawer({ fund, position, costReview, pendingDeleteNote = null, onClose, onChanged, onDeleted, refreshVersion = 0, fundsRevision = null, initialTab = 'auto', groups, bookedDate }: Props) {
+export default function DetailDrawer({ fund, position, holdingUnavailable, onRetry, costReview, pendingDeleteNote = null, onClose, onChanged, onDeleted, refreshVersion = 0, fundsRevision = null, initialTab = 'auto', groups, bookedDate }: Props) {
   // v1.6.14 P0 #5 / codex P0 #1:默认 tab 持仓→「我的收益」、自选→「业绩走势」= 'auto'(详情入口缺省)。
   //   卡片「走势」显式传 'chart' → 即便持仓也直达业绩走势(不被 auto 改写);「重仓」传 'hold' 同理。
   const [dtab, setDtab] = useState<DrawerTab>(() => (initialTab === 'auto' ? (position ? 'mine' : 'chart') : initialTab))
@@ -102,7 +104,7 @@ export default function DetailDrawer({ fund, position, costReview, pendingDelete
   return (
     <>
       <div className="drawer-scrim" onClick={onClose} />
-      <aside ref={drawerRef} className="drawer" role="dialog" aria-modal="true" aria-label="基金估值详情" onKeyDown={onKeyDown}>
+      <aside ref={drawerRef} className="drawer fund-detail-drawer" role="dialog" aria-modal="true" aria-label="基金估值详情" onKeyDown={onKeyDown}>
         <header className="drawer-head">
           <div>
             <div className="drawer-name">{fund.name}</div>
@@ -111,6 +113,13 @@ export default function DetailDrawer({ fund, position, costReview, pendingDelete
           <button className="drawer-close" onClick={onClose} aria-label="关闭">×</button>
         </header>
 
+        <div className="drawer-content">
+        {holdingUnavailable ? (
+          <div className="drawer-scroll">
+            <p role="alert">持仓数据暂时无法获取，当前持仓状态未知。</p>
+            <button type="button" className="btn" onClick={onRetry}>重新加载持仓</button>
+          </div>
+        ) : (
         <div className="drawer-hero">
           <div>
             <div className="hero-label">{quote.rateLabel} · {quote.date}</div>
@@ -121,8 +130,11 @@ export default function DetailDrawer({ fund, position, costReview, pendingDelete
           ) : null}
         </div>
 
-        <DrawerActions costReview={costReview} code={fund.code} name={fund.name} position={position ?? null} pendingNote={pendingDeleteNote ?? null} currentAnchor={fund.anchor_code ?? ''} onChanged={handleChanged} onDeleted={onDeleted} groups={groups} officialNav={officialNavOf(fund)} />
+        )}
+        {/* 刷新失败仅替换展示区，保留编辑草稿、已提交请求的回执及提示。 */}
+        <DrawerActions unavailable={holdingUnavailable} onRetry={onRetry} costReview={costReview} code={fund.code} name={fund.name} position={position ?? null} pendingNote={pendingDeleteNote ?? null} currentAnchor={fund.anchor_code ?? ''} onChanged={handleChanged} onDeleted={onDeleted} groups={groups} officialNav={officialNavOf(fund)} />
 
+        {!holdingUnavailable ? (
         <div className="drawer-scroll">
         {costReview ? <div className="form-error" role="status">
           {costReview.deferred.length ? `定投记账待核对 · ${costReview.deferred.join('、')}。后续记账暂缓，不影响渠道扣款。` : null}
@@ -181,6 +193,8 @@ export default function DetailDrawer({ fund, position, costReview, pendingDelete
           </ErrorBoundary>
         </details>
 
+        </div>
+        ) : null}
         </div>
       </aside>
     </>

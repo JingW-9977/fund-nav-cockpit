@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useLayoutEffect, useRef, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { useDialogA11y, useEscapeStack, useBodyScrollLock } from './useDialog'
 
@@ -7,6 +7,9 @@ import { useDialogA11y, useEscapeStack, useBodyScrollLock } from './useDialog'
 //
 // v1.6.12 P1:Esc 走 useEscapeStack(只栈顶响应,嵌套时父子不一起关);
 //             加 focus trap + 关闭后 restore 焦点(useDialogA11y)。
+// 上层数据暂不可用时保留原表单实例。提示也要在 portal 内，确保焦点仍留在顶层对话框。
+export const ModalPauseContext = createContext<ReactNode>(null)
+
 interface ModalProps {
   title: string
   onClose: () => void
@@ -22,6 +25,9 @@ interface ModalProps {
 }
 
 export default function Modal({ title, onClose, children, className, footer, onSubmit, busy = false }: ModalProps) {
+  const pause = useContext(ModalPauseContext)
+  const paused = !!pause
+  const wasPaused = useRef(false)
   const ref = useRef<HTMLDivElement>(null)
   const lastField = useRef<HTMLElement | null>(null)
   const lastFocus = useRef<HTMLElement | null>(null)
@@ -37,18 +43,21 @@ export default function Modal({ title, onClose, children, className, footer, onS
   useLayoutEffect(() => {
     const modal = ref.current
     if (!modal) return
-    if (busy) {
+    const resuming = wasPaused.current && !paused
+    wasPaused.current = paused
+    if (busy || paused) {
       if (document.activeElement === document.body || modal.contains(document.activeElement)) {
         modal.focus({ preventScroll: true })
       }
-    } else if (document.activeElement === modal) {
+    } else if (document.activeElement === modal || (resuming && document.activeElement === document.body)) {
+      if (resuming) modal.focus({ preventScroll: true })
       for (const target of [lastField.current, lastFocus.current]) {
         if (target && modal.contains(target)) target.focus()
         if (document.activeElement !== modal) return
       }
       modal.querySelector<HTMLElement>('button[type="submit"]:enabled')?.focus()
     }
-  }, [busy])
+  }, [busy, paused])
 
   // v1.6.22:createPortal 到 document.body —— Modal 可能从 .app-header(带 backdrop-filter)
   // 内的 UserMenu 渲染(SettingsModal),而 backdrop-filter 会给 position:fixed 后代建立新的
@@ -78,24 +87,25 @@ export default function Modal({ title, onClose, children, className, footer, onS
           <h3 className="modal-title">{title}</h3>
           <button className="drawer-close" onClick={requestClose} disabled={busy} aria-label="关闭">×</button>
         </div>
+        {paused ? <div className="modal-body">{pause}</div> : null}
         {onSubmit ? (
           // v1.6.17:Enter 提交 —— form 包裹让任意 input 回车触发 submit;busy 时不触发。
           // 主按钮 type=submit、取消 type=button(避免取消也触发 submit)。
-          <form
+          <form hidden={paused} inert={paused}
             onFocusCapture={(e) => {
               if (e.currentTarget.contains(e.target) && e.target.matches('input, select, textarea')) lastField.current = e.target
             }}
-            onSubmit={(e) => { e.preventDefault(); if (!busy) onSubmit() }}
+            onSubmit={(e) => { e.preventDefault(); if (!busy && !paused) onSubmit() }}
           >
             <div className="modal-body">
-              <fieldset className="modal-fields" disabled={busy}>{children}</fieldset>
+              <fieldset className="modal-fields" disabled={busy || paused}>{children}</fieldset>
             </div>
-            {footer ? <div className="modal-foot">{footer}</div> : null}
+            {footer && !paused ? <div className="modal-foot">{footer}</div> : null}
           </form>
         ) : (
           <>
-            <div className="modal-body">{children}</div>
-            {footer ? <div className="modal-foot">{footer}</div> : null}
+            <div className="modal-body" hidden={paused} inert={paused}>{children}</div>
+            {footer && !paused ? <div className="modal-foot">{footer}</div> : null}
           </>
         )}
       </div>

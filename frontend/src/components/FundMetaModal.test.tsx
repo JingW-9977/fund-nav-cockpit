@@ -44,3 +44,20 @@ describe('FundMetaModal 读取失败保护', () => {
     expect(apiGet).toHaveBeenCalledTimes(2)
   })
 })
+
+it('只改分组不回写其他字段，特别是空定投', async () => {
+  apiGet.mockResolvedValue({ fund: { group: '旧分组', user_tags: ['模拟'] } })
+  render(<FundMetaModal code="990001" name="模拟基金" onClose={vi.fn()} onSaved={vi.fn()} />)
+  fireEvent.change(await screen.findByDisplayValue('旧分组'), { target: { value: '长期' } })
+  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  expect(apiPut).toHaveBeenCalledWith('/api/funds/990001', { group: '长期' })
+})
+
+it('明确关闭定投时携带原计划，供服务端核对', async () => {
+  const dca = { freq: 'monthly', amount: '123.00', day: 12 }
+  apiGet.mockResolvedValue({ fund: { dca } })
+  render(<FundMetaModal code="990001" name="模拟基金" onClose={vi.fn()} onSaved={vi.fn()} />)
+  fireEvent.click(await screen.findByRole('checkbox'))
+  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  expect(apiPut).toHaveBeenCalledWith('/api/funds/990001', { dca: {}, expected_dca: dca })
+})

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { BookingPreview, PortfolioSummary, Position, ValuationFund } from '../../../api/types'
-import { displayDailyPnl, displayPreviewPnl, dailyPnlTooltip } from '../utils'
+import { bulkPendingNote, clearedPreviewNote, pendingDeleteNote, summaryPnlAmount, displayDailyPnl, displayPreviewPnl, dailyPnlTooltip } from '../utils'
 import { deriveSummaryDailyPnl } from './deriveSummaryDailyPnl'
 import { computeStat } from './computeGroupStat'
 import { previewCounts, previewStatusFor } from '../../../previewStatus'
@@ -106,4 +106,26 @@ it.each(['A股', '海外', '自选分组'])('分组卡说明与实际入账日�
   expect(stat.todayTitle).toContain('预计今天更新的同净值日')
   expect(stat.todayTitle).not.toContain('最近已收盘')
   expect(stat.todayTitle).not.toContain('preview_nav_date')
+})
+
+describe('展示口径与金额隐藏', () => {
+  it('卖出后缺少入账预览时不以独立行情声称已计入', () => {
+    const p = { ...position, cleared_today: true, booking_preview: { ...booking, amount: null, complete: false } }
+    expect(clearedPreviewNote(p)).toBeNull()
+  })
+
+  it('部分可算时只用同一批成本还原金额，兼容旧响应', () => {
+    expect(summaryPnlAmount({ total_cost: 2000, holding_pnl_cost: 1000, total_rate: 10 })).toBe(100)
+    expect(summaryPnlAmount({ total_cost: 2000, holding_pnl_cost: 0, total_rate: null })).toBeNull()
+    expect(summaryPnlAmount({ total_cost: 2000, total_rate: 5 })).toBe(100)
+  })
+
+  it('单笔与批量删除提示保留在途笔数，隐藏金额', () => {
+    const single = pendingDeleteNote({ pending_buy_count: 2, pending_buy_amount: 888 }, null, true)
+    const bulk = bulkPendingNote([['990001', { buyCount: 2, buyAmount: 888, sellCount: 0, failedCount: 0 }]], true)
+    for (const note of [single, bulk]) {
+      expect(note).toContain('在途申购 2 笔')
+      expect(note).not.toContain('888')
+    }
+  })
 })

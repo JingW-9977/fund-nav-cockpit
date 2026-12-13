@@ -367,3 +367,21 @@ describe('NavChart 切 days 不闪(v1.6.37-C6)', () => {
     expect(container.querySelector('.lg-bench')?.parentElement?.textContent).toContain('0.00%')
   })
 })
+
+it('切换区间后重置旧图索引，键盘可逐日对照基金和基准', async () => {
+  let finish!: (p: typeof comparedPayload) => void
+  apiGet.mockResolvedValueOnce(comparedPayload).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  render(<NavChart code="990001" />)
+  const plot = await screen.findByRole('slider')
+  fireEvent.keyDown(plot, { key: 'ArrowLeft' })
+  expect(plot.getAttribute('aria-valuetext')).toContain('2026-05-15')
+  expect(plot.getAttribute('aria-valuetext')).toContain('截至 2026-05-01')
+  fireEvent.click(screen.getByText('近1月'))
+  fireEvent.keyDown(plot, { key: 'End' })
+  expect(plot.getAttribute('aria-valuenow')).toBe('2')
+  await act(async () => { finish({ ...comparedPayload, nav_list: comparedPayload.nav_list.slice(1) }) })
+  expect(plot.getAttribute('aria-valuenow')).toBe('1')
+  expect(plot.getAttribute('aria-valuetext')).toContain('+10.00%')
+  fireEvent.keyDown(plot, { key: 'Home' })
+  expect(plot.getAttribute('aria-valuetext')).toContain('2026-05-15')
+})

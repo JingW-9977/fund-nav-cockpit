@@ -47,7 +47,7 @@ function fmtHMS(d: Date | null): string {
 export default function FundsSummaryBar(p: Props) {
   const mm = maskMoney(p.mask)
   const pendingSummaryId = useId()
-  // 持有收益金额只从官方口径 total_rate × cost 派生；首页固定双显，明细按 profitAmt 切换。
+  // 持有收益金额只从官方口径 total_rate × 可算收益的持仓成本 派生；首页固定双显，明细按 profitAmt 切换。
   const totalPnl = summaryPnlAmount(p.summary)
   const heldPositions = Object.values(p.posMap).filter((pos) => !pos.cleared_today)
   const officialDateSpan = formatDateSpan(heldPositions.map((pos) => pos.official_nav_date))
@@ -70,18 +70,22 @@ export default function FundsSummaryBar(p: Props) {
   // 「待更新」与工具栏同口径。留意项中的重叠部分明说，不能当作额外的基金相加。
   const dataStatus = deriveSummaryDataStatus(p.rows, p.posMap)
   const { lowConfidence, missing, waitingUpdate, total } = dataStatus
+  // 尚无首个净值的持仓不在 posMap 内，和行情缺数、低可信不重叠。
+  const unpriced = coverage?.unpriced ?? 0
+  const unpricedText = unpriced ? `未计价${unpriced}只` : ''
   const needsAttentionN = lowConfidence + missing
   const overlap = needsAttentionN + waitingUpdate - total
   const waitingText = waitingUpdate ? `待更新${waitingUpdate}` : ''
   const attentionText = needsAttentionN
     ? `${overlap === needsAttentionN ? '其中' : ''}${missing ? '留意' : '低可信'}${needsAttentionN}` : ''
   const overlapText = overlap > 0 && overlap < needsAttentionN ? `重合${overlap}` : ''
-  const dataStatusText = `持仓数据状态 · ${[waitingText, attentionText, overlapText].filter(Boolean).join(' · ') || '正常'}`
-  const dataStatusTitle = total === 0
+  const dataStatusText = `持仓数据状态 · ${[waitingText, attentionText, overlapText, unpricedText].filter(Boolean).join(' · ') || '正常'}`
+  const dataStatusTitle = total + unpriced === 0
     ? '全账户持仓数据状态 · 全部正常'
-    : `全账户持仓中有状态的 ${total} 只，等待官方更新 ${waitingUpdate} 只，缺数 ${missing} 只，模型低可信 ${lowConfidence} 只。`
+    : `全账户持仓中有状态的 ${total + unpriced} 只，等待官方更新 ${waitingUpdate} 只，缺数 ${missing} 只，模型低可信 ${lowConfidence} 只。`
+      + (unpriced ? `其中 ${unpriced} 只尚无官方净值，未计价。` : '')
       + (overlap ? `需留意的基金中有 ${overlap} 只也在等待更新。` : '')
-  const dataStatusTone = needsAttentionN > 0 ? 'risk' : dataStatus.waitingUpdate > 0 ? 'waiting' : 'ok'
+  const dataStatusTone = needsAttentionN + unpriced > 0 ? 'risk' : dataStatus.waitingUpdate > 0 ? 'waiting' : 'ok'
 
 
   // v1.6.39:pending 副标签 —— 用户从养基宝/招商证券对账时"少了一块"的体感缺口
@@ -145,9 +149,10 @@ export default function FundsSummaryBar(p: Props) {
             {compactToday == null ? '--' : mm(signed(compactToday))}
           </span>
         </span>
-        {dataStatus.total > 0 ? (
+        {total + unpriced > 0 ? (
           <span className="asset-status asset-compact-status" title={dataStatusTitle}>
             <span className="asset-compact-status-k">全账户持仓</span>
+            {unpricedText && <span className="asset-attention">{unpricedText}</span>}
             {waitingText && <span>{waitingText}</span>}
             {attentionText && <span className="asset-attention">{attentionText}</span>}
             {overlapText && <span>{overlapText}</span>}

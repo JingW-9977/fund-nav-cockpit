@@ -16,6 +16,7 @@ from web.decimal_utils import D
 from web.fund_ops import get_fund_index, get_fund_or_404
 from web.schemas import FundUpdatePayload
 from web.services import fund_service
+from web.services.api_service import funds_revision_of
 from web.services import snapshot_service as snap
 
 TARGET = "005827"      # 正常行,排在所有脏行**之后**
@@ -508,7 +509,7 @@ class TestBatchDeleteReportsHonestly:
     批量删除全量 failed、message 误报「全部失败」(不 500,更隐蔽)。"""
 
     def test_batch_delete_succeeds_despite_dirty_rows(self, store):
-        out = fund_service.batch_delete_funds_entry([TARGET], store=store)
+        out = fund_service.batch_delete_funds_entry([TARGET], store=store, expected_revision=funds_revision_of(store))
 
         assert out["succeeded"] == [TARGET]
         assert out["failed"] == [], f"脏行让正常删除被误报失败: {out['failed']}"
@@ -516,7 +517,7 @@ class TestBatchDeleteReportsHonestly:
 
     def test_batch_delete_removes_the_right_row_and_keeps_dirt(self, store):
         """脏行排在目标之前 —— 下标错位会删错行。"""
-        fund_service.batch_delete_funds_entry([TARGET], store=store)
+        fund_service.batch_delete_funds_entry([TARGET], store=store, expected_revision=funds_revision_of(store))
 
         after = _raw_rows(store)
         _assert_dirty_head_intact(after)
@@ -835,7 +836,9 @@ class TestDirtyAmountIdentityJudgement:
         不许被保真逻辑还原成 "坏值"(R13 实测:响应 0.00、磁盘仍 "坏值")。"""
         s = self._seed([_money_dirty_row()])
         resp = fund_service.update_fund_entry(
-            MONEY_DIRTY, FundUpdatePayload(shares="0"), store=s)
+            MONEY_DIRTY, FundUpdatePayload(shares="0", expected={
+                "shares": "0", "total_cost": None, "cash_dividend": None, "cash_dividend_date": None,
+            }), store=s)
         assert resp["ok"] is True
         row = _raw_rows(s)[0]
         assert row["shares"] == "0.00", f"显式修复没落盘: {row['shares']!r}"

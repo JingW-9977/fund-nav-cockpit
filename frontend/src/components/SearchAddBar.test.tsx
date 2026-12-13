@@ -183,6 +183,41 @@ describe('SearchAddBar 键盘 combobox', () => {
     expect(selected()).toEqual(['true', 'false'])              // 改关键字:回到首项
   })
 
+  it('仅当前候选进入 Tab 顺序，从行内按钮按 Esc 返回搜索框', async () => {
+    const { input, onAddWatch } = setup()
+    await waitFirstActive()
+    const watch = screen.getAllByRole('button', { name: /^加自选 / })
+    expect(watch.map(b => b.tabIndex)).toEqual([0, -1])
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    expect(watch.map(b => b.tabIndex)).toEqual([-1, 0])
+    watch[1].focus()
+    fireEvent.keyDown(watch[1], { key: 'Escape' })
+    expect(document.activeElement).toBe(input)
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(onAddWatch).not.toHaveBeenCalled()
+  })
+
+  it('点行内加自选后焦点留在输入框，不随结果行移走', async () => {
+    const { input, onAddWatch } = setup()
+    await waitFirstActive()
+    const watch = screen.getAllByRole('button', { name: /^加自选 / })[0]
+    watch.focus()
+    fireEvent.click(watch)
+    expect(onAddWatch).toHaveBeenCalledOnce()
+    expect(document.activeElement).toBe(input)
+  })
+
+  it('默认加自选时仍可用 Shift + 回车加持仓，两种操作均可聚焦', async () => {
+    const { input, onAddHold, onAddWatch } = setup()
+    await waitFirstActive()
+    for (const label of [/^加持仓 /, /^加自选 /]) {
+      expect(screen.getAllByRole('button', { name: label })[0].tabIndex).toBe(0)
+    }
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: true })
+    expect(onAddHold).toHaveBeenCalledOnce()
+    expect(onAddWatch).not.toHaveBeenCalled()
+  })
+
   it('持仓页默认加持仓:Enter 交给持仓表单并收起下拉', async () => {
     const { input, onAddHold } = setup('00', { defaultAddKind: 'hold' })
     await waitFirstActive()

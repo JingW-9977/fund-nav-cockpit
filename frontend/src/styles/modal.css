@@ -17,6 +17,7 @@
   text-decoration: underline 2px var(--accent); text-underline-offset: 0.25em;
 }
 .modal > form { display: flex; flex-direction: column; min-height: 0; }
+.modal > [hidden] { display: none; }
 .modal-head {
   display: flex; align-items: center; justify-content: space-between;
   padding: 15px 20px; border-bottom: 1px solid var(--border-soft); flex: 0 0 auto;
@@ -138,7 +139,7 @@ button.cal-cell[aria-expanded="true"], button.cal-cell:focus-visible { border-co
 .set-links { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .set-links a.btn { text-decoration: none; display: inline-block; }
 /* —— 确认 / 输入弹窗(useConfirmDialog)—— */
-.confirm-msg { margin: 0 0 var(--space-4); line-height: 1.6; }
+.confirm-msg { margin: 0 0 var(--space-4); line-height: 1.6; white-space: pre-line; overflow-wrap: anywhere; }
 /* —— v1.6.44 安全与日志:活跃会话行 + 审计日志行 —— */
 .sess-row { display: flex; align-items: center; gap: 10px; padding: 9px 2px; border-bottom: 1px solid var(--border-soft); }
 .sess-main { flex: 1; min-width: 0; }

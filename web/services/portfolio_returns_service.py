@@ -48,7 +48,7 @@ from core.portfolio_returns import (
 from core.monthly_earnings import timeline_is_approximate
 from core.timeutil import parse_ymd, today_bjt
 from core.valuation import market_facts
-from web.fund_ops import resolve_market_group
+from web.fund_ops import PNL_METHOD_UNAVAILABLE, resolve_market_group
 from web import dashboard_identity
 from web.observability import record_stage, stage, stage_elapsed_ms
 from web.services.monitor_service import get_positions_result
@@ -694,7 +694,8 @@ def _holding_return(positions_data: Mapping, codes: set[str], scope: str):
     numerator = Decimal("0")
     denominator = Decimal("0")
     for position in positions_data.get("positions") or ():
-        if position.get("cleared_today") or position.get("code") not in codes:
+        if (position.get("cleared_today") or position.get("code") not in codes
+                or position.get("pnl_method") == PNL_METHOD_UNAVAILABLE):
             continue
         try:
             cost = Decimal(str(position.get("total_cost")))

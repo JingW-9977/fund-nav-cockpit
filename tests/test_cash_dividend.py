@@ -458,7 +458,9 @@ class TestUpdateEntry:
 
     def test_zero_shares_clears(self):
         item = _sell_item(cash_dividend="1", cash_dividend_date="2026-07-08")
-        self._run(item, FundUpdatePayload(shares="0", total_cost="0"))
+        self._run(item, FundUpdatePayload(shares="0", total_cost="0", expected={
+            "shares": "1000", "total_cost": "2000", "cash_dividend": "1", "cash_dividend_date": "2026-07-08",
+        }))
         assert "cash_dividend" not in item and "cash_dividend_date" not in item
 
     def test_other_updates_keep_it(self):

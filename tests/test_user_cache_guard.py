@@ -16,6 +16,7 @@ import pytest
 
 from core import config, user_cache_guard as guard
 from core.user_store import UserStore
+from web.services.api_service import funds_revision_of
 
 # monitor 写 intraday_pnl_snapshot 时 date 一律取 today_bjt(),不读 row 的 date,
 # 所以断言必须现算今天,不能写死日期(否则用例明天就红)。
@@ -345,7 +346,7 @@ class TestMonitorWriterGuard:
         })
 
         def pause():
-            r = batch_delete_funds_entry(["005827", "009860"], store=s)
+            r = batch_delete_funds_entry(["005827", "009860"], store=s, expected_revision=funds_revision_of(s))
             assert r["ok"] and r["succeeded_count"] == 2
 
         _harness(pause=pause).run_monitor(fund_list, store=s)
@@ -877,7 +878,7 @@ class TestDeleteCleansUserCache:
         _seed(s, [_fund("005827"), _fund("009860"), _fund("110022")], {
             c: {"intraday_pnl_snapshot": OLD_SNAPSHOT} for c in ("005827", "009860", "110022")
         })
-        r = batch_delete_funds_entry([" 005827 ", "009860", "999999"], store=s)
+        r = batch_delete_funds_entry([" 005827 ", "009860", "999999"], store=s, expected_revision=funds_revision_of(s))
         assert r["succeeded_count"] == 2 and r["failed_count"] == 1
         assert set(s.load_user_cache()) == {"110022"}
 

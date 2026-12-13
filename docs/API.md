@@ -15,7 +15,7 @@
 - `GET /api/dashboard`
 - `GET /api/error-history`
 - `GET /api/export/funds.csv`
-- `GET /api/export/portfolio-history.csv`
+- `GET /api/export/portfolio-history.csv` 的「收益率对应成本」只含能计算持有收益的持仓。历史未记录时留空，不能用整笔持仓成本替代。
 - `GET /api/export/positions.csv`
 - `GET /api/export/transactions.csv`
 - `GET /api/fund-search`
@@ -23,10 +23,13 @@
 - `POST /api/funds`
 - `POST /api/funds/batch-delete`
 - `POST /api/funds/batch-update`
+
+  批量删除和批量移动均需提交 `expected_revision`，取自选择基金时的 `GET /api/dashboard` 响应 `funds_revision`。缺失或版本已变返回 409，整批不写入，刷新后重新核对。
+
 - `POST /api/funds/reorder`
 - `DELETE /api/funds/{code}`
 - `GET /api/funds/{code}`
-- `PUT /api/funds/{code}`
+- `PUT /api/funds/{code}` 修改定投时要附原计划 `expected_dca`，原来无计划传 `{}`，明确关闭传 `dca: {}`。清空持仓时 `expected` 要带原始 `shares`、`total_cost`、`cash_dividend` 和 `cash_dividend_date`，未填写分红的两项传 `null`。有待核对定投时还要提交已确认的 `cost_review_revision`。缺少依据或原值已变返回 409。
 - `POST /api/funds/{code}/buy`
 - `GET /api/funds/{code}/buy-fee`
 - `POST /api/funds/{code}/dca-records/check`
