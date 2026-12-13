@@ -3648,6 +3648,27 @@ class LiveMonitorEngine:
         FX_MODE_NEUTRAL_REFERENCE: "fx_neutral_reference",
     }
 
+    @staticmethod
+    def _slot_has_final_quote(slot, anchor, session_date):
+        """只保护同一锚、同一场的收盘证据，净值日相同可能属于不同场。"""
+        if anchor.startswith("hk"):
+            return slot.get("hk_close") == {"anchor": anchor, "session_date": session_date}
+        rec = overseas_sessions.session_records(slot).get(session_date)
+        return (isinstance(rec, dict) and rec.get("anchor") == anchor
+                and rec.get("phase") == overseas_sessions.PHASE_CLOSED
+                and rec.get("final_quote") is True)
+
+    @staticmethod
+    def _hk_final_quote(anchor, prices, session_date):
+        # 只看刷新时钟不足以证明拿到了收盘行情，提前收市也用交易所日历。
+        quote = prices.get(anchor) if isinstance(prices, dict) else None
+        if not isinstance(quote, dict) or not session_date or quote.get("date") != session_date:
+            return False
+        close = session_schedule.session_close_hhmm("hk", session_date)
+        hhmm = str(quote.get("time") or "")[:4]
+        return (len(hhmm) == 4 and hhmm.isdigit() and close <= hhmm <= "2359"
+                and hhmm[2:] < "60" and _now_bjt().strftime("%Y%m%d%H%M") >= session_date + close)
+
     @classmethod
     def _session_closed_with_final_quote(cls, anchor, prices, session_date):
         """v1.10.23:该美股场是否「已收盘 **且** anchor 报价是收盘后最终打印」。
@@ -5812,7 +5833,11 @@ class LiveMonitorEngine:
                         and isinstance(prior, dict) and prior.get("nav_date") == est_trading_date
                         and prior.get("display_status") == _DISPLAY_STATUS_RECORDED
                         and safe_finite(prior.get("display_rate")) is not None
+                        and self._slot_has_final_quote(prior, anchor, fit_date_pre_shift)
                     )
+                    if keep_prior_display:
+                        # 不重写预测和展示，仍允许已有参考场补齐汇率证据。
+                        self._stamp_fx_recovery(entry, prior, strat)
                 try:
                     mean_on_closed_day = (
                         est_source == "均值"
@@ -6144,6 +6169,10 @@ class LiveMonitorEngine:
                         # §5.5 槽级 FX 补算:该目标槽若已存在 fx_known=False 的参考场、且本轮
                         # 有新鲜 FX、且槽尚无 level_after → 记一对 (before, after) 价位,
                         # 供 derive_target_accumulation 做整段补算(不分配到任何一场)。
+                        if isinstance(anchor, str) and anchor.startswith("hk") and self._hk_final_quote(anchor, prices, fit_date_pre_shift):
+                            pending[est_trading_date]["hk_close"] = {
+                                "anchor": anchor, "session_date": fit_date_pre_shift,
+                            }
                         self._stamp_fx_recovery(entry, pending[est_trading_date], strat)
                         _prev_ms_models = (
                             prev_model_shadow if isinstance(prev_model_shadow, dict) else {}

@@ -14,7 +14,10 @@ from copy import deepcopy
 from datetime import datetime
 from unittest.mock import patch
 
+import pytest
+
 from core.engine.monitor import LiveMonitorEngine
+from core.valuation import candidates
 from core.valuation.constants import _DISPLAY_POLICY_VERSION
 from core.valuation import overseas_sessions as osx
 from tests.valuation_fixtures import fx_at_session
@@ -195,6 +198,50 @@ class TestDisplayPairing:
         assert inflight["phase"] == "inflight" and abs(inflight["raw_rate"] - (-2.8)) < 1e-9
         assert "display_rate" not in inflight, "旧展示值不得配新 raw"
         assert records["20261001"]["display_rate"] == 1.2, "已收盘场自己的展示章保留"
+
+    @pytest.mark.parametrize("anchor,stamp,hhmm", [
+        ("usIXIC", "2026-09-05 02:00", "1359"),
+        ("hkHSI", "2026-09-04 15:30", "1530"),
+        ("hkHSI", "2026-09-04 16:20", "1530"),  # 过了收市钟，报价仍在盘中
+    ])
+    def test_weekend_replaces_intraday_only_slot_before_pairing(self, anchor, stamp, hhmm):
+        cache = _cache(anchor=anchor, act_date="2026-09-03")
+        day = "20260904"
+        _run(LiveMonitorEngine(), cache, session=day, anchor=anchor, change_pct=1.0,
+             bjt=stamp, quote_time=hhmm)
+        assert cache[CODE]["pending_estimates"][day]["rate"] == 1.2
+        row = _run(LiveMonitorEngine(), cache, session=day, anchor=anchor, change_pct=2.0,
+                   bjt="2026-09-05 16:09", traded_today=False)
+        slot = cache[CODE]["pending_estimates"][day]
+        assert row.est_rate == 0 and slot["rate"] == slot["candidates"]["fit"] == 2.2
+        assert slot["display_status"] == "market_closed_removed" and "display_rate" not in slot
+        if anchor.startswith("us"):
+            rec = osx.session_records(slot)[day]
+            assert rec["phase"] == "closed" and rec["final_quote"] is True
+        cache[CODE]["actual"] = {"rate": 2.1, "nav": 1.5315, "base_nav": 1.5, "date": "2026-09-04"}
+        _run(LiveMonitorEngine(), cache, session=day, anchor=anchor, change_pct=2.0, bjt="2026-09-08 09:00")
+        hist = cache[CODE]["error_history"][-1]
+        assert hist["est_raw"] == 2.2 and hist["diff"] == 0.1 and "est_display" not in hist
+
+    def test_weekend_adds_missing_last_session(self):
+        cache = _cache()
+        _run(LiveMonitorEngine(), cache, session="20261001", change_pct=1.0, bjt="2026-10-02 05:02")
+        _run(LiveMonitorEngine(), cache, session="20261002", change_pct=2.0,
+             bjt="2026-10-03 16:09", traded_today=False)
+        slot = cache[CODE]["pending_estimates"]["20261008"]
+        assert set(osx.session_records(slot)) == {"20261001", "20261002"}
+        assert slot["rate"] == 2.2
+
+    def test_kept_close_still_recovers_fx(self):
+        cache = _cache(act_date="2026-09-03")
+        _run(LiveMonitorEngine(), cache, session="20260904", change_pct=1.0, bjt="2026-09-05 05:02")
+        slot = cache[CODE]["pending_estimates"]["20260904"]
+        osx.session_records(slot)["20260904"].update(fx_known=False, fx_level_before=7.0, fx_level_before_ts=10)
+        cache[CODE][candidates.LAST_FRESH_FX_KEY] = {"USDCNH": {"price": 7.1, "ts": 20}}
+        with patch("core.engine.monitor.shadow_helper.fx_fallback_enabled", return_value=True):
+            _run(LiveMonitorEngine(), cache, session="20260904", change_pct=2.0,
+                 bjt="2026-09-05 16:09", traded_today=False)
+        assert slot["rate"] == 1.2 and slot["fx_recovery"]["level_after"] == 7.1
 
     def test_later_holiday_keeps_friday_session_across_restart(self):
         eng = LiveMonitorEngine()
