@@ -697,6 +697,11 @@ export default function SetPositionModal({ code, name, position: livePosition, c
           <div className="form-note">App 分红记录里的现金分红合计(红利再投资不算),截至今天;成本价照 App 的摊薄成本价填</div>
         </div>
       ) : null}
+      {create && createPreview && mask ? (
+        <button type="button" className="btn btn-sm" aria-expanded={revealed} onClick={() => setRevealed(v => !v)}>
+          {revealed ? '隐藏折算预览' : '仅本次显示折算预览'}
+        </button>
+      ) : null}
       {createPreview && (!mask || revealed) ? <div className="form-note" data-testid="setpos-preview">{createPreview}</div> : null}
       {pendingBuys > 0 ? (
         <div className="form-note" data-testid="setpos-pending">

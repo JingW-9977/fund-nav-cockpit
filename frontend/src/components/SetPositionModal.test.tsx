@@ -891,3 +891,16 @@ it('清空不能跳过定投核对，冲突时提示未清空并触发刷新', a
   await waitFor(() => expect(done).toHaveBeenCalledWith(expect.stringContaining('未清空')))
   expect(apiPut).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ cost_review_revision: costReview.revision }))
 })
+
+it('脱敏下新建持仓仅主动显示本次折算结果，并可再次隐藏', () => {
+  render(<MaskContext.Provider value>
+    <SetPositionModal create code="990001" name="模拟基金" onClose={vi.fn()} onDone={vi.fn()} officialNav={HELD_NAV} />
+  </MaskContext.Provider>)
+  fireEvent.change(screen.getByLabelText('持有金额(元)'), { target: { value: '1400' } })
+  fireEvent.change(screen.getByLabelText('持有收益(元)'), { target: { value: '200' } })
+  expect(screen.queryByTestId('setpos-preview')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '仅本次显示折算预览' }))
+  expect(screen.getByTestId('setpos-preview').textContent).toContain('1,200.00')
+  fireEvent.click(screen.getByRole('button', { name: '隐藏折算预览' }))
+  expect(screen.queryByTestId('setpos-preview')).toBeNull()
+})

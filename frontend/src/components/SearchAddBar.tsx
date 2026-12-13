@@ -102,7 +102,13 @@ export default function SearchAddBar({
     close()
     onShowTracked?.(kind, code)
   }
-  const addHold = (fund: FundSearchResult) => { close(); onAddHold(fund) }
+  const addHold = (fund: FundSearchResult) => { inputRef.current?.focus(); close(); onAddHold(fund) }
+  const addWatch = (fund: FundSearchResult) => {
+    // 键盘点行内按钮后，该行可能立即消失或被禁用。先交还焦点并固定目标。
+    setActiveCode(fund.code)
+    inputRef.current?.focus()
+    onAddWatch(fund)
+  }
   const choose = (index: number, kind = defaultAddKind) => {
     const selected = options[index]
     if (!selected) return
@@ -110,7 +116,7 @@ export default function SearchAddBar({
     if (selected.kind) { if (!pendingCodes?.has(selected.fund.code)) openTracked(selected.kind, selected.fund.code) }
     else if (busyCodes?.has(selected.fund.code)) return
     else if (kind === 'hold') addHold(selected.fund)
-    else onAddWatch(selected.fund)
+    else addWatch(selected.fund)
   }
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -190,7 +196,14 @@ export default function SearchAddBar({
           title="搜索并添加基金" aria-label="添加基金">＋ 添加</button>
       ) : null}
       {showDD ? (
-        <ul className="searchadd-dd" id={listId} role="listbox" aria-label="基金搜索结果">
+        <ul className="searchadd-dd" id={listId} role="listbox" aria-label="基金搜索结果"
+          onKeyDown={e => {
+            if (e.key !== 'Escape' || isCompositionKey(e.nativeEvent)) return
+            e.preventDefault()
+            e.stopPropagation()
+            inputRef.current?.focus()
+            close()
+          }}>
           {tracked.length > 0 ? <li className="searchadd-dd-hint" role="presentation">已在列表 · {tracked.length}</li> : null}
           {shownTracked.map((fund, i) => (
             <TrackedResultRow key={`tracked-${fund.code}`} id={optId(i)} fund={fund}
@@ -209,7 +222,7 @@ export default function SearchAddBar({
             <AddableResultRow key={fund.code} id={optId(shownTracked.length + i)} fund={fund}
               defaultKind={defaultAddKind} active={shownTracked.length + i === activeIdx}
               busy={busyCodes?.has(fund.code)} onHover={() => setActiveCode(fund.code)}
-              onAddWatch={onAddWatch} onAddHold={addHold} />
+              onAddWatch={addWatch} onAddHold={addHold} />
           ))}
           {!searching && addable.length === 0 ? (
             <li className="searchadd-dd-empty" role="presentation">

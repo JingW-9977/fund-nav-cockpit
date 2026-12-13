@@ -63,7 +63,7 @@ export function AddableResultRow({
 }: AddableRowProps) {
   const combobox = variant === 'combobox'
   const btn = (kind: AddKind, label: string, onAdd: (fund: FundSearchResult) => void) => (
-    <button type="button" disabled={busy}
+    <button type="button" disabled={busy} tabIndex={combobox && !active ? -1 : undefined}
       className={`btn btn-sm${defaultKind === kind ? ' btn-primary' : ''}`}
       aria-label={`${label} ${fund.name}`}
       onMouseDown={combobox ? keepInputFocus : undefined} onClick={() => onAdd(fund)}>{label}</button>

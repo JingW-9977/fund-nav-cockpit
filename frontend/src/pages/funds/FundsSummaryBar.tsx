@@ -83,7 +83,7 @@ export default function FundsSummaryBar(p: Props) {
   const dataStatusTitle = total + unpriced === 0
     ? '全账户持仓数据状态 · 全部正常'
     : `全账户持仓中有状态的 ${total + unpriced} 只，等待官方更新 ${waitingUpdate} 只，缺数 ${missing} 只，模型低可信 ${lowConfidence} 只。`
-      + (unpriced ? `另有 ${unpriced} 只尚无官方净值，未计价。` : '')
+      + (unpriced ? `其中 ${unpriced} 只尚无官方净值，未计价。` : '')
       + (overlap ? `需留意的基金中有 ${overlap} 只也在等待更新。` : '')
   const dataStatusTone = needsAttentionN + unpriced > 0 ? 'risk' : dataStatus.waitingUpdate > 0 ? 'waiting' : 'ok'
 
