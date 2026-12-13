@@ -183,6 +183,17 @@ describe('SearchAddBar 键盘 combobox', () => {
     expect(selected()).toEqual(['true', 'false'])              // 改关键字:回到首项
   })
 
+  it('默认加自选时仍可用 Shift + 回车加持仓，两种操作均可聚焦', async () => {
+    const { input, onAddHold, onAddWatch } = setup()
+    await waitFirstActive()
+    for (const label of [/^加持仓 /, /^加自选 /]) {
+      expect(screen.getAllByRole('button', { name: label })[0].tabIndex).toBe(0)
+    }
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: true })
+    expect(onAddHold).toHaveBeenCalledOnce()
+    expect(onAddWatch).not.toHaveBeenCalled()
+  })
+
   it('持仓页默认加持仓:Enter 交给持仓表单并收起下拉', async () => {
     const { input, onAddHold } = setup('00', { defaultAddKind: 'hold' })
     await waitFirstActive()

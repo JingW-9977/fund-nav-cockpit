@@ -35,6 +35,10 @@ export function useFundsOverlays() {
   /** v1.6.12 P2:打开抽屉的统一入口 —— 同步设置 tab,避免散在各个 callsite 漏。
    *  默认 tab='auto'(详情入口,按持仓决定);走势/重仓/收益 tag 显式传 'chart'/'hold'/'mine'。 */
   const openDrawer = useCallback((row: FundsRow, tab: 'auto' | 'chart' | 'hold' | 'mine' = 'auto') => {
+    setShowFilter(false)
+    setShowSortMore(false)
+    setShowSettings(false)
+    setShowColCfg(false)
     setSelectedDrawerTab(tab)
     setSelected(row)
   }, [])

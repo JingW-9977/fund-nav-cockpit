@@ -159,6 +159,9 @@ button.tag-btn:focus-visible { outline: 2px solid var(--accent); outline-offset:
 }
 .user-name { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .user-pop {
+  max-height: calc(100vh - 72px);
+  max-height: calc(100dvh - 72px - env(safe-area-inset-bottom, 0px));
+  overflow-y: auto; overscroll-behavior: contain;
   position: absolute; right: 0; top: calc(100% + 8px); z-index: var(--z-dropdown);
   min-width: 240px; padding: 6px;
   background: var(--bg-elev);

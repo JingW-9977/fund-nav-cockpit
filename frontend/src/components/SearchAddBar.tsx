@@ -103,13 +103,13 @@ export default function SearchAddBar({
     onShowTracked?.(kind, code)
   }
   const addHold = (fund: FundSearchResult) => { close(); onAddHold(fund) }
-  const choose = (index: number) => {
+  const choose = (index: number, kind = defaultAddKind) => {
     const selected = options[index]
     if (!selected) return
     setActiveCode(selected.fund.code)
     if (selected.kind) { if (!pendingCodes?.has(selected.fund.code)) openTracked(selected.kind, selected.fund.code) }
     else if (busyCodes?.has(selected.fund.code)) return
-    else if (defaultAddKind === 'hold') addHold(selected.fund)
+    else if (kind === 'hold') addHold(selected.fund)
     else onAddWatch(selected.fund)
   }
 
@@ -137,7 +137,7 @@ export default function SearchAddBar({
     if (e.key === 'Enter') {
       if (idxValid) {
         e.preventDefault()
-        choose(activeIdx)
+        choose(activeIdx, !e.shiftKey ? defaultAddKind : defaultAddKind === 'hold' ? 'watch' : 'hold')
       } else if (canWrite && kw.length > 0) {
         // 没有可选项(结果未到 / 搜不到)时回车打开添加面板:面板按同一关键字搜索,并可按代码添加。
         e.preventDefault()
@@ -179,6 +179,7 @@ export default function SearchAddBar({
           aria-autocomplete="list"
           aria-expanded={showDD}
           aria-controls={showDD ? listId : undefined}
+          aria-describedby={showDD && addable.length ? listId + '-keys' : undefined}
           aria-activedescendant={showDD && idxValid ? optId(activeIdx) : undefined}
         />
         {query ? <button className="searchadd-clear" onMouseDown={(e) => e.preventDefault()} onClick={() => editQuery('')} aria-label="清除" title="清除">×</button> : null}
@@ -199,6 +200,11 @@ export default function SearchAddBar({
           ))}
           {moreTracked > 0 ? <li className="searchadd-dd-more" role="presentation">另有 {moreTracked} 只已在列表</li> : null}
           {statusLine ? <li className="searchadd-dd-hint" role="presentation">{statusLine}</li> : null}
+          {addable.length > 0 ? (
+            <li className="searchadd-dd-hint" id={listId + '-keys'} role="presentation">
+              {defaultAddKind === 'hold' ? '回车加持仓，Shift + 回车加自选' : '回车加自选，Shift + 回车加持仓'}
+            </li>
+          ) : null}
           {addable.map((fund, i) => (
             <AddableResultRow key={fund.code} id={optId(shownTracked.length + i)} fund={fund}
               defaultKind={defaultAddKind} active={shownTracked.length + i === activeIdx}
@@ -211,7 +217,7 @@ export default function SearchAddBar({
                 <button type="button" className="btn btn-sm" onMouseDown={(e) => e.preventDefault()}
                   onClick={() => { inputRef.current?.focus(); retry() }}>重试搜索</button>
               ) : <span>{tracked.length > 0 ? '没有其他可添加的场外基金' : '没有找到可场外申购的基金'}</span>}
-              <button type="button" className="btn btn-sm" tabIndex={-1} onMouseDown={(e) => e.preventDefault()}
+              <button type="button" className="btn btn-sm" onMouseDown={(e) => e.preventDefault()}
                 onClick={() => { close(); onAddManual(kw) }}>按代码添加</button>
             </li>
           ) : null}

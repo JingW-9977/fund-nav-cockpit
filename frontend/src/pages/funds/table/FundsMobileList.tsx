@@ -1,7 +1,7 @@
 import type { Position } from '../../../api/types'
 import { dirClass, estStampShort, fmtDate, fmtMoney, fmtPct, quotePresentation, srcShort, toNum } from '../../../format'
 import { abnormalRowBadge, deriveRowStatus } from '../rowStatus'
-import { clearedPreviewNote, clearedPreviewText, clearedPreviewTitle, dailyPnlTagClass, dailyPnlTooltip, displayDailyPnl, holdingPnlRate, isNotableDailyPnlError, pnlAmount, signed } from '../utils'
+import { clearedPreviewNote, clearedPreviewText, clearedPreviewTitle, dailyPnlTagClass, dailyPnlTooltip, displayDailyPnl, formatDateSpan, holdingPnlRate, isNotableDailyPnlError, pnlAmount, signed } from '../utils'
 import type { FundsRow } from '../types'
 import { maskMoney } from '../../../components/MaskContext'
 
@@ -62,7 +62,9 @@ export default function FundsMobileList({ sorted, posMap, mask, onSelect, onOpen
         const rate = toNum(f.est_rate)
         const pnlNavDate = td.date ? fmtDate(td.date.slice(0, 10)) : null
         const estimateNavDate = f.effective_date ? fmtDate(f.effective_date) : null
-        const crossDate = !!pos && !!pnlNavDate && !!estimateNavDate && pnlNavDate !== estimateNavDate
+        const dates = [...new Set(pos?.booking_preview?.nav_dates ?? [])]
+        const span = dates.length > 1 ? formatDateSpan(dates) : null
+        const crossDate = !!span || (!!pnlNavDate && !!estimateNavDate && pnlNavDate !== estimateNavDate)
         const holdingPnl = held ? pnlAmount(pos) : null
         const holdingRate = held ? holdingPnlRate(pos) : null
         const canOpenPnl = !!pos && !!td.kind && !!onOpenDailyPnl
@@ -103,12 +105,13 @@ export default function FundsMobileList({ sorted, posMap, mask, onSelect, onOpen
                   <span className="mrow-caption-label">{td.echo ? td.label : td.kind === 'estimated' ? (td.label === '锁定' ? '锁定预估' : '当日预估') : td.kind === 'official' ? '今日确认' : td.kind ? td.label : '当日收益'}</span>
                   {td.echo && pnlNavDate ? <span className="mrow-caption-date" title={`收益所属净值日 ${pnlNavDate}`}>{pnlNavDate.slice(5)}</span> : null}
                 </span>
+                {span ? <span className="mrow-multiday">{dates.length} 日合计<br />{span}</span> : null}
                 <strong className={`mrow-today ${dirClass(td.value)}`}>{td.value === null ? '—' : mm(signed(td.value))}</strong>
                 {!crossDate ? (
                   <span className={`mrow-rate ${dirClass(rate)}`} aria-label={`${quote.rateLabel} ${fmtPct(rate)}`}>{quote.shortLabel} {fmtPct(rate)}</span>
                 ) : (
-                  <span className="mrow-rate muted" title={`${estimateNavDate} ${quote.rateLabel}，与左侧 ${pnlNavDate} 金额不属于同一净值日`}>
-                    {quote.shortLabel} {estimateNavDate?.slice(5)}
+                  <span className="mrow-rate muted" title={`${estimateNavDate ?? "日期待定"} ${quote.rateLabel}，与 ${span ?? pnlNavDate} 金额不属于同一净值日`}>
+                    {quote.shortLabel} {estimateNavDate?.slice(5) ?? "日期待定"}
                   </span>
                 )}
               </> : <>
