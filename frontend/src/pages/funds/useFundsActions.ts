@@ -28,6 +28,9 @@ interface BatchResult {
 interface Args {
   sorted: FundsRow[]
   fundsRevision?: string | null
+  /** 当前请求会结束；后台重建可能跨越多次轮询，两种状态不能混用。 */
+  fetching?: boolean
+  refreshFailed?: boolean
   batchUpdating?: boolean
   reload: () => Promise<void>
   onToast: (msg: string) => void
@@ -50,7 +53,7 @@ interface Args {
  * 401 由 api client 自跳登录;其余失败一律 Toast,不抛到上层。
  * v1.6.7:批量删/移动 + 行内删 + 重排失败 全部走 Modal + Toast,不再用 window.* 原生弹窗。
  */
-export function useFundsActions({ sorted, fundsRevision, batchUpdating = false, reload, onToast, confirm, prompt, groups, onRemoved, onReorder, pendingInfoOf }: Args) {
+export function useFundsActions({ sorted, fundsRevision, fetching = false, refreshFailed = false, batchUpdating = false, reload, onToast, confirm, prompt, groups, onRemoved, onReorder, pendingInfoOf }: Args) {
   const [demoBusy, setDemoBusy] = useState(false)
   const mask = useMask()
   const [selection, setSelCodes] = useState<Set<string>>(new Set())
@@ -61,11 +64,33 @@ export function useFundsActions({ sorted, fundsRevision, batchUpdating = false, 
     const kept = new Set([...selection].filter(code => active.has(code)))
     return kept.size === selection.size ? selection : kept
   }, [selection, sorted])
-  const latest = useRef({ selCodes, fundsRevision, batchUpdating })
+  const latest = useRef({ selCodes, fundsRevision, batchUpdating, fetching, mask })
+  const [batchWaiting, setBatchWaiting] = useState(false)
+  const pendingCheck = useRef<((ready: boolean) => void) | null>(null)
   useLayoutEffect(() => {
-    latest.current = { selCodes, fundsRevision, batchUpdating }
+    const previous = latest.current
+    latest.current = { selCodes, fundsRevision, batchUpdating, fetching, mask }
     if (selection !== selCodes) setSelCodes(selCodes)
-  }, [selection, selCodes, fundsRevision, batchUpdating])
+    // 等 React 提交刷新后的列表和版本再唤醒，不能在网络请求的 finally 里读取上次渲染的值。
+    if (!pendingCheck.current) return
+    const changed = previous.selCodes !== selCodes || previous.fundsRevision !== fundsRevision
+    if (fetching && !changed) return
+    const finish = pendingCheck.current
+    pendingCheck.current = null
+    setBatchWaiting(false)
+    if (changed) onToast('选择或基金记录已变化，本次未执行，请重新核对')
+    else if (refreshFailed) onToast('刷新失败，本次未执行，请刷新后重试')
+    finish(!changed && !refreshFailed)
+  }, [selection, selCodes, fundsRevision, batchUpdating, fetching, refreshFailed, mask, onToast])
+  useLayoutEffect(() => () => {
+    pendingCheck.current?.(false)
+    pendingCheck.current = null
+  }, [])
+  const waitForRefresh = useCallback(() => new Promise<boolean>(resolve => {
+    if (pendingCheck.current) return resolve(false)
+    pendingCheck.current = resolve
+    setBatchWaiting(true)
+  }), [])
   const targets = useMemo(() => sorted.filter(f => selCodes.has(f.code))
     .map(f => f.name + '（' + f.code + '）').join('、'), [sorted, selCodes])
   const stillSelected = useCallback(() => {
@@ -83,6 +108,15 @@ export function useFundsActions({ sorted, fundsRevision, batchUpdating = false, 
     onToast((removed.length ? '已移出选择：' + removed.join('、') : '基金记录已变化') + '，本次未执行，请重新核对')
     return false
   }, [selCodes, fundsRevision, onToast])
+  // 确认前、确认后都可能恰逢轮询。只等待当前请求，重建中仍交由 stillSelected 拦截。
+  const askForBatch = useCallback(async <T extends boolean | string | null>(ask: () => Promise<T>) => {
+    if (latest.current.fetching && !(await waitForRefresh())) return null
+    if (!stillSelected()) return null
+    const answer = await ask()
+    if (answer === false || answer === null) return null
+    if (latest.current.fetching && !(await waitForRefresh())) return null
+    return answer
+  }, [stillSelected, waitForRefresh])
   const batchFailure = useCallback(async (error: unknown, fallback: string) => {
     if (error instanceof ApiError && error.status === 409) {
       setSelCodes(new Set())
@@ -155,14 +189,13 @@ export function useFundsActions({ sorted, fundsRevision, batchUpdating = false, 
   // v1.6.8 P1-5:bulk 走单次 POST /api/funds/batch-{delete,update},
   // partial 报告 — failed.code 保留选中给用户重试入口,成功的从选择中清。
   const bulkDelete = useCallback(async () => {
-    if (!stillSelected()) return
-    const ok = await confirm({
+    const ok = await askForBatch(() => confirm({
       title: '批量删除',
       msg: `确认删除选中的 ${selCodes.size} 只基金?该基金及持仓 / 流水将从关注列表移除,不可撤销。`
-        + (pendingInfoOf ? bulkPendingNote(Array.from(selCodes).map((code) => [code, pendingInfoOf(code)]), mask) : '') + '\n' + targets,
+        + (pendingInfoOf ? bulkPendingNote(Array.from(selCodes).map((code) => [code, pendingInfoOf(code)]), latest.current.mask) : '') + '\n' + targets,
       confirmLabel: '删除',
       danger: true,
-    })
+    }))
     if (!ok || !stillSelected()) return
     setBulkBusy(true)
     try {
@@ -183,17 +216,16 @@ export function useFundsActions({ sorted, fundsRevision, batchUpdating = false, 
     } catch (e) {
       await batchFailure(e, '批量删除失败')
     } finally { setBulkBusy(false) }
-  }, [selCodes, reload, confirm, onToast, onRemoved, pendingInfoOf, mask, stillSelected, targets, fundsRevision, batchFailure])
+  }, [selCodes, reload, confirm, onToast, onRemoved, pendingInfoOf, askForBatch, stillSelected, targets, fundsRevision, batchFailure])
 
   const bulkMove = useCallback(async () => {
-    if (!stillSelected()) return
-    const g = await prompt({
+    const g = await askForBatch(() => prompt({
       title: '批量移动分组',
       msg: '把选中的基金移动到哪个分组?\n' + targets,
       placeholder: '分组名(留空 = 移出分组)',
       confirmLabel: '移动',
       suggestions: groups,  // v1.8.12 #10:datalist 建议既有分组,防手打错字裂组
-    })
+    }))
     if (g === null || !stillSelected()) return
     setBulkBusy(true)
     const target = g.trim()
@@ -213,7 +245,7 @@ export function useFundsActions({ sorted, fundsRevision, batchUpdating = false, 
     } catch (e) {
       await batchFailure(e, '批量移动失败')
     } finally { setBulkBusy(false) }
-  }, [selCodes, reload, prompt, onToast, groups, stillSelected, targets, fundsRevision, batchFailure])
+  }, [selCodes, reload, prompt, onToast, groups, askForBatch, stillSelected, targets, fundsRevision, batchFailure])
 
   const reorderTo = useCallback((from: string, to: string) => {
     if (from === to) return
@@ -239,6 +271,13 @@ export function useFundsActions({ sorted, fundsRevision, batchUpdating = false, 
   // 行内删除:轻量入口 + Modal 二次确认(与批量删除一致);调用方 stopPropagation 不触发行详情。
   // FundsTable 移动 mrow 路径也接入这里,不在 FundsTable 本地再起 Modal(避免双弹)。
   const rowDelete = useCallback(async (code: string, name: string) => {
+    // 行内操作也用同一个确认框，不让等待中的批量操作在稍后顶掉它。
+    if (pendingCheck.current) {
+      pendingCheck.current(false)
+      pendingCheck.current = null
+      setBatchWaiting(false)
+      onToast('已取消等待中的批量操作')
+    }
     const ok = await confirm({
       title: '删除基金',
       msg: `确认删除「${name}」?该基金及持仓 / 流水将从关注列表移除,不可撤销。`
@@ -259,7 +298,7 @@ export function useFundsActions({ sorted, fundsRevision, batchUpdating = false, 
 
   return {
     demoBusy, loadDemo,
-    selCodes, dragCode, setDragCode, bulkBusy,
+    selCodes, dragCode, setDragCode, bulkBusy, batchWaiting,
     allSelected, toggleSel, toggleSelAll, clearSel,
     bulkDelete, bulkMove, reorderTo, rowDelete,
   }
