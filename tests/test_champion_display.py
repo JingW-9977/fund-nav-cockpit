@@ -584,7 +584,7 @@ def test_overseas_candidate_keeps_its_frozen_prediction_when_the_ledger_cannot_b
     assert cd.display_value(CODE, choice, slot=other, **held, **kwargs) == unreadable
     cn_choice = replace(choice, lab="cn", candidate="lab_combo_core", formula_version="lab_combo_core_w120_l30_v1")
     suffixed = {**_stamped(cn_choice), "display_source": "记账台·组合(海外)"}
-    assert cd.held_display(suffixed, cn_choice, _DISPLAY_POLICY_VERSION) is None, "境内实例的标签不带海外后缀"
+    assert cd.held_display(suffixed, cn_choice, _DISPLAY_POLICY_VERSION, anchor="sh510300") is None, "境内实例的标签不带海外后缀"
 
 
 @pytest.mark.parametrize("market", ["cn", "hk", "us"])
@@ -675,7 +675,8 @@ def _stamped(choice, rate=6.5, generation=4, shown=None, **over):
     model = cd.display_model(shown or choice, generation)
     return {"display_rate": rate, "display_source": cd.source_for_model(model, "拟合"),
             "display_policy_version": cd.display_identity(_DISPLAY_POLICY_VERSION, model),
-            "display_model": model, **over}
+            "display_model": model,
+            **({"display_anchor": "sh510300"} if choice.lab == "cn" else {}), **over}
 
 
 def _failing_reads(monkeypatch, error=None):
@@ -960,6 +961,12 @@ def test_missing_head_file_with_records_on_disk_is_unknown_not_an_empty_ledger(l
         assert cd.batch_state("cn", TARGET) == (cd.BATCH_UNKNOWN, None)
     slot = {"slot": _stamped(choice), "policy_version": _DISPLAY_POLICY_VERSION}
     assert _shown(choice, {}, _at(20, 35), **slot) == (6.5, cd.REASON_HELD, TRACK_MODEL)
+    for old in (None, "sh000905"):
+        stale = _stamped(choice, display_anchor=old)
+        if old is None:
+            del stale["display_anchor"]
+        assert _shown(choice, {}, _at(20, 35), slot=stale, policy_version=_DISPLAY_POLICY_VERSION) == (
+            None, cd.REASON_LEDGER_UNKNOWN, None)
     assert _shown(choice, {}, _at(20, 35)) == (None, cd.REASON_LEDGER_UNKNOWN, None)
     aside.rename(ledger.head_path)
     assert _shown(choice, {}, _at(20, 36)) == (6.5, "", TRACK_MODEL)
@@ -1040,8 +1047,8 @@ def test_unreadable_ledger_keeps_what_the_slot_holds_instead_of_falling_back(lab
 def test_only_a_stamp_made_for_this_very_choice_is_held(lab):
     choice = _pin("lab_track_beta")
     good = _stamped(choice)
-    assert cd.held_display(good, choice, _DISPLAY_POLICY_VERSION) == (6.5, cd.REASON_HELD, TRACK_MODEL)
-    assert cd.held_display(good, choice, _DISPLAY_POLICY_VERSION)[2] is not good["display_model"]
+    assert cd.held_display(good, choice, _DISPLAY_POLICY_VERSION, anchor="sh510300") == (6.5, cd.REASON_HELD, TRACK_MODEL)
+    assert cd.held_display(good, choice, _DISPLAY_POLICY_VERSION, anchor="sh510300")[2] is not good["display_model"]
     combo = _pin("lab_combo_core")                                       # 改了开关:新的一段
     refused = [
         (good, combo), (_stamped(combo, shown=replace(combo, candidate="lab_track_beta", family="tracking",
@@ -1055,9 +1062,9 @@ def test_only_a_stamp_made_for_this_very_choice_is_held(lab):
         (_stamped(combo, rate="1.31"), combo),
         ({k: v for k, v in _stamped(combo).items() if k != "display_model"}, combo), (None, combo), ({}, combo),
     ]
-    assert cd.held_display(_stamped(combo, rate=1.31), combo, _DISPLAY_POLICY_VERSION)[0] == 1.31
+    assert cd.held_display(_stamped(combo, rate=1.31), combo, _DISPLAY_POLICY_VERSION, anchor="sh510300")[0] == 1.31
     for slot, pick in refused:
-        assert cd.held_display(slot, pick, _DISPLAY_POLICY_VERSION) is None
+        assert cd.held_display(slot, pick, _DISPLAY_POLICY_VERSION, anchor="sh510300") is None
 
 
 def test_batch_read_earlier_keeps_serving_its_day_when_a_later_read_fails(lab, monkeypatch):

@@ -548,7 +548,7 @@ def captured(lab: str, target_compact, batches=None) -> bool:
     return batch_state(lab, target_compact, batches)[0] == BATCH_CAPTURED
 
 
-def held_display(slot, choice: Choice, policy_version: str):
+def held_display(slot, choice: Choice, policy_version: str, *, anchor):
     """待配对槽里上一轮替**此刻这个选择**盖下的记账台候选章 → ``(涨跌幅, REASON_HELD, display_model)`` 或 None。
 
     只在读不到记账台记录的那一轮用(``display_value``):那一轮说不准采没采,不现算,也不让现行算法的值把已经
@@ -557,9 +557,11 @@ def held_display(slot, choice: Choice, policy_version: str):
     来源证据那个候选的标签(境内实例不展示海外来源,标签不带海外后缀;港股、美股截面的基金,现行算法的来源带
     海外后缀时标签也带,两种都认);展示值是有限的数。
     槽必须来自权威缓存:在旧副本上沿用的是旧章(见模块说明「沿用槽里的章只在权威缓存上作数」)。
-    海外冻结预测的沿用还需由 display_value 核对保存的锚。
+    境内外沿用都要求与盖章时的锚相同。旧槽没有锚时等待可核对的记录。
     """
     if not isinstance(slot, dict) or not champion_model.current_takeover(slot, policy_version):
+        return None
+    if not isinstance(anchor, str) or not anchor or slot.get("display_anchor") != anchor:
         return None
     model = slot["display_model"]
     if not champion_model.same_stream(model, display_model(choice, 0)):
@@ -663,7 +665,7 @@ def display_value(code, choice: Choice, *, anchor, prices, target_compact: str, 
             if state == BATCH_LATER:
                 return None, "frozen_batch_other_day", None
             if state == BATCH_UNKNOWN:
-                held = held_display(slot, choice, policy_version)
+                held = held_display(slot, choice, policy_version, anchor=anchor)
                 return held if held is not None else (None, REASON_LEDGER_UNKNOWN, None)
             # 确实没采:落到现算那条路上,它核过候选与日期之后给出 REASON_LIVE_CLOSED
         return live_rate(code, choice, anchor=anchor, prices=prices, target_compact=target_compact,
@@ -671,8 +673,8 @@ def display_value(code, choice: Choice, *, anchor, prices, target_compact: str, 
     if choice.lab in FROZEN_LABS:
         shown = frozen_rate(code, choice, target_compact=target_compact, anchor=anchor, batches=batches)
         if shown[0] is None and shown[1].startswith(_UNREADABLE_BATCH):
-            held = held_display(slot, choice, policy_version)
-            if held is not None and anchor and slot.get("display_anchor") == anchor:
+            held = held_display(slot, choice, policy_version, anchor=anchor)
+            if held is not None:
                 return held
         return shown
     return None, "lab_not_supported", None

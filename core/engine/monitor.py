@@ -6586,8 +6586,7 @@ class LiveMonitorEngine:
                     _carry_pick = self._champion_choice(code)
                     _carry_model = carry.get("display_model")
                     if (_carry_pick is not None
-                            and (_carry_pick.lab not in champion_display.FROZEN_LABS
-                                 or (strat.get("anchor") and carry.get("display_anchor") == strat["anchor"]))
+                            and strat.get("anchor") and carry.get("display_anchor") == strat["anchor"]
                             and champion_display.same_stream(
                                 _carry_model, champion_display.display_model(_carry_pick, 0)
                             )):
@@ -6896,8 +6895,7 @@ class LiveMonitorEngine:
                         _disp_slot[_CONVERTIBLE_DISPLAY_MODEL_KEY] = copy.deepcopy(
                             champion_display_model
                         )
-                        if champion_display_model["lab"] in champion_display.FROZEN_LABS:
-                            _disp_slot["display_anchor"] = strat.get("anchor")
+                        _disp_slot["display_anchor"] = strat.get("anchor")
                         _base_pair = _kept_base if pending_slot_preserved else champion_base_display
                         _base_rate = safe_finite(_base_pair[0]) if _base_pair else None
                         if _base_rate is not None:

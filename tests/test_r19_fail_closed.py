@@ -141,6 +141,17 @@ class TestIllegalCreatedIsNotZeroCoverage:
         assert dp._reverse_inputs_broken(item) is True
         assert dp._shares_asof_nav_date(item, "2026-07-02") is None
 
+    def test_invalid_created_still_blocks_after_top_up(self, env):
+        row = dict(self._ROW, shares="150", history=[{"type": "buy", "date": "2026-07-03", "shares": "50"}])
+        item = _store_with([row]).load_funds()[0]
+        assert dp._reverse_inputs_broken(item)
+        assert dp._shares_asof_nav_date(item, "2026-07-02") is None
+        log = {"funds": {item["code"]: {"events": [{
+            "booked_date": "2026-07-02", "nav_date": "2026-07-02", "nav": "1.1", "base_nav": "1",
+        }]}}}
+        result = dp.compute_booked_daily_pnl([item], log, "2026-07-02")
+        assert item["code"] not in result["per_code"] and result["booked_missing_count"] == 1
+
     def test_booked_does_not_report_it_as_covered_zero(self, env):
         """此前:booked_count=1 / amount=0 / missing=0 —— 不可信被记成「今天零收益」。"""
         s = _store_with([dict(self._ROW)])

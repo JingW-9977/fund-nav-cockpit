@@ -2274,14 +2274,11 @@ def _reverse_inputs_broken(item) -> bool:
         cur = strict_decimal(raw_shares)
         if cur is None or cur < 0:
             return True
-    # 无买入流水时 created 是逆推的唯一时间锚(见 _shares_asof_nav_date 的 created
-    # 闸);有值却不是真日历日 = 归属不可知。R19-P1#1:此前只在闸里 _digits8 抽数字,
-    # "2026-99-99" 抽成 "20269999" 恒大于任何净值日 → 记成「已覆盖的零收益」,
-    # 把不可信伪装成 booked_count=1/amount=0/missing=0。
+    # 有后续买入时同样需要建仓日来区分导入份额与更早的真实流水。
+    # 旧记录未提供日期仍兼容，显式非法日期不能算作已覆盖。
     raw_created = item.get("created")
     if raw_created not in (None, "") and parse_ymd(raw_created) is None:
-        if not any(h.get("type") == "buy" for h in history_rows(item)):
-            return True
+        return True
     for field in ("history", "pending_sells", "failed_pending"):
         entries, ok = container_entries(item, field)
         if not ok:
