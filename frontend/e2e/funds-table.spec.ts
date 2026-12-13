@@ -208,7 +208,7 @@ test.describe('Funds table (desktop) actions', () => {
         return
       }
       if (path === '/api/dashboard') {
-        await route.fulfill({ json: dashboardPayload })
+        await route.fulfill({ json: { ...dashboardPayload, funds_revision: 'r1' } })
         return
       }
       if (path === '/api/funds/batch-delete' && method === 'POST') {
@@ -293,7 +293,7 @@ test.describe('Funds table (desktop) actions', () => {
         return
       }
       if (path === '/api/dashboard') {
-        await route.fulfill({ json: dashboardPayload })
+        await route.fulfill({ json: { ...dashboardPayload, funds_revision: 'r1' } })
         return
       }
       if (path === '/api/funds/batch-delete' && method === 'POST') {
@@ -332,6 +332,7 @@ test.describe('Funds table (desktop) actions', () => {
     await expect(page.getByText(/成功 2 只.*失败 1 只.*失败项已保留选中/)).toBeVisible()
     expect(batchDeleteCalled).toBe(1)
     expect(batchDeleteBody.codes?.length).toBe(3)
+    expect(batchDeleteBody).toMatchObject({ expected_revision: 'r1' })
     // 失败 code 仍勾选(失败的 1 只),其它 2 只已 unchecked
     // 实际计数选中复选框:通过 .fund-row.fc-sel 或 input:checked
     const selectedCount = await page.locator('.fund-row input[type="checkbox"]:checked').count()

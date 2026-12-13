@@ -76,9 +76,9 @@ export function holdingPnlMethodHint(p: Position | undefined, maskAmount: (text:
 }
 
 /** 组合级已确认持有收益；与后端 cost-weighted total_rate 严格同源。 */
-export function summaryPnlAmount(s: Pick<PortfolioSummary, 'total_cost' | 'total_rate'>): number | null {
+export function summaryPnlAmount(s: Pick<PortfolioSummary, 'total_cost' | 'total_rate' | 'holding_pnl_cost'>): number | null {
   const rate = toNum(s.total_rate)
-  const c = toNum(s.total_cost)
+  const c = toNum(s.holding_pnl_cost === undefined ? s.total_cost : s.holding_pnl_cost)
   return rate === null || c === null ? null : (rate * c) / 100
 }
 
@@ -249,7 +249,8 @@ export interface ClearedPreviewNote { value: number; navDate: string }
  *  已按目标净值日计入这笔卖出时返回金额与净值日；行内已有主值、预览缺失或净值日不明时返回 null。
  *  有效的 0(如休市卖出调整为已知 0)照常返回，不与缺失混同。只补说明，行内「当日收益」仍显示「—」。 */
 export function clearedPreviewNote(p: Position | undefined): ClearedPreviewNote | null {
-  if (!p?.cleared_today || displayDailyPnl(p).value !== null) return null
+  // 有按入账日预览时，行内已使用它的金额。该金额缺失也不能拿行情预估冒充入账。
+  if (!p?.cleared_today || p.booking_preview || displayDailyPnl(p).value !== null) return null
   const value = toNum(p.preview_daily_pnl)
   const navDate = p.preview_nav_date
   if (value === null || !navDate || !/^\d{4}-\d{2}-\d{2}$/.test(navDate)) return null
@@ -558,28 +559,28 @@ export function pendingDeleteInfo(pos: PendingSource | undefined | null, meta?: 
   return { buyCount, buyAmount: buyAmount !== null && buyAmount > 0 ? buyAmount : null, sellCount, failedCount }
 }
 
-function pendingParts(info: PendingDeleteInfo): string {
+function pendingParts(info: PendingDeleteInfo, mask: boolean): string {
   const parts: string[] = []
-  if (info.buyCount > 0) parts.push(`在途申购 ${info.buyCount} 笔${info.buyAmount !== null ? `(约 ${fmtMoney(info.buyAmount)} 元)` : ''}`)
+  if (info.buyCount > 0) parts.push(`在途申购 ${info.buyCount} 笔${!mask && info.buyAmount !== null ? `(约 ${fmtMoney(info.buyAmount)} 元)` : ''}`)
   if (info.sellCount > 0) parts.push(`在途赎回 ${info.sellCount} 笔`)
   if (info.failedCount > 0) parts.push(`结算失败待处理 ${info.failedCount} 笔`)
   return parts.join('、')
 }
 
-export function pendingNoteFromInfo(info: PendingDeleteInfo): string {
-  return `这只基金还有${pendingParts(info)},删除后这些记录一并移除、之后不会再结算。`
+export function pendingNoteFromInfo(info: PendingDeleteInfo, mask = false): string {
+  return `这只基金还有${pendingParts(info, mask)},删除后这些记录一并移除、之后不会再结算。`
 }
 
 /** 单只删除的提示文字；没有在途 / 待处理时返回 null。 */
 export function pendingDeleteNote(
-  pos: PendingSource | undefined | null, meta?: PendingSource | null,
+  pos: PendingSource | undefined | null, meta?: PendingSource | null, mask = false,
 ): string | null {
   const info = pendingDeleteInfo(pos, meta)
-  return info ? pendingNoteFromInfo(info) : null
+  return info ? pendingNoteFromInfo(info, mask) : null
 }
 
 /** 批量删除:合计各只的在途 / 待处理笔数与申购金额,列出涉及的基金(最多 3 只)。 */
-export function bulkPendingNote(entries: Array<[string, PendingDeleteInfo | null]>): string {
+export function bulkPendingNote(entries: Array<[string, PendingDeleteInfo | null]>, mask = false): string {
   const hit = entries.filter((e): e is [string, PendingDeleteInfo] => e[1] !== null)
   if (hit.length === 0) return ''
   const total = hit.reduce<PendingDeleteInfo>((acc, [, info]) => ({
@@ -590,5 +591,5 @@ export function bulkPendingNote(entries: Array<[string, PendingDeleteInfo | null
   }), { buyCount: 0, buyAmount: null, sellCount: 0, failedCount: 0 })
   const shown = hit.slice(0, 3).map(([code]) => code).join('、')
   const more = hit.length > 3 ? ` 等 ${hit.length} 只` : ''
-  return ` 其中 ${shown}${more} 还有${pendingParts(total)},删除后这些记录一并移除、之后不会再结算。`
+  return ` 其中 ${shown}${more} 还有${pendingParts(total, mask)},删除后这些记录一并移除、之后不会再结算。`
 }

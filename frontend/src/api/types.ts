@@ -443,6 +443,9 @@ export interface PortfolioSummary {
   total_market: Num
   total_cost: Num
   total_rate: Num
+  /** 能计算官方持有收益的持仓成本合计与只数。 */
+  holding_pnl_cost?: Num
+  holding_pnl_count?: number | null
   estimated_daily_pnl?: number | null
   estimated_daily_pnl_pct?: number | null
   official_daily_pnl?: number | null

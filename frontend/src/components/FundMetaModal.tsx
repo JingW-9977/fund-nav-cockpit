@@ -1,5 +1,6 @@
 import { useEffect, useId, useState } from 'react'
 import { ApiError, api } from '../api/client'
+import { useMask } from './MaskContext'
 import Modal from './Modal'
 import { Skeleton } from './Skeleton'
 
@@ -24,6 +25,9 @@ export default function FundMetaModal({
 }: { code: string; name: string; groups?: string[]; onClose: () => void; onSaved: () => void }) {
   // a11y(v1.6.28 #10):label↔input 显式关联(htmlFor/id),读屏点 label 聚焦对应输入框。
   const uid = useId()
+  const [original, setOriginal] = useState<FundDetail | null>(null)
+  const mask = useMask()
+  const [revealDca, setRevealDca] = useState(false)
   const [tagsInput, setTagsInput] = useState('')
   const [group, setGroup] = useState('')
   // v1.8.12 #11:'' = 自动(按名派生);marketGroupAuto 仅作选项标签展示。
@@ -42,6 +46,9 @@ export default function FundMetaModal({
   const [err, setErr] = useState<string | null>(null)
 
   useEffect(() => {
+    let active = true
+    setOriginal(null)
+    setRevealDca(false)
     setLoading(true)
     setLoadFailed(false)
     setErr(null)
@@ -57,6 +64,8 @@ export default function FundMetaModal({
     api
       .get<{ fund: FundDetail }>(`/api/funds/${code}`)
       .then(({ fund }) => {
+        if (!active) return
+        setOriginal(fund)
         setTagsInput((fund.user_tags ?? []).join(' '))
         setGroup(fund.group ?? '')
         setMarketGroup(fund.market_group ?? '')
@@ -70,18 +79,34 @@ export default function FundMetaModal({
         setDcaLast(fund.dca_last ?? null)
       })
       .catch((e) => {
+        if (!active) return
         setLoadFailed(true)
         if (!(e instanceof ApiError && e.status === 401)) setErr('读取信息失败，未加载原数据，已禁止保存')
       })
-      .finally(() => setLoading(false))
+      .finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
   }, [code, loadVersion])
 
   const save = async () => {
-    if (loading || loadFailed) return
+    if (loading || loadFailed || !original || saving) return
     setErr(null)
     const user_tags = tagsInput.split(/[\s,、]+/).map((s) => s.trim()).filter(Boolean)
-    let dca: Record<string, unknown> = {} // 空 = 清除
-    if (dcaOn) {
+    // 只写实际修改的字段，不能用旧窗口的快照覆盖其他设备刚设置的计划。
+    const patch: Record<string, unknown> = {}
+    if (tagsInput !== (original.user_tags ?? []).join(' ')) patch.user_tags = user_tags
+    if (group.trim() !== (original.group ?? '')) patch.group = group.trim()
+    if (marketGroup !== (original.market_group ?? '')) patch.market_group = marketGroup
+    const prior = original.dca
+    const wasOn = !!prior && Number(prior.amount) > 0
+    const planChanged = dcaOn !== wasOn || (dcaOn && (
+      dcaAmount.trim() !== String(prior?.amount) || dcaFreq !== prior?.freq
+      || (dcaFreq !== 'daily' && dcaDay !== String(prior?.day ?? ''))
+    ))
+    if (planChanged) {
+      patch.expected_dca = prior ?? {}
+      patch.dca = {}
+    }
+    if (planChanged && dcaOn) {
       const amountText = dcaAmount.trim()
       const amount = Number(amountText)
       if (!amountText || !Number.isFinite(amount) || amount <= 0) { setErr('定投金额须大于 0'); return }
@@ -106,11 +131,12 @@ export default function FundMetaModal({
         day = d
       }
       // 金额按输入文本交给后端 Decimal 权威校验/量化,不先用 JS number 改写小数。
-      dca = { amount: amountText, freq: dcaFreq, ...(day != null ? { day } : {}) }
+      patch.dca = { amount: amountText, freq: dcaFreq, ...(day != null ? { day } : {}) }
     }
+    if (!Object.keys(patch).length) { onClose(); return }
     setSaving(true)
     try {
-      await api.put(`/api/funds/${code}`, { user_tags, group: group.trim(), dca, market_group: marketGroup })
+      await api.put(`/api/funds/${code}`, patch)
       onSaved()
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) return
@@ -185,7 +211,9 @@ export default function FundMetaModal({
               <input type="checkbox" checked={dcaOn} onChange={(e) => setDcaOn(e.target.checked)} /> 定投计划
             </label>
           </div>
-          {dcaOn ? (
+          {dcaOn && mask && !revealDca ? (
+            <button type="button" className="btn" onClick={() => setRevealDca(true)}>仅在本次编辑显示定投金额</button>
+          ) : dcaOn ? (
             <>
             <div className="form-grid">
               <div className="form-row">

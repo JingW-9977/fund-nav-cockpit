@@ -539,6 +539,7 @@ describe('v1.12.16 尚无官方净值的持仓(后端汇总只合计持仓行)',
     expect(tags[0].getAttribute('title')).toContain('1 只持仓尚无官方净值')
     expect(tags[1].getAttribute('title')).toContain('1 只持仓暂无可用持有收益')
     const detail = openSummaryDetails()
+    expect(within(detail).getByTestId('data-status-stub').textContent).toContain('未计价1只')
     expect(within(detail).getByText('部分确认')).toBeTruthy()
   })
 

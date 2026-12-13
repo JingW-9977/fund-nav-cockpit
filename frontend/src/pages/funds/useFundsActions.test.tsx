@@ -104,3 +104,59 @@ describe('v1.15.3 删除确认写明在途', () => {
     expect(confirm.mock.calls[1][0].msg).toBe('确认删除「乙」?该基金及持仓 / 流水将从关注列表移除,不可撤销。')
   })
 })
+
+describe('批量操作按当前筛选全集确认', () => {
+  afterEach(cleanup)
+  const rows = Array.from({ length: 25 }, (_, i) => ({ code: String(990001 + i), name: '样例' + i })) as Parameters<typeof useFundsActions>[0]['sorted']
+
+  it.each(['bulkDelete', 'bulkMove'] as const)('%s 在确认期间过滤掉目标后不提交，恢复列表也不恢复旧选中', async method => {
+    postMock.mockReset()
+    let finish!: () => void
+    const wait = new Promise<void>(resolve => { finish = resolve })
+    const confirm = vi.fn(async () => { await wait; return true })
+    const prompt = vi.fn(async () => { await wait; return '样例组' })
+    const onToast = vi.fn()
+    const { result, rerender } = renderHook(({ sorted }) => useFundsActions({
+      sorted, confirm, prompt, reload: vi.fn(), onToast, fundsRevision: 'v1',
+    }), { initialProps: { sorted: rows } })
+    act(() => result.current.toggleSelAll())
+    expect(result.current.selCodes.size).toBe(25)
+    let done!: Promise<void>
+    act(() => { done = result.current[method]() })
+    expect(method === 'bulkDelete' ? confirm : prompt).toHaveBeenCalledWith(
+      expect.objectContaining({ msg: expect.stringContaining('样例24（990025）') }))
+    rerender({ sorted: rows.slice(1) })
+    rerender({ sorted: rows })
+    await act(async () => { finish(); await done })
+    expect(postMock).not.toHaveBeenCalled()
+    expect(onToast).toHaveBeenCalledWith(expect.stringContaining('990001'))
+    expect(result.current.selCodes.size).toBe(24)
+    expect(result.current.selCodes.has('990001')).toBe(false)
+  })
+
+  it('无法读取记录版本时不弹出危险操作也不提交', async () => {
+    postMock.mockReset()
+    const confirm = vi.fn()
+    const { result } = renderHook(() => useFundsActions({
+      sorted: rows, fundsRevision: null, reload: vi.fn(), onToast: vi.fn(), confirm, prompt: vi.fn(),
+    }))
+    act(() => result.current.toggleSelAll())
+    await act(async () => { await result.current.bulkDelete() })
+    expect(confirm).not.toHaveBeenCalled()
+    expect(postMock).not.toHaveBeenCalled()
+  })
+
+  it('同一只基金的记录已更新也要重审，重新确认后携带最新版本', async () => {
+    postMock.mockReset().mockResolvedValue({ failed_count: 0, succeeded_count: 1 })
+    const { result, rerender } = renderHook(fundsRevision => useFundsActions({
+      sorted: rows, confirm: async () => true, prompt: vi.fn(), reload: vi.fn(), onToast: vi.fn(), fundsRevision,
+    }), { initialProps: 'v1' })
+    act(() => result.current.toggleSel('990001'))
+    const done = result.current.bulkDelete()
+    rerender('v2')
+    await act(async () => { await done })
+    expect(postMock).not.toHaveBeenCalled()
+    await act(async () => { await result.current.bulkDelete() })
+    expect(postMock).toHaveBeenCalledWith('/api/funds/batch-delete', { codes: ['990001'], expected_revision: 'v2' })
+  })
+})

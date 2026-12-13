@@ -14,6 +14,7 @@ import type { PosFormTarget } from './useFundsOverlays'
 
 interface Props {
   // detail drawer
+  holdingUnavailable?: boolean
   selected: FundsRow | null
   selectedDrawerTab?: 'auto' | 'chart' | 'hold' | 'mine'
   onCloseDrawer: () => void
@@ -100,9 +101,11 @@ export default function FundsModals(p: Props) {
         <DetailDrawer
           key={p.selected.code}
           fund={p.selected}
+          holdingUnavailable={p.holdingUnavailable}
+          onRetry={p.onReload}
           costReview={p.watchMeta?.[p.selected.code]?.cost_review}
           position={p.posMap[p.selected.code] ?? null}
-          pendingDeleteNote={pendingDeleteNote(p.posMap[p.selected.code], p.watchMeta?.[p.selected.code])}
+          pendingDeleteNote={pendingDeleteNote(p.posMap[p.selected.code], p.watchMeta?.[p.selected.code], p.mask)}
           onClose={p.onCloseDrawer}
           onChanged={p.onDrawerChanged}
           onDeleted={p.onDrawerDeleted}

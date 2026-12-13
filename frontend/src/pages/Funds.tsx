@@ -140,7 +140,7 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
   // v1.6.7:批量删/移动 + 行内删用 Modal-based confirm/prompt(替代 window.confirm/prompt)
   const { confirm, prompt, dialog: confirmDialog } = useConfirmDialog()
   // 用户动作(演示 / 批量 / 拖拽 / 行内删)
-  const { demoBusy, loadDemo, selCodes, dragCode, setDragCode, bulkBusy, allSelected, toggleSel, toggleSelAll, clearSel, bulkDelete, bulkMove, reorderTo, rowDelete } = useFundsActions({ sorted, reload, onToast: ov.setToast, confirm, prompt, groups, onRemoved: pending.markRemoved, onReorder: pending.markReordered, pendingInfoOf: (code) => pendingDeleteInfo(posMap[code], watchMeta[code]) })
+  const { demoBusy, loadDemo, selCodes, dragCode, setDragCode, bulkBusy, allSelected, toggleSel, toggleSelAll, clearSel, bulkDelete, bulkMove, reorderTo, rowDelete } = useFundsActions({ sorted, fundsRevision, reload, onToast: ov.setToast, confirm, prompt, groups, onRemoved: pending.markRemoved, onReorder: pending.markReordered, pendingInfoOf: (code) => pendingDeleteInfo(posMap[code], watchMeta[code]) })
 
   const reorderBlocked = Boolean(q || activeTag || riskFilter || pnlQualityFilter || sort.key)
   // 拖拽排序门控:仅在「持仓 + 无筛选 + 默认序 + 列表视图」下允许。
@@ -535,7 +535,7 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
       )}
 
       <FundsModals
-        selected={ov.selected} selectedDrawerTab={ov.selectedDrawerTab} onCloseDrawer={() => ov.setSelected(null)}
+        holdingUnavailable={hasLoaded && !valuation} selected={ov.selected} selectedDrawerTab={ov.selectedDrawerTab} onCloseDrawer={() => ov.setSelected(null)}
         onDrawerChanged={() => void reload()}
         onDrawerDeleted={() => {
           if (ov.selected) markRemoved([ov.selected.code])

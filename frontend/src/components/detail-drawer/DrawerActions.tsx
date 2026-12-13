@@ -46,6 +46,10 @@ export default function DrawerActions({ code, name, position, costReview, pendin
 
   useEffect(() => {
     if (!moreOpen) return
+    const menu = moreRef.current?.querySelector('.drawer-more-menu')
+    if (menu && menu.getBoundingClientRect().bottom > window.innerHeight) {
+      menu.scrollIntoView?.({ block: 'nearest' })
+    }
     const closeOutside = (event: PointerEvent) => {
       if (!moreRef.current?.contains(event.target as Node)) setMoreOpen(false)
     }
@@ -115,6 +119,7 @@ export default function DrawerActions({ code, name, position, costReview, pendin
             if (event.key === 'Escape' && moreOpen) {
               event.stopPropagation()
               setMoreOpen(false)
+              moreButtonRef.current?.focus()
             }
           }}
         >
