@@ -192,6 +192,87 @@ test('提交中的详情调整遇 503，成功回执仍可见且只写一次', a
   expect(saves).toBe(1)
 })
 
+test('清空时核对记录异常，保留弹窗和输入，不误报并发变动', async ({ page }) => {
+  const message = '成本核对记录异常，持仓未清空。请先修复核对记录。'
+  let attempts = 0
+  await page.route('**/api/funds/*', route => {
+    if (route.request().method() !== 'PUT') return route.fallback()
+    attempts++
+    return route.fulfill({ status: 409, json: { detail: message } })
+  })
+  await page.goto('/')
+  await page.locator('.mrow-name:visible, .cell-name-tx:visible').first().click()
+  await page.locator('.drawer').getByText('调整', { exact: true }).click()
+  const modal = page.locator('.modal')
+  const shares = modal.getByLabel('持仓份额', { exact: true })
+  await shares.fill('357')
+  await modal.getByRole('button', { name: '清空持仓' }).click()
+  await modal.getByRole('button', { name: '确认清空' }).click()
+  await expect(modal.getByRole('alert')).toHaveText(message)
+  await expect(shares).toHaveValue('357')
+  await expect(page.getByText(/持仓已在别处变化/)).toHaveCount(0)
+  expect(attempts).toBe(1)
+})
+
+for (const changed of [false, true]) {
+  test(`批量移动在弹窗前后遇到轮询，${changed ? '版本变化中止' : '同版本只提交一次'}`, async ({ page }, info) => {
+    desktopOnly(info)
+    const requests: unknown[] = []
+    let release!: () => void
+    let pause: Promise<void> | undefined
+    const data = structuredClone(dashboardPayload)
+    data.valuation.market_times.cn.status = '交易中'
+    const target = data.watchlist.funds[0]
+    await page.clock.install()
+    let revision = 'r1'
+    await page.route('**/api/dashboard*', async route => {
+      await pause
+      await route.fulfill({ json: { ...data, funds_revision: revision } })
+    })
+    await page.route('**/api/funds/batch-update', route => {
+      const body = route.request().postDataJSON()
+      requests.push(body)
+      return route.fulfill({ json: { ok: true, succeeded: body.codes, failed: [], succeeded_count: 1, failed_count: 0 } })
+    })
+    const startRefresh = async () => {
+      pause = new Promise<void>(resolve => { release = resolve })
+      // 推进到下一个盘中轮询点，响应先挂起，分别覆盖弹窗前、确认后的等待。
+      const sent = page.waitForRequest('**/api/dashboard*')
+      await page.clock.fastForward(5000)
+      await sent
+    }
+    await page.goto('/')
+    const check = page.locator('.fund-row').filter({ hasText: target.name }).locator('input[type=checkbox]')
+    await check.check()
+    const bar = page.locator('.bulk-bar')
+    const modal = page.locator('.modal')
+    await startRefresh()
+    try {
+      await bar.getByRole('button', { name: '移动分组' }).click()
+      await expect(bar).toContainText('正在核对')
+      await expect(modal).toBeHidden()
+    } finally { release() }
+    await expect(modal.locator('.modal-title')).toHaveText('批量移动分组')
+    await modal.locator('input').fill('样例组')
+    await startRefresh()
+    try {
+      await modal.getByRole('button', { name: '移动', exact: true }).click()
+      await expect(bar).toContainText('正在核对')
+      expect(requests).toHaveLength(0)
+      if (changed) revision = 'r2'
+    } finally { release() }
+    if (changed) {
+      await expect(page.getByText(/记录已变化，本次未执行/)).toBeVisible()
+      await expect(check).toBeChecked()
+      expect(requests).toHaveLength(0)
+    } else {
+      await expect(bar).toBeHidden()
+      expect(requests).toEqual([{ codes: [target.code], group: '样例组', expected_revision: 'r1' }])
+    }
+    await expect(modal).toBeHidden()
+  })
+}
+
 test('批量整理等待后台刷新，不清除选择，恢复后重新确认', async ({ page }, info) => {
   desktopOnly(info)
   let waiting = true
