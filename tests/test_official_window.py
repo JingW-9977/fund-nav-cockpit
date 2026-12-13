@@ -266,6 +266,8 @@ class TestGetActualNavWiring:
         with caplog.at_level("WARNING"):
             act = self._engine().get_actual_nav("000001")
         assert act[ow.OFFICIAL_WINDOW_KEY] == {"20260910": None, "20260911": 0.52}
+        assert act["rate"] == 0.52 and act["base_date"] == "2026-09-10"
+        assert act.get("prev_rate") is None  # 不能拿前一日任意一行去修订入账
         assert any("不可配对" in r.getMessage() and "20260910" in r.getMessage() for r in caplog.records)
 
     def test_fetch_failure_falls_back_to_cached_actual_with_window(self, monkeypatch):
