@@ -111,7 +111,7 @@ def _funds_view(store, consumer: str) -> FundViews:
 def export_positions_csv(store) -> tuple[str, bytes]:
     """当前持仓 CSV(含市值/收益率/今日估值)。复用 get_monitor_result 保证口径一致。"""
     monitor = get_monitor_result(store=store)
-    from web.fund_ops import build_positions_payload
+    from web.fund_ops import PNL_METHOD_UNAVAILABLE, build_positions_payload
     # codex v1.9.0 P2:store 必须贯穿到 positions 构建 —— overlay 的用户私有缓存
     # (buy_ljjz 分红修正/盘中快照)决定收益口径,漏传会与页面 /api/portfolio 不一致
     payload = build_positions_payload(monitor, store=store)
@@ -133,7 +133,7 @@ def export_positions_csv(store) -> tuple[str, bytes]:
             _fmt_decimal(p.get("nav"), 4),
             _fmt_decimal(p.get("market_val"), 2),
             _fmt_decimal(p.get("total_cost"), 2),
-            _fmt_decimal(p.get("pnl_rate"), 4),
+            "" if p.get("pnl_method") == PNL_METHOD_UNAVAILABLE else _fmt_decimal(p.get("pnl_rate"), 4),
             _fmt_decimal(p.get("est_rate"), 4),
             _fmt_decimal(p.get("weight_pct"), 2),
             "是" if p.get("is_today_real") else "否",
@@ -203,7 +203,7 @@ def export_transactions_csv(store) -> tuple[str, bytes]:
 def export_portfolio_history_csv(store) -> tuple[str, bytes]:
     """组合历史快照 CSV(.fc_portfolio_history.json 全量)。"""
     history = get_portfolio_history(days=0, store=store)  # days=0 → 全部历史
-    header = ["日期", "市值", "持仓成本", "收益率(%)", "持仓基金数"]
+    header = ["日期", "市值", "持仓成本", "收益率(%)", "持仓基金数", "标记不完整", "应有持仓数"]
     rows = []
     for h in history:
         rows.append([
@@ -212,5 +212,7 @@ def export_portfolio_history_csv(store) -> tuple[str, bytes]:
             _fmt_decimal(h.get("total_cost"), 2),
             _fmt_decimal(h.get("pnl_rate"), 4),
             h.get("fund_count", 0),
+            "是" if h.get("partial") else "否",
+            h.get("expected_fund_count", ""),
         ])
     return _fname("portfolio-history"), _to_csv_bytes(rows, header)

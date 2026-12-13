@@ -32,7 +32,7 @@ import FundsModals from './funds/FundsModals'
 import FundsEmptyState from './funds/FundsEmptyState'
 import { HOLDING_ONLY_COL_KEYS, PAGE_SIZE } from './funds/constants'
 import { applicableColumns, holdingColumnsApplicable } from './funds/columns'
-import { buildTrackedSearchRows } from './funds/trackedSearch'
+import { buildTrackedSearchRows, positionsForDisplay } from './funds/trackedSearch'
 import { toNum } from '../format'
 import { officialNavOf, pendingDeleteInfo } from './funds/utils'
 import { ApiError, api } from '../api/client'
@@ -98,7 +98,7 @@ export function relevantQuotesLive(marketTimes: ValuationPayload['market_times']
 //   useFundsOverlays   → modal/sheet/drawer/toast 短生命周期状态
 // 本文件只剩 hook composition + refs + media query + renderEmpty + JSX。
 export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'holding' }) {
-  const { valuation, watchMeta, posMap, summary, loading, fetching, error, refreshState, refreshLayer, hasLoaded, refreshSec, lastFetched, rebuiltAt, nextRefreshAt, fundsRevision, reload } = useFundsData()
+  const { valuation, watchMeta, posMap: valuedPositions, summary, loading, fetching, error, refreshState, refreshLayer, hasLoaded, refreshSec, lastFetched, rebuiltAt, nextRefreshAt, fundsRevision, reload } = useFundsData()
   const { canWrite, user, ready: authReady } = useAuth()
   const isMobile = useMediaQuery('(max-width: 640px)')
   // 表格在 ≤768px 由 CSS 换成紧凑 mrow；该区间不消费桌面列配置，不能显示无效入口。
@@ -106,7 +106,8 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
   // v1.6.40 #1:传全量自选/持仓基金数,桌面 >DESKTOP_LIST_THRESHOLD 默认列表视图(用户手动切过则尊重)
   const prefs = useFundsPreferences(isMobile, valuation?.funds.length ?? 0)
   // 加入 / 删除后的乐观状态:页面数据后台重建期间,新基金先占一行、删掉的立即隐藏。
-  const pending = usePendingFunds({ valuation, watchMeta, posMap, fundsRevision })
+  const posMap = useMemo(() => positionsForDisplay(valuedPositions, watchMeta), [valuedPositions, watchMeta])
+  const pending = usePendingFunds({ valuation, watchMeta, posMap: valuedPositions, fundsRevision })
   const f = useFundsFilters({ valuation, watchMeta, posMap, initialTab, loading, storageUser: user, authReady, profitAmt: prefs.profitAmt, hiddenCodes: pending.removedCodes })
   const { tab, setTab, searchQ, setSearchQ, q, activeTag, setActiveTag, riskFilter, setRiskFilter, toggleRisk } = f
   const { pnlQualityFilter, setPnlQualityFilter, togglePnlQualityFilter, clearFilters, groups, marketGroups, allTags, fundStatus, rows, filtered, sort, toggle, setSort, sortBy, sorted: filteredSorted, sortAvailability } = f
@@ -351,7 +352,7 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
 
       {isMarketTab(tab) && summary ? (
         <MarketSummaryBar
-          rows={rows} posMap={posMap} watchMeta={watchMeta}
+          rows={rows} posMap={valuedPositions} watchMeta={watchMeta}
           market={groupFromMarketTab(tab)} mask={prefs.mask}
           onClose={() => setTab('summary')}
           bookedIsToday={isBookedToday(summary)}
@@ -390,7 +391,7 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
         <FundsSummaryBar
           summary={summary ?? { total_market: null, total_cost: null, total_rate: null }}
           pending={!summary} pendingError={error}
-          rows={rows} posMap={posMap} watchMeta={watchMeta}
+          rows={rows} posMap={valuedPositions} watchMeta={watchMeta}
           // v1.9.47:汇总页保留完整收益图；持仓/自选/分组列表统一用一行摘要，避免桌面表格也被顶部曲线推走。
           compact={tab !== 'summary'}
           onCompactTap={() => setTab('summary')}
@@ -431,12 +432,12 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
         />
       ) : tab === 'summary' && summary ? (
         <>
-          <SummaryView rows={rows} posMap={posMap} watchMeta={watchMeta} groups={groups} marketGroups={marketGroups} mask={prefs.mask} onPick={setTab} bookedIsToday={summary ? isBookedToday(summary) : false} portfolioTotalCost={toNum(summary.total_cost)} />
+          <SummaryView rows={rows} posMap={valuedPositions} watchMeta={watchMeta} groups={groups} marketGroups={marketGroups} mask={prefs.mask} onPick={setTab} bookedIsToday={summary ? isBookedToday(summary) : false} portfolioTotalCost={toNum(summary.total_cost)} />
           {/* v1.6.21:今日动向(持仓今日涨跌榜)—— 点行进详情抽屉「我的收益」tab */}
           {/* v1.6.57 codex round-2 P3:cleared_today 虚拟行已清仓,不该出现在"持仓涨跌榜",
               在传给 TodayMovers 前过滤掉(组件语义就是 current holdings) */}
           <TodayMovers
-            positions={Object.values(posMap).filter((p) => !p.cleared_today)}
+            positions={Object.values(valuedPositions).filter((p) => !p.cleared_today)}
             mask={prefs.mask}
             onSelect={(code) => { const r = rows.find((x) => x.code === code); if (r) ov.openDrawer(r, 'mine') }}
           />

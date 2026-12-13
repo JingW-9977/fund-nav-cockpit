@@ -197,7 +197,8 @@ export function computeStat(
         if (p.booking_preview) todayDates.push(...p.booking_preview.nav_dates)
         else if (preview) todayDates.push(preview.navDate)
         if (preview && preview.value !== null) addToday(preview.value, positionCost)
-        else todayMissingCount++
+        // 已入账的部分仍计入合计，有金额也可能还缺目标日。
+        if (preview?.value == null || p.booking_preview?.complete === false) todayMissingCount++
       }
     }
   }

@@ -78,6 +78,10 @@ describe('useFundsData 后台加载', () => {
       code: '000001', name: '测试持仓', shares: '100', cost: '1', nav: '1.2',
       market_val: '120', total_cost: '100', pnl_rate: 20, est_rate: 1,
       booked_daily_pnl: 5, estimated_daily_pnl_pct: 1, official_daily_pnl_pct: 2,
+      booking_preview: {
+        amount: 30, nav_dates: ['2026-09-08'], date: '2026-09-09', target_nav_date: '2026-09-09',
+        kind: 'official', complete: false, reason: null, policy: { status: 'identified', lag: 0, sample_count: 10 },
+      },
       daily_pnl_error_pct: 3, pending_buy_amount: '88', pnl_history_shares: '99',
       holding_days: 10, is_today_real: true, pending: false, tags: null, weight_pct: 100,
     }]
@@ -96,7 +100,7 @@ describe('useFundsData 后台加载', () => {
     expect(result.current.summary).toBeNull()
     expect(result.current.posMap['000001']).toMatchObject({
       name: '测试持仓', refresh_pending: true, shares: null, market_val: null,
-      booked_daily_pnl: null, estimated_daily_pnl_pct: null, official_daily_pnl_pct: null,
+      booking_preview: null, booked_daily_pnl: null, estimated_daily_pnl_pct: null, official_daily_pnl_pct: null,
       daily_pnl_error_pct: null, pending_buy_amount: null, pnl_history_shares: null,
     })
     expect(result.current.lastFetched?.toISOString()).toBe('2026-09-09T09:00:00.000Z')

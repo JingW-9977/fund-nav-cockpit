@@ -138,10 +138,18 @@ class TestExportPortfolioHistory:
         fname, data = export_service.export_portfolio_history_csv(store=STORE)
         assert fname.startswith("portfolio-history-")
         rows = _decode(data)
-        assert rows[0] == ["日期", "市值", "持仓成本", "收益率(%)", "持仓基金数"]
+        assert rows[0] == ["日期", "市值", "持仓成本", "收益率(%)", "持仓基金数", "标记不完整", "应有持仓数"]
+        assert rows[1][-2:] == ["否", ""]
         assert rows[1][0] == "2024-01-01"
         assert rows[1][1] == "10000.00"
         assert rows[1][3] == "11.1111"
+
+    def test_partial_includes_expected_coverage(self, monkeypatch):
+        monkeypatch.setattr(export_service, "get_portfolio_history", lambda **_: [
+            {"date": "2026-03-10", "partial": True, "fund_count": 2, "expected_fund_count": 3},
+        ])
+        _, data = export_service.export_portfolio_history_csv(store=STORE)
+        assert _decode(data)[1][-3:] == ["2", "是", "3"]
 
     def test_passes_days_zero_for_full(self, monkeypatch):
         captured = {}
@@ -208,6 +216,16 @@ class TestCsvInjectionGuard:
 
 
 class TestExportPositions:
+    def test_unknown_return_is_not_a_zero(self, monkeypatch):
+        import web.fund_ops as ops
+        monkeypatch.setattr(export_service, "get_monitor_result", lambda **_: {})
+        monkeypatch.setattr(ops, "build_positions_payload", lambda *a, **kw: {"positions": [
+            {"code": "990001", "pnl_method": "unavailable", "pnl_rate": 0},
+            {"code": "990002", "pnl_rate": 0},
+        ]})
+        _, data = export_service.export_positions_csv(store=STORE)
+        assert [r[7] for r in _decode(data)[1:]] == ["", "0.0000"]
+
     def test_basic(self, monkeypatch):
         # 用最小 stub 替换 build_positions_payload(因为它需要 cache + monitor 复杂依赖)
         from web.services import export_service as exp
