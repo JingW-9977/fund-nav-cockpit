@@ -351,7 +351,7 @@ _SLOT_STAMP_KEYS = frozenset({
     "updated_at", "display_rate", "display_source", "display_policy_version", "display_status",
     "fit_amp_beta", *_HOLDING_AMP_PROVENANCE_FIELDS, *_DISPLAY_BAND_FIELDS,
     _CONVERTIBLE_DISPLAY_MODEL_KEY,
-    *champion_display.BASE_SLOT_KEYS,
+    "display_anchor", *champion_display.BASE_SLOT_KEYS,
 })
 
 
@@ -6275,7 +6275,7 @@ class LiveMonitorEngine:
                     for _k in (
                         "display_rate", "display_source", "fit_amp_beta",
                         *_HOLDING_AMP_PROVENANCE_FIELDS, *_DISPLAY_BAND_FIELDS,
-                        _CONVERTIBLE_DISPLAY_MODEL_KEY, *champion_display.BASE_SLOT_KEYS,
+                        _CONVERTIBLE_DISPLAY_MODEL_KEY, "display_anchor", *champion_display.BASE_SLOT_KEYS,
                     ):
                         _closed_slot.pop(_k, None)
                     _closed_slot["display_policy_version"] = _DISPLAY_POLICY_VERSION
@@ -6556,9 +6556,12 @@ class LiveMonitorEngine:
                 if champion_display.is_champion_source(carry_display_source):
                     _carry_pick = self._champion_choice(code)
                     _carry_model = carry.get("display_model")
-                    if _carry_pick is not None and champion_display.same_stream(
-                        _carry_model, champion_display.display_model(_carry_pick, 0)
-                    ):
+                    if (_carry_pick is not None
+                            and (_carry_pick.lab not in champion_display.FROZEN_LABS
+                                 or (strat.get("anchor") and carry.get("display_anchor") == strat["anchor"]))
+                            and champion_display.same_stream(
+                                _carry_model, champion_display.display_model(_carry_pick, 0)
+                            )):
                         _carry_champion_model = copy.deepcopy(_carry_model)
                 carry_holding_allowed = _holding_runtime_state_allowed(entry, carry, code)
                 if (
@@ -6720,7 +6723,8 @@ class LiveMonitorEngine:
                     "display_policy_version": _DISPLAY_POLICY_VERSION,
                     # v1.15.2:候选接管展示的快照带上来源证据与现行算法本来要展示的值(只在接管时写,
                     # 其余快照的 JSON 形状不变)。展示身份回放时按来源证据重算,不存。
-                    **({"display_model": copy.deepcopy(champion_display_model)}
+                    **({"display_model": copy.deepcopy(champion_display_model),
+                        "display_anchor": strat.get("anchor")}
                        if champion_display_model is not None else {}),
                     **({"base_display_rate": round(_carry_out_base, 4),
                         "base_display_source": champion_base_display[1]}
@@ -6837,6 +6841,7 @@ class LiveMonitorEngine:
                     _disp_slot["display_policy_version"] = (
                         champion_display_identity if _champion_stamped else _DISPLAY_POLICY_VERSION
                     )
+                    _disp_slot.pop("display_anchor", None)
                     for _k in champion_display.BASE_SLOT_KEYS:
                         _disp_slot.pop(_k, None)
                     _disp_slot["display_status"] = _DISPLAY_STATUS_RECORDED
@@ -6862,6 +6867,8 @@ class LiveMonitorEngine:
                         _disp_slot[_CONVERTIBLE_DISPLAY_MODEL_KEY] = copy.deepcopy(
                             champion_display_model
                         )
+                        if champion_display_model["lab"] in champion_display.FROZEN_LABS:
+                            _disp_slot["display_anchor"] = strat.get("anchor")
                         _base_pair = _kept_base if pending_slot_preserved else champion_base_display
                         _base_rate = safe_finite(_base_pair[0]) if _base_pair else None
                         if _base_rate is not None:
@@ -6918,7 +6925,7 @@ class LiveMonitorEngine:
                 _restored = champion_display.kept_base_display(_stale_slot, _DISPLAY_POLICY_VERSION)
                 for _k in (
                     "display_rate", "display_source", "fit_amp_beta", *_DISPLAY_BAND_FIELDS,
-                    _CONVERTIBLE_DISPLAY_MODEL_KEY, *champion_display.BASE_SLOT_KEYS,
+                    _CONVERTIBLE_DISPLAY_MODEL_KEY, "display_anchor", *champion_display.BASE_SLOT_KEYS,
                 ):
                     _stale_slot.pop(_k, None)
                 _stale_slot["display_policy_version"] = _DISPLAY_POLICY_VERSION

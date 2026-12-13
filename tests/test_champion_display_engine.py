@@ -686,7 +686,7 @@ class TestFrozenOverseasCandidate:
             ("batch", {"target_date": target, "captured_at": "t", "contract_digest": overseas.contract_digest(spec),
                        "params": {}}),
             ("fund_prediction", {"code": CODE, "date": target, "status": "eligible", "generation": 4,
-                                 "preds": {"lab_ov_combo_core": rate}, "skipped": {}}),
+                                 "anchor": "sh000300", "preds": {"lab_ov_combo_core": rate}, "skipped": {}}),
         ], now=CREATED)
         cd.reset_cache()
 
