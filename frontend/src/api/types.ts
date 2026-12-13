@@ -426,6 +426,8 @@ export interface Position extends Partial<DailyPnlFields> {
   cleared_today?: boolean
   /** dashboard 202 重建期间只保留持仓身份；金额和份额已隐藏，依赖份额的操作应禁用。 */
   refresh_pending?: boolean
+  /** 有持仓但缺少估值行，记账前从该基金详情读取实际份额和成本。 */
+  unpriced?: boolean
   // v1.9.12:入账口径逐持仓金额(summary.booked_date 那天该基金全部披露事件之和;
   // 该日无事件 → null)。市场卡/分组卡按此求和 = 头条 booked_daily_pnl,永不打架。
   booked_daily_pnl?: number | null

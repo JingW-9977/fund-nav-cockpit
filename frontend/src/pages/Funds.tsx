@@ -106,7 +106,9 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
   // v1.6.40 #1:传全量自选/持仓基金数,桌面 >DESKTOP_LIST_THRESHOLD 默认列表视图(用户手动切过则尊重)
   const prefs = useFundsPreferences(isMobile, valuation?.funds.length ?? 0)
   // 加入 / 删除后的乐观状态:页面数据后台重建期间,新基金先占一行、删掉的立即隐藏。
-  const posMap = useMemo(() => positionsForDisplay(valuedPositions, watchMeta), [valuedPositions, watchMeta])
+  const rebuilding = refreshState === 'refreshing' && !summary
+  const posMap = useMemo(() => positionsForDisplay(valuedPositions, watchMeta, rebuilding),
+    [valuedPositions, watchMeta, rebuilding])
   const pending = usePendingFunds({ valuation, watchMeta, posMap: valuedPositions, fundsRevision })
   const f = useFundsFilters({ valuation, watchMeta, posMap, initialTab, loading, storageUser: user, authReady, profitAmt: prefs.profitAmt, hiddenCodes: pending.removedCodes })
   const { tab, setTab, searchQ, setSearchQ, q, activeTag, setActiveTag, riskFilter, setRiskFilter, toggleRisk } = f

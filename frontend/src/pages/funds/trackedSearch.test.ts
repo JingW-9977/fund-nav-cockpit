@@ -9,7 +9,10 @@ describe('已有基金搜索索引', () => {
     const actual = {}
     const display = positionsForDisplay(actual, watch)
     expect(display.A).toMatchObject({
-      name: '新持仓', refresh_pending: true, shares: null, market_val: null, pnl_rate: null,
+      name: '新持仓', unpriced: true, refresh_pending: false, shares: null, market_val: null, pnl_rate: null,
+    })
+    expect(positionsForDisplay(actual, watch, true).A).toMatchObject({
+      refresh_pending: true, pending_buy_amount: null, shares: null,
     })
     expect(display.B).toBeUndefined()
     expect(actual).toEqual({})

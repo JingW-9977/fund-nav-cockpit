@@ -4,6 +4,7 @@ import BuyModal from '../../components/BuyModal'
 import DetailDrawer from '../../components/DetailDrawer'
 import type { AddKind } from '../../components/fundSearch'
 import MobileSettingsSheet from '../../components/MobileSettingsSheet'
+import PositionBasis from '../../components/PositionBasis'
 import SellModal from '../../components/SellModal'
 import SetPositionModal from '../../components/SetPositionModal'
 import Toast, { type ToastMessage } from '../../components/Toast'
@@ -73,7 +74,7 @@ interface Props {
 
 export default function FundsModals(p: Props) {
   const closeAdd = () => { p.setShowAdd(false); p.setAddPrefill('') }
-  const posForm = p.posForm
+  const { posForm, sellFund } = p
   return (
     <>
       {/* v1.9.4 M5:MobileBar 升级为主导航(需要 tab/setTab),挪到 Funds.tsx 渲染 */}
@@ -126,22 +127,28 @@ export default function FundsModals(p: Props) {
         />
       ) : null}
       {posForm ? (
-        <SetPositionModal
-          key={posForm.code}
-          code={posForm.code}
-          name={posForm.name}
-          create={posForm.create}
-          costReview={posForm.create ? null : p.watchMeta?.[posForm.code]?.cost_review}
-          group={posForm.group}
-          officialNav={posForm.officialNav}
-          position={posForm.create ? null : p.posMap[posForm.code] ?? null}
-          onClose={() => p.setPosForm(null)}
-          onDone={(msg, info) => { p.setPosForm(null); p.onPosFormDone(posForm, msg, info) }}
-        />
+        <PositionBasis key={posForm.code} code={posForm.code} position={posForm.create ? null : p.posMap[posForm.code] ?? null} onClose={() => p.setPosForm(null)}>
+          {basis => <SetPositionModal
+            code={posForm.code}
+            name={posForm.name}
+            create={posForm.create}
+            costReview={posForm.create ? null : p.watchMeta?.[posForm.code]?.cost_review}
+            group={posForm.group}
+            officialNav={posForm.officialNav}
+            position={basis}
+            onClose={() => p.setPosForm(null)}
+            onDone={(msg, info) => { p.setPosForm(null); p.onPosFormDone(posForm, msg, info) }}
+          />}
+        </PositionBasis>
       ) : null}
       {/* v1.6.4:onDone 接 summary 字符串后弹 toast(基金名 + 金额/份额),用户能看清"这笔做成了"。 */}
       {p.buyFund ? <BuyModal code={p.buyFund.code} name={p.buyFund.name} onClose={() => p.setBuyFund(null)} onDone={(text, masked) => { p.setBuyFund(null); p.onReload(); p.setToast({ text, masked }) }} /> : null}
-      {p.sellFund ? <SellModal code={p.sellFund.code} name={p.sellFund.name} shares={p.sellFund.shares} onClose={() => p.setSellFund(null)} onDone={(msg) => { p.setSellFund(null); p.onReload(); if (msg) p.setToast(msg) }} /> : null}
+      {sellFund ? (
+        <PositionBasis key={sellFund.code} code={sellFund.code} position={p.posMap[sellFund.code] ?? null} onClose={() => p.setSellFund(null)}>
+          {basis => <SellModal code={sellFund.code} name={sellFund.name} shares={sellFund.shares ?? basis?.shares ?? null}
+            onClose={() => p.setSellFund(null)} onDone={(msg) => { p.setSellFund(null); p.onReload(); if (msg) p.setToast(msg) }} />}
+        </PositionBasis>
+      ) : null}
       {p.toast ? <Toast msg={p.toast} onDone={() => p.setToast(null)} /> : null}
     </>
   )

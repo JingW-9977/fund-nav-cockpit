@@ -187,9 +187,44 @@ test.describe('Funds 极端态', () => {
     } else {
       await list.getByRole('button', { name: '广发纳指 详情' }).click()
     }
-    await expect(page.getByRole('button', { name: '卖出 · 更新中' })).toBeDisabled()
-    await expect(page.getByRole('button', { name: '调整 · 更新中' })).toBeDisabled()
     await expect(page.getByRole('button', { name: '录入持仓' })).toHaveCount(0)
+    await expect(page.getByText(/暂缺净值，卖出或调整/)).toBeVisible()
+    const actions = page.locator('.drawer-actions')
+    let mismatched = true
+    await page.route('**/api/funds/270042', async route => {
+      expect(route.request().method()).toBe('GET')
+      const code = mismatched ? 'wrong' : '270042'
+      await route.fulfill({ json: { fund: { code, shares: '100.25', total_cost: '200.50', nav: null } } })
+    })
+    await actions.getByRole('button', { name: '调整', exact: true }).click()
+    await expect(page.getByText(/暂时无法核对持仓份额和成本/)).toBeVisible()
+    await expect(page.getByLabel('持仓份额')).toHaveCount(0)
+    mismatched = false
+    await page.getByRole('button', { name: '重新核对' }).click()
+    await expect(page.getByLabel('持仓份额')).toHaveValue('100.25')
+    await expect(page.getByLabel('成本价(元/份)')).toHaveValue('2.0000')
+    await page.keyboard.press('Escape')
+    await actions.getByRole('button', { name: '卖出', exact: true }).click()
+    await page.getByRole('button', { name: '1/2', exact: true }).click()
+    await expect(page.getByLabel('卖出份额')).toHaveValue('50.12')
+    await page.keyboard.press('Escape')
+    await actions.getByRole('button', { name: '更多' }).click()
+    await page.getByRole('menuitem', { name: '删除基金' }).click()
+    await expect(page.getByRole('button', { name: '确认删除' })).toBeVisible()
+    await page.getByRole('button', { name: '取消', exact: true }).click()
+  })
+
+  test('核对持仓入口也只按真实账面份额调整', async ({ page }) => {
+    const payload = emptyPortfolio()
+    Object.assign(payload.watchlist.funds[0], { cost_review: { deferred: [], late: ['2026-06-04'], revision: 'a'.repeat(64) } })
+    const code = payload.watchlist.funds[0].code
+    await page.route('**/api/dashboard', route => route.fulfill({ json: payload }))
+    await page.route('**/api/funds/' + code, route => route.fulfill({ json: { fund: { code, shares: '30', total_cost: '45' } } }))
+    await page.goto('/')
+    await page.getByRole('button', { name: '核对持仓', exact: true }).click()
+    await expect(page.getByLabel('持仓份额')).toHaveValue('30.00')
+    await expect(page.getByLabel('成本价(元/份)')).toHaveValue('1.5000')
+    await expect(page.getByRole('checkbox', { name: /已逐日核对/ })).not.toBeChecked()
   })
 
   // 三张表都空，没有任何持仓身份。

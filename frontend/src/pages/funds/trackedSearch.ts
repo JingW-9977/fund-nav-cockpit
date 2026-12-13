@@ -2,20 +2,21 @@ import type { Position } from '../../api/types'
 import type { FundsRow, WatchMeta } from './types'
 import { fallbackRow } from './utils'
 
-/** 首笔官净未到时只有持仓身份。列表和详情沿用更新中状态，统计仍用原始持仓表。 */
+/** 首笔官净未到时只有持仓身份。估值缺失和资金重建分别标记，统计仍用原始持仓表。 */
 export function positionsForDisplay(
-  positions: Record<string, Position>, watchMeta: Record<string, WatchMeta>,
+  positions: Record<string, Position>, watchMeta: Record<string, WatchMeta>, rebuilding = false,
 ): Record<string, Position> {
   const display = { ...positions }
   for (const [code, meta] of Object.entries(watchMeta)) {
     if (!meta.has_position || display[code]) continue
     display[code] = {
-      code, name: meta.name || code, refresh_pending: true,
+      code, name: meta.name || code, unpriced: true, refresh_pending: rebuilding,
       shares: null, cost: null, nav: null, market_val: null, total_cost: null,
       pnl_rate: null, pnl_method: 'unavailable', est_rate: null, holding_days: null,
       is_today_real: null, tags: null, weight_pct: null,
       pending: !!(meta.pending_buy_count || meta.pending_sell_count),
-      pending_buy_count: meta.pending_buy_count, pending_sell_count: meta.pending_sell_count,
+      pending_buy_count: meta.pending_buy_count, pending_buy_amount: rebuilding ? null : meta.pending_buy_amount,
+      pending_sell_count: meta.pending_sell_count,
       failed_pending_count: meta.failed_pending_count,
     }
   }
