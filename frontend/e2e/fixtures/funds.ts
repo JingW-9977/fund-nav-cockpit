@@ -126,6 +126,7 @@ export const position = (code: string, name: string, overrides: Record<string, u
 }
 
 export const dashboardPayload = {
+  funds_revision: 'fixture-rev1',
   valuation: {
     cached: false,
     server_elapsed_ms: 18,

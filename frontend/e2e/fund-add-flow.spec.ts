@@ -36,6 +36,25 @@ test.describe('搜索添加基金', () => {
     await mockApi(page)
   })
 
+  test('键盘从候选按钮退出或加自选，焦点都回到搜索框', async ({ page }, info) => {
+    const { posts } = await mockAddApi(page)
+    await page.goto('/')
+    await gotoTab(page, info, '自选')
+    const search = page.getByRole('combobox')
+    await search.fill(FUND.name)
+    const add = page.getByRole('button', { name: '加自选 ' + FUND.name })
+    await add.focus()
+    await page.keyboard.press('Escape')
+    await expect(search).toBeFocused()
+    await expect(page.locator('.searchadd-dd')).toBeHidden()
+    await search.press('ArrowDown')
+    await add.focus()
+    await page.keyboard.press('Enter')
+    await expect(page.locator('.searchadd-dd')).toContainText('已自选 · 刚加入')
+    await expect(search).toBeFocused()
+    expect(posts).toHaveLength(1)
+  })
+
   test('结果行一键加自选:不弹窗,列表顶部出现「刚加入」占位,结果标已自选', async ({ page }, testInfo) => {
     const { posts } = await mockAddApi(page)
     // 自选页原有一只零份额基金(300033);新基金加入后按存储顺序会排在它后面
@@ -71,7 +90,8 @@ test.describe('搜索添加基金', () => {
     await expect(page.locator('.search-context')).toHaveText('列表中匹配「交银」 · 1 只')
 
     // 后台重建完成:页面数据带上新基金 → 占位换成正式行,默认排序下停在最前(不跳到原有自选之后)
-    await page.route('**/api/dashboard', (route) => route.fulfill({ json: zeroHoldings(before, { code: FUND.code, name: FUND.name }) }))
+    const after = zeroHoldings(before, { code: FUND.code, name: FUND.name })
+    await page.route('**/api/dashboard', route => route.fulfill({ json: { ...after, funds_revision: 'fixture-rev2' } }))
     await search.press('Escape')
     await page.locator('.fc-refresh').click()
     await expect(page.locator('.is-pending-add:visible')).toHaveCount(0)

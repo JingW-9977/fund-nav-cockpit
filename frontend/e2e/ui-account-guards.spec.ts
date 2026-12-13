@@ -124,6 +124,7 @@ test('刷新移出分组后只删除仍在组内的基金，隐藏申购金额�
   await rows.locator('input[type=checkbox]').check()
   await page.locator('.bulk-bar').getByRole('button', { name: /删除/ }).click()
   const dialog = page.locator('.modal')
+  await expect(dialog.locator('.confirm-msg')).toHaveCSS('white-space', 'pre-line')
   await expect(dialog).toContainText(second.name)
   await expect(dialog).toContainText('在途申购 2 笔')
   await expect(dialog).not.toContainText(first.name)
@@ -131,4 +132,97 @@ test('刷新移出分组后只删除仍在组内的基金，隐藏申购金额�
   await dialog.locator('.modal-foot').getByRole('button', { name: '删除' }).click()
   await expect(page.locator('.bulk-bar')).toBeHidden()
   expect(requests).toEqual([{ codes: [second.code], expected_revision: 'rev2' }])
+})
+
+for (const [action, label] of [
+  ['买入', '份额'], ['卖出', '卖出份额'], ['调整', '持仓份额'], ['编辑基金', '分组(留空 = 不分组)'],
+]) {
+  test(`详情${action}中遇 503 保留草稿，恢复后继续核对`, async ({ page }) => {
+    let fail = false
+    await page.route('**/api/dashboard*', route => route.fulfill(fail
+      ? { status: 503, json: { detail: '暂不可用' } } : { json: dashboardPayload }))
+    await page.route('**/api/funds/*', route => route.fulfill({ json: { fund: { group: '' } } }))
+    await page.goto('/')
+    await page.locator('.mrow-name:visible, .cell-name-tx:visible').first().click()
+    const drawer = page.locator('.fund-detail-drawer')
+    if (action === '编辑基金') await drawer.getByText('更多', { exact: true }).click()
+    await drawer.getByText(action, { exact: true }).click()
+    const modal = page.locator('.modal')
+    const input = modal.getByLabel(label, { exact: true })
+    await input.fill('357')
+    fail = true
+    await page.evaluate(() => document.querySelector<HTMLButtonElement>('.fc-refresh')?.click())
+    await expect(modal.getByRole('alert')).toContainText('已保留当前表单')
+    await expect(input).toBeHidden()
+    await expect(input).toBeDisabled()
+    await expect(modal.locator('button[type=submit]')).toHaveCount(0)
+    fail = false
+    await modal.getByRole('button', { name: '重新加载持仓' }).click()
+    await expect(input).toBeVisible()
+    await expect(input).toHaveValue('357')
+  })
+}
+
+test('提交中的详情调整遇 503，成功回执仍可见且只写一次', async ({ page }) => {
+  let fail = false
+  let saves = 0
+  let finish!: () => void
+  const waiting = new Promise<void>(resolve => { finish = resolve })
+  await page.route('**/api/dashboard*', route => route.fulfill(fail
+    ? { status: 503, json: { detail: '暂不可用' } } : { json: dashboardPayload }))
+  await page.route('**/api/funds/*', async route => {
+    if (route.request().method() !== 'PUT') return route.fallback()
+    saves++
+    await waiting
+    await route.fulfill({ json: { ok: true } })
+  })
+  await page.goto('/')
+  await page.locator('.mrow-name:visible, .cell-name-tx:visible').first().click()
+  await page.locator('.drawer').getByText('调整', { exact: true }).click()
+  await page.getByLabel('持仓份额', { exact: true }).fill('357')
+  await page.locator('.modal').getByRole('button', { name: '保存' }).click()
+  try {
+    await expect.poll(() => saves).toBe(1)
+    fail = true
+    await page.evaluate(() => document.querySelector<HTMLButtonElement>('.fc-refresh')?.click())
+    await expect(page.locator('.modal [role=alert]')).toBeVisible()
+  } finally { finish() }
+  await expect(page.locator('.modal')).toBeHidden()
+  await expect(page.getByText(/已更新持仓/)).toBeVisible()
+  expect(saves).toBe(1)
+})
+
+test('批量整理等待后台刷新，不清除选择，恢复后重新确认', async ({ page }, info) => {
+  desktopOnly(info)
+  let waiting = true
+  await page.route('**/api/dashboard*', route => route.fulfill({ json: {
+    ...dashboardPayload, funds_revision: waiting ? 'r1' : 'r2',
+    refresh: { state: waiting ? 'refreshing' : 'fresh', retry_after_ms: 30000, computed_at: new Date().toISOString() },
+  } }))
+  await page.goto('/')
+  const check = page.locator('.fund-row input[type=checkbox]').first()
+  await check.check()
+  const move = page.locator('.bulk-bar').getByRole('button', { name: /移动分组/ })
+  await move.click()
+  await expect(page.getByText(/基金记录正在更新/)).toBeVisible()
+  await expect(page.locator('.modal')).toBeHidden()
+  await expect(check).toBeChecked()
+  waiting = false
+  await page.locator('.fc-refresh').click()
+  await expect(page.locator('.fc-refresh')).toBeEnabled()
+  await expect(page.locator('.fc-refresh-status')).not.toHaveText('后台更新中')
+  await move.click()
+  await expect(page.locator('.modal-title')).toContainText('批量移动分组')
+})
+
+test('矮屏详情标题间距不影响指数设置', async ({ page }) => {
+  const data = structuredClone(dashboardPayload)
+  Object.assign(data.valuation.market_times.cn, { indices: [
+    { date: '2026-12-11', name: '上证指数', price: 3000, change_pct: 0.25 },
+  ] })
+  await page.route('**/api/dashboard*', route => route.fulfill({ json: data }))
+  await page.setViewportSize({ width: 844, height: 320 })
+  await page.goto('/')
+  await page.getByRole('button', { name: '指数设置', exact: true }).click()
+  await expect(page.getByRole('dialog', { name: '指数设置' }).locator('.drawer-head')).toHaveCSS('margin-bottom', '16px')
 })
