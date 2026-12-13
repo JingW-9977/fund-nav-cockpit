@@ -139,7 +139,12 @@ def batch_delete_funds(
     payload: BatchDeletePayload, request: Request, user: str = Depends(verify_session),
     store: UserStore = Depends(current_user_store), _: None = Depends(verify_csrf),
 ):
-    result = batch_delete_funds_entry(payload.codes, store=store, expected_revision=payload.expected_revision)
+    try:
+        result = batch_delete_funds_entry(payload.codes, store=store, expected_revision=payload.expected_revision)
+    except HTTPException as exc:
+        audit(user, "batch_delete_funds", {"total": len(payload.codes), "status": exc.status_code,
+              "error": exc.detail}, request=request, ok=False)
+        raise
     audit(
         user, "batch_delete_funds",
         {
@@ -157,8 +162,13 @@ def batch_update_funds(
     payload: BatchUpdatePayload, request: Request, user: str = Depends(verify_session),
     store: UserStore = Depends(current_user_store), _: None = Depends(verify_csrf),
 ):
-    result = batch_update_funds_entry(payload.codes, group=payload.group, store=store,
-                                      expected_revision=payload.expected_revision)
+    try:
+        result = batch_update_funds_entry(payload.codes, group=payload.group, store=store,
+                                          expected_revision=payload.expected_revision)
+    except HTTPException as exc:
+        audit(user, "batch_update_funds", {"total": len(payload.codes), "status": exc.status_code,
+              "error": exc.detail}, request=request, ok=False)
+        raise
     audit(
         user, "batch_update_funds",
         {

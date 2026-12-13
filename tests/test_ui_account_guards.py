@@ -1,13 +1,19 @@
-"""账户并发和组合持有收益的回归样例，只使用内存账户。"""
+"""账户并发和组合持有收益的回归样例，只使用内存与临时目录中的模拟账户。"""
 from copy import deepcopy
 from decimal import Decimal
+from unittest.mock import Mock
 
 import pytest
 from fastapi import HTTPException
+from fastapi.encoders import jsonable_encoder
+
+from core import config, cost_order
+from core.user_store import UserStore
+from web.routes import fund_routes
 
 from tests.store_helpers import FakeStore
 from web.fund_ops import _build_positions_from_cache
-from web.schemas import FundUpdatePayload
+from web.schemas import BatchDeletePayload, BatchUpdatePayload, FundUpdatePayload
 from web.services import api_service, fund_service, portfolio_returns_service
 
 
@@ -100,3 +106,104 @@ def test_repair_legacy_dca_only_if_exact_invalid_plan_matches(day):
             fund_service.update_fund_entry("990001", payload, store=store)
         assert exc.value.status_code == 409
         store.save_funds.assert_not_called()
+
+
+@pytest.fixture
+def file_store(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    store = UserStore("example")
+    store.ensure_dirs()
+    return store
+
+
+@pytest.mark.parametrize("amount", ["100.10", "33.33"])
+@pytest.mark.parametrize("action", ["repair", "disable", "changed"])
+def test_invalid_dca_amount_roundtrip(file_store, amount, action):
+    plan = {"amount": amount, "freq": "weekly", "day": 8}
+    with file_store.lock:
+        file_store.save_funds([{**holding("990001"), "dca": plan}])
+    original = jsonable_encoder(fund_service.get_fund_detail("990001", file_store))["fund"]["dca"]
+    assert isinstance(original["amount"], float)
+    if action == "changed":
+        original["amount"] = 33.32
+    new = {} if action == "disable" else {**plan, "day": 3}
+    update = FundUpdatePayload(dca=new, expected_dca=original)
+    if action == "changed":
+        before = file_store.funds_file.read_bytes()
+        with pytest.raises(HTTPException) as exc:
+            fund_service.update_fund_entry("990001", update, store=file_store)
+        assert exc.value.status_code == 409
+        assert file_store.funds_file.read_bytes() == before
+    else:
+        fund_service.update_fund_entry("990001", update, store=file_store)
+        saved = file_store.load_funds()[0].get("dca")
+        if action == "disable":
+            assert saved is None
+        else:
+            assert saved["day"] == 3 and saved["amount"] == Decimal(amount)
+
+
+@pytest.mark.parametrize("change", [
+    {"dca": {}, "group": "组合"}, {"dca": {"amount": "200", "freq": "daily"}},
+    {"shares": "0", "total_cost": "0"}, {"shares": "0", "expected": {"shares": "1000"}},
+])
+def test_legacy_update_without_complete_basis_refused(change):
+    old = {**holding("990001"), "dca": {"amount": "100", "freq": "daily"}}
+    store = FakeStore([deepcopy(old)])
+    with pytest.raises(HTTPException) as exc:
+        fund_service.update_fund_entry("990001", FundUpdatePayload(**change), store=store)
+    assert exc.value.status_code == 409
+    assert store.funds == [old]
+    store.save_funds.assert_not_called()
+
+
+@pytest.mark.parametrize("delete", [True, False])
+def test_real_batch_revision_and_conflict_audit(file_store, monkeypatch, delete):
+    with file_store.lock:
+        file_store.save_funds([holding("990001"), holding("990002")])
+    rev = api_service.funds_revision_of(file_store)
+    out = fund_service.batch_update_funds_entry(["990001"], group="甲组", store=file_store, expected_revision=rev)
+    assert out["ok"]
+    current = api_service.funds_revision_of(file_store)
+    assert current and rev and current != rev
+    audit = Mock()
+    monkeypatch.setattr(fund_routes, "audit", audit)
+    route = fund_routes.batch_delete_funds if delete else fund_routes.batch_update_funds
+    operation = "batch_delete_funds" if delete else "batch_update_funds"
+    before = file_store.funds_file.read_bytes()
+    for wrong in (None, rev, current):
+        data = {"codes": ["990002"], "expected_revision": wrong}
+        payload = BatchDeletePayload(**data) if delete else BatchUpdatePayload(**data, group="乙组")
+        audit.reset_mock()
+        if wrong != current:
+            with pytest.raises(HTTPException) as exc:
+                route(payload, request=None, user="example", store=file_store)
+            assert exc.value.status_code == 409
+            assert file_store.funds_file.read_bytes() == before
+            assert api_service.funds_revision_of(file_store) == current
+            assert audit.call_args.args[2]["status"] == 409
+        else:
+            assert route(payload, request=None, user="example", store=file_store)["ok"]
+            assert file_store.funds_file.read_bytes() != before
+        audit.assert_called_once()
+        assert audit.call_args.args[1] == operation
+        assert audit.call_args.kwargs["ok"] == (wrong == current)
+
+
+def test_new_cost_review_cannot_be_silently_acknowledged_by_clear():
+    row = {**holding("990001"), "cost_review": {"deferred": ["2026-02-09"]}}
+    store = FakeStore([deepcopy(row)])
+    basis = {"shares": "1000", "total_cost": "1000", "cash_dividend": None, "cash_dividend_date": None}
+    for stale in (None, "e" * 64):
+        payload = FundUpdatePayload(shares="0", total_cost="0", expected=basis, cost_review_revision=stale)
+        with pytest.raises(HTTPException) as exc:
+            fund_service.update_fund_entry("990001", payload, store=store)
+        assert exc.value.status_code == 409
+        assert store.funds == [row]
+        store.save_funds.assert_not_called()
+    revision = cost_order.review_status(row)["revision"]
+    payload = FundUpdatePayload(shares="0", total_cost="0", expected=basis, cost_review_revision=revision)
+    fund_service.update_fund_entry("990001", payload, store=store)
+    assert store.funds[0]["shares"] == 0
+    assert "cost_review" not in store.funds[0]
+    assert store.funds[0]["dca_accounted"] == ["2026-02-09"]

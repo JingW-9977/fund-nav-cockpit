@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from core import anchor_overrides, config
 from tests.store_helpers import FakeStore
 from web.schemas import FundCreatePayload, FundUpdatePayload
+from web.services.api_service import funds_revision_of
 from web.services.fund_service import (
     batch_delete_funds_entry,
     batch_update_funds_entry,
@@ -289,7 +290,7 @@ class TestUpdateFundDcaCursor:
              patch("web.services.fund_service.invalidate_read_cache"), \
              patch("web.services.fund_service.invalidate_today_snapshot"), \
              patch("web.services.fund_service.normalize_fund", side_effect=lambda x, **kw: x):
-            update_fund_entry(item["code"], FundUpdatePayload(dca=dca_payload), store=STORE)
+            update_fund_entry(item["code"], FundUpdatePayload(dca=dca_payload, expected_dca=item.get("dca") or {}), store=STORE)
         return item
 
     def test_clearing_dca_also_clears_cursor(self):
@@ -359,7 +360,7 @@ class TestBatchFundsV168:
         with ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            r = batch_delete_funds_entry(["000001", "000003"], store=STORE)
+            r = batch_delete_funds_entry(["000001", "000003"], store=STORE, expected_revision=funds_revision_of(STORE))
         assert r["ok"] is True
         assert r["total"] == 2
         assert r["succeeded_count"] == 2
@@ -378,7 +379,7 @@ class TestBatchFundsV168:
         with ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            r = batch_delete_funds_entry(["000001", "999999", "000002"], store=STORE)
+            r = batch_delete_funds_entry(["000001", "999999", "000002"], store=STORE, expected_revision=funds_revision_of(STORE))
         assert r["ok"] is False
         assert r["succeeded"] == ["000001", "000002"]
         assert r["failed_count"] == 1
@@ -394,7 +395,7 @@ class TestBatchFundsV168:
         with ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            r = batch_delete_funds_entry(["888888", "999999"], store=STORE)
+            r = batch_delete_funds_entry(["888888", "999999"], store=STORE, expected_revision=funds_revision_of(STORE))
         assert r["ok"] is False
         assert r["succeeded_count"] == 0
         assert r["failed_count"] == 2
@@ -409,7 +410,7 @@ class TestBatchFundsV168:
         with ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            r = batch_update_funds_entry(["000001", "000002"], group="核心仓", store=STORE)
+            r = batch_update_funds_entry(["000001", "000002"], group="核心仓", store=STORE, expected_revision=funds_revision_of(STORE))
         assert r["ok"] is True
         assert r["succeeded_count"] == 2
         # 验 group 真的被写入(共享 funds 引用 by item)
@@ -425,7 +426,7 @@ class TestBatchFundsV168:
         with ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            r = batch_update_funds_entry(["000001"], group="", store=STORE)
+            r = batch_update_funds_entry(["000001"], group="", store=STORE, expected_revision=funds_revision_of(STORE))
         assert r["ok"] is True
         assert "group" not in funds[0]  # 旧组被移除
 
@@ -435,7 +436,7 @@ class TestBatchFundsV168:
         with ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            r = batch_update_funds_entry(["000001", "999999"], group="X", store=STORE)
+            r = batch_update_funds_entry(["000001", "999999"], group="X", store=STORE, expected_revision=funds_revision_of(STORE))
         assert r["succeeded"] == ["000001"]
         assert r["failed"][0]["code"] == "999999"
         assert r["failed_count"] == 1
@@ -468,7 +469,7 @@ class TestBatchFundsV168:
         with ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            r = batch_delete_funds_entry(["000001", "000002", "000003"], store=STORE)
+            r = batch_delete_funds_entry(["000001", "000002", "000003"], store=STORE, expected_revision=funds_revision_of(STORE))
         assert r["ok"] is True
         assert r["succeeded_count"] == 3
         assert load_mock.call_count == 1, "应单次 load_funds(对比逐条 N 次)"
@@ -486,7 +487,7 @@ class TestBatchFundsV168:
         with ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            r = batch_delete_funds_entry(["888888", "999999"], store=STORE)
+            r = batch_delete_funds_entry(["888888", "999999"], store=STORE, expected_revision=funds_revision_of(STORE))
         assert r["ok"] is False
         assert save_mock.call_count == 0, "全失败应跳过 save_funds"
         assert inv_read_mock.call_count == 0
@@ -503,7 +504,7 @@ class TestBatchFundsV168:
         with ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            r = batch_update_funds_entry(["000001", "000002", "000003"], group="核心", store=STORE)
+            r = batch_update_funds_entry(["000001", "000002", "000003"], group="核心", store=STORE, expected_revision=funds_revision_of(STORE))
         assert r["ok"] is True
         assert load_mock.call_count == 1
         assert save_mock.call_count == 1
@@ -520,7 +521,7 @@ class TestBatchFundsV168:
         with ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            r = batch_update_funds_entry(["000001"], group=None, store=STORE)
+            r = batch_update_funds_entry(["000001"], group=None, store=STORE, expected_revision=funds_revision_of(STORE))
         assert r["ok"] is True
         assert r["succeeded_count"] == 1, "code 验证通过仍算 succeeded"
         assert save_mock.call_count == 0, "group=None 无 mutate,跳过落盘"
@@ -535,7 +536,7 @@ class TestBatchFundsV168:
         with ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            r = batch_delete_funds_entry(["000001", "000001", "000002"], store=STORE)
+            r = batch_delete_funds_entry(["000001", "000001", "000002"], store=STORE, expected_revision=funds_revision_of(STORE))
         assert r["succeeded"] == ["000001", "000002"]
         assert r["failed_count"] == 1
         assert r["failed"][0]["code"] == "000001"
@@ -548,7 +549,7 @@ class TestBatchFundsV168:
         with ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            r = batch_update_funds_entry(["000001", "000001"], group="X", store=STORE)
+            r = batch_update_funds_entry(["000001", "000001"], group="X", store=STORE, expected_revision=funds_revision_of(STORE))
         assert r["succeeded"] == ["000001"]
         assert r["failed_count"] == 1
         assert r["failed"][0]["code"] == "000001"
@@ -892,15 +893,15 @@ class TestSoftWritesKeepPublishedPages:
 
     def test_batch_delete_is_soft_only_when_every_row_is_pure_watch(self):
         with self._recording([self._watch("000001"), self._watch("000003"), self._held()]) as kept:
-            batch_delete_funds_entry(["000001", "000003"], store=STORE)
+            batch_delete_funds_entry(["000001", "000003"], store=STORE, expected_revision=funds_revision_of(STORE))
         assert kept == ["before"]
         with self._recording([self._watch("000001"), self._held()]) as kept:
-            batch_delete_funds_entry(["000001", "000002"], store=STORE)
+            batch_delete_funds_entry(["000001", "000002"], store=STORE, expected_revision=funds_revision_of(STORE))
         assert kept == [None]
 
     def test_batch_group_update_and_reorder_keep_pages(self):
         with self._recording([self._watch(), self._held()]) as kept:
-            batch_update_funds_entry(["000001", "000002"], group="观察", store=STORE)
+            batch_update_funds_entry(["000001", "000002"], group="观察", store=STORE, expected_revision=funds_revision_of(STORE))
         assert kept == ["before"]
         with self._recording([self._watch(), self._held()]) as kept:
             reorder_funds(["000002", "000001"], STORE)
@@ -1374,7 +1375,7 @@ class TestFundsEventRegistration:
             return ("2026-11-03", "funds.json", saves["n"])
 
         def _revision(store):
-            events.append(("revision", lock.held))
+            events.append(("revision" if saves["n"] else "check_revision", lock.held))
             return f"rev{saves['n']}"
 
         def _register(store, rows_arg, codes, after_token, after_revision, *, before_token=None):
@@ -1520,24 +1521,24 @@ class TestFundsEventRegistration:
     def test_batch_delete_registers_only_held_codes(self, monkeypatch):
         rows = [self._watch("000003"), self._held("000001"), self._held("000002")]
         with self._rig(monkeypatch, rows) as rig:
-            resp = batch_delete_funds_entry(["000002", "000003", "000001"], store=STORE)
+            resp = batch_delete_funds_entry(["000002", "000003", "000001"], store=STORE, expected_revision="rev0")
         assert resp["succeeded_count"] == 3
-        assert rig.events == [("token", True), ("save", True), ("inval_read", True), ("inval_snap", True),
+        assert rig.events == [("check_revision", True), ("token", True), ("save", True), ("inval_read", True), ("inval_snap", True),
                               ("purge", True), ("keep", None, True), *self._HARD_TAIL, *self._RECEIPT]
         call = self._assert_registered(rig, ("000001", "000002"))               # 纯自选 000003 不在受影响代码里
         assert call["rows_copy"] == []
 
     def test_batch_delete_all_watch_or_all_failed_does_not_register(self, monkeypatch):
         with self._rig(monkeypatch, [self._watch("000003"), self._held("000001")]) as rig:
-            batch_delete_funds_entry(["000003"], store=STORE)
-            batch_delete_funds_entry(["999999"], store=STORE)
+            batch_delete_funds_entry(["000003"], store=STORE, expected_revision="rev0")
+            batch_delete_funds_entry(["999999"], store=STORE, expected_revision="rev1")
         assert rig.registered == []
         assert [e for e in rig.events if e[0] in ("token", "submit", "wait")] == []
 
     def test_reorder_and_batch_group_and_create_do_not_register(self, monkeypatch):
         with self._rig(monkeypatch, [self._held("000001"), self._held("000002")]) as rig:
             reorder_funds(["000002", "000001"], STORE)
-            batch_update_funds_entry(["000001"], group="观察", store=STORE)
+            batch_update_funds_entry(["000001"], group="观察", store=STORE, expected_revision="rev1")
             create_fund_entry(FundCreatePayload(code="000004", name="新持仓", shares="10", cost="1.5"), store=STORE)
         assert rig.registered == []
         assert [e for e in rig.events if e[0] in ("token", "submit", "wait")] == []
@@ -1557,7 +1558,7 @@ class TestFundsEventRegistration:
         "sell": lambda self: sell_fund_entry("000001", self._sell(), store=STORE),
         "put": lambda self: update_fund_entry("000001", FundUpdatePayload(shares="50"), store=STORE),
         "delete": lambda self: delete_fund_entry("000001", store=STORE),
-        "batch_delete": lambda self: batch_delete_funds_entry(["000001", "000003"], store=STORE),
+        "batch_delete": lambda self: batch_delete_funds_entry(["000001", "000003"], store=STORE, expected_revision="rev0"),
     }
 
     @pytest.mark.parametrize("name", list(_CALLS))

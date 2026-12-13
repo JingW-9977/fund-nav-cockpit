@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from core import anchor_overrides, config
 from web import auth as auth_mod
 from web.main import app
+from web.services.api_service import funds_revision_of
 
 
 @pytest.fixture
@@ -230,7 +231,9 @@ class TestWriteRejectionOnCorruptFunds:
         assert " 005827 " not in store.load_user_cache(), \
             "规范化只做一半:CRUD 改到了行,cache 里那份陈旧盘中快照却清不掉"
         # ③ 批量删除也能命中(schema 先 strip、服务层按规范身份比)
-        r = c.post("/api/funds/batch-delete", headers=h, json={"codes": [" 005827 "]})
+        r = c.post("/api/funds/batch-delete", headers=h, json={
+            "codes": [raw["funds"][0]["code"]], "expected_revision": funds_revision_of(store),
+        })
         assert r.status_code == 200, r.text
         assert json.loads(funds_file.read_text(encoding="utf-8"))["funds"] == []
 

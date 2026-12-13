@@ -14,7 +14,7 @@ from core import disclosure_timing
 from core.data import FETCHER, GLOBAL_FETCH_POOL
 from core.engine.anchor_resolver import get_resolved_anchor, peek_resolved_anchor
 from core.pending_projection import BUY_ORIGIN_DCA_PREDICTION, buy_origin, pending_stage_meta
-from core.money import stored_decimal, usable_decimal
+from core.money import stored_decimal, strict_decimal, usable_decimal
 from core.safe_num import safe_finite
 from core.timeutil import now_bjt, parse_ymd, ymd_sort_key_desc
 from web.cache_state import WRITE_INVALIDATION_KEYS, invalidate_read_cache
@@ -659,6 +659,27 @@ def _require_expected_holding(item, expected):
             raise HTTPException(status_code=409, detail=_HOLDING_CHANGED_DETAIL)
 
 
+def _same_dca_basis(actual, expected):
+    """有效计划按记账口径核对。旧异常计划只归一金额的 JSON 表示，不放宽其他差异。"""
+    if expected is None:
+        return False
+    if not expected:
+        return actual is None or actual == {}
+    if not isinstance(actual, dict):
+        return False
+    key = _dca_plan_key(expected)
+    if key is not None:
+        return _dca_plan_key(actual) == key
+    if _dca_plan_key(actual) is not None:
+        return False
+
+    def original(plan):
+        amount = strict_decimal(plan.get("amount"))
+        return {**plan, "amount": amount} if amount is not None else plan
+
+    return original(actual) == original(expected)
+
+
 def update_fund_entry(code, payload, allow_anchor=False, *, store):
     """allow_anchor:手动锚是系统级设置(全局 anchor_overrides,影响所有用户的估值口径),
     仅 admin 角色可改 —— 路由层按 session 角色算好传入,默认 False 拒绝(漏传 = 安全侧)。"""
@@ -672,14 +693,8 @@ def update_fund_entry(code, payload, allow_anchor=False, *, store):
         if payload.expected is not None:
             _require_expected_holding(item, payload.expected)   # 任何 mutation 之前
         expected_dca = getattr(payload, "expected_dca", None)
-        if payload.dca is not None and expected_dca is not None:
-            actual = item.get("dca")
-            # 合法计划按记账语义比对。旧计划不合法时只能原值相同，不能把两个不同的错误都当 None。
-            previous_key = _dca_plan_key(expected_dca) if expected_dca else None
-            matches = (_dca_plan_key(actual) == previous_key if previous_key is not None
-                       else (actual or {}) == expected_dca)
-            if not matches:
-                raise HTTPException(status_code=409, detail="定投计划已变化，重新打开编辑窗口后再核对")
+        if payload.dca is not None and not _same_dca_basis(item.get("dca"), expected_dca):
+            raise HTTPException(status_code=409, detail="定投计划已变化或缺少原计划，刷新页面后重新核对")
         revision = getattr(payload, "cost_review_revision", None)
         if revision is not None:
             status = cost_order.review_status(item)
@@ -712,6 +727,12 @@ def update_fund_entry(code, payload, allow_anchor=False, *, store):
                              else stored_decimal(item.get("shares"), "holding_shares")[0])
             if target_shares is None or target_shares <= 0:
                 raise HTTPException(status_code=400, detail="持仓份额为 0 或不可用,不能填写已收现金分红")
+        if clearing_shares:
+            required = {"shares", "total_cost", "cash_dividend", "cash_dividend_date"}
+            if not required.issubset(payload.expected or {}):
+                raise HTTPException(status_code=409, detail="缺少清空前的持仓依据，刷新页面后重新核对")
+            if revision is None and "cost_review" in item:
+                raise HTTPException(status_code=409, detail=_HOLDING_CHANGED_DETAIL)
         if payload.name is not None:
             # R11-P1#1:空串语义 = 保持不变。旧写法 `strip() or item["name"]` 在缺 name 行上
             # 走到兜底分支就 KeyError(500 且此时尚未保存,但同请求其它字段的修改一并丢失);
@@ -1029,11 +1050,10 @@ def void_dca_record_entry(code, payload, store):
 # toast「成功 N,失败 M」+ 保留失败 code 选中即可。
 def _require_batch_revision(store, expected_revision):
     """持有账户写锁时核对整批依据，避免确认后其他窗口已把基金移出当前分组。"""
-    if expected_revision is not None:
-        from web.services.api_service import funds_revision_of
+    from web.services.api_service import funds_revision_of
 
-        if funds_revision_of(store) != expected_revision:
-            raise HTTPException(status_code=409, detail="基金记录已变化，刷新后重新选择")
+    if not expected_revision or funds_revision_of(store) != expected_revision:
+        raise HTTPException(status_code=409, detail="基金记录已变化或缺少版本，刷新页面后重新选择")
 
 
 def batch_delete_funds_entry(codes, store, *, expected_revision=None):
