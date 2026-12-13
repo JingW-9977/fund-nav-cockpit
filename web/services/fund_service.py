@@ -671,6 +671,15 @@ def update_fund_entry(code, payload, allow_anchor=False, *, store):
         _, item = get_fund_or_404(fund_list, code)
         if payload.expected is not None:
             _require_expected_holding(item, payload.expected)   # 任何 mutation 之前
+        expected_dca = getattr(payload, "expected_dca", None)
+        if payload.dca is not None and expected_dca is not None:
+            actual = item.get("dca")
+            # 合法计划按记账语义比对。旧计划不合法时只能原值相同，不能把两个不同的错误都当 None。
+            previous_key = _dca_plan_key(expected_dca) if expected_dca else None
+            matches = (_dca_plan_key(actual) == previous_key if previous_key is not None
+                       else (actual or {}) == expected_dca)
+            if not matches:
+                raise HTTPException(status_code=409, detail="定投计划已变化，重新打开编辑窗口后再核对")
         revision = getattr(payload, "cost_review_revision", None)
         if revision is not None:
             status = cost_order.review_status(item)
@@ -890,7 +899,7 @@ def _apply_dca_change(item, new_plan, today):
         {"amount", "freq"[, "day"], "until": 今天}   旧计划记到今天为止
         {"until": 今天}                               这段时间没有计划(清除之后又重新启用)
     游标保留,对账脚本按日期所属的那一段取计划,补完一段删一段;都补完且没有现行计划时再删游标。同一天改多次只记
-    第一次(当天开始时生效的那份)。内容没变的保存(元信息弹窗每次都会带上 dca)什么都不动。
+    第一次(当天开始时生效的那份)。内容没变的保存什么都不动。
     游标不存在 / 读不出 / 已经到今天 = 没有待补的部分,按原行为处理:新启用或清除时删游标(重新启用走首跑锚定、
     不回填),改已有计划保留游标。`dca_last` / `dca_prev` 的生命周期都绑在这里和对账脚本上。"""
     had_plan = bool(item.get("dca"))
@@ -1018,11 +1027,21 @@ def void_dca_record_entry(code, payload, store):
 #
 # 不做"原子全量回滚":用户语义是"挨个删/改",失败的能保留已成功部分,前端
 # toast「成功 N,失败 M」+ 保留失败 code 选中即可。
-def batch_delete_funds_entry(codes, store):
+def _require_batch_revision(store, expected_revision):
+    """持有账户写锁时核对整批依据，避免确认后其他窗口已把基金移出当前分组。"""
+    if expected_revision is not None:
+        from web.services.api_service import funds_revision_of
+
+        if funds_revision_of(store) != expected_revision:
+            raise HTTPException(status_code=409, detail="基金记录已变化，刷新后重新选择")
+
+
+def batch_delete_funds_entry(codes, store, *, expected_revision=None):
     succeeded: list[str] = []
     failed: list[dict] = []
     funds_ticket = None
     with _funds_lock(store):
+        _require_batch_revision(store, expected_revision)
         fund_list = _load(store)
         # 收集待删除的 idx,但**不立即 pop**(pop 会让后续 idx 漂移)。
         # 同 code 重复传入第二次会走"未找到"路径(跳过已 mark 的 idx),
@@ -1095,7 +1114,7 @@ def batch_delete_funds_entry(codes, store):
     }
 
 
-def batch_update_funds_entry(codes, *, group=None, store):
+def batch_update_funds_entry(codes, *, group=None, store, expected_revision=None):
     """目前只支持批量改 group(批量移动分组场景)。group=None 表示不改;
     group='' 表示移出分组(对齐单条 update_fund_entry 行为)。
 
@@ -1106,6 +1125,7 @@ def batch_update_funds_entry(codes, *, group=None, store):
     succeeded: list[str] = []
     failed: list[dict] = []
     with _funds_lock(store):
+        _require_batch_revision(store, expected_revision)
         fund_list = _load(store)
         seen: set[str] = set()
         mutated = False

@@ -2018,7 +2018,14 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
         item["weight_pct"] = (safe_finite(item["market_val"] / total_market * _D_HUNDRED) or 0.0) if total_market > 0 else 0.0
 
 
-    total_rate = safe_finite(sum((D(p["pnl_rate"]) * p["total_cost"] for p in positions), _D_ZERO) / total_cost_agg) if total_cost_agg > 0 else None
+    # unavailable 的 0 是旧客户端兼容值。收益分子分母只用同一批可算的持仓，
+    # 不能改组合总成本（今日预估的分母仍是全账户）。
+    confirmed = [p for p in positions if not p.get("cleared_today")
+                 and p.get("pnl_method") != PNL_METHOD_UNAVAILABLE
+                 and p.get("pnl_rate") is not None and p["total_cost"] > 0]
+    holding_pnl_cost = sum((p["total_cost"] for p in confirmed), _D_ZERO)
+    weighted = sum((D(p["pnl_rate"]) * p["total_cost"] for p in confirmed), _D_ZERO)
+    total_rate = safe_finite(weighted / holding_pnl_cost) if holding_pnl_cost > 0 else None
     # 在任何汇总前显式生成补齐部分卖出当日收益的持仓副本。两个聚合器随后只读同一批行，
     # 避免调用顺序决定是否双计，也让行、市场卡、legacy summary 与 preview summary 对平。
     # v1.12.34:payload_now 同一只钟穿透,当日快照 live/locked 在行与卖出补差两处一致。
@@ -2096,6 +2103,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
     return {
         "positions": positions, "total_market": total_market,
         "total_cost": total_cost_agg, "total_rate": total_rate,
+        "holding_pnl_cost": holding_pnl_cost, "holding_pnl_count": len(confirmed),
         # v1.6.39:pending 赎回中市值 + 笔数,前端 FundsSummaryBar 副标签用。
         "pending_market": pending_market, "pending_count": pending_count,
         # v1.8.5:申购在途总额 + 笔数(对称赎回中市值),前端 FundsSummaryBar 副标签用。

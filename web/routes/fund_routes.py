@@ -100,7 +100,7 @@ def reorder(payload: ReorderPayload, request: Request, user: str = Depends(verif
 def update_fund(code: str, payload: FundUpdatePayload, request: Request, user: str = Depends(verify_session),
                 role: str = Depends(verify_session_role), store: UserStore = Depends(current_user_store),
                 _: None = Depends(verify_csrf)):
-    details = {"code": code, "fields": payload.model_dump(exclude_none=True)}
+    details = {"code": code, "fields": payload.model_dump(exclude_none=True, exclude={"expected_dca"})}
     try:
         # 手动锚 = 全局系统级设置(v1.9.0),仅 admin 角色可改;其余字段人人可改自己的
         result = update_fund_entry(code, payload, allow_anchor=(role == ROLE_ADMIN), store=store)
@@ -139,7 +139,7 @@ def batch_delete_funds(
     payload: BatchDeletePayload, request: Request, user: str = Depends(verify_session),
     store: UserStore = Depends(current_user_store), _: None = Depends(verify_csrf),
 ):
-    result = batch_delete_funds_entry(payload.codes, store=store)
+    result = batch_delete_funds_entry(payload.codes, store=store, expected_revision=payload.expected_revision)
     audit(
         user, "batch_delete_funds",
         {
@@ -157,7 +157,8 @@ def batch_update_funds(
     payload: BatchUpdatePayload, request: Request, user: str = Depends(verify_session),
     store: UserStore = Depends(current_user_store), _: None = Depends(verify_csrf),
 ):
-    result = batch_update_funds_entry(payload.codes, group=payload.group, store=store)
+    result = batch_update_funds_entry(payload.codes, group=payload.group, store=store,
+                                      expected_revision=payload.expected_revision)
     audit(
         user, "batch_update_funds",
         {

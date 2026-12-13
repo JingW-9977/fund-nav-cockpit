@@ -180,6 +180,7 @@ class FundUpdatePayload(BaseModel):
     # 依据的「当前持仓」。保存时与盘上不一致(别处买卖、定投 / 在途落账、另一设备改过)即 409,不拿旧依据
     # 覆盖新持仓。不传 = 不校验(旧客户端照常)。
     expected: dict | None = None
+    expected_dca: dict | None = None  # {} 表示打开编辑器时没有定投，缺省兼容旧客户端
     # 只在用户核对过延迟记账清单、明确确认本次持仓已包括实际扣款时传入。
     cost_review_revision: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
 
@@ -288,6 +289,17 @@ class FundUpdatePayload(BaseModel):
             out['cash_dividend_date'] = day
         return out
 
+    @field_validator('expected_dca')
+    @classmethod
+    def check_expected_dca(cls, v):
+        # 编辑前的旧计划可能正是要修复的对象（如周定投执行日越界）。
+        # 只接收有限的原始字段作为比对依据，新计划仍须通过完整校验。
+        if v is not None and (set(v) - {'amount', 'freq', 'day'} or any(
+            type(value) not in (str, int, float, type(None)) or len(str(value)) > 128 for value in v.values()
+        )):
+            raise ValueError('定投依据格式错误')
+        return v
+
     @field_validator('dca')
     @classmethod
     def check_dca(cls, v):
@@ -337,6 +349,7 @@ class ReorderPayload(BaseModel):
 # 现在逐条 DELETE/PUT,N 大时慢且失败信息散;改单次 POST 批量入口,服务端 per-code
 # try/except + partial 返回。max_length=100 给批量上限防滥(单次操作不该删/改 100+)。
 class BatchDeletePayload(BaseModel):
+    expected_revision: str | None = Field(None, min_length=1, max_length=128)
     codes: list[str] = Field(..., min_length=1, max_length=100)
 
     _codes = field_validator('codes')(_normalize_code_list)
@@ -345,6 +358,7 @@ class BatchDeletePayload(BaseModel):
 class BatchUpdatePayload(BaseModel):
     """批量改元信息。当前只支持 group(批量移动分组场景);后续要扩 tags / dca 时
     在这里加可选字段 + 服务层映射到 FundUpdatePayload。"""
+    expected_revision: str | None = Field(None, min_length=1, max_length=128)
     codes: list[str] = Field(..., min_length=1, max_length=100)
     group: str | None = Field(None, max_length=20)
 

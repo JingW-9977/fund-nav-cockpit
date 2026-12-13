@@ -468,7 +468,7 @@ def get_portfolio_payload(store, *, _snapshot=None):
 def portfolio_from_positions(data):
     """持仓投影结果(`build_positions_payload` / `project_positions` 的返回)→ `/api/portfolio` 形状(v1.13.0 抽出,纯函数)。"""
     summary_keys = (
-        "total_market", "total_cost", "total_rate",
+        "total_market", "total_cost", "total_rate", "holding_pnl_cost", "holding_pnl_count",
         "estimated_daily_pnl", "estimated_daily_pnl_pct",
         "official_daily_pnl", "official_daily_pnl_pct",
         "actual_daily_pnl", "actual_daily_pnl_pct",
