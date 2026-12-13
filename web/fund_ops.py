@@ -1435,12 +1435,14 @@ def resolve_sell_shares(item, payload):
         require_positive(percent, "卖出比例")
         if percent > _D_HUNDRED:
             raise HTTPException(status_code=400, detail="卖出比例须在 0~100 之间")
+        if percent == _D_HUNDRED:
+            return old_shares, True  # 与 all 完全一致，保留旧持仓的精细尾数。
         sell_shares = (old_shares * percent / _D_HUNDRED).quantize(PLACES_SHARES)
         # R24-P1#2:比例算出的份额量化后为 0(如 0.01 份卖 25%)→ 拒绝 —— 此前
         # 返回成功却生成 sell_shares=0.00 的 pending,当前份额一动不动(账实分叉)。
         if sell_shares <= 0:
             raise HTTPException(status_code=400, detail="卖出份额量化后为 0,持仓过小无法按此比例卖出")
-        return sell_shares, percent == _D_HUNDRED
+        return sell_shares, False
     if payload.shares is None:
         raise HTTPException(status_code=400, detail="请提供卖出份额、比例或清仓标记")
     sell_shares = D(payload.shares)

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { Num } from '../api/types'
 import { feeRateConversion, fmtNum, toNum } from '../format'
+import { formatDecimal, multiplyDecimal, parseDecimal, roundDecimal } from '../decimal'
 import Modal from './Modal'
 import { sellFeeClause, type SellFeeResp } from './sellFee'
 import { bjtHour, bjtToday, type CutoffMode, type FindWorkdayResp } from './tradeCutoff'
@@ -21,12 +22,11 @@ interface Props {
   onDone: (summary?: string) => void
 }
 
-// v1.6.21:点比例 chip 改发后端 percent(服务端精确算份额),不再客户端 (shares*ratio).toFixed(2) 有损取整。
-// ratio 仅用于输入框预览显示;pct 是真正发给 /sell 的 percent(1/3 = 100/3,服务端 quantize 到 PLACES_SHARES)。
-const FRACTIONS: { label: string; ratio: number; pct: number }[] = [
-  { label: '1/4', ratio: 0.25, pct: 25 },
-  { label: '1/3', ratio: 1 / 3, pct: 100 / 3 },
-  { label: '1/2', ratio: 0.5, pct: 50 },
+// 预览和提交使用相同的十进制百分比，按服务端的份额精度舍入。
+const FRACTIONS = [
+  { label: '1/4', pct: 25 },
+  { label: '1/3', pct: 100 / 3 },
+  { label: '1/2', pct: 50 },
 ]
 
 export default function SellModal({ code, name, shares: held, onClose, onDone }: Props) {
@@ -95,11 +95,15 @@ export default function SellModal({ code, name, shares: held, onClose, onDone }:
     }
   }, [cutoffMode])
 
-  const pickFraction = (f: { label: string; ratio: number; pct: number }) => {
+  const pickFraction = (f: typeof FRACTIONS[number]) => {
     setAll(false)
     setPicked({ label: f.label, pct: f.pct })
     // 输入框显示预览份额(仅展示);真正卖出份额由后端按 percent 精确算。curShares 未知时留空。
-    setShares(curShares === null ? '' : (curShares * f.ratio).toFixed(2))
+    const amount = parseDecimal(String(held))
+    const pct = parseDecimal(String(f.pct))
+    if (!amount || !pct) return setShares('')
+    const product = multiplyDecimal(amount, pct)
+    setShares(formatDecimal(roundDecimal({ ...product, scale: product.scale + 2 }, 2)))
   }
 
   const submit = useCallback(async () => {

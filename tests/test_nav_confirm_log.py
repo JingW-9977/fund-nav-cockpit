@@ -230,6 +230,23 @@ class TestComputeBookedDailyPnl:
         return {"funds": {c: {"last_seen_date": "x", "events": evs}
                           for c, evs in events_by_code.items()}}
 
+    def test_adding_to_imported_position_never_earns_the_opening_day(self):
+        item = {"code": "990001", "created": "2026-03-10", "shares": "100"}
+        log = self._log({"990001": [{"nav_date": "2026-03-10", "booked_date": "2026-03-11",
+                                     "nav": "1.1", "base_nav": "1", "rate": 10}]})
+
+        def booked():
+            return compute_booked_daily_pnl([item], log, "2026-03-11")["per_code"]["990001"]["amount"]
+
+        assert booked() == 0
+        item.update(shares="150", history=[{"type": "buy", "date": "2026-03-11", "shares": "50"}])
+        assert booked() == 0
+        assert _shares_asof_nav_date(item, "2026-03-11") == 100
+        item["history"].extend([{"type": "buy", "date": "2026-03-06", "shares": "30"},
+                                {"type": "sell", "date": "2026-03-09", "shares": "10"}])
+        item["pending_sells"] = [{"sell_date": "2026-03-09", "sell_shares": "5"}]
+        assert booked() == Decimal("1.5")
+
     def test_latest_booked_date_wins_and_missing_counted(self):
         log = self._log({
             "A": [{"nav_date": "2026-07-20", "booked_date": "2026-07-20", "nav": "2.2", "base_nav": "2.0"}],

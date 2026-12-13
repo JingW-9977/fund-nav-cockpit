@@ -51,7 +51,7 @@ from core.monthly_earnings import (
     quantize_pnl,
 )
 from core.money import strict_decimal
-from core.pending_projection import active_buy_entries
+from core.pending_projection import active_buy_entries, failed_buy_entries
 from core.portfolio_returns import OfficialNavSeries, build_share_timeline
 from core.timeutil import parse_ymd, today_bjt
 from core.user_store import require_store
@@ -141,7 +141,8 @@ def _unsettled_buy_starts(funds: FundViews) -> dict[str, date]:
             if not review or not (review["late"] or review["deferred"]):
                 raise _IncompleteHistory
             starts[fund["code"]] = min(parse_ymd(d) for d in review["late"] + review["deferred"])
-        for entry, _field in active_buy_entries(fund):
+        # 结算超限归档后钱仍已扣，未人工处理前不能把缺份额的日收益永久固化。
+        for entry, _field in active_buy_entries(fund) + failed_buy_entries(fund):
             day = (parse_ymd(entry.get("buy_date"))
                    or parse_ymd(str(entry.get("submitted_at") or "")[:10])
                    or date.min)

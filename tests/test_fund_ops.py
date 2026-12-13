@@ -149,6 +149,15 @@ class TestResolveSellShares:
         sell, is_clear = resolve_sell_shares(item, payload)
         assert is_clear is True
 
+    @pytest.mark.parametrize("nav", [None, D("3")])
+    def test_percent_clear_books_all_legacy_precision(self, nav):
+        item = _fresh_item(shares="100.004", cost="2.0")
+        sell_fund(item, SimpleNamespace(all=False, percent=D("100"), shares=None, nav=nav,
+                                        date="2024-02-01", redeem_fee_rate=D("0")))
+        assert item["shares"] == 0
+        amount = item["history"][-1]["shares"] if nav else item["pending_sells"][-1]["sell_shares"]
+        assert amount == D("100.004")
+
     def test_percent_over_100_rejected(self):
         item = _fresh_item(shares="1000")
         payload = SimpleNamespace(all=False, percent=D("150"), shares=None)

@@ -2355,19 +2355,11 @@ def _shares_asof_nav_date(item, nav_date):
         # (调用方跳过该事件),不再拿当前份额记账 —— 旧行为 `return cur` 等于
         # 「日期坏了就当没买卖过」,与 R8 修掉的那类 fail-open 同构。
         return None
-    # codex round-3 P1-b:无买入流水的持仓(add_fund 直接导入,history 空)用 created
-    # 守门 —— 净值日早于/等于建仓日 → 0 份(建仓前的历史披露收益不归属;建仓当日
-    # 买入按 D 日规则也不享当日)。有买入流水时逆推路径已天然处理,不走此闸。
-    # codex R6:history=7 时裸迭代 TypeError → /api/portfolio 与 dashboard 500
-    has_buy_flow = any(h.get("type") == "buy" for h in history_rows(item))
-    if not has_buy_flow:
-        # R19-P1#1:闸的判据走 parse_ymd(真日历),不再 _digits8 抽数字 ——
-        # "2026-99-99" 会被抽成 "20269999" 恒大于任何净值日,把整只基金伪装成
-        # 「建仓前、零收益已覆盖」。守门已拦下这类行,这里是同口径的第二道。
-        cdate = parse_ymd(item.get("created"))
-        if cdate is not None and nd <= cdate.strftime("%Y%m%d"):
-            return _D_ZERO
-    adj = cur
+    # 直接录入的期初份额只从建仓次日起生效，后续加仓不能改变这条边界。
+    # 即使 created 晚于真实流水，仍按净值日前的实际买卖计算已有份额。
+    created = parse_ymd(item.get("created"))
+    before_opening = created is not None and nd <= created.strftime("%Y%m%d")
+    adj = _D_ZERO if before_opening else cur
     # ★ codex R7-P1:这里此前仍是 `item.get("history") or []` 裸迭代 → R10 起守门已
     # 验到条目字段(type ∈ buy/sell、日期过 parse_ymd、份额严格 > 0),下面的
     # strict_decimal 返 None / 未知 type 均属守门口径漂移 —— 按不可计算处理,不当 0。
@@ -2375,19 +2367,22 @@ def _shares_asof_nav_date(item, nav_date):
         if h.get("type") not in ("buy", "sell"):
             return None
         hd = _digits8(h.get("date"))
-        if not hd or hd < nd:
+        if not hd or (hd < nd) != before_opening:
             continue
         sh = strict_decimal(h.get("shares"))
         if sh is None:
             return None
-        adj = adj - sh if h["type"] == "buy" else adj + sh
+        change = sh if h["type"] == "buy" else -sh
+        adj += change if before_opening else -change
     for p in _pending_sell_rows_for_reverse(item):
         sd = _digits8(p.get("sell_date"))
-        if sd and sd >= nd:
+        if sd and (sd < nd) == before_opening:
             ssh = strict_decimal(p.get("sell_shares"))
             if ssh is None:
                 return None
-            adj += ssh
+            adj += -ssh if before_opening else ssh
+    if before_opening:
+        return max(_D_ZERO, adj)
     return adj if adj >= _D_ZERO else cur
 
 

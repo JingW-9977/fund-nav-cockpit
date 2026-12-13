@@ -510,6 +510,15 @@ describe('SellModal 校验', () => {
     expect(onDone).toHaveBeenCalledWith(expect.stringContaining('全部清仓'))
   })
 
+  it.each([
+    [100.25, '1/2', '50.12'], [100.27, '1/2', '50.14'],
+    [100.02, '1/4', '25.00'], [100.25, '1/3', '33.42'],
+  ] as const)('比例预览与服务端十进制舍入一致 %s × %s', (held, fraction, preview) => {
+    const { sharesInput } = setup(held)
+    fireEvent.click(screen.getByRole('button', { name: fraction }))
+    expect(sharesInput.value).toBe(preview)
+  })
+
   it('picked 1/2 + nav 留空 → 仍可走待结算(部分赎回不触发 cleared_now)', async () => {
     const { submit, onDone } = setup(200)
     fireEvent.click(screen.getByRole('button', { name: '1/2' }))
