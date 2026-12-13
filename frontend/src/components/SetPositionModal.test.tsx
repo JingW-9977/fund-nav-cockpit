@@ -809,6 +809,20 @@ describe('SetPositionModal 折算依据(v1.14.2)', () => {
     await waitFor(() => expect(onDone).toHaveBeenCalledWith('⚠ 华夏成长 的持仓已在别处变化，页面已刷新，请核对后重新调整'))
   })
 
+  it('清空遇到异常核对记录时保留输入，提示修复记录，不触发重新加载', async () => {
+    const message = '成本核对记录异常，持仓未清空。请先修复核对记录。'
+    apiPut.mockRejectedValue(conflict(message))
+    const onDone = vi.fn()
+    renderHeld(HELD, { onDone })
+    fireEvent.change(screen.getByLabelText('持仓份额'), { target: { value: '1400' } })
+    fireEvent.click(screen.getByRole('button', { name: '清空持仓' }))
+    fireEvent.click(screen.getByRole('button', { name: '确认清空' }))
+    expect((await screen.findByRole('alert')).textContent).toBe(message)
+    expect((screen.getByLabelText('持仓份额') as HTMLInputElement).value).toBe('1400')
+    expect(apiPut).toHaveBeenCalledTimes(1)
+    expect(onDone).not.toHaveBeenCalled()
+  })
+
   it('其它 409(如持仓资料异常)照旧留在弹窗里显示原因', async () => {
     apiPut.mockRejectedValue(conflict('当前持仓份额缺失,已阻止修改成本'))
     const onDone = vi.fn()

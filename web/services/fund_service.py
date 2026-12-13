@@ -690,6 +690,10 @@ def update_fund_entry(code, payload, allow_anchor=False, *, store):
     with _funds_lock(store):
         fund_list = _load(store)
         _, item = get_fund_or_404(fund_list, code)
+        clearing_shares = payload.shares is not None and D(payload.shares, PLACES_SHARES) == 0
+        # 损坏的清单无法生成有效版本。先说明原因，避免刷新后仍把它当作并发冲突。
+        if clearing_shares and cost_order.review_invalid(item):
+            raise HTTPException(status_code=409, detail="成本核对记录异常，持仓未清空。请先修复核对记录。")
         if payload.expected is not None:
             _require_expected_holding(item, payload.expected)   # 任何 mutation 之前
         expected_dca = getattr(payload, "expected_dca", None)
@@ -721,7 +725,6 @@ def update_fund_entry(code, payload, allow_anchor=False, *, store):
             require_writable_containers(item, "history")
             earliest_buy = _earliest_buy_date_or_409(item)
         # v1.12.59:已收现金分红只挂在有份额的持仓上(按保存后的份额判)。同在 mutation 之前校验。
-        clearing_shares = payload.shares is not None and D(payload.shares, PLACES_SHARES) == 0
         if payload.cash_dividend:
             target_shares = (D(payload.shares, PLACES_SHARES) if payload.shares is not None
                              else stored_decimal(item.get("shares"), "holding_shares")[0])

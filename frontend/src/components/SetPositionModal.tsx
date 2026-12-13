@@ -736,7 +736,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
               : '留空沿用原日期'}
         </div>
       </div>
-      {error ? <div className="form-error">{error}</div> : null}
+      {error ? <div className="form-error" role="alert">{error}</div> : null}
       {!create && hasPosition ? (
         <div className="form-danger">
           {confirmClear ? (

@@ -190,6 +190,22 @@ def test_real_batch_revision_and_conflict_audit(file_store, monkeypatch, delete)
         assert audit.call_args.kwargs["ok"] == (wrong == current)
 
 
+@pytest.mark.parametrize("review", [None, {}, {"deferred": "2026-02-09"}, {"late": ["bad-date"]}])
+@pytest.mark.parametrize("revision", [None, "e" * 64])
+def test_clear_invalid_review_reports_damage_without_writing(file_store, review, revision):
+    with file_store.lock:
+        file_store.save_funds([{**holding("990001"), "cost_review": review}])
+    before = file_store.funds_file.read_bytes()
+    payload = FundUpdatePayload(shares="0", total_cost="0", group="新分组", cost_review_revision=revision,
+                                expected={"shares": "1000", "total_cost": "1000",
+                                          "cash_dividend": None, "cash_dividend_date": None})
+    with pytest.raises(HTTPException) as exc:
+        fund_service.update_fund_entry("990001", payload, store=file_store)
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "成本核对记录异常，持仓未清空。请先修复核对记录。"
+    assert file_store.funds_file.read_bytes() == before
+
+
 def test_new_cost_review_cannot_be_silently_acknowledged_by_clear():
     row = {**holding("990001"), "cost_review": {"deferred": ["2026-02-09"]}}
     store = FakeStore([deepcopy(row)])
@@ -199,6 +215,7 @@ def test_new_cost_review_cannot_be_silently_acknowledged_by_clear():
         with pytest.raises(HTTPException) as exc:
             fund_service.update_fund_entry("990001", payload, store=store)
         assert exc.value.status_code == 409
+        assert exc.value.detail.startswith("持仓已在别处变化")
         assert store.funds == [row]
         store.save_funds.assert_not_called()
     revision = cost_order.review_status(row)["revision"]
