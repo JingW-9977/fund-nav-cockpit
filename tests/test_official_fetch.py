@@ -82,7 +82,7 @@ _RECORD_CASES = {
 }
 
 
-@pytest.mark.parametrize("name", sorted(_RECORD_CASES))
+@pytest.mark.parametrize("name", sorted(set(_RECORD_CASES) - {"window_same_day_conflict"}))
 def test_parse_matches_legacy_inline_logic(name):
     records = _RECORD_CASES[name]
     expected = _legacy_parse(copy.deepcopy(records))
@@ -319,6 +319,23 @@ def test_get_actual_nav_blank_nav_keeps_disk_value(fake_nav):
     engine = LiveMonitorEngine()
     assert engine.get_actual_nav("000001", cache={"000001": {"actual": disk}}) is disk
     assert engine._nav_cache.get("000001") is None
+
+
+@pytest.mark.parametrize("field,other", [("JZZZL", "0.60"), ("DWJZ", "1.2"), ("LJJZ", "1.2"), ("FHFCZ", "0.1")])
+def test_duplicate_latest_either_order_rejects_conflicts_and_preserves_slot(field, other):
+    first, _, previous = _RECORD_CASES["window_same_day_conflict"]
+    duplicate = {**first, field: other}
+    for rows in ([first, duplicate, previous], [duplicate, previous, first]):
+        result, diag = official_fetch.parse_official_records(rows)
+        assert result is None and diag["unusable"] == ["20261012"]
+    old = _legacy_parse([first, duplicate, previous])[0]
+    entry = {"pending_estimates": {"20261012": {"rate": 1.0, "source": "拟合"}}}
+    assert not LiveMonitorEngine._record_error_history(entry, "20261012", old["rate"], "拟合", act=old)
+    assert "20261012" in entry["pending_estimates"]
+    clean, _ = official_fetch.parse_official_records([first, first, previous])
+    assert clean["base_date"] == previous["FSRQ"] and clean["base_nav"] == D(previous["DWJZ"])
+    assert LiveMonitorEngine._record_error_history(entry, "20261012", clean["rate"], "拟合", act=clean)
+    assert official_fetch.parse_official_records([first, first])[0] is None
 
 
 def test_get_actual_nav_unusable_window_logged_once(fake_nav, caplog):

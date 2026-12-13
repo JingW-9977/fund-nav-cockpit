@@ -1136,6 +1136,11 @@ class LiveMonitorEngine:
             # v1.13.9 C1:records → actual 的整理逐字搬到 core.engine.official_fetch(周期与官净流共用);
             # 不足 2 条返回 None,与旧 `if len(records) >= 2` 一样落到下面的磁盘回退。
             result, win_diag = official_fetch.parse_official_records(records)
+            if result is None and win_diag.get("unusable"):
+                unusable = tuple(win_diag["unusable"])
+                if self._nav_window_unusable_logged.get(code) != unusable:
+                    self._nav_window_unusable_logged[code] = unusable
+                    logger.warning("官净窗口存在不可配对日期(%s): %s", code, list(unusable))
             if result is not None:
                 now_m = monotonic()
                 poll.deadline_m = self._rate_pending_deadline(code, result, now_m)
@@ -4950,6 +4955,8 @@ class LiveMonitorEngine:
         # 关停前写入的存量槽仍靠这里剥,配对侧剥键是唯一出口)。
         # 门放 monitor 侧而非 evaluation:shadow.py 顶部 import evaluation,反向 import
         # 开关 helper 会成环,且 evaluation 契约是零 env 依赖的纯函数。
+        if official_sanity.same_day_baseline(act, nav_date):
+            return False  # 旧快照可能把同日第二行当成前日，等干净的记录再配对。
         _pending = entry.get("pending_estimates")
         _matched = _pending.get(nav_date) if isinstance(_pending, dict) else None
         if isinstance(_matched, dict):
@@ -5320,7 +5327,8 @@ class LiveMonitorEngine:
             est_rate, est_source, fx_adjustment_pp, fx_pair, est_fx_mode = self._resolve_estimated_rate(
                 code, strat, cache, prices, bond_avg, is_overseas, nav_date, act, fx_rates=fx_rates
             )
-            if est_source == "官方" and safe_finite(act.get("rate") if isinstance(act, dict) else None) is None:
+            if est_source == "官方" and official_sanity.display_rate(act) is None:
+                est_rate = 0.0
                 # v1.15.3(11-10 审查 P2):模型全不可用、回显的官方涨幅本身也缺失 / 非有限时,阶梯出口占位 0.0;
                 # 与官方路径同一空值语义 —— 打 official_rate_unusable,payload 透 None(显示「—」),不冒充平盘。
                 official_rate_unusable = True
@@ -6180,7 +6188,8 @@ class LiveMonitorEngine:
         # rate / source / candidates 与候选误差表上面已按现行算法写完;这里只换展示字段。官方净值已公布时
         # 本来展示的就是官方值,不需要处理。
         if display_no_estimate and not is_official_published:
-            _echo = safe_finite(act.get("rate")) if isinstance(act, dict) else None
+            _echo = official_sanity.display_rate(act)
+            official_rate_unusable = _echo is None
             no_estimate_applied = True
             ledger_display_source = display_source          # 改写之前现行算法自己的展示标签
             est_rate = _echo if _echo is not None else 0.0

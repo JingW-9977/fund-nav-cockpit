@@ -709,6 +709,8 @@ def echo_valuation_override(cache_entry, row, today_ymd, code=None, closed_sessi
     # 否则:echo 最后确认日(HK / 1 日 lag),估值块切已确认官方
     act = act or {}
     official_rate = _official_echo_rate(act.get("rate"))
+    if official_rate is not None:
+        official_rate = official_sanity.display_rate(act)
     if official_rate is None:
         # ★ v1.10.13 W3:官方涨幅不可用时**绝不**回落 row.est_rate —— 那是**今日模型**
         # 估值,挂在下面那组「est_source=官方 / confidence=high / 昨日官方 echo(同源)」
@@ -741,7 +743,9 @@ def echo_valuation_override(cache_entry, row, today_ymd, code=None, closed_sessi
         **base, "est_rate": official_rate, "est_rate_raw": official_rate,
         "est_nav": act.get("nav"), "est_source": "官方", "est_time": act.get("date"),
         "effective_date": act.get("date"),
-        "confidence": "high", "confidence_reason": "昨日官方 echo(同源)",
+        "confidence": "low" if _no_estimate(row) else "high",
+        "confidence_reason": ("已设为不估值,只显示最近一次官方净值"
+                              if _no_estimate(row) else "昨日官方 echo(同源)"),
     }
 
 

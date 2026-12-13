@@ -85,6 +85,22 @@ def test_paired_labels_come_only_from_the_pairing_chain():
     assert pairing.paired_labels({"_version": 1, "x": "bad"}) == {}
 
 
+def test_inconsistent_rate_removed_from_training_until_corrected():
+    cache = _cache(window={"20261118": 1.2}, actual={
+        "date": DAY, "rate": 1.2, "nav": 1, "base_nav": 1, "nav_event": False,
+    })
+    latest = pairing.latest_official(cache)
+    assert latest[KEY[0]][DAY][0] is None
+    _, updated = pairing.observe(latest, {KEY[0]: {DAY: 1.2}}, [KEY[0]], {})
+    assert KEY[0] not in updated
+    entry = cache[KEY[0]]
+    entry["official_rate_rejected"] = [{"date": "20261118", "official": 1.2, "rule": "A2_nav_inconsistent"}]
+    entry["actual"]["date"] = "2026-11-19"
+    assert pairing.latest_official(cache)[KEY[0]][DAY][0] is None
+    entry["actual"]["official_window"]["20261118"] = 0.0
+    assert pairing.latest_official(cache)[KEY[0]][DAY][0] == 0.0
+
+
 def test_latest_official_follows_the_normalised_window_and_keeps_unusable_days():
     cache = _cache(
         history=[_history_row("2026-11-17", 1.0), _history_row("2026-10-30", 0.7)],

@@ -127,6 +127,21 @@ def b1_threshold(act, nav_date: str, window=None) -> float:
     return thr
 
 
+def same_day_baseline(act, day: str) -> bool:
+    return bool(day and isinstance(act, Mapping)
+                and official_window.compact_ymd(act.get("date")) == day
+                and official_window.compact_ymd(act.get("base_date")) == day)
+
+
+def display_rate(act) -> float | None:
+    """官方回显只排除可证伪的涨幅，统计异常仍按原口径展示。"""
+    if not isinstance(act, Mapping):
+        return None
+    latest = official_window.compact_ymd(act.get("date"))
+    rate = _num(act.get("rate"))
+    return None if check_label(act, latest, rate) in PROVABLY_INVALID else rate
+
+
 def check_label(act, nav_date: str, rate) -> str | None:
     """`rate` 作为 `nav_date` 的学习标签是否可用;不可用返回规则名,可用返回 None。"""
     r = _num(rate)
@@ -138,6 +153,8 @@ def check_label(act, nav_date: str, rate) -> str | None:
     latest = official_window.compact_ymd(act.get("date"))
     # A2:只对最新日(nav / base_nav 都是它的),且不是净值事件日
     if nav_date and nav_date == latest:
+        if same_day_baseline(act, nav_date):
+            return RULE_NAV_INCONSISTENT
         event = nav_event(act)
         nav, base_nav = _num(act.get("nav")), _num(act.get("base_nav"))
         if event is False and nav is not None and base_nav is not None and base_nav > 0:

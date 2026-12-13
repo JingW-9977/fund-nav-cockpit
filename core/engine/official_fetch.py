@@ -98,6 +98,24 @@ def parse_official_records(records) -> tuple[dict | None, dict]:
     """
     if len(records) < 2:
         return None, {}
+    window, win_diag = official_window.build_official_window(records)
+    # 最新两日用于快照与金额计算。完全相同的行只用一次，冲突时等待下一次抓取。
+    # 原始窗口仍保留全部日期与诊断，不能因去重选中了某一行而掩盖冲突。
+    distinct = []
+    seen = {}
+    for row in records:
+        day = official_window.compact_ymd(row.get("FSRQ"))
+        if day and day in seen:
+            if seen[day] != row:
+                win_diag["unusable"] = sorted(set(win_diag["unusable"]) | {day})
+                return None, win_diag
+            continue
+        if len(distinct) < 2 and day:
+            seen[day] = row
+        distinct.append(row)
+    if len(distinct) < 2:
+        return None, win_diag
+    records = distinct
     nav = _strict_nav(records[0]["DWJZ"], "DWJZ")
     ljjz_raw = records[0].get("LJJZ")
     # 累计净值缺失 / 空串仍按旧口径用单位净值兜底;有值但非法(含 `--`)整份拒绝,
@@ -142,6 +160,5 @@ def parse_official_records(records) -> tuple[dict | None, dict]:
     # A 批(方案 §3.1):同一响应整理成有界「净值日 → 官方涨幅」窗口,挂在 actual
     # 内部键下随 NAV 缓存 / 全局 cache 回退 / TTL 一起走;不为 pending 另发请求。
     # 公开 payload 在 result row 处经 official_window.public_actual 剥离。
-    window, win_diag = official_window.build_official_window(records)
     result[official_window.OFFICIAL_WINDOW_KEY] = window
     return result, win_diag

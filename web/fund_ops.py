@@ -53,7 +53,7 @@ from core.pending_projection import (
 )
 from core.tags import merged_tags
 from core.timeutil import now_bjt, today_bjt, ymd_dash, ymd_sort_key
-from core.valuation import official_sanity, official_window
+from core.valuation import official_sanity
 from core.valuation import evidence_ledger, market_facts
 from core.valuation.regions import MARKET_GROUPS, classify_market_group
 from web import dashboard_identity
@@ -1180,10 +1180,7 @@ def _official_display_rate(act):
     rate = optional_finite_float(act.get("rate"))
     if rate is None:
         return None
-    latest = official_window.compact_ymd(act.get("date"))
-    if official_sanity.check_label(act, latest, act.get("rate")) in official_sanity.PROVABLY_INVALID:
-        return None
-    return rate
+    return official_sanity.display_rate(act)
 
 
 def normalize_fund(item, cache=None, weighted_navs=None, store=None):
