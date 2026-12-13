@@ -5559,6 +5559,8 @@ class LiveMonitorEngine:
         # v1.9.13 #1:同槽降级覆盖被拦截时置 True —— 收尾 display 盖章段同步跳过,
         # 保住白天全候选轮盖的展示值(否则本轮 fit-based 展示值会污染保留槽的 diff_display)。
         pending_slot_preserved = False
+        closed_anchor = False
+        keep_prior_display = False
         # 仅债基均值分支会改写；先给所有官方 / 模型路径一个显式默认值，避免收尾盖章
         # 依赖 `est_source == "均值"` 的短路求值才能安全读取。
         mean_on_closed_day = False
@@ -5787,6 +5789,22 @@ class LiveMonitorEngine:
                 )
                 est_trading_date, fit_date_pre_shift = effective_pair
                 est_day = parse_ymd(est_trading_date)
+                # 休市按市场当地日判断，待配对键却可能是上个交易日甚至顺延的净值日。
+                # 在整槽替换前保住原始预测、展示身份和各场记录，不能把旧展示配到新的 raw。
+                anchor = strat.get("anchor", "sh000300")
+                closed_anchor = (
+                    anchor in _ANCHOR_CURRENCY and self._anchor_traded_today(strat, prices) is False
+                )
+                if closed_anchor:
+                    local_now = self._now_us_eastern_from_bjt() if anchor.startswith("us") else _now_bjt()
+                    quote_day = parse_ymd(fit_date_pre_shift)
+                    prior = entry.get("pending_estimates", {}).get(est_trading_date)
+                    keep_prior_display = (
+                        quote_day is not None and quote_day < local_now.date()
+                        and isinstance(prior, dict) and prior.get("nav_date") == est_trading_date
+                        and prior.get("display_status") == _DISPLAY_STATUS_RECORDED
+                        and safe_finite(prior.get("display_rate")) is not None
+                    )
                 try:
                     mean_on_closed_day = (
                         est_source == "均值"
@@ -5814,6 +5832,7 @@ class LiveMonitorEngine:
                     # 才盖(缺槽即不盖,宁缺勿错),海外 echo 取槽失败自然回退上一确认。
                     and not est_rate_raw_fallback
                     and not mean_on_closed_day
+                    and not keep_prior_display
                 ):
                     # 守门(v0.5.66):act.date 这一天刚被 act-based 分支配对并 pop,不能再写 ——
                     # 否则下一轮同一把 key + 同一个官方涨幅会重配一次,error_history 进重复样本。
@@ -6210,7 +6229,7 @@ class LiveMonitorEngine:
         #   对 A 股 anchor(sh*/sz*)自然为 False,不会误杀。
         if is_today_real:
             _anchor = strat.get("anchor", "sh000300")
-            if _anchor in _ANCHOR_CURRENCY and self._anchor_traded_today(strat, prices) is False:
+            if closed_anchor:
                 is_today_real = False
                 market_closed_today = "美股" if _anchor.startswith("us") else ("港股" if _anchor.startswith("hk") else "海外")
                 # review 簇(用户选后端归零):休市 = 今日市场无交易,展示用估值一并归零 —— 否则
@@ -6240,7 +6259,8 @@ class LiveMonitorEngine:
                 # 被今晨更早一轮(休市判定前的冷启动 grace 期)盖过 display_rate,摘除之,
                 # 配对侧不产出展示误差(宁缺勿错)。收尾盖章段按 is_today_real=False 也不会重写。
                 _closed_slot = entry.get("pending_estimates", {}).get(est_trading_date)
-                if isinstance(_closed_slot, dict):
+                if (isinstance(_closed_slot, dict) and not keep_prior_display
+                        and est_trading_date not in known_official_days):
                     # v1.9.27 codex review:展示字段是**一组**,只摘 display_rate 会留下
                     # 「无展示值、却有校准标签和 β」的半组残骸,与成对盖章契约不一致。
                     for _k in (

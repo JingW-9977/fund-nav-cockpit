@@ -6,10 +6,11 @@
 ② 同一场再次估值只更新同一条(幂等),phase 随钟 inflight → closed;
 ③ CN 上市 ETF 代理锚不产生美股场次;GSZ/混合 路径整槽替换时旧场次原样搬运;
 ④ display 章与产生它的 raw 成对:正常轮盖到本轮那一场;隔夜 carry 回放轮不盖(旧展示值不
-  配新 raw);休市摘章同步摘场次 display;
+  配新 raw);跨日休市保留上一交易日的展示;
 ⑤ 官净配对 pop 槽后 sessions 一并消失(既有确认清理机制不变)。
 """
 import time
+from copy import deepcopy
 from datetime import datetime
 from unittest.mock import patch
 
@@ -43,7 +44,8 @@ def _run(eng, cache, *, session, change_pct, bjt, anchor="usIXIC", quote_time="1
     """traded_today:替代真实美东钟的 _anchor_traded_today 判定(True=正常交易日,
     False=整日休市归零),否则测试会随真实日期漂移。"""
     prices = {anchor: {"date": session, "change_pct": change_pct, "time": quote_time, "volume": 1}}
-    with fx_at_session(FX, session) as aligned_fx, _frozen(bjt), \
+    fx = {"HKDCNH": FX["USDCNH"]} if anchor.startswith("hk") else FX
+    with fx_at_session(fx, session) as aligned_fx, _frozen(bjt), \
          patch.object(LiveMonitorEngine, "_anchor_traded_today", return_value=traded_today):
         return eng.estimate_one(
             CODE, NAME, cache, prices=prices, bond_avg={},
@@ -194,15 +196,33 @@ class TestDisplayPairing:
         assert "display_rate" not in inflight, "旧展示值不得配新 raw"
         assert records["20261001"]["display_rate"] == 1.2, "已收盘场自己的展示章保留"
 
-    def test_market_closed_strips_session_display(self):
+    def test_later_holiday_keeps_friday_session_across_restart(self):
         eng = LiveMonitorEngine()
         cache = _cache(act_date="2026-09-03")
         _run(eng, cache, session="20260904", change_pct=1.0, bjt="2026-09-05 05:02")
         assert "display_rate" in osx.session_records(cache[CODE]["pending_estimates"]["20260904"])["20260904"]
-        _run(eng, cache, session="20260904", change_pct=1.0, bjt="2026-09-07 22:05", traded_today=False)
-        slot = cache[CODE]["pending_estimates"]["20260904"]
-        assert slot["display_status"] == "market_closed_removed"
-        assert "display_rate" not in osx.session_records(slot)["20260904"]
+        before = deepcopy(cache[CODE]["pending_estimates"]["20260904"])
+        for stamp in ("2026-09-05 16:09", "2026-09-07 22:05"):
+            row = _run(LiveMonitorEngine(), cache, session="20260904", change_pct=2.0,
+                       bjt=stamp, traded_today=False)
+            assert not row.is_today_real and row.est_rate == 0
+            assert cache[CODE]["pending_estimates"]["20260904"] == before
+        cache[CODE]["actual"] = {"rate": 1.1, "nav": 1.5165, "base_nav": 1.5, "date": "2026-09-04"}
+        _run(LiveMonitorEngine(), cache, session="20260904", change_pct=2.0, bjt="2026-09-08 09:00")
+        recorded = cache[CODE]["error_history"][-1]
+        assert recorded["est_display"] == before["display_rate"]
+        assert recorded["diff_display"] == round(before["display_rate"] - 1.1, 4)
+
+    def test_hk_weekend_preserves_previous_display_without_session_records(self):
+        cache = _cache(anchor="hkHSI", act_date="2026-09-03")
+        _run(LiveMonitorEngine(), cache, session="20260904", anchor="hkHSI",
+             change_pct=1.0, bjt="2026-09-04 16:09")
+        before = deepcopy(cache[CODE]["pending_estimates"]["20260904"])
+        assert before["display_status"] == "recorded"
+        row = _run(LiveMonitorEngine(), cache, session="20260904", anchor="hkHSI",
+                   change_pct=2.0, bjt="2026-09-05 16:09", traded_today=False)
+        assert row.market_closed_today == "港股" and row.est_rate == 0
+        assert cache[CODE]["pending_estimates"]["20260904"] == before
 
 
 class TestConfirmCleanup:
