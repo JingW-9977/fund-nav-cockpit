@@ -5024,10 +5024,20 @@ class LiveMonitorEngine:
         label_reject = None
         if learning_block is None and isinstance(_matched, dict):
             label_reject = cls._official_label_gate(act, code, nav_date, official_rate)
-        return evaluation.record_error_history(
+        paired = evaluation.record_error_history(
             entry, nav_date, official_rate, est_source_at_pair, learning_block=learning_block,
             label_reject=label_reject,
         )
+        # 无待配预测或多场等原因已拦下学习时，仍需保存最新日可证伪的涨幅。
+        # 先按原口径记录缺槽 / 多场诊断，再独立写同日同值证据，供窗口滚动后训练排除。
+        if ((learning_block is not None or not isinstance(_matched, dict))
+                and isinstance(act, Mapping) and nav_date
+                and official_window.compact_ymd(act.get("date")) == nav_date
+                and official_sanity.check_label(act, nav_date, official_rate) == official_sanity.RULE_NAV_INCONSISTENT):
+            evaluation.record_official_rate_rejected(
+                entry, nav_date, official_rate, official_sanity.RULE_NAV_INCONSISTENT,
+            )
+        return paired
 
     @staticmethod
     def _compute_error_offset(history):

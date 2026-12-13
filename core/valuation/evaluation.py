@@ -284,7 +284,7 @@ def prune_orphaned_pending(entry, act):
     return days
 
 
-def _record_official_rate_rejected(entry, nav_date, official_rate, rule):
+def record_official_rate_rejected(entry, nav_date, official_rate, rule):
     """D 批:某净值日的官方涨幅被判不可作学习标签 —— 只留诊断,不进任何学习表。"""
     diag = entry.get("official_rate_rejected")
     if not isinstance(diag, list):
@@ -365,7 +365,7 @@ def record_error_history(entry, nav_date, official_rate, est_source_at_pair, *,
     if label_reject:
         # D 批(v1.10.17):官方涨幅不可作标签(A1 / A2 / B1 / B4)—— 四表一条不写,槽按「结果已知」
         # 弹出(不再等、不盖展示章),只留 official_rate_rejected 诊断;返回 False 不触发 offset 重算。
-        _record_official_rate_rejected(entry, nav_date, official_rate, label_reject)
+        record_official_rate_rejected(entry, nav_date, official_rate, label_reject)
         pending.pop(nav_date, None)
         if not pending:
             entry.pop("pending_estimates", None)

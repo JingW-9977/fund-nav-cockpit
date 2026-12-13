@@ -1,5 +1,6 @@
 """候选记账台的官方净值观察、配对、修订、过期、缺口与每晚学习的编排。"""
 from datetime import date, datetime, timedelta, timezone
+import json
 
 import numpy as np
 
@@ -99,6 +100,34 @@ def test_inconsistent_rate_removed_from_training_until_corrected():
     assert pairing.latest_official(cache)[KEY[0]][DAY][0] is None
     entry["actual"]["official_window"]["20261118"] = 0.0
     assert pairing.latest_official(cache)[KEY[0]][DAY][0] == 0.0
+
+
+def test_nav_contradiction_survives_rollover_without_pairing(monkeypatch):
+    from core.engine.monitor import LiveMonitorEngine
+
+    day, code = "20261118", KEY[0]
+    for blocked in (False, True):
+        cache = _cache(window={day: 1.2}, actual={
+            "date": DAY, "rate": 1.2, "nav": 1, "base_nav": 1, "nav_event": False,
+        })
+        entry = cache[code]
+        if blocked:
+            entry["pending_estimates"] = {day: {"nav_date": day, "rate": 0.3, "source": "拟合"}}
+        monkeypatch.setattr(LiveMonitorEngine, "_multi_session_gate_reasons",
+                            staticmethod(lambda *a, **kw: ["multi_session"] if blocked else []))
+        for _ in range(2):
+            assert not LiveMonitorEngine._record_error_history(
+                entry, day, 1.2, "官方", code=code, act=entry["actual"])
+        assert not entry.get("error_history") and not entry.get("candidate_errors")
+        assert entry["multi_session_diag" if blocked else "pending_missing_diag"]
+        assert len(entry["official_rate_rejected"]) == 1
+        restored = json.loads(json.dumps(cache))
+        restored[code]["actual"] = {"date": "2026-11-19", "official_window": {day: 1.2, "20261119": 0.3}}
+        latest = pairing.latest_official(restored)
+        _, history = pairing.observe(latest, {code: {DAY: 1.2}}, [code], {})
+        assert history[code] == {"2026-11-19": 0.3}
+        restored[code]["actual"]["official_window"][day] = 0.0
+        assert pairing.latest_official(restored)[code][DAY][0] == 0.0
 
 
 def test_latest_official_follows_the_normalised_window_and_keeps_unusable_days():
