@@ -5,6 +5,7 @@ actual_daily_pnl；但快照写入链仍遵守「只接受完整 official 组合
 收益」的红线，旧版固化字段在替换同日快照时原样继承。
 """
 from datetime import date
+from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
@@ -49,7 +50,7 @@ class TestRecordDailySnapshotActualPnl:
                 {"official_daily_pnl": 3.0, "estimated_daily_pnl": 2.5},
                 {"official_daily_pnl": None, "estimated_daily_pnl": 4.0},
             ],
-            "total_rate": 12.0,
+            "total_rate": 12.0, "holding_pnl_cost": Decimal("100.005"),
         }
         STORE.root = tmp_path                       # T57:history 落 store.history_file
         snap_file = STORE.history_file
@@ -60,6 +61,9 @@ class TestRecordDailySnapshotActualPnl:
         import json
         hist = json.loads(snap_file.read_text(encoding="utf-8"))
         assert hist[-1]["actual_daily_pnl"] is None
+        assert hist[-1]["total_cost"] == 170
+        assert hist[-1]["holding_pnl_cost"] == 100
+        assert hist[-1]["pnl_rate"] == 12
 
     def test_today_all_official_writes_sum(self, tmp_path):
         fund_list, monitor_data = self._monitor_data()

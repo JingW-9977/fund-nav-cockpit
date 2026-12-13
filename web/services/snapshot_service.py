@@ -11,6 +11,7 @@ from threading import Lock
 
 from core import funds_schema
 from core.funds_schema import FundViews
+from core.money import strict_decimal
 from core.user_store import require_store
 from core.safe_num import safe_finite
 from core.timeutil import parse_ymd, today_bjt, ymd_sort_key
@@ -468,6 +469,7 @@ def record_daily_snapshot(monitor_data: dict, store):
     from web.fund_ops import build_positions_payload
     positions = build_positions_payload(monitor_data, store=store)
     pnl_rate = positions.get("total_rate")
+    pnl_cost = strict_decimal(positions.get("holding_pnl_cost"))
     # 全项目持有收益铁律：actual_daily_pnl 只记录官方净值已确认的完整组合结果。
     # estimated/preview 即使有值也只属于「今日预估」，绝不写进收益日历。任一真实持仓尚无
     # 今日 official（休市已知 0 除外）、任一今日清仓虚拟行尚无 official，整组留 None。
@@ -551,6 +553,8 @@ def record_daily_snapshot(monitor_data: dict, store):
                 "total_cost": round(finite_cost, 2),
                 "fund_count": len(held),
                 "pnl_rate": _round_finite(pnl_rate, 4),
+                # 收益率只覆盖有可靠持有收益的持仓，分母可能小于全账户总成本。
+                "holding_pnl_cost": safe_finite(f"{pnl_cost:.2f}") if pnl_cost is not None else None,
                 "actual_daily_pnl": _round_finite(today_daily, 2),
                 "by_market": {k: round(v, 2) for k, v in finite_by_market.items()},
             }
@@ -597,7 +601,7 @@ def _fold_legacy_by_market(point: dict) -> dict:
     return {**point, "by_market": folded}
 
 
-_POINT_NUMERIC_FIELDS = ("market_val", "total_cost", "pnl_rate", "actual_daily_pnl")
+_POINT_NUMERIC_FIELDS = ("market_val", "total_cost", "holding_pnl_cost", "pnl_rate", "actual_daily_pnl")
 
 
 def _round_finite(value, ndigits):
@@ -795,8 +799,8 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
     用 `mv_today × LJJZ(d)/LJJZ_today` 把"今日真实市值"按 LJJZ 倒推，自动消除
     拆分/分红跳变。
 
-    末端 d=today: LJJZ 比率=1, mv=mv_today, pnl_rate ≡ 持仓分析 total_rate
-    （empty-history 下 _calc_holding_pnl 全员回退成本法，公式同源）。
+    末端 d=today 时 LJJZ 比率为 1。仅在持仓集合与分红口径相同、均按成本法时，
+    重建收益率才与持仓分析 total_rate 相同。每个重建点记录实际参与计算的成本。
 
     v1.12.59 已收现金分红：填写了的基金在截至日及之后计入填写值(pnl 分子 + cash_dividend,市值不含),
     截至日之前收到多少无从还原，该基金当日跳过(点保持残缺、不被修复);字段坏则整段跳过。截至日后按官方
@@ -896,10 +900,12 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
         if not all(math.isfinite(v) for v in (mv_d, cost_d, pnl_rate_d, *mv_by_market.values())):
             logger.warning("回算快照 %s 数值非有限(mv=%r cost=%r),该日不产点", d, mv_d, cost_d)
             continue
+        point_cost = round(cost_d, 2)
         snapshots.append({
             "date": d,
             "market_val": round(mv_d, 2),
-            "total_cost": round(cost_d, 2),
+            "total_cost": point_cost,
+            "holding_pnl_cost": point_cost,
             "fund_count": active_count,
             "pnl_rate": round(pnl_rate_d, 4),
             "by_market": {k: round(v, 2) for k, v in mv_by_market.items()},

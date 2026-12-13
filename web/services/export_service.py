@@ -203,7 +203,7 @@ def export_transactions_csv(store) -> tuple[str, bytes]:
 def export_portfolio_history_csv(store) -> tuple[str, bytes]:
     """组合历史快照 CSV(.fc_portfolio_history.json 全量)。"""
     history = get_portfolio_history(days=0, store=store)  # days=0 → 全部历史
-    header = ["日期", "市值", "持仓成本", "收益率(%)", "持仓基金数", "标记不完整", "应有持仓数"]
+    header = ["日期", "市值", "持仓成本", "收益率(%)", "持仓基金数", "标记不完整", "应有持仓数", "收益率对应成本"]
     rows = []
     for h in history:
         rows.append([
@@ -214,5 +214,6 @@ def export_portfolio_history_csv(store) -> tuple[str, bytes]:
             h.get("fund_count", 0),
             "是" if h.get("partial") else "否",
             h.get("expected_fund_count", ""),
+            _fmt_decimal(h.get("holding_pnl_cost"), 2),  # 未记录分母的旧历史留空
         ])
     return _fname("portfolio-history"), _to_csv_bytes(rows, header)

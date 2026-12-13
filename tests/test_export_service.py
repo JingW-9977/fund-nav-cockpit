@@ -138,18 +138,19 @@ class TestExportPortfolioHistory:
         fname, data = export_service.export_portfolio_history_csv(store=STORE)
         assert fname.startswith("portfolio-history-")
         rows = _decode(data)
-        assert rows[0] == ["日期", "市值", "持仓成本", "收益率(%)", "持仓基金数", "标记不完整", "应有持仓数"]
-        assert rows[1][-2:] == ["否", ""]
+        assert rows[0] == ["日期", "市值", "持仓成本", "收益率(%)", "持仓基金数", "标记不完整", "应有持仓数", "收益率对应成本"]
+        assert rows[1][-3:] == ["否", "", ""]
         assert rows[1][0] == "2024-01-01"
         assert rows[1][1] == "10000.00"
         assert rows[1][3] == "11.1111"
 
     def test_partial_includes_expected_coverage(self, monkeypatch):
         monkeypatch.setattr(export_service, "get_portfolio_history", lambda **_: [
-            {"date": "2026-03-10", "partial": True, "fund_count": 2, "expected_fund_count": 3},
+            {"date": "2026-03-10", "partial": True, "fund_count": 2, "expected_fund_count": 3,
+             "total_cost": 2000, "holding_pnl_cost": 1000, "pnl_rate": 10},
         ])
         _, data = export_service.export_portfolio_history_csv(store=STORE)
-        assert _decode(data)[1][-3:] == ["2", "是", "3"]
+        assert _decode(data)[1][2:] == ["2000.00", "10.0000", "2", "是", "3", "1000.00"]
 
     def test_passes_days_zero_for_full(self, monkeypatch):
         captured = {}
