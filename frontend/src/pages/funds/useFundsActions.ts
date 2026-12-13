@@ -28,6 +28,7 @@ interface BatchResult {
 interface Args {
   sorted: FundsRow[]
   fundsRevision?: string | null
+  batchUpdating?: boolean
   reload: () => Promise<void>
   onToast: (msg: string) => void
   /** v1.6.7:Modal-based 替代 window.confirm。父组件渲染 {dialog}。 */
@@ -49,7 +50,7 @@ interface Args {
  * 401 由 api client 自跳登录;其余失败一律 Toast,不抛到上层。
  * v1.6.7:批量删/移动 + 行内删 + 重排失败 全部走 Modal + Toast,不再用 window.* 原生弹窗。
  */
-export function useFundsActions({ sorted, fundsRevision, reload, onToast, confirm, prompt, groups, onRemoved, onReorder, pendingInfoOf }: Args) {
+export function useFundsActions({ sorted, fundsRevision, batchUpdating = false, reload, onToast, confirm, prompt, groups, onRemoved, onReorder, pendingInfoOf }: Args) {
   const [demoBusy, setDemoBusy] = useState(false)
   const mask = useMask()
   const [selection, setSelCodes] = useState<Set<string>>(new Set())
@@ -60,14 +61,19 @@ export function useFundsActions({ sorted, fundsRevision, reload, onToast, confir
     const kept = new Set([...selection].filter(code => active.has(code)))
     return kept.size === selection.size ? selection : kept
   }, [selection, sorted])
-  const latest = useRef({ selCodes, fundsRevision })
+  const latest = useRef({ selCodes, fundsRevision, batchUpdating })
   useLayoutEffect(() => {
-    latest.current = { selCodes, fundsRevision }
+    latest.current = { selCodes, fundsRevision, batchUpdating }
     if (selection !== selCodes) setSelCodes(selCodes)
-  }, [selection, selCodes, fundsRevision])
+  }, [selection, selCodes, fundsRevision, batchUpdating])
   const targets = useMemo(() => sorted.filter(f => selCodes.has(f.code))
     .map(f => f.name + '（' + f.code + '）').join('、'), [sorted, selCodes])
   const stillSelected = useCallback(() => {
+    // 软更新会暂时返回旧版本，弹窗打开后也可能进入此状态。不要发送注定过期的请求。
+    if (latest.current.batchUpdating) {
+      onToast('基金记录正在更新，请稍候再操作，已保留当前选择')
+      return false
+    }
     if (!fundsRevision) {
       onToast('暂时无法核对基金记录，本次未执行，请刷新后重试')
       return false

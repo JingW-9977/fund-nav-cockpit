@@ -104,7 +104,7 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
   return (
     <>
       <div className="drawer-scrim" onClick={onClose} />
-      <aside ref={drawerRef} className="drawer" role="dialog" aria-modal="true" aria-label="基金估值详情" onKeyDown={onKeyDown}>
+      <aside ref={drawerRef} className="drawer fund-detail-drawer" role="dialog" aria-modal="true" aria-label="基金估值详情" onKeyDown={onKeyDown}>
         <header className="drawer-head">
           <div>
             <div className="drawer-name">{fund.name}</div>
@@ -119,7 +119,7 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
             <p role="alert">持仓数据暂时无法获取，当前持仓状态未知。</p>
             <button type="button" className="btn" onClick={onRetry}>重新加载持仓</button>
           </div>
-        ) : <>
+        ) : (
         <div className="drawer-hero">
           <div>
             <div className="hero-label">{quote.rateLabel} · {quote.date}</div>
@@ -130,8 +130,11 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
           ) : null}
         </div>
 
-        <DrawerActions costReview={costReview} code={fund.code} name={fund.name} position={position ?? null} pendingNote={pendingDeleteNote ?? null} currentAnchor={fund.anchor_code ?? ''} onChanged={handleChanged} onDeleted={onDeleted} groups={groups} officialNav={officialNavOf(fund)} />
+        )}
+        {/* 刷新失败仅替换展示区，保留编辑草稿、已提交请求的回执及提示。 */}
+        <DrawerActions unavailable={holdingUnavailable} onRetry={onRetry} costReview={costReview} code={fund.code} name={fund.name} position={position ?? null} pendingNote={pendingDeleteNote ?? null} currentAnchor={fund.anchor_code ?? ''} onChanged={handleChanged} onDeleted={onDeleted} groups={groups} officialNav={officialNavOf(fund)} />
 
+        {!holdingUnavailable ? (
         <div className="drawer-scroll">
         {costReview ? <div className="form-error" role="status">
           {costReview.deferred.length ? `定投记账待核对 · ${costReview.deferred.join('、')}。后续记账暂缓，不影响渠道扣款。` : null}
@@ -191,7 +194,7 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
         </details>
 
         </div>
-        </>}
+        ) : null}
         </div>
       </aside>
     </>

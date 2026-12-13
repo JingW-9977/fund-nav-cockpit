@@ -7,7 +7,7 @@ import BuyModal from '../BuyModal'
 import SellModal from '../SellModal'
 import SetPositionModal from '../SetPositionModal'
 import FundMetaModal from '../FundMetaModal'
-import Modal from '../Modal'
+import Modal, { ModalPauseContext } from '../Modal'
 import Toast, { type ToastMessage } from '../Toast'
 import AnchorEditControl from './AnchorEditControl'
 
@@ -15,6 +15,8 @@ interface Props {
   code: string
   name: string
   position: Position | null
+  unavailable?: boolean
+  onRetry?: () => void
   costReview?: CostReview | null
   /** v1.15.3:删除会一并移除的在途申购 / 赎回(没有在途为 null)。 */
   pendingNote?: string | null
@@ -32,7 +34,7 @@ interface Props {
 }
 
 /** 基金详情底部记账操作与弹窗；系统级基准维护仅向已确认的管理员开放。 */
-export default function DrawerActions({ code, name, position, costReview, pendingNote = null, onChanged, onDeleted, groups, currentAnchor = '', officialNav }: Props) {
+export default function DrawerActions({ code, name, position, unavailable, onRetry, costReview, pendingNote = null, onChanged, onDeleted, groups, currentAnchor = '', officialNav }: Props) {
   // v1.9.4 #3:read_only 隐藏全部写操作(后端 web/auth.py 一律 403,入口留着是死路)
   const { canWrite, ready, isAdmin } = useAuth()
   const [action, setAction] = useState<'buy' | 'sell' | 'adjust' | 'delete' | 'edit' | 'anchor' | null>(null)
@@ -45,6 +47,7 @@ export default function DrawerActions({ code, name, position, costReview, pendin
   const moreButtonRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
+    if (unavailable) { setMoreOpen(false); return }
     if (!moreOpen) return
     const menu = moreRef.current?.querySelector('.drawer-more-menu')
     if (menu && menu.getBoundingClientRect().bottom > window.innerHeight) {
@@ -55,7 +58,7 @@ export default function DrawerActions({ code, name, position, costReview, pendin
     }
     document.addEventListener('pointerdown', closeOutside)
     return () => document.removeEventListener('pointerdown', closeOutside)
-  }, [moreOpen])
+  }, [moreOpen, unavailable])
 
   // v1.6.18 #10:买/卖/调整/编辑 → 原地刷新(抽屉保持打开,Funds.tsx 用新 rows 重导出 selected)。
   const handleDone = (summary?: ToastMessage) => {
@@ -101,10 +104,10 @@ export default function DrawerActions({ code, name, position, costReview, pendin
   }
   return (
     <>
-      {position?.unpriced && !refreshPending ? (
+      {!unavailable && position?.unpriced && !refreshPending ? (
         <div className="form-note">暂缺净值，卖出或调整时会先核对账面份额和成本。</div>
       ) : null}
-      <div className="drawer-actions">
+      {!unavailable ? <div className="drawer-actions">
         <button className="btn btn-primary" onClick={() => setAction('buy')}>买入</button>
         {/* 未持仓的自选没有可卖份额:不放灰掉的「卖出」,第二个主操作换成「录入持仓」
             (同一张持仓表单,按持有金额 / 份额录入已有持仓)。 */}
@@ -139,7 +142,11 @@ export default function DrawerActions({ code, name, position, costReview, pendin
             </div>
           ) : null}
         </div>
-      </div>
+      </div> : null}
+      <ModalPauseContext.Provider value={unavailable ? <>
+        <p role="alert">持仓暂时无法获取，已保留当前表单。重新加载后可继续核对。</p>
+        <button type="button" className="btn" onClick={onRetry}>重新加载持仓</button>
+      </> : null}>
       {action === 'buy' ? (
         <BuyModal code={code} name={name} onClose={() => setAction(null)} onDone={(text, masked) => handleDone({ text, masked })} />
       ) : null}
@@ -180,6 +187,7 @@ export default function DrawerActions({ code, name, position, costReview, pendin
           {delError ? <div className="form-error">{delError}</div> : null}
         </Modal>
       ) : null}
+      </ModalPauseContext.Provider>
       {feedback ? <Toast msg={feedback} onDone={() => setFeedback(null)} /> : null}
     </>
   )

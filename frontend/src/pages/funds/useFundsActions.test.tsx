@@ -134,6 +134,25 @@ describe('批量操作按当前筛选全集确认', () => {
     expect(result.current.selCodes.has('990001')).toBe(false)
   })
 
+  it.each(['bulkDelete', 'bulkMove'] as const)('%s 刷新期间不提交，保留仍可见的选中项', async method => {
+    postMock.mockReset()
+    const confirm = vi.fn(async () => true)
+    const prompt = vi.fn(async () => '分组')
+    const { result, rerender } = renderHook(batchUpdating => useFundsActions({
+      sorted: rows, confirm, prompt, reload: vi.fn(), onToast: vi.fn(), fundsRevision: 'r1', batchUpdating,
+    }), { initialProps: true })
+    act(() => result.current.toggleSel('990001'))
+    await act(async () => { await result.current[method]() })
+    expect(confirm).not.toHaveBeenCalled()
+    expect(prompt).not.toHaveBeenCalled()
+    rerender(false)
+    const pending = result.current[method]()
+    rerender(true)
+    await act(async () => { await pending })
+    expect(postMock).not.toHaveBeenCalled()
+    expect(result.current.selCodes.has('990001')).toBe(true)
+  })
+
   it('无法读取记录版本时不弹出危险操作也不提交', async () => {
     postMock.mockReset()
     const confirm = vi.fn()
