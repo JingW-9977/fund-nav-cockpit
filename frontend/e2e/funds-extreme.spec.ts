@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { mockApi } from './fixtures/funds'
-import { fundListScope, gotoTab, openReturnsDetails, useUnambiguousList } from './fixtures/nav'
+import { fundListScope, gotoTab, isMobileProject, openReturnsDetails, useUnambiguousList } from './fixtures/nav'
 import { desktopOnly } from './fixtures/project'
 import {
   allOfficialLag,
@@ -173,12 +173,66 @@ test.describe('Funds 极端态', () => {
     await expect(fundListScope(page, testInfo).getByText('广发纳指')).toHaveCount(1)
   })
 
-  // 读 scenarios.emptyPortfolio():positions=[] + valuation.funds=[](watchlist 默认保留)。
+  // 缺首笔净值时，持仓表和估值表都可能是空的，仍需识别自选清单里的持仓标志。
+  test('已有持仓但还没有净值：保留详情，不能重新录入或按空数据调整', async ({ page }, testInfo) => {
+    await page.route('**/api/dashboard', async (route) => {
+      await route.fulfill({ json: emptyPortfolio() })
+    })
+    await page.goto('/')
+    await useUnambiguousList(page, testInfo)
+    const list = fundListScope(page, testInfo)
+    await expect(list.getByText('广发纳指')).toBeVisible()
+    if (isMobileProject(testInfo)) {
+      await list.locator('.mrow-name').filter({ hasText: '广发纳指' }).click()
+    } else {
+      await list.getByRole('button', { name: '广发纳指 详情' }).click()
+    }
+    await expect(page.getByRole('button', { name: '录入持仓' })).toHaveCount(0)
+    await expect(page.getByText(/暂缺净值，卖出或调整/)).toBeVisible()
+    const actions = page.locator('.drawer-actions')
+    let mismatched = true
+    await page.route('**/api/funds/270042', async route => {
+      expect(route.request().method()).toBe('GET')
+      const code = mismatched ? 'wrong' : '270042'
+      await route.fulfill({ json: { fund: { code, shares: '100.25', total_cost: '200.50', nav: null } } })
+    })
+    await actions.getByRole('button', { name: '调整', exact: true }).click()
+    await expect(page.getByText(/暂时无法核对持仓份额和成本/)).toBeVisible()
+    await expect(page.getByLabel('持仓份额')).toHaveCount(0)
+    mismatched = false
+    await page.getByRole('button', { name: '重新核对' }).click()
+    await expect(page.getByLabel('持仓份额')).toHaveValue('100.25')
+    await expect(page.getByLabel('成本价(元/份)')).toHaveValue('2.0000')
+    await page.keyboard.press('Escape')
+    await actions.getByRole('button', { name: '卖出', exact: true }).click()
+    await page.getByRole('button', { name: '1/2', exact: true }).click()
+    await expect(page.getByLabel('卖出份额')).toHaveValue('50.12')
+    await page.keyboard.press('Escape')
+    await actions.getByRole('button', { name: '更多' }).click()
+    await page.getByRole('menuitem', { name: '删除基金' }).click()
+    await expect(page.getByRole('button', { name: '确认删除' })).toBeVisible()
+    await page.getByRole('button', { name: '取消', exact: true }).click()
+  })
+
+  test('核对持仓入口也只按真实账面份额调整', async ({ page }) => {
+    const payload = emptyPortfolio()
+    Object.assign(payload.watchlist.funds[0], { cost_review: { deferred: [], late: ['2026-06-04'], revision: 'a'.repeat(64) } })
+    const code = payload.watchlist.funds[0].code
+    await page.route('**/api/dashboard', route => route.fulfill({ json: payload }))
+    await page.route('**/api/funds/' + code, route => route.fulfill({ json: { fund: { code, shares: '30', total_cost: '45' } } }))
+    await page.goto('/')
+    await page.getByRole('button', { name: '核对持仓', exact: true }).click()
+    await expect(page.getByLabel('持仓份额')).toHaveValue('30.00')
+    await expect(page.getByLabel('成本价(元/份)')).toHaveValue('1.5000')
+    await expect(page.getByRole('checkbox', { name: /已逐日核对/ })).not.toBeChecked()
+  })
+
+  // 三张表都空，没有任何持仓身份。
   // 读 FundsEmptyState.tsx:fundsLen===0 优先命中 → EmptyState「还没有基金」(估值+持仓双空,
   //   列表整体无基金,先于 tab 空态)。故空持仓 + 空估值的「持仓」tab 落「还没有基金」总空态。
   test('emptyPortfolio:持仓+估值全空 → 「还没有基金」总空态不崩', async ({ page }) => {
     await page.route('**/api/dashboard', async (route) => {
-      await route.fulfill({ json: emptyPortfolio() })
+      await route.fulfill({ json: emptyPortfolio({ watchlistFunds: [] }) })
     })
     await page.goto('/')
     // fundsLen===0(valuation.funds 空 + 无持仓兜底行)→ 总空态「还没有基金」。

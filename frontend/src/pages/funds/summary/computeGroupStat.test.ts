@@ -24,6 +24,16 @@ const pos = (o: Partial<Position> = {}): Position => ({
 } as Position)
 
 describe('computeStat', () => {
+  it.each([30, null])('预览不完整只记一次缺失，保留已入账金额 %s', amount => {
+    const p = pos({ booking_preview: {
+      amount, nav_dates: ['2026-03-10'], date: '2026-03-11', target_nav_date: '2026-03-11',
+      kind: 'official', complete: false, reason: null, policy: { status: 'identified', lag: 0, sample_count: 10 },
+    } })
+    const result = computeStat('group', '测试', [fund()], { A: p })
+    expect(result.todayAmt).toBe(amount)
+    expect(result.todayMissingCount).toBe(1)
+  })
+
   it('★ 资产按官方市值求和，持有收益按官方 pnl_rate × cost 求和', () => {
     const funds = [fund({ code: 'A' }), fund({ code: 'B' })]
     const posMap = {

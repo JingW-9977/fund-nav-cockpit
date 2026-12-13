@@ -729,6 +729,15 @@ class TestEarningsService:
         assert _ledger(store)["days"] == {"2026-03-10": "10.00"}              # 买入日当天不受这笔买入影响
         assert "2026-03-11" in waiting["months"][0]["pending_dates"]
 
+        # 结算失败归档并重启：这笔买入依然阻止次日固化。
+        fund = store.funds[1]
+        fund["failed_pending_buys"] = fund.pop("pending_buys")
+        tasks = es.MonthlyEarningsTasks()
+        archived = tasks.read(store, force=True)["result"]
+        assert "2026-03-11" in archived["months"][0]["pending_dates"]
+        assert _ledger(store)["days"] == {"2026-03-10": "10.00"}
+        fund.pop("failed_pending_buys")
+
         # 官净公布、申购落账:1000 份,03-11 这只赚 1000 × (1.01 − 1.00) = 10.00
         store.funds[1].update(shares="1000", history=[_buy("2026-03-10", 1000)], pending_buys=[])
         settled = tasks.read(store, force=True)["result"]

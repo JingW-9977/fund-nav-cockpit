@@ -871,6 +871,29 @@ def test_rerunning_backfill_with_unchanged_history_does_not_publish_a_new_genera
     assert LabStore(data_dir).generations_on_disk() == [1] and _kinds(data_dir) == {"snapshot": 1}
 
 
+def test_backfill_respects_existing_exclusions_without_changing_history(lab, monkeypatch):
+    assert cl.cmd_backfill(_args(lab.data_dir, execute=True), clock=lab.clock) == 0
+    store = LabStore(lab.data_dir)
+    history = store.load_factor_history()
+    code, day = next((c, d) for c, rows in history.items() for d, value in rows.items() if value is not None)
+    state = cl.second_source.empty_state()
+    state["excluded"][code] = {day: {"primary": 1.0, "secondary": 2.0}}
+    store.save_second_source(state, lab.clock())
+    monkeypatch.setenv(cl.SECOND_SOURCE_ENV, cl.SECOND_SOURCE_CHECK)
+    from core.candidate_lab import nightly
+    original = nightly.train
+    inputs = []
+
+    def capture_training(*args):
+        inputs.append(args[-2][code][day])
+        return original(*args)
+
+    monkeypatch.setattr(nightly, "train", capture_training)
+    assert cl.cmd_backfill(_args(lab.data_dir, execute=True), clock=lab.clock) == 0
+    assert inputs == [None]
+    assert store.load_factor_history()[code][day] == history[code][day]
+
+
 def test_backfill_keeps_values_that_are_already_stored(lab):
     data_dir, clock = lab.data_dir, lab.clock
     store = LabStore(data_dir)

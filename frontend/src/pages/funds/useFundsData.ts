@@ -186,7 +186,8 @@ export function useFundsData() {
             shares: null, cost: null, nav: null, market_val: null, total_cost: null,
             pnl_rate: null, est_rate: null, weight_pct: null,
             estimated_daily_pnl: null, official_daily_pnl: null, preview_daily_pnl: null,
-            booked_daily_pnl: null, daily_pnl_error: null,
+            booked_daily_pnl: null, daily_pnl_error: null, booking_preview: null,
+            cash_dividend: null, cash_dividend_counted: null,
             estimated_daily_pnl_pct: null, official_daily_pnl_pct: null,
             daily_pnl_error_pct: null, pending_buy_amount: null, pnl_history_shares: null,
           }])))

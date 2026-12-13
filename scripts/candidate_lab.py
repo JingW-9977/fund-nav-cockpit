@@ -708,6 +708,7 @@ def cmd_backfill(args, *, clock=_utc_now, session=None) -> int:
         previous, note = _training_gate(store, ledger, state.snapshots, clock)
         factor_history = store.load_factor_history()
         nav_history = store.load_nav_history()
+        cross_state = store.load_second_source() if _second_source_on() else None
         floor = _pending_floor(state.pending)
         failed_codes, failed_funds, first = [], [], True
         for code in codes:
@@ -738,7 +739,9 @@ def cmd_backfill(args, *, clock=_utc_now, session=None) -> int:
         store.save_factor_history(factor_history, done)
         store.save_nav_history(nav_history, done)
         training_nav, training_previous, summary["build_up"] = train_inputs(Path(args.data_dir), nav_history, previous)
-        body = nightly.train(profiles, training_nav, factor_history, training_previous)
+        # 回填复用已核对的隔离记录，与每晚重训一致，不改写原始历史。
+        training_factors = second_source.masked(factor_history, cross_state) if cross_state else factor_history
+        body = nightly.train(profiles, training_nav, training_factors, training_previous)
         summary.update(trained_funds=len(body["funds"]), train_cutoff=body["train_cutoff"],
                        previous_snapshot=note, rejected_params=sum(len(v) for v in body["rejected"].values()))
         if _same_training_result(previous, note, body):

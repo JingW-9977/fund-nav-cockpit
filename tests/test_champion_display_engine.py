@@ -629,6 +629,13 @@ class TestNoEstimateAndConstant:
         assert "display_rate" not in slot and "display_model" not in slot, "没有展示过模型值,不盖展示章"
         assert cache[CODE]["candidate_errors"] == base_cache[CODE]["candidate_errors"]
 
+    def test_no_estimate_missing_official_rate_does_not_become_flat(self):
+        self._none()
+        cache = _cache(actual={"rate": None, "nav": 1.5, "base_nav": 1.4945, "date": HISTORY_END})
+        vr = _run(LiveMonitorEngine(), cache)
+        assert vr.no_estimate and vr.official_rate_unusable
+        assert "display_rate" not in _slot(cache)
+
     def test_no_estimate_leaves_a_published_official_value_alone(self):
         self._none()
         cache = _cache(actual={"rate": 0.37, "nav": 1.5, "base_nav": 1.4945,
@@ -679,7 +686,7 @@ class TestFrozenOverseasCandidate:
             ("batch", {"target_date": target, "captured_at": "t", "contract_digest": overseas.contract_digest(spec),
                        "params": {}}),
             ("fund_prediction", {"code": CODE, "date": target, "status": "eligible", "generation": 4,
-                                 "preds": {"lab_ov_combo_core": rate}, "skipped": {}}),
+                                 "anchor": "sh000300", "preds": {"lab_ov_combo_core": rate}, "skipped": {}}),
         ], now=CREATED)
         cd.reset_cache()
 
@@ -1017,6 +1024,18 @@ class TestNoEstimateDownstream:
                                                  [dict(self.ITEM)])
         assert plain[0]["est_source"] == "拟合(海外)", "对照:没设不估时海外回显取槽里的估值"
         assert projected[0]["est_source"] == "官方" and projected[0]["est_rate"] == pytest.approx(0.37)
+
+        assert projected[0]["confidence"] == "low" and "不估值" in projected[0]["confidence_reason"]
+
+    def test_overnight_echo_rejects_a_rate_that_contradicts_nav(self):
+        from web.services.daily_pnl_service import echo_valuation_override
+        act = {"date": "2026-10-19", "base_date": "2026-10-16", "nav": 1.01,
+               "base_nav": 1, "nav_event": False, "rate": -9.0}
+        row = {"name": "模拟纳斯达克100", "code": "990001", "is_today_real": False}
+        override = echo_valuation_override({"actual": act, "strategy": {"anchor": "usIXIC"}}, row,
+                                           "20261021", code="990001")
+        assert override["est_rate"] is None and override["est_rate_raw"] is None
+        assert override["est_nav"] == 1.01 and override["confidence"] == "low"
 
     def test_disclosure_preview_has_no_estimate_for_the_fund(self):
         from web.services import disclosure_preview_service as preview

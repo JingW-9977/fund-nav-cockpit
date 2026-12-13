@@ -5,6 +5,7 @@ import { dirClass, fmtMoney, fmtNav, fmtPct, toNum } from '../format'
 import { bjtDateDaysAgo } from '../businessDate'
 import { holdingPnlRate, pnlAmount, signed } from '../pages/funds/utils'
 import Modal from './Modal'
+import { type Dec, formatDecimal, multiplyDecimal, parseDecimal, roundDecimal } from '../decimal'
 
 // 设置持仓(加入 / 录入 / 调整):总成本是持久化真源,保存一律提交 份额 + 总成本。两种填法 ——
 //   份额 + 成本价(调整默认,对应招商银行等 App 的「持有份额 · 成本单价」):总成本 = 份额 × 成本价;
@@ -36,7 +37,6 @@ interface Props {
 const HOLDING_CHANGED_PREFIX = '持仓已在别处变化'
 
 type Mode = 'unit' | 'value'
-type Dec = { digits: bigint; scale: number }
 /** dividend:保存后的已收现金分红(十进制文本,null = 不填 / 清除),计入 totalCost;
  *  dividendAsOf:它的截至日(null = 用户新填的值，提交时取北京今天)。 */
 type Target = { shares: string; totalCost: string; dividend: string | null; dividendAsOf: string | null }
@@ -45,23 +45,6 @@ const MODES: { mode: Mode; label: string }[] = [
   { mode: 'unit', label: '份额 + 成本价' },
   { mode: 'value', label: '金额 + 收益' },
 ]
-
-/** 十进制文本 → 定点整数(可选允许负号);不接受科学计数 / Infinity。 */
-function parseDecimal(raw: string, allowNegative = false): Dec | null {
-  const s = raw.trim()
-  if (!(allowNegative ? /^-?(?:\d+(?:\.\d*)?|\.\d+)$/ : /^(?:\d+(?:\.\d*)?|\.\d+)$/).test(s)) return null
-  const negative = s.startsWith('-')
-  const [whole = '0', fraction = ''] = (negative ? s.slice(1) : s).split('.')
-  const digits = BigInt(`${whole || '0'}${fraction}`)
-  return { digits: negative ? -digits : digits, scale: fraction.length }
-}
-
-function formatDecimal({ digits, scale }: Dec): string {
-  const negative = digits < 0n
-  const raw = (negative ? -digits : digits).toString().padStart(scale + 1, '0')
-  const text = scale === 0 ? raw : `${raw.slice(0, -scale)}.${raw.slice(-scale)}`
-  return negative ? `-${text}` : text
-}
 
 function subtractDecimal(a: Dec, b: Dec): Dec {
   const scale = Math.max(a.scale, b.scale)
@@ -83,10 +66,6 @@ function addDividend(base: Dec, dividendText: string | null): Dec | null {
   return dividend ? addDecimal(base, dividend) : null
 }
 
-function multiplyDecimal(a: Dec, b: Dec): Dec {
-  return { digits: a.digits * b.digits, scale: a.scale + b.scale }
-}
-
 /** 两个十进制文本数值相等(忽略末尾 0 等写法差异);任一不可解析按不等。 */
 function sameDecimalText(a: string, b: string, allowNegative = false): boolean {
   const x = parseDecimal(a, allowNegative)
@@ -97,18 +76,6 @@ function sameDecimalText(a: string, b: string, allowNegative = false): boolean {
 /** 比较输入与回填值时忽略数值末尾多余的零。 */
 function sameEntry(text: string, prefill: string, allowNegative = false): boolean {
   return text.trim() === prefill || sameDecimalText(text, prefill, allowNegative)
-}
-
-/** 定点舍入到 places 位,与 Python Decimal.quantize 默认 ROUND_HALF_EVEN 对齐。 */
-function roundDecimal(d: Dec, places: number): Dec {
-  if (d.scale <= places) return { digits: d.digits * 10n ** BigInt(places - d.scale), scale: places }
-  const factor = 10n ** BigInt(d.scale - places)
-  const negative = d.digits < 0n
-  const abs = negative ? -d.digits : d.digits
-  let q = abs / factor
-  const remainder = abs % factor
-  if (remainder * 2n > factor || (remainder * 2n === factor && q % 2n === 1n)) q += 1n
-  return { digits: negative ? -q : q, scale: places }
 }
 
 function decimalDivideToFixed(numeratorText: string, denominatorText: string, places: number): string | null {

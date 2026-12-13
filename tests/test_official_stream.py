@@ -57,7 +57,9 @@ def _records(day="2026-10-12", nav="1.1000", rate="0.50", base_day="2026-10-09",
     return [
         {"FSRQ": day, "DWJZ": nav, "LJJZ": nav, "JZZZL": rate},
         {"FSRQ": base_day, "DWJZ": base_nav, "LJJZ": base_nav, "JZZZL": "0.10"},
-        {"FSRQ": "2026-10-08", "DWJZ": "1.0934", "LJJZ": "1.0934", "JZZZL": "0.20"},
+        # 模拟滞后响应时，第三条仍应早于前一净值日。
+        {"FSRQ": "2026-10-08" if base_day > "2026-10-08" else "2026-09-29",
+         "DWJZ": "1.0934", "LJJZ": "1.0934", "JZZZL": "0.20"},
     ]
 
 

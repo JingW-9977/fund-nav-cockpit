@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, api } from '../../api/client'
 import type { CostReview, Position } from '../../api/types'
+import PositionBasis from '../PositionBasis'
 import { useAuth } from '../AuthContext'
 import BuyModal from '../BuyModal'
 import SellModal from '../SellModal'
@@ -96,6 +97,9 @@ export default function DrawerActions({ code, name, position, costReview, pendin
   }
   return (
     <>
+      {position?.unpriced && !refreshPending ? (
+        <div className="form-note">暂缺净值，卖出或调整时会先核对账面份额和成本。</div>
+      ) : null}
       <div className="drawer-actions">
         <button className="btn btn-primary" onClick={() => setAction('buy')}>买入</button>
         {/* 未持仓的自选没有可卖份额:不放灰掉的「卖出」,第二个主操作换成「录入持仓」
@@ -134,11 +138,12 @@ export default function DrawerActions({ code, name, position, costReview, pendin
       {action === 'buy' ? (
         <BuyModal code={code} name={name} onClose={() => setAction(null)} onDone={(text, masked) => handleDone({ text, masked })} />
       ) : null}
-      {action === 'sell' ? (
-        <SellModal code={code} name={name} shares={position?.shares ?? null} onClose={() => setAction(null)} onDone={handleDone} />
-      ) : null}
-      {action === 'adjust' ? (
-        <SetPositionModal costReview={costReview} code={code} name={name} position={position} officialNav={officialNav} onClose={() => setAction(null)} onDone={(summary) => handleDone(summary)} />
+      {action === 'sell' || action === 'adjust' ? (
+        <PositionBasis key={code} code={code} position={position} onClose={() => setAction(null)}>
+          {basis => action === 'sell'
+            ? <SellModal code={code} name={name} shares={basis?.shares ?? null} onClose={() => setAction(null)} onDone={handleDone} />
+            : <SetPositionModal costReview={costReview} code={code} name={name} position={basis} officialNav={officialNav} onClose={() => setAction(null)} onDone={(summary) => handleDone(summary)} />}
+        </PositionBasis>
       ) : null}
       {action === 'edit' ? (
         <FundMetaModal code={code} name={name} groups={groups} onClose={() => setAction(null)} onSaved={() => handleDone(`✓ 已更新基金信息 ${name}`)} />

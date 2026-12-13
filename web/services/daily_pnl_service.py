@@ -709,6 +709,8 @@ def echo_valuation_override(cache_entry, row, today_ymd, code=None, closed_sessi
     # 否则:echo 最后确认日(HK / 1 日 lag),估值块切已确认官方
     act = act or {}
     official_rate = _official_echo_rate(act.get("rate"))
+    if official_rate is not None:
+        official_rate = official_sanity.display_rate(act)
     if official_rate is None:
         # ★ v1.10.13 W3:官方涨幅不可用时**绝不**回落 row.est_rate —— 那是**今日模型**
         # 估值,挂在下面那组「est_source=官方 / confidence=high / 昨日官方 echo(同源)」
@@ -741,7 +743,9 @@ def echo_valuation_override(cache_entry, row, today_ymd, code=None, closed_sessi
         **base, "est_rate": official_rate, "est_rate_raw": official_rate,
         "est_nav": act.get("nav"), "est_source": "官方", "est_time": act.get("date"),
         "effective_date": act.get("date"),
-        "confidence": "high", "confidence_reason": "昨日官方 echo(同源)",
+        "confidence": "low" if _no_estimate(row) else "high",
+        "confidence_reason": ("已设为不估值,只显示最近一次官方净值"
+                              if _no_estimate(row) else "昨日官方 echo(同源)"),
     }
 
 
@@ -2270,14 +2274,11 @@ def _reverse_inputs_broken(item) -> bool:
         cur = strict_decimal(raw_shares)
         if cur is None or cur < 0:
             return True
-    # 无买入流水时 created 是逆推的唯一时间锚(见 _shares_asof_nav_date 的 created
-    # 闸);有值却不是真日历日 = 归属不可知。R19-P1#1:此前只在闸里 _digits8 抽数字,
-    # "2026-99-99" 抽成 "20269999" 恒大于任何净值日 → 记成「已覆盖的零收益」,
-    # 把不可信伪装成 booked_count=1/amount=0/missing=0。
+    # 有后续买入时同样需要建仓日来区分导入份额与更早的真实流水。
+    # 旧记录未提供日期仍兼容，显式非法日期不能算作已覆盖。
     raw_created = item.get("created")
     if raw_created not in (None, "") and parse_ymd(raw_created) is None:
-        if not any(h.get("type") == "buy" for h in history_rows(item)):
-            return True
+        return True
     for field in ("history", "pending_sells", "failed_pending"):
         entries, ok = container_entries(item, field)
         if not ok:
@@ -2351,19 +2352,11 @@ def _shares_asof_nav_date(item, nav_date):
         # (调用方跳过该事件),不再拿当前份额记账 —— 旧行为 `return cur` 等于
         # 「日期坏了就当没买卖过」,与 R8 修掉的那类 fail-open 同构。
         return None
-    # codex round-3 P1-b:无买入流水的持仓(add_fund 直接导入,history 空)用 created
-    # 守门 —— 净值日早于/等于建仓日 → 0 份(建仓前的历史披露收益不归属;建仓当日
-    # 买入按 D 日规则也不享当日)。有买入流水时逆推路径已天然处理,不走此闸。
-    # codex R6:history=7 时裸迭代 TypeError → /api/portfolio 与 dashboard 500
-    has_buy_flow = any(h.get("type") == "buy" for h in history_rows(item))
-    if not has_buy_flow:
-        # R19-P1#1:闸的判据走 parse_ymd(真日历),不再 _digits8 抽数字 ——
-        # "2026-99-99" 会被抽成 "20269999" 恒大于任何净值日,把整只基金伪装成
-        # 「建仓前、零收益已覆盖」。守门已拦下这类行,这里是同口径的第二道。
-        cdate = parse_ymd(item.get("created"))
-        if cdate is not None and nd <= cdate.strftime("%Y%m%d"):
-            return _D_ZERO
-    adj = cur
+    # 直接录入的期初份额只从建仓次日起生效，后续加仓不能改变这条边界。
+    # 即使 created 晚于真实流水，仍按净值日前的实际买卖计算已有份额。
+    created = parse_ymd(item.get("created"))
+    before_opening = created is not None and nd <= created.strftime("%Y%m%d")
+    adj = _D_ZERO if before_opening else cur
     # ★ codex R7-P1:这里此前仍是 `item.get("history") or []` 裸迭代 → R10 起守门已
     # 验到条目字段(type ∈ buy/sell、日期过 parse_ymd、份额严格 > 0),下面的
     # strict_decimal 返 None / 未知 type 均属守门口径漂移 —— 按不可计算处理,不当 0。
@@ -2371,19 +2364,22 @@ def _shares_asof_nav_date(item, nav_date):
         if h.get("type") not in ("buy", "sell"):
             return None
         hd = _digits8(h.get("date"))
-        if not hd or hd < nd:
+        if not hd or (hd < nd) != before_opening:
             continue
         sh = strict_decimal(h.get("shares"))
         if sh is None:
             return None
-        adj = adj - sh if h["type"] == "buy" else adj + sh
+        change = sh if h["type"] == "buy" else -sh
+        adj += change if before_opening else -change
     for p in _pending_sell_rows_for_reverse(item):
         sd = _digits8(p.get("sell_date"))
-        if sd and sd >= nd:
+        if sd and (sd < nd) == before_opening:
             ssh = strict_decimal(p.get("sell_shares"))
             if ssh is None:
                 return None
-            adj += ssh
+            adj += -ssh if before_opening else ssh
+    if before_opening:
+        return max(_D_ZERO, adj)
     return adj if adj >= _D_ZERO else cur
 
 

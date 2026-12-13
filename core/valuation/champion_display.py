@@ -548,7 +548,7 @@ def captured(lab: str, target_compact, batches=None) -> bool:
     return batch_state(lab, target_compact, batches)[0] == BATCH_CAPTURED
 
 
-def held_display(slot, choice: Choice, policy_version: str):
+def held_display(slot, choice: Choice, policy_version: str, *, anchor):
     """待配对槽里上一轮替**此刻这个选择**盖下的记账台候选章 → ``(涨跌幅, REASON_HELD, display_model)`` 或 None。
 
     只在读不到记账台记录的那一轮用(``display_value``):那一轮说不准采没采,不现算,也不让现行算法的值把已经
@@ -557,11 +557,11 @@ def held_display(slot, choice: Choice, policy_version: str):
     来源证据那个候选的标签(境内实例不展示海外来源,标签不带海外后缀;港股、美股截面的基金,现行算法的来源带
     海外后缀时标签也带,两种都认);展示值是有限的数。
     槽必须来自权威缓存:在旧副本上沿用的是旧章(见模块说明「沿用槽里的章只在权威缓存上作数」)。
-    章里不记盖章时基金的锚。基金换锚后,若读不到记录、链头也无法确认之前读过的批次仍是最近一批,
-    沿用的章可能按旧锚计算;
-    记录读得出来的下一轮按 ``frozen_anchor_mismatch`` 换掉。
+    境内外沿用都要求与盖章时的锚相同。旧槽没有锚时等待可核对的记录。
     """
     if not isinstance(slot, dict) or not champion_model.current_takeover(slot, policy_version):
+        return None
+    if not isinstance(anchor, str) or not anchor or slot.get("display_anchor") != anchor:
         return None
     model = slot["display_model"]
     if not champion_model.same_stream(model, display_model(choice, 0)):
@@ -585,7 +585,7 @@ def frozen_rate(code, choice: Choice, *, target_compact: str, anchor=None, batch
     只认最近一批采样,且它的目标净值日正是现行算法本轮的目标日、这只基金那条预测是合格的(不是只记诊断的);
     其余情形(盘中还没采样、多场净值日没有预测、候选当天被跳过)都沿用现行算法。这一次读不到记录
     时,已知更晚的批次仍排除旧日;使用同日批次前要核链头确认它仍为最近一批。
-    境内实例另核两处(``_frozen_prediction``):对着锚算的候选,采样时基金的锚必须就是 ``anchor``(现在的锚);
+    各市场都要核对(``_frozen_prediction``):对着锚算的候选,采样时基金的锚必须就是 ``anchor``(现在的锚);
     不需要训练参数的候选,来源证据的参数代次记 0,与现算一致。
     """
     if choice.lab not in DISPLAY_LABS:
@@ -622,6 +622,8 @@ def _frozen_prediction(code, choice: Choice, batch: dict, anchor):
         if spec.applies == "anchored" and (not isinstance(anchor, str) or row.get("anchor") != anchor):
             return None, "frozen_anchor_mismatch", None
         needs_params = spec.needs_params
+    elif not isinstance(anchor, str) or not anchor or row.get("anchor") != anchor:
+        return None, "frozen_anchor_mismatch", None
     preds = row.get("preds") if isinstance(row.get("preds"), dict) else {}
     value = preds.get(choice.candidate)
     rate = None if isinstance(value, bool) else safe_finite(value)
@@ -663,15 +665,15 @@ def display_value(code, choice: Choice, *, anchor, prices, target_compact: str, 
             if state == BATCH_LATER:
                 return None, "frozen_batch_other_day", None
             if state == BATCH_UNKNOWN:
-                held = held_display(slot, choice, policy_version)
+                held = held_display(slot, choice, policy_version, anchor=anchor)
                 return held if held is not None else (None, REASON_LEDGER_UNKNOWN, None)
             # 确实没采:落到现算那条路上,它核过候选与日期之后给出 REASON_LIVE_CLOSED
         return live_rate(code, choice, anchor=anchor, prices=prices, target_compact=target_compact,
                          now=now, quote_is_live=quote_is_live, batches=batches)
     if choice.lab in FROZEN_LABS:
-        shown = frozen_rate(code, choice, target_compact=target_compact, batches=batches)
+        shown = frozen_rate(code, choice, target_compact=target_compact, anchor=anchor, batches=batches)
         if shown[0] is None and shown[1].startswith(_UNREADABLE_BATCH):
-            held = held_display(slot, choice, policy_version)
+            held = held_display(slot, choice, policy_version, anchor=anchor)
             if held is not None:
                 return held
         return shown

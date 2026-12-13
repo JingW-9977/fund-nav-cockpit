@@ -16,7 +16,7 @@ from __future__ import annotations
 from datetime import date
 
 from core.candidate_lab import contract, models
-from core.valuation import champion_model, official_window
+from core.valuation import champion_model, official_sanity, official_window
 
 LABEL_PAIRED = "error_history"
 LABEL_WINDOW = "official_window"
@@ -75,7 +75,22 @@ def latest_official(cache: dict) -> dict:
     out = {}
     for code, entry in _entries(cache):
         per = {}
-        for compact, rate in official_window.window_from_actual(entry.get("actual")).items():
+        actual = entry.get("actual")
+        latest = official_window.compact_ymd(actual.get("date")) if isinstance(actual, dict) else ""
+        # 最新日核对净值差。滚入历史后，仅隔离同日同值的拒绝记录，允许上游更正。
+        rejected = entry.get("official_rate_rejected")
+        invalid = {
+            (row.get("date"), models.finite(row.get("official")))
+            for row in (rejected if isinstance(rejected, list) else ())
+            if isinstance(row, dict) and isinstance(row.get("date"), str)
+            and row.get("rule") in (official_sanity.RULE_NAV_INCONSISTENT,)
+        }
+        for compact, rate in official_window.window_from_actual(actual).items():
+            if compact == latest:
+                if official_sanity.check_label(actual, compact, rate) in official_sanity.PROVABLY_INVALID:
+                    rate = None
+            elif (compact, rate) in invalid:
+                rate = None
             day = iso_day(compact)
             if day:
                 per[day] = (rate, LABEL_WINDOW)

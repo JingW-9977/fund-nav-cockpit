@@ -259,6 +259,28 @@ def _capture_hk(lab):
     return ovs.cmd_capture(_args(lab.data_dir, "hk", execute=True), clock=lab.clock)
 
 
+def test_backfill_respects_existing_exclusions_without_changing_history(lab, monkeypatch):
+    _backfill(lab, "us")
+    store = LabStore(lab.data_dir, ov.LABS["us"].store_name)
+    history = store.load_factor_history()
+    code, day = next((c, d) for c, rows in history.items() for d, value in rows.items() if value is not None)
+    state = ovs.second_source.empty_state()
+    state["excluded"][code] = {day: {"primary": 1.0, "secondary": 2.0}}
+    store.save_second_source(state, lab.clock())
+    monkeypatch.setenv(base.SECOND_SOURCE_ENV, base.SECOND_SOURCE_CHECK)
+    original = ov.train
+    inputs = []
+
+    def capture_training(*args):
+        inputs.append(args[-2][code][day])
+        return original(*args)
+
+    monkeypatch.setattr(ov, "train", capture_training)
+    _backfill(lab, "us")
+    assert inputs == [None]
+    assert store.load_factor_history()[code][day] == history[code][day]
+
+
 def test_us_lab_backfill_capture_nightly_and_verify(lab, capsys):
     _backfill(lab, "us")
     summary = json.loads(capsys.readouterr().out)

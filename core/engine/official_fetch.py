@@ -98,6 +98,30 @@ def parse_official_records(records) -> tuple[dict | None, dict]:
     """
     if len(records) < 2:
         return None, {}
+    window, win_diag = official_window.build_official_window(records)
+    # 最新两日用于快照与金额计算。前一日只有涨幅冲突时仍可使用一致的单位净值。
+    # 原始窗口仍保留全部日期与诊断，不能因去重选中了某一行而掩盖冲突。
+    latest = official_window.compact_ymd(records[0].get("FSRQ"))
+    distinct = []
+    seen = {}
+    for row in records:
+        day = official_window.compact_ymd(row.get("FSRQ"))
+        if day and day in seen:
+            first = seen[day]
+            values_conflict = any(
+                first.get(key) != row.get(key) for key in ("DWJZ", "LJJZ", "FHFCZ", "FHFCBZ")
+            )
+            if values_conflict or (day == latest and official_window._rate(first.get("JZZZL"))
+                                   != official_window._rate(row.get("JZZZL"))):
+                win_diag["unusable"] = sorted(set(win_diag["unusable"]) | {day})
+                return None, win_diag
+            continue
+        if len(distinct) < 2 and day:
+            seen[day] = row
+        distinct.append(row)
+    if len(distinct) < 2:
+        return None, win_diag
+    records = distinct
     nav = _strict_nav(records[0]["DWJZ"], "DWJZ")
     ljjz_raw = records[0].get("LJJZ")
     # 累计净值缺失 / 空串仍按旧口径用单位净值兜底;有值但非法(含 `--`)整份拒绝,
@@ -119,7 +143,8 @@ def parse_official_records(records) -> tuple[dict | None, dict]:
         "base_date": records[1].get("FSRQ") or "",
     }
     if len(records) >= 3:
-        result["prev_rate"] = official_window._rate(records[1].get("JZZZL"))
+        base = official_window.compact_ymd(result["base_date"])
+        result["prev_rate"] = window.get(base) if base else official_window._rate(records[1].get("JZZZL"))
     # v1.12.59 B2:最新那条记录的官方分红 / 折算标记(与 core.dividend_events 同一判据)直接给出当天
     # 有无净值事件。份额折算过的基金累计净值按折算前口径延续，累计净值差几乎每天都偏，不能拿来判事件;
     # 标记读不出时不写，回退下面累计净值差的旧判据。
@@ -142,6 +167,5 @@ def parse_official_records(records) -> tuple[dict | None, dict]:
     # A 批(方案 §3.1):同一响应整理成有界「净值日 → 官方涨幅」窗口,挂在 actual
     # 内部键下随 NAV 缓存 / 全局 cache 回退 / TTL 一起走;不为 pending 另发请求。
     # 公开 payload 在 result row 处经 official_window.public_actual 剥离。
-    window, win_diag = official_window.build_official_window(records)
     result[official_window.OFFICIAL_WINDOW_KEY] = window
     return result, win_diag

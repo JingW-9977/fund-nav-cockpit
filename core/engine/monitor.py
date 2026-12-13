@@ -351,7 +351,7 @@ _SLOT_STAMP_KEYS = frozenset({
     "updated_at", "display_rate", "display_source", "display_policy_version", "display_status",
     "fit_amp_beta", *_HOLDING_AMP_PROVENANCE_FIELDS, *_DISPLAY_BAND_FIELDS,
     _CONVERTIBLE_DISPLAY_MODEL_KEY,
-    *champion_display.BASE_SLOT_KEYS,
+    "display_anchor", *champion_display.BASE_SLOT_KEYS,
 })
 
 
@@ -1136,6 +1136,11 @@ class LiveMonitorEngine:
             # v1.13.9 C1:records → actual 的整理逐字搬到 core.engine.official_fetch(周期与官净流共用);
             # 不足 2 条返回 None,与旧 `if len(records) >= 2` 一样落到下面的磁盘回退。
             result, win_diag = official_fetch.parse_official_records(records)
+            if result is None and win_diag.get("unusable"):
+                unusable = tuple(win_diag["unusable"])
+                if self._nav_window_unusable_logged.get(code) != unusable:
+                    self._nav_window_unusable_logged[code] = unusable
+                    logger.warning("官净窗口存在不可配对日期(%s): %s", code, list(unusable))
             if result is not None:
                 now_m = monotonic()
                 poll.deadline_m = self._rate_pending_deadline(code, result, now_m)
@@ -3643,6 +3648,27 @@ class LiveMonitorEngine:
         FX_MODE_NEUTRAL_REFERENCE: "fx_neutral_reference",
     }
 
+    @staticmethod
+    def _slot_has_final_quote(slot, anchor, session_date):
+        """只保护同一锚、同一场的收盘证据，净值日相同可能属于不同场。"""
+        if anchor.startswith("hk"):
+            return slot.get("hk_close") == {"anchor": anchor, "session_date": session_date}
+        rec = overseas_sessions.session_records(slot).get(session_date)
+        return (isinstance(rec, dict) and rec.get("anchor") == anchor
+                and rec.get("phase") == overseas_sessions.PHASE_CLOSED
+                and rec.get("final_quote") is True)
+
+    @staticmethod
+    def _hk_final_quote(anchor, prices, session_date):
+        # 只看刷新时钟不足以证明拿到了收盘行情，提前收市也用交易所日历。
+        quote = prices.get(anchor) if isinstance(prices, dict) else None
+        if not isinstance(quote, dict) or not session_date or quote.get("date") != session_date:
+            return False
+        close = session_schedule.session_close_hhmm("hk", session_date)
+        hhmm = str(quote.get("time") or "")[:4]
+        return (len(hhmm) == 4 and hhmm.isdigit() and close <= hhmm <= "2359"
+                and hhmm[2:] < "60" and _now_bjt().strftime("%Y%m%d%H%M") >= session_date + close)
+
     @classmethod
     def _session_closed_with_final_quote(cls, anchor, prices, session_date):
         """v1.10.23:该美股场是否「已收盘 **且** anchor 报价是收盘后最终打印」。
@@ -4950,6 +4976,8 @@ class LiveMonitorEngine:
         # 关停前写入的存量槽仍靠这里剥,配对侧剥键是唯一出口)。
         # 门放 monitor 侧而非 evaluation:shadow.py 顶部 import evaluation,反向 import
         # 开关 helper 会成环,且 evaluation 契约是零 env 依赖的纯函数。
+        if official_sanity.same_day_baseline(act, nav_date):
+            return False  # 旧快照可能把同日第二行当成前日，等干净的记录再配对。
         _pending = entry.get("pending_estimates")
         _matched = _pending.get(nav_date) if isinstance(_pending, dict) else None
         if isinstance(_matched, dict):
@@ -4996,10 +5024,20 @@ class LiveMonitorEngine:
         label_reject = None
         if learning_block is None and isinstance(_matched, dict):
             label_reject = cls._official_label_gate(act, code, nav_date, official_rate)
-        return evaluation.record_error_history(
+        paired = evaluation.record_error_history(
             entry, nav_date, official_rate, est_source_at_pair, learning_block=learning_block,
             label_reject=label_reject,
         )
+        # 无待配预测或多场等原因已拦下学习时，仍需保存最新日可证伪的涨幅。
+        # 先按原口径记录缺槽 / 多场诊断，再独立写同日同值证据，供窗口滚动后训练排除。
+        if ((learning_block is not None or not isinstance(_matched, dict))
+                and isinstance(act, Mapping) and nav_date
+                and official_window.compact_ymd(act.get("date")) == nav_date
+                and official_sanity.check_label(act, nav_date, official_rate) == official_sanity.RULE_NAV_INCONSISTENT):
+            evaluation.record_official_rate_rejected(
+                entry, nav_date, official_rate, official_sanity.RULE_NAV_INCONSISTENT,
+            )
+        return paired
 
     @staticmethod
     def _compute_error_offset(history):
@@ -5320,7 +5358,8 @@ class LiveMonitorEngine:
             est_rate, est_source, fx_adjustment_pp, fx_pair, est_fx_mode = self._resolve_estimated_rate(
                 code, strat, cache, prices, bond_avg, is_overseas, nav_date, act, fx_rates=fx_rates
             )
-            if est_source == "官方" and safe_finite(act.get("rate") if isinstance(act, dict) else None) is None:
+            if est_source == "官方" and official_sanity.display_rate(act) is None:
+                est_rate = 0.0
                 # v1.15.3(11-10 审查 P2):模型全不可用、回显的官方涨幅本身也缺失 / 非有限时,阶梯出口占位 0.0;
                 # 与官方路径同一空值语义 —— 打 official_rate_unusable,payload 透 None(显示「—」),不冒充平盘。
                 official_rate_unusable = True
@@ -5559,6 +5598,8 @@ class LiveMonitorEngine:
         # v1.9.13 #1:同槽降级覆盖被拦截时置 True —— 收尾 display 盖章段同步跳过,
         # 保住白天全候选轮盖的展示值(否则本轮 fit-based 展示值会污染保留槽的 diff_display)。
         pending_slot_preserved = False
+        closed_anchor = False
+        keep_prior_display = False
         # 仅债基均值分支会改写；先给所有官方 / 模型路径一个显式默认值，避免收尾盖章
         # 依赖 `est_source == "均值"` 的短路求值才能安全读取。
         mean_on_closed_day = False
@@ -5787,6 +5828,26 @@ class LiveMonitorEngine:
                 )
                 est_trading_date, fit_date_pre_shift = effective_pair
                 est_day = parse_ymd(est_trading_date)
+                # 休市按市场当地日判断，待配对键却可能是上个交易日甚至顺延的净值日。
+                # 在整槽替换前保住原始预测、展示身份和各场记录，不能把旧展示配到新的 raw。
+                anchor = strat.get("anchor", "sh000300")
+                closed_anchor = (
+                    anchor in _ANCHOR_CURRENCY and self._anchor_traded_today(strat, prices) is False
+                )
+                if closed_anchor:
+                    local_now = self._now_us_eastern_from_bjt() if anchor.startswith("us") else _now_bjt()
+                    quote_day = parse_ymd(fit_date_pre_shift)
+                    prior = entry.get("pending_estimates", {}).get(est_trading_date)
+                    keep_prior_display = (
+                        quote_day is not None and quote_day < local_now.date()
+                        and isinstance(prior, dict) and prior.get("nav_date") == est_trading_date
+                        and prior.get("display_status") == _DISPLAY_STATUS_RECORDED
+                        and safe_finite(prior.get("display_rate")) is not None
+                        and self._slot_has_final_quote(prior, anchor, fit_date_pre_shift)
+                    )
+                    if keep_prior_display:
+                        # 不重写预测和展示，仍允许已有参考场补齐汇率证据。
+                        self._stamp_fx_recovery(entry, prior, strat)
                 try:
                     mean_on_closed_day = (
                         est_source == "均值"
@@ -5814,6 +5875,7 @@ class LiveMonitorEngine:
                     # 才盖(缺槽即不盖,宁缺勿错),海外 echo 取槽失败自然回退上一确认。
                     and not est_rate_raw_fallback
                     and not mean_on_closed_day
+                    and not keep_prior_display
                 ):
                     # 守门(v0.5.66):act.date 这一天刚被 act-based 分支配对并 pop,不能再写 ——
                     # 否则下一轮同一把 key + 同一个官方涨幅会重配一次,error_history 进重复样本。
@@ -6117,6 +6179,10 @@ class LiveMonitorEngine:
                         # §5.5 槽级 FX 补算:该目标槽若已存在 fx_known=False 的参考场、且本轮
                         # 有新鲜 FX、且槽尚无 level_after → 记一对 (before, after) 价位,
                         # 供 derive_target_accumulation 做整段补算(不分配到任何一场)。
+                        if isinstance(anchor, str) and anchor.startswith("hk") and self._hk_final_quote(anchor, prices, fit_date_pre_shift):
+                            pending[est_trading_date]["hk_close"] = {
+                                "anchor": anchor, "session_date": fit_date_pre_shift,
+                            }
                         self._stamp_fx_recovery(entry, pending[est_trading_date], strat)
                         _prev_ms_models = (
                             prev_model_shadow if isinstance(prev_model_shadow, dict) else {}
@@ -6161,7 +6227,8 @@ class LiveMonitorEngine:
         # rate / source / candidates 与候选误差表上面已按现行算法写完;这里只换展示字段。官方净值已公布时
         # 本来展示的就是官方值,不需要处理。
         if display_no_estimate and not is_official_published:
-            _echo = safe_finite(act.get("rate")) if isinstance(act, dict) else None
+            _echo = official_sanity.display_rate(act)
+            official_rate_unusable = _echo is None
             no_estimate_applied = True
             ledger_display_source = display_source          # 改写之前现行算法自己的展示标签
             est_rate = _echo if _echo is not None else 0.0
@@ -6210,7 +6277,7 @@ class LiveMonitorEngine:
         #   对 A 股 anchor(sh*/sz*)自然为 False,不会误杀。
         if is_today_real:
             _anchor = strat.get("anchor", "sh000300")
-            if _anchor in _ANCHOR_CURRENCY and self._anchor_traded_today(strat, prices) is False:
+            if closed_anchor:
                 is_today_real = False
                 market_closed_today = "美股" if _anchor.startswith("us") else ("港股" if _anchor.startswith("hk") else "海外")
                 # review 簇(用户选后端归零):休市 = 今日市场无交易,展示用估值一并归零 —— 否则
@@ -6240,13 +6307,14 @@ class LiveMonitorEngine:
                 # 被今晨更早一轮(休市判定前的冷启动 grace 期)盖过 display_rate,摘除之,
                 # 配对侧不产出展示误差(宁缺勿错)。收尾盖章段按 is_today_real=False 也不会重写。
                 _closed_slot = entry.get("pending_estimates", {}).get(est_trading_date)
-                if isinstance(_closed_slot, dict):
+                if (isinstance(_closed_slot, dict) and not keep_prior_display
+                        and est_trading_date not in known_official_days):
                     # v1.9.27 codex review:展示字段是**一组**,只摘 display_rate 会留下
                     # 「无展示值、却有校准标签和 β」的半组残骸,与成对盖章契约不一致。
                     for _k in (
                         "display_rate", "display_source", "fit_amp_beta",
                         *_HOLDING_AMP_PROVENANCE_FIELDS, *_DISPLAY_BAND_FIELDS,
-                        _CONVERTIBLE_DISPLAY_MODEL_KEY, *champion_display.BASE_SLOT_KEYS,
+                        _CONVERTIBLE_DISPLAY_MODEL_KEY, "display_anchor", *champion_display.BASE_SLOT_KEYS,
                     ):
                         _closed_slot.pop(_k, None)
                     _closed_slot["display_policy_version"] = _DISPLAY_POLICY_VERSION
@@ -6527,9 +6595,11 @@ class LiveMonitorEngine:
                 if champion_display.is_champion_source(carry_display_source):
                     _carry_pick = self._champion_choice(code)
                     _carry_model = carry.get("display_model")
-                    if _carry_pick is not None and champion_display.same_stream(
-                        _carry_model, champion_display.display_model(_carry_pick, 0)
-                    ):
+                    if (_carry_pick is not None
+                            and strat.get("anchor") and carry.get("display_anchor") == strat["anchor"]
+                            and champion_display.same_stream(
+                                _carry_model, champion_display.display_model(_carry_pick, 0)
+                            )):
                         _carry_champion_model = copy.deepcopy(_carry_model)
                 carry_holding_allowed = _holding_runtime_state_allowed(entry, carry, code)
                 if (
@@ -6691,7 +6761,8 @@ class LiveMonitorEngine:
                     "display_policy_version": _DISPLAY_POLICY_VERSION,
                     # v1.15.2:候选接管展示的快照带上来源证据与现行算法本来要展示的值(只在接管时写,
                     # 其余快照的 JSON 形状不变)。展示身份回放时按来源证据重算,不存。
-                    **({"display_model": copy.deepcopy(champion_display_model)}
+                    **({"display_model": copy.deepcopy(champion_display_model),
+                        "display_anchor": strat.get("anchor")}
                        if champion_display_model is not None else {}),
                     **({"base_display_rate": round(_carry_out_base, 4),
                         "base_display_source": champion_base_display[1]}
@@ -6808,6 +6879,7 @@ class LiveMonitorEngine:
                     _disp_slot["display_policy_version"] = (
                         champion_display_identity if _champion_stamped else _DISPLAY_POLICY_VERSION
                     )
+                    _disp_slot.pop("display_anchor", None)
                     for _k in champion_display.BASE_SLOT_KEYS:
                         _disp_slot.pop(_k, None)
                     _disp_slot["display_status"] = _DISPLAY_STATUS_RECORDED
@@ -6833,6 +6905,7 @@ class LiveMonitorEngine:
                         _disp_slot[_CONVERTIBLE_DISPLAY_MODEL_KEY] = copy.deepcopy(
                             champion_display_model
                         )
+                        _disp_slot["display_anchor"] = strat.get("anchor")
                         _base_pair = _kept_base if pending_slot_preserved else champion_base_display
                         _base_rate = safe_finite(_base_pair[0]) if _base_pair else None
                         if _base_rate is not None:
@@ -6889,7 +6962,7 @@ class LiveMonitorEngine:
                 _restored = champion_display.kept_base_display(_stale_slot, _DISPLAY_POLICY_VERSION)
                 for _k in (
                     "display_rate", "display_source", "fit_amp_beta", *_DISPLAY_BAND_FIELDS,
-                    _CONVERTIBLE_DISPLAY_MODEL_KEY, *champion_display.BASE_SLOT_KEYS,
+                    _CONVERTIBLE_DISPLAY_MODEL_KEY, "display_anchor", *champion_display.BASE_SLOT_KEYS,
                 ):
                     _stale_slot.pop(_k, None)
                 _stale_slot["display_policy_version"] = _DISPLAY_POLICY_VERSION

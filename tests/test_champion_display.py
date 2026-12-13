@@ -499,14 +499,14 @@ def _ov_batch(tmp_path, lab_name, target, funds, *, digest=None, moment=None):
 
 
 def _ov_pred(rate=0.85, **extra):
-    return {"status": "eligible", "generation": 4, "preds": {"lab_ov_combo_core": rate}, "skipped": {}, **extra}
+    return {"status": "eligible", "generation": 4, "anchor": "usINX", "preds": {"lab_ov_combo_core": rate}, "skipped": {}, **extra}
 
 
 def test_overseas_candidate_shows_the_prediction_frozen_in_the_ledger(lab):
     choice = _pin("lab_ov_combo_core", lab_name="us")
     assert cd.frozen_rate(CODE, choice, target_compact=TARGET) == (None, "no_frozen_batch:no_ledger", None)
     _ov_batch(lab, "us", "2026-11-18", {CODE: _ov_pred(), "100009": _ov_pred(0.1)})
-    rate, why, model = cd.frozen_rate(CODE, choice, target_compact=TARGET)
+    rate, why, model = cd.frozen_rate(CODE, choice, target_compact=TARGET, anchor="usINX")
     assert (rate, why) == (0.85, "")
     assert model == {"candidate": "lab_ov_combo_core", "lab": "us",
                      "formula_version": "lab_ov_combo_core_w120_l30_v1", "generation": 4, "segment": 1}
@@ -515,13 +515,15 @@ def test_overseas_candidate_shows_the_prediction_frozen_in_the_ledger(lab):
     assert cd.display_value(CODE, choice, anchor="usINX", prices={}, target_compact=TARGET, now=NOW,
                             quote_is_live=quote_gate.quote_is_live, overseas_source=True)[0] == 0.85
     assert cd.needed_codes(CODE, "usINX") == set()
+    assert cd.display_value(CODE, choice, anchor="usIXIC", prices={}, target_compact=TARGET, now=NOW,
+                            quote_is_live=quote_gate.quote_is_live, overseas_source=True)[1] == "frozen_anchor_mismatch"
 
 
 @pytest.mark.parametrize("funds, target, reason", [
     ({CODE: _ov_pred()}, "20261119", "frozen_batch_other_day"),                       # 盘中:最近一批还是上一场的
     ({"100009": _ov_pred()}, TARGET, "no_frozen_prediction"),
     ({CODE: _ov_pred(status="diagnostic")}, TARGET, "frozen_prediction_diagnostic"),
-    ({CODE: {"status": "eligible", "generation": 4, "preds": {}, "skipped": {"lab_ov_combo_core": "missing_leg:usXLK"}}},
+    ({CODE: {"status": "eligible", "generation": 4, "anchor": "usINX", "preds": {}, "skipped": {"lab_ov_combo_core": "missing_leg:usXLK"}}},
      TARGET, "missing_leg:usXLK"),
     ({CODE: _ov_pred(float("nan"))}, TARGET, "no_prediction"),
     ({CODE: _ov_pred(generation=-1)}, TARGET, "bad_frozen_prediction"),
@@ -529,7 +531,7 @@ def test_overseas_candidate_shows_the_prediction_frozen_in_the_ledger(lab):
 def test_overseas_candidate_gives_up_when_the_frozen_prediction_does_not_fit(lab, funds, target, reason):
     choice = _pin("lab_ov_combo_core", lab_name="hk")
     _ov_batch(lab, "hk", "2026-11-18", funds)
-    assert cd.frozen_rate(CODE, choice, target_compact=target) == (None, reason, None)
+    assert cd.frozen_rate(CODE, choice, target_compact=target, anchor="usINX") == (None, reason, None)
 
 
 def test_frozen_batch_recorded_under_another_contract_is_not_shown(lab):
@@ -544,9 +546,9 @@ def test_latest_batch_follows_new_captures_and_skips_later_nightly_records(lab):
     ledger.append([("nav_obs", {"rows": []}), ("fund_pair", {"code": CODE, "date": "2026-11-17"})],
                   now=datetime(2026, 11, 18, 22, 0, tzinfo=timezone.utc))
     cd.reset_cache()
-    assert cd.frozen_rate(CODE, choice, target_compact="20261117")[0] == 0.2, "每晚任务后面追加的记录不挡住这一批"
+    assert cd.frozen_rate(CODE, choice, target_compact="20261117", anchor="usINX")[0] == 0.2, "每晚任务后面追加的记录不挡住这一批"
     _ov_batch(lab, "us", "2026-11-18", {CODE: _ov_pred(0.6)}, moment=datetime(2026, 11, 18, 23, 0, tzinfo=timezone.utc))
-    assert cd.frozen_rate(CODE, choice, target_compact=TARGET)[0] == 0.6
+    assert cd.frozen_rate(CODE, choice, target_compact=TARGET, anchor="usINX")[0] == 0.6
     assert cd.frozen_rate(CODE, choice, target_compact="20261117") == (None, "frozen_batch_other_day", None)
 
 
@@ -556,7 +558,7 @@ def test_overseas_candidate_keeps_its_frozen_prediction_when_the_ledger_cannot_b
     海外后缀,带不带都认。槽里没有这样的章才原样返回读不到的原因。"""
     choice = _pin("lab_ov_combo_core", lab_name="us")
     ledger = _ov_batch(lab, "us", "2026-11-18", {CODE: _ov_pred()})
-    kwargs = {"anchor": "usSPY", "prices": {}, "target_compact": TARGET, "now": NOW,
+    kwargs = {"anchor": "usINX", "prices": {}, "target_compact": TARGET, "now": NOW,
               "quote_is_live": quote_gate.quote_is_live, "overseas_source": True}
     frozen = cd.display_value(CODE, choice, **kwargs)
     assert frozen[:2] == (0.85, "")
@@ -573,12 +575,16 @@ def test_overseas_candidate_keeps_its_frozen_prediction_when_the_ledger_cannot_b
     model, held = frozen[2], {"policy_version": _DISPLAY_POLICY_VERSION}
     for label in ("拟合(海外)", "拟合"):
         slot = {**_stamped(choice, rate=0.85), "display_source": cd.source_for_model(model, label)}
+        assert cd.display_value(CODE, choice, slot=slot, **held, **kwargs) == unreadable
+        slot["display_anchor"] = "usSPY"
+        assert cd.display_value(CODE, choice, slot=slot, **held, **kwargs) == unreadable
+        slot["display_anchor"] = "usINX"
         assert cd.display_value(CODE, choice, slot=slot, **held, **kwargs) == (0.85, cd.REASON_HELD, model)
     other = _stamped(replace(choice, segment=9), rate=0.85)              # 上一段开关盖下的章
     assert cd.display_value(CODE, choice, slot=other, **held, **kwargs) == unreadable
     cn_choice = replace(choice, lab="cn", candidate="lab_combo_core", formula_version="lab_combo_core_w120_l30_v1")
     suffixed = {**_stamped(cn_choice), "display_source": "记账台·组合(海外)"}
-    assert cd.held_display(suffixed, cn_choice, _DISPLAY_POLICY_VERSION) is None, "境内实例的标签不带海外后缀"
+    assert cd.held_display(suffixed, cn_choice, _DISPLAY_POLICY_VERSION, anchor="sh510300") is None, "境内实例的标签不带海外后缀"
 
 
 @pytest.mark.parametrize("market", ["cn", "hk", "us"])
@@ -614,7 +620,7 @@ def test_damaged_ledger_tail_is_treated_as_no_prediction(lab, caplog):
     segment = ledger.segments()[-1]
     segment.write_bytes(segment.read_bytes().replace(b"0.85", b"0.95"))
     cd.reset_cache()
-    rate, why, model = cd.frozen_rate(CODE, choice, target_compact=TARGET)
+    rate, why, model = cd.frozen_rate(CODE, choice, target_compact=TARGET, anchor="usINX")
     assert rate is None and why == "no_frozen_batch:unreadable:ChainError" and model is None
 
 
@@ -669,7 +675,8 @@ def _stamped(choice, rate=6.5, generation=4, shown=None, **over):
     model = cd.display_model(shown or choice, generation)
     return {"display_rate": rate, "display_source": cd.source_for_model(model, "拟合"),
             "display_policy_version": cd.display_identity(_DISPLAY_POLICY_VERSION, model),
-            "display_model": model, **over}
+            "display_model": model,
+            **({"display_anchor": "sh510300"} if choice.lab == "cn" else {}), **over}
 
 
 def _failing_reads(monkeypatch, error=None):
@@ -858,7 +865,7 @@ def test_one_pass_sees_one_batch_even_if_records_are_appended_on_the_way(lab):
     assert cd.frozen_rate(CODE, us, target_compact=TARGET, batches=seen)[1] == "no_frozen_batch:no_ledger"
     _ov_batch(lab, "us", "2026-11-18", {CODE: _ov_pred()})
     assert cd.frozen_rate(CODE, us, target_compact=TARGET, batches=seen)[1] == "no_frozen_batch:no_ledger"
-    assert cd.frozen_rate(CODE, us, target_compact=TARGET, batches={})[0] == 0.85, "港股、美股截面同样一轮一份"
+    assert cd.frozen_rate(CODE, us, target_compact=TARGET, anchor="usINX", batches={})[0] == 0.85, "港股、美股截面同样一轮一份"
 
 
 def test_one_fund_reads_the_ledger_once(lab, monkeypatch):
@@ -954,6 +961,12 @@ def test_missing_head_file_with_records_on_disk_is_unknown_not_an_empty_ledger(l
         assert cd.batch_state("cn", TARGET) == (cd.BATCH_UNKNOWN, None)
     slot = {"slot": _stamped(choice), "policy_version": _DISPLAY_POLICY_VERSION}
     assert _shown(choice, {}, _at(20, 35), **slot) == (6.5, cd.REASON_HELD, TRACK_MODEL)
+    for old in (None, "sh000905"):
+        stale = _stamped(choice, display_anchor=old)
+        if old is None:
+            del stale["display_anchor"]
+        assert _shown(choice, {}, _at(20, 35), slot=stale, policy_version=_DISPLAY_POLICY_VERSION) == (
+            None, cd.REASON_LEDGER_UNKNOWN, None)
     assert _shown(choice, {}, _at(20, 35)) == (None, cd.REASON_LEDGER_UNKNOWN, None)
     aside.rename(ledger.head_path)
     assert _shown(choice, {}, _at(20, 36)) == (6.5, "", TRACK_MODEL)
@@ -1012,7 +1025,7 @@ def test_overseas_ledger_read_failure_is_not_remembered_either(lab, monkeypatch)
     failing = _failing_reads(monkeypatch)
     assert cd.frozen_rate(CODE, choice, target_compact=TARGET) == (None, "no_frozen_batch:unreadable:ChainError", None)
     failing[0] = False
-    assert cd.frozen_rate(CODE, choice, target_compact=TARGET)[0] == 0.85
+    assert cd.frozen_rate(CODE, choice, target_compact=TARGET, anchor="usINX")[0] == 0.85
 
 
 def test_unreadable_ledger_keeps_what_the_slot_holds_instead_of_falling_back(lab, monkeypatch):
@@ -1034,8 +1047,8 @@ def test_unreadable_ledger_keeps_what_the_slot_holds_instead_of_falling_back(lab
 def test_only_a_stamp_made_for_this_very_choice_is_held(lab):
     choice = _pin("lab_track_beta")
     good = _stamped(choice)
-    assert cd.held_display(good, choice, _DISPLAY_POLICY_VERSION) == (6.5, cd.REASON_HELD, TRACK_MODEL)
-    assert cd.held_display(good, choice, _DISPLAY_POLICY_VERSION)[2] is not good["display_model"]
+    assert cd.held_display(good, choice, _DISPLAY_POLICY_VERSION, anchor="sh510300") == (6.5, cd.REASON_HELD, TRACK_MODEL)
+    assert cd.held_display(good, choice, _DISPLAY_POLICY_VERSION, anchor="sh510300")[2] is not good["display_model"]
     combo = _pin("lab_combo_core")                                       # 改了开关:新的一段
     refused = [
         (good, combo), (_stamped(combo, shown=replace(combo, candidate="lab_track_beta", family="tracking",
@@ -1049,9 +1062,9 @@ def test_only_a_stamp_made_for_this_very_choice_is_held(lab):
         (_stamped(combo, rate="1.31"), combo),
         ({k: v for k, v in _stamped(combo).items() if k != "display_model"}, combo), (None, combo), ({}, combo),
     ]
-    assert cd.held_display(_stamped(combo, rate=1.31), combo, _DISPLAY_POLICY_VERSION)[0] == 1.31
+    assert cd.held_display(_stamped(combo, rate=1.31), combo, _DISPLAY_POLICY_VERSION, anchor="sh510300")[0] == 1.31
     for slot, pick in refused:
-        assert cd.held_display(slot, pick, _DISPLAY_POLICY_VERSION) is None
+        assert cd.held_display(slot, pick, _DISPLAY_POLICY_VERSION, anchor="sh510300") is None
 
 
 def test_batch_read_earlier_keeps_serving_its_day_when_a_later_read_fails(lab, monkeypatch):

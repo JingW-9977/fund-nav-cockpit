@@ -803,6 +803,7 @@ def cmd_backfill(args, *, clock=base._utc_now, session=None) -> int:
         previous, note = base._training_gate(store, ledger, state.snapshots, clock)
         factor_history = store.load_factor_history()
         nav_history = store.load_nav_history()
+        cross_state = store.load_second_source() if base._second_source_on() else None
         floor = base._pending_floor(state.pending)
         filled = _fill_factor_history(http, lab, factor_history, codes, last_due, BACKFILL_DAYS, local.date(),
                                       recorded=RecordedCloses(ledger))
@@ -823,7 +824,8 @@ def cmd_backfill(args, *, clock=base._utc_now, session=None) -> int:
         store.save_factor_history(factor_history, done)
         store.save_nav_history(nav_history, done)
         training_nav, training_previous, summary["build_up"] = base.train_inputs(Path(args.data_dir), nav_history, previous)
-        body = ov.train(lab, profiles, training_nav, factor_history, training_previous)
+        training_factors = second_source.masked(factor_history, cross_state) if cross_state else factor_history
+        body = ov.train(lab, profiles, training_nav, training_factors, training_previous)
         summary.update(trained_funds=len(body["funds"]), train_cutoff=body["train_cutoff"],
                        previous_snapshot=note, rejected_params=sum(len(v) for v in body["rejected"].values()))
         if base._same_training_result(previous, note, body):
