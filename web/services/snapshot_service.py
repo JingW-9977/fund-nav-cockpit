@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Lock
 
 from core import funds_schema
+from core.config import private_opener
 from core.funds_schema import FundViews
 from core.money import strict_decimal
 from core.user_store import require_store
@@ -91,10 +92,10 @@ def _save_history(history: list, store):
     # 唯一临时文件名（pid + 随机 token）防止并发或异常残留互踩；写入后 fsync 落盘再
     # 原子 replace，与 core.config._atomic_write_json 一致
     path = _history_file(store)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = path.parent / f"{path.stem}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        with open(tmp, "w", encoding="utf-8", opener=private_opener) as f:
             json.dump(history, f, ensure_ascii=False)
             f.flush()
             try:

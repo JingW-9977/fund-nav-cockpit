@@ -25,3 +25,28 @@ def test_auth_config_file_is_0600(tmp_path):
     config.save_auth_config(str(target), {"password_hash": "x", "csrf": "y"})
     assert target.exists()
     assert _mode(target) == 0o600
+
+
+def test_account_files_private_even_with_open_umask(tmp_path, monkeypatch):
+    import os
+    from core import config
+    from core.user_store import UserStore
+    from web.services import snapshot_service, ops_service
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    store = UserStore("probe")
+    old = os.umask(0o022)
+    try:
+        with store.lock:
+            for _ in range(3):
+                store.save_funds([])
+            store.save_user_cache({})
+        snapshot_service._save_history([], store)
+        assert _mode(store.root) == 0o700
+        paths = (store.funds_file, store.user_cache_file, store.history_file,
+                 store.root / "funds.json.bak", store.root / "funds.json.bak.1")
+        assert all(_mode(path) == 0o600 for path in paths)
+        ops_service.restore_from_uploaded_bytes("funds.json", store.funds_file.read_bytes(), store)
+        assert all(_mode(path) == 0o600 for path in paths)
+    finally:
+        os.umask(old)

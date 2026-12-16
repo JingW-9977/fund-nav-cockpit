@@ -579,9 +579,9 @@ class TestFinalConsistencyFixes:
         _seed_full_legacy(tmp_data)
         real_save = config.save_json_file
 
-        def guarded(path, data):
+        def guarded(path, data, **kwargs):
             assert Path(path).name != "funds.json", f"funds 副本不得走文本模式 save_json_file: {path}"
-            return real_save(path, data)
+            return real_save(path, data, **kwargs)
 
         monkeypatch.setattr(config, "save_json_file", guarded)
         store = ensure_multi_user_layout()

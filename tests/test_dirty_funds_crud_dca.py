@@ -1238,12 +1238,11 @@ class TestRestoreFailureHonesty:
         """R18-P2:救援写入半写后抛异常 → 不得残留顶着 .rescue.tmp 名的截断文件
         (candidate 先行,校验过才转正名);停手循环里救援没写成也要逐文件明说。
         旧版直接往 .rescue.tmp 名写,半写残留看似有效的救援快照误导人工恢复。"""
-        from pathlib import Path
         from web.services import ops_service
         s = self._seed_with_rollback_points()
         funds_file, _bak1, _bak2 = self._files_of(s)
         real_replace = ops_service._replace_with_retry
-        real_write = Path.write_bytes
+        real_write = ops_service._write_private_bytes
 
         def corrupt_after_rollback_replace(src, dst):
             real_replace(src, dst)
@@ -1258,7 +1257,7 @@ class TestRestoreFailureHonesty:
             return real_write(self, data)
 
         monkeypatch.setattr(ops_service, "_replace_with_retry", corrupt_after_rollback_replace)
-        monkeypatch.setattr(Path, "write_bytes", truncating_write)
+        monkeypatch.setattr(ops_service, "_write_private_bytes", truncating_write)
         monkeypatch.setattr(
             ops_service, "_load_funds_with_status_of",
             lambda store: (_ for _ in ()).throw(RuntimeError("sanity boom")))

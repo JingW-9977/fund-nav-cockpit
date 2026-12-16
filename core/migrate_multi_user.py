@@ -230,7 +230,7 @@ def _write_bytes_atomic(dst: Path, data: bytes) -> None:
     失败也清 tmp。副本是 commit 前的唯一目标侧数据,不能只靠回读(命中 page cache)当落盘证据。"""
     tmp = dst.with_name(dst.name + ".migrating.tmp")
     try:
-        with tmp.open("wb") as fh:
+        with open(tmp, "wb", opener=config.private_opener) as fh:
             fh.write(data)
             fh.flush()
             try:

@@ -273,6 +273,11 @@ def _exists_strict(p) -> bool:
         return False
 
 
+def _write_private_bytes(path: Path, data: bytes) -> None:
+    with open(path, "wb", opener=_core_config.private_opener) as stream:
+        stream.write(data)
+
+
 def _write_verified_rescue(p, data: bytes, ts: str):
     """把快照字节写成救援文件并**回读校验**;成功返回路径,失败返回 None(只记日志)。
 
@@ -283,7 +288,7 @@ def _write_verified_rescue(p, data: bytes, ts: str):
     candidate = p.with_name(f"{p.name}.rollback.{ts}.rescue.candidate")
     final = p.with_name(f"{p.name}.rollback.{ts}.rescue.tmp")
     try:
-        candidate.write_bytes(data)
+        _write_private_bytes(candidate, data)
         if candidate.read_bytes() == data:
             _replace_with_retry(candidate, final)
             if final.read_bytes() == data:
@@ -371,7 +376,7 @@ def _rollback_restore_files(snapshots: dict, paths: tuple) -> list:
             data = snapshots[p]
             tmp = p.with_name(f"{p.name}.rollback.{ts}.tmp")
             try:
-                tmp.write_bytes(data)
+                _write_private_bytes(tmp, data)
                 if tmp.read_bytes() != data:
                     raise OSError(f"回滚工作 tmp 回读不一致: {tmp.name}")
                 _replace_with_retry(tmp, p)
@@ -574,6 +579,7 @@ def _persist_funds_with_rollover(
         #    锁内快照即真相,不二次 stat)
         if bak1 in snapshots:
             try:
+                bak1.chmod(0o600, follow_symlinks=False)
                 _replace_with_retry(bak1, bak2)
             except Exception as e:
                 logger.error("恢复前 .bak → .bak.1 轮转失败,中止: %s", e, exc_info=True)
@@ -595,7 +601,7 @@ def _persist_funds_with_rollover(
         if funds_file in snapshots:
             try:
                 tmp_bak = bak1.with_name(f"{bak1.name}.restore.tmp")
-                tmp_bak.write_bytes(snapshots[funds_file])
+                _write_private_bytes(tmp_bak, snapshots[funds_file])
                 _replace_with_retry(tmp_bak, bak1)
             except Exception as e:
                 logger.error("恢复前拷当前 funds.json 到 .bak 失败,中止: %s", e, exc_info=True)
@@ -615,14 +621,14 @@ def _persist_funds_with_rollover(
         # 先失效旧金额，再换持仓。中途退出也不会让新份额读到旧金额。
         if cache_payload is not None:
             paths = (*paths, cache_path)
-            _core_config.save_json_file(cache_path, cache_payload)
+            _core_config.save_json_file(cache_path, cache_payload, mode=0o600)
             if json.loads(cache_path.read_bytes()) != cache_payload:
                 raise ValueError("恢复时用户缓存回读不一致")
 
         # 3. 写标准化 payload
         try:
             tmp_funds = funds_file.with_name(f"{funds_file.name}.restore.tmp")
-            tmp_funds.write_bytes(normalized_bytes)
+            _write_private_bytes(tmp_funds, normalized_bytes)
             _replace_with_retry(tmp_funds, funds_file)
         except Exception as e:
             logger.error("恢复 funds.json 失败 (source=%s): %s", source_label, e, exc_info=True)
