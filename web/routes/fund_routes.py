@@ -268,6 +268,9 @@ def retry_failed_buy(code: str, payload: RetryFailedBuyPayload, request: Request
     details = {"code": code, "retry_id": payload.retry_id}
     try:
         result = retry_failed_buy_entry(code, payload, store)
+    except HTTPException as exc:
+        audit(user, "retry_failed_buy", {**details, "error": exc.detail}, request=request, ok=False)
+        raise
     except Exception as exc:
         audit(user, "retry_failed_buy", {**details, "error": type(exc).__name__}, request=request, ok=False)
         raise

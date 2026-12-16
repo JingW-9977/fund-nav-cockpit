@@ -295,7 +295,7 @@ def test_shared_session_refuses_old_tab_before_write_or_download(env):
     assert client.get("/api/export/funds.csv", headers=current).status_code == 200
 
 
-def test_retry_failed_buy_requires_fresh_manual_row_and_preserves_monetary_facts(env):
+def test_retry_failed_buy_requires_fresh_manual_row_and_preserves_monetary_facts(env, monkeypatch):
     from core.user_store import UserStore
     from core.engine.monitor import LiveMonitorEngine
     from core.money import D
@@ -320,9 +320,19 @@ def test_retry_failed_buy_requires_fresh_manual_row_and_preserves_monetary_facts
     readonly = _login(viewer, "viewer", "viewer-pass-123")
     assert viewer.post(url, headers=readonly, json=body).status_code == 403
     assert client.post(url, headers=headers, json={**body, "buy_amount": 5}).status_code == 422
-    assert client.post(url, headers=headers, json={"retry_id": "f" * 64}).status_code == 409
+    audits = []
+    monkeypatch.setattr("web.routes.fund_routes.audit", lambda user, action, details, **kwargs:
+                        audits.append((action, details, kwargs.get("ok", True))))
+    stale = client.post(url, headers=headers, json={"retry_id": "f" * 64})
+    assert stale.status_code == 409
+    assert audits[-1][0] == "retry_failed_buy" and not audits[-1][2]
+    assert audits[-1][1]["error"] == stale.json()["detail"]
+    missing = client.post("/api/funds/990887/failed-buys/retry", headers=headers, json=body)
+    assert missing.status_code == 404
+    assert audits[-1][1]["error"] == missing.json()["detail"] != stale.json()["detail"]
     assert store.funds_file.read_bytes() == before
     assert client.post(url, headers=headers, json=body).status_code == 200
+    assert audits[-1][2] and "error" not in audits[-1][1]
     for token in tokens:
         assert client.post(url, headers=headers, json={"retry_id": token}).status_code == 409
     # 重开存储后，仍只有原单在等待结算，保留未选择的归档记录。
