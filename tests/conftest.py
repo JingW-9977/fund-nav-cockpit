@@ -20,7 +20,7 @@
       (那发生在任何 fixture 之前,连事后基线都晚了)。
 
 ★ R9 的解法不是继续列写函数,而是**把可写运行时根整个挪走**:
-  `pytest_configure`(在**收集之前**跑)把 `core.config.DATA_DIR` 指到一个进程级
+  `pytest_configure`(在**收集之前**跑)把纯路径模块与 `core.config.DATA_DIR` 都指到一个进程级
   临时目录。所有可写路径都已收敛成「从 DATA_DIR 派生」(R9 顺手把 auth / audit /
   snapshot 三处各自算 `__file__ / "data"` 的重复根定义也收了),所以改一处即可。
   常量在 import 期求值 —— 而 import 发生在收集期,晚于 `pytest_configure`,时序成立。
@@ -47,7 +47,7 @@ _TMP_DATA_ROOT: "tempfile.TemporaryDirectory | None" = None
 def _redirect_data_root() -> Path:
     """把 `core.config` 的可写根指到临时目录。
 
-    只改 `core.config` 四个模块属性(三个路径常量 + FUNDS_LOCK,后者见下方 R10 注):
+    先设 runtime_paths.DATA_DIR，再重定向 core.config 的三个路径常量和 FUNDS_LOCK。
     其余可写路径要么在 import 期从 DATA_DIR 派生(`nav_confirm_log` / `anchor_resolver` /
     `auth` / `audit` / `snapshot_service` / `promote_shadow_anchors`),要么每次调用现算
     (`user_store` / `anchor_overrides` / `migrate_multi_user` / `page_routes` readyz)。
@@ -57,11 +57,13 @@ def _redirect_data_root() -> Path:
     _TMP_DATA_ROOT = tempfile.TemporaryDirectory(prefix="fc-test-data-")
     root = Path(_TMP_DATA_ROOT.name)
 
+    from core import runtime_paths
+    runtime_paths.DATA_DIR = root  # 离线账本工具也走临时根，且无需加载运行时配置。
     from core import config
     config.DATA_DIR = root
     config.CACHE_FILE = root / "quant_engine_cache.json"
     config.FUNDS_FILE = root / "funds.json"
-    # ★ v1.9.23 codex R10-P1#4:FUNDS_LOCK 在 core.config **import 期**就用真实路径
+    # 如 config 早于重定向导入，FUNDS_LOCK 可能已经用真实路径
     # 构造好了(`_InterProcessRLock` 惰性开文件:每次取锁 open(self._lock_path, "a+b"),
     # 会**创建/清空**真实 `data/funds.json.lock`,还可能与本机正跑着的服务争锁)。
     # 只改三个路径常量不重建锁,「全部可写路径落 tmp」就不成立 —— 而事后审计恰好

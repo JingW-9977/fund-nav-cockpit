@@ -71,7 +71,7 @@ from core.valuation.constants import (  # noqa: E402
 
 
 DEFAULT_CACHE = ROOT / "data" / "quant_engine_cache.json"
-DEFAULT_LEDGER = ROOT / "data" / "valuation_replay_ledger.json"
+DEFAULT_LEDGER = evidence_ledger.DEFAULT_PATH
 DEFAULT_FACTOR_LEDGER = ROOT / "data" / "factor_pool_shadow.json"
 MIN_PRIOR = 8
 TRAILING_WINDOW = 20

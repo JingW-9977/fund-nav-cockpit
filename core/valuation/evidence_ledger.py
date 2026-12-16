@@ -40,7 +40,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
 
-from core import config, stage_timing
+from core import runtime_paths, stage_timing
 from core.fund_sanitizer import NAME_REPAIRED_FLAG
 from core.safe_num import safe_finite
 from core.valuation import official_window
@@ -55,7 +55,7 @@ MIGRATION_IDENTITY_PREFIX = "valuation-ledger-v1-identity-v1:"
 # 新文件名上,也无法逐字段匹配新 payload,因此一律 fail-closed,不存在「旧证明照旧放行」。
 MIGRATION_ATTESTATION_SCHEMA = "valuation_ledger_v1_preflight_v2"
 _MIGRATION_ATTESTATION_NAME_TAG = MIGRATION_ATTESTATION_SCHEMA.rsplit("_", 1)[-1]
-DEFAULT_PATH = Path(config.DATA_DIR) / "valuation_replay_ledger.json"
+DEFAULT_PATH = runtime_paths.DATA_DIR / "valuation_replay_ledger.json"
 PAIR_CAP_PER_CANDIDATE = 400
 PENDING_CAP_PER_FUND = 240
 IN_PROGRESS_UPDATE_INTERVAL_SECONDS = 15 * 60

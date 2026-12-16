@@ -185,6 +185,7 @@ def test_real_data_dir_points_at_the_repo_data_folder():
 
 def test_ledger_guard_rejects_real_path_before_creating_layout_lock():
     from core.valuation import ledger_v3
+    assert ledger_v3.layout_guard.__name__ == "guarded_layout"
     with pytest.raises(AssertionError, match="真实数据目录"):
         with ledger_v3.layout_guard(REAL_DATA_DIR / "probe.json"):
             pytest.fail("不应取到真实目录的锁")

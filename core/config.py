@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from core import cache_schema, quant_cache_store, stage_timing
+from core import cache_schema, quant_cache_store, runtime_paths, stage_timing
 from core.funds_schema import classify_fund_row, is_dropped   # funds_schema 不 import config,无环
 from core.money import (
     D as _coerce_decimal,
@@ -45,7 +45,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 
 load_dotenv(BASE_DIR / ".env", override=False)
-DATA_DIR = BASE_DIR / "data"
+DATA_DIR = runtime_paths.DATA_DIR
 DATA_DIR.mkdir(mode=0o700, exist_ok=True)
 CACHE_FILE = DATA_DIR / "quant_engine_cache.json"
 # RLock：允许调用方在 with CACHE_LOCK 块里再调 load_cache/save_cache，
