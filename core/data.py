@@ -704,7 +704,7 @@ def _positive_nav(value):
     return nav if nav.is_finite() and nav > 0 else None
 
 
-def _nav_full_bad_pages(pages, total_count, total_pages):
+def _nav_full_bad_pages(pages, total_count, total_pages, *, end_day=None):
     """v1.10.16(T37):按页核 lsjz 分页完整性,返回坏页号集合(空集 = 完整)。纯函数。
 
     ``pages``:{页号: 记录列表 | None},None = 该页抓取失败。坏页判据覆盖旧的整体守门(总数 /
@@ -713,6 +713,7 @@ def _nav_full_bad_pages(pages, total_count, total_pages):
     = TotalCount 余数,max_pages 截断时末页仍是整页);含非法 FSRQ;跨页(或页内)重复日期 —— 上游把某 pageIndex
     返回成相邻页内容时,涉及的每一页都算坏页,分不清谁对谁错就都重抓。
     """
+    end_day = end_day or today_bjt().isoformat()
     bad = set()
     seen = {}
     for page in range(1, total_pages + 1):
@@ -728,7 +729,7 @@ def _nav_full_bad_pages(pages, total_count, total_pages):
         page_dates = []
         for record in records:
             value = record.get("FSRQ") if isinstance(record, dict) else None
-            if not _iso_day(value):
+            if not _iso_day(value) or value > end_day:
                 bad.add(page)
                 page_dates = []
                 break
@@ -1385,13 +1386,14 @@ class DataFetcher:
         # 总行数看似够但实际只有 20 个日期。此类响应同样是残缺序列，不能写缓存。
         # v1.10.16(T37):守门按页定位坏页 —— 失败页、条数与分页边界不符、非法日期、跨页重复日期
         # 涉及的页;坏页数在上限内就顺序重抓一次,再重核。不改守门本身。
-        bad_pages = _nav_full_bad_pages(pages, total_count, total_pages)
+        end_day = today_bjt().isoformat()
+        bad_pages = _nav_full_bad_pages(pages, total_count, total_pages, end_day=end_day)
         if refetch_pages is None:
             refetch_pages = bool(self.nav_refetch_pages)
         if bad_pages and refetch_pages and len(bad_pages) <= _NAV_FULL_REFETCH_MAX_PAGES:
             for page in sorted(bad_pages):
                 pages[page] = fetch_page(page)
-            still_bad = _nav_full_bad_pages(pages, total_count, total_pages)
+            still_bad = _nav_full_bad_pages(pages, total_count, total_pages, end_day=end_day)
             logger.warning(
                 "get_nav_full(%s) 并发分页残缺,顺序重抓 %d 页 %s → %s",
                 fund_code, len(bad_pages), sorted(bad_pages),
@@ -1400,7 +1402,7 @@ class DataFetcher:
             bad_pages = still_bad
         page_failed = bool(bad_pages)  # v1.6.16:序列不完整 → 不写缓存
         all_records = [record for page in sorted(pages) for record in (pages[page] or [])
-                       if isinstance(record, dict) and _iso_day(record.get("FSRQ"))]
+                       if isinstance(record, dict) and _iso_day(record.get("FSRQ")) and record["FSRQ"] <= end_day]
 
         # 由于并发乱序，需根据 FSRQ 重新排序
         all_records.sort(key=lambda x: x.get("FSRQ", ""), reverse=True)

@@ -316,7 +316,7 @@ class TestHistoryPolicy:
             core_data.NavHistoryPolicy(session=_Session(), deadline=0.0).get("https://example.invalid/lsjz")
 
 
-@pytest.mark.parametrize("bad", [20240301, None, "2024-02-31"])
+@pytest.mark.parametrize("bad", [20240301, None, "2024-02-31", "2999-01-01"])
 def test_invalid_dates_never_reach_sort_or_cache(monkeypatch, bad):
     pages = _three_pages()
     pages[1][0]["FSRQ"] = bad

@@ -36,20 +36,20 @@ _FUND_US_NAV_DAY_CONFIG = {
     # 2026-07-06 kline 对表(平移+1 MAE 全面碾压基准,见模块 docstring);判定器 45 日窗复核
     # (nav_day_mode_probe,same vs next):016452 0.48/1.77、160213 0.51/1.80、539001 0.46/1.84、
     # 050025 0.083/1.03。
-    "016452": {
-        "single_us_market": True,  # 南方纳斯达克100发起(QDII)
+    "016452": {  # 南方纳斯达克100发起(QDII)
+        "single_us_market": True,
         "mode": NAV_DAY_MODE_US_SAME, "changed_at": "2026-07-06T00:00:00Z",
     },
-    "160213": {
-        "single_us_market": True,  # 国泰纳斯达克100指数
+    "160213": {  # 国泰纳斯达克100指数
+        "single_us_market": True,
         "mode": NAV_DAY_MODE_US_SAME, "changed_at": "2026-07-06T00:00:00Z",
     },
-    "539001": {
-        "single_us_market": True,  # 建信纳斯达克100(QDII)A
+    "539001": {  # 建信纳斯达克100(QDII)A
+        "single_us_market": True,
         "mode": NAV_DAY_MODE_US_SAME, "changed_at": "2026-07-06T00:00:00Z",
     },
-    "050025": {
-        "single_us_market": True,  # 博时标普500ETF联接A
+    "050025": {  # 博时标普500ETF联接A
+        "single_us_market": True,
         "mode": NAV_DAY_MODE_US_SAME, "changed_at": "2026-07-06T00:00:00Z",
     },
     # 多腿(M3 白名单)2026-07-06 判定器篮子对表(US 腿两种映射整篮 MAE,same vs next):

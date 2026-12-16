@@ -152,8 +152,7 @@ def _unsettled_buy_starts(funds: FundViews) -> dict[str, date]:
 
 
 def ledger_fingerprint(funds: FundViews, unsettled_buys: Mapping[str, date] | None = None) -> str:
-    """影响月度收益的原始流水事实及逐基金休市依据。未结算买入只在存在时进入指纹：
-    没有在途买入的账户指纹与此前相同，已有的计算缓存照常可用。"""
+    """指纹包含逐基金休市依据，旧算法缓存自然失效。只有存在未结算买入时才加入其起算日。"""
     rows = [
         {name: fund.get(name) for name in _LEDGER_FIELDS if name in fund}
         for fund in sorted(funds, key=lambda item: item["code"])
