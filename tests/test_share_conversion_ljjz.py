@@ -105,13 +105,13 @@ class TestSnapshotBackfillRatio:
         dates, values = all_ljjz["160422"]
         assert dates == ["2026-08-31", "2026-09-01", "2026-10-28"]
         # 复权指数:折算日不变(1.0 × 2 / 2.0 = 1),之后 −10%
-        assert values == pytest.approx([1.0, 1.0, 0.9])
+        assert values == [Decimal("1"), Decimal("1"), Decimal("0.9")]
 
     def test_backfill_market_value_follows_real_return(self, monkeypatch):
         monkeypatch.setattr(core_data.FETCHER, "get_nav_full",
                             lambda code, **kw: list(self._records()))
         held = [{"code": "160422", "name": "华安创业板50ETF联接A", "shares": "1000", "cost": "1.0",
-                 "created": "2026-08-31"}]
+                 "created": "2026-08-31", "total_cost": "1000"}]
         all_nav, all_ljjz, all_dwjz = snap._fetch_all_nav_and_ljjz(held)
         points = {p["date"]: p for p in snap._build_daily_snapshots(held, all_nav, all_ljjz, all_dwjz, "2026-08-31")}
         # 今天 1000 份 × 0.9 = 900;折算前那天真实市值 1000(今天的 1000 份 = 当时 500 份 × 2.0)
@@ -124,7 +124,7 @@ class TestSnapshotBackfillRatio:
                    _rec("2026-10-28", "0.9000", "2.8000", "-10.00")]
         monkeypatch.setattr(core_data.FETCHER, "get_nav_full", lambda code, **kw: list(records))
         _nav, all_ljjz, _dwjz = snap._fetch_all_nav_and_ljjz([{"code": "160422"}])
-        assert all_ljjz["160422"][1] == pytest.approx([1.0, 0.9])
+        assert all_ljjz["160422"][1] == [Decimal("1"), Decimal("0.9")]
 
     def test_conversion_with_broken_series_is_unusable(self, monkeypatch):
         # 有折算，另一条事件标记未知 → 复权构建器整段返回空(折算比例坏值会退到 JZZZL,不算失败)
@@ -133,7 +133,7 @@ class TestSnapshotBackfillRatio:
                    _rec("2026-10-28", "0.9000", "1.9000", "-10.00", "0.1", "7")]
         monkeypatch.setattr(core_data.FETCHER, "get_nav_full", lambda code, **kw: list(records))
         held = [{"code": "160422", "name": "华安创业板50ETF联接A", "shares": "1000", "cost": "1.0",
-                 "created": "2026-08-31"}]
+                 "created": "2026-08-31", "total_cost": "1000"}]
         all_nav, all_ljjz, all_dwjz = snap._fetch_all_nav_and_ljjz(held)
         assert "160422" not in all_ljjz and "160422" not in all_dwjz
         assert snap._build_daily_snapshots(held, all_nav, all_ljjz, all_dwjz, "2026-08-31") == []

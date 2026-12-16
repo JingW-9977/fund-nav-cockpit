@@ -14,7 +14,7 @@ from threading import Lock
 from core import config
 from core.config import DATA_DIR, load_json_file, save_json_file
 from core.timeutil import today_bjt
-from core.valuation.official_sanity import pnl_rate_basis
+from core.valuation.official_sanity import official_per_share_delta, pnl_rate_basis
 from core.valuation.official_window import PREV_EVENT_KEY
 
 logger = logging.getLogger(__name__)
@@ -557,27 +557,8 @@ def _finite_decimal(value):
     return parsed if parsed.is_finite() else None
 
 
-# 复权涨幅与净值差推出的涨幅相差超过此值(pp)即按分红 / 折算修正 —— 必须与聚合端
-# web/services/daily_pnl_service.py::_official_per_share_delta 同一阈值(tests 逐值比对两边)。
-_DISTRIBUTION_GAP_PP = Decimal("0.05")
-
-
-def _per_share_delta(state: dict):
-    """入账一笔的单份 Δ:净值差;带涨幅且与净值差背离 >0.05pp 时按复权涨幅(base × rate%)计。
-    与聚合端 `_official_per_share_delta`(无成交价覆盖时)逐位同算式;要素不可用返回 None。"""
-    nav, base = _positive_decimal(state.get("nav")), _positive_decimal(state.get("base_nav"))
-    if nav is None or base is None:
-        return None
-    delta = nav - base
-    rate = _finite_decimal(state.get("rate"))
-    if rate is None or pnl_rate_basis(state) == "nav":
-        return delta
-    try:
-        if abs(delta / base * Decimal("100") - rate) > _DISTRIBUTION_GAP_PP:
-            return base * rate / Decimal("100")
-    except ArithmeticError:
-        return None
-    return delta
+# 账本、持仓以及卖出补差共用同一份除息判断。
+_per_share_delta = official_per_share_delta
 
 
 def _carry_rate(new_rate, seen_nav, seen_rate, new_nav):

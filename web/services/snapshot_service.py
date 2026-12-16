@@ -1,18 +1,17 @@
 import json
 import logging
-import math
 import os
 import secrets
 from bisect import bisect_right
 from datetime import timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from pathlib import Path
 from threading import Lock
 
 from core import funds_schema
 from core.config import private_opener
 from core.funds_schema import FundViews
-from core.money import strict_decimal
+from core.money import holding_total_cost, strict_decimal, usable_decimal
 from core.user_store import require_store
 from core.safe_num import safe_finite
 from core.timeutil import parse_ymd, today_bjt, ymd_sort_key
@@ -434,7 +433,7 @@ def record_daily_snapshot(monitor_data: dict, store):
         _LAST_SNAP_DATE.pop(scope, None)
     results = monitor_data.get("results", [])
     # 监控结果里的 shares / market_val / cost 是 Decimal（后端 Decimal 改造后）；
-    # 快照是纯展示用的历史序列，float 精度足够，转一下避免 JSON 序列化和下游算术出错
+    # 金额在汇总和量化后才投影为 JSON 数字。
     held = [r for r in results if _to_float(r.get("shares")) > 0]
     if not held:
         # ★ R24-P1#3:此前直接 return —— 「今天先有持仓、后全清仓 / 删光」时旧的
@@ -446,8 +445,13 @@ def record_daily_snapshot(monitor_data: dict, store):
         except RuntimeError:
             logger.warning("组合历史损坏，零持仓快照拒绝写入且不置完成标记", exc_info=True)
         return
-    total_market = sum(_to_float(r.get("market_val")) for r in held)
-    total_cost = sum(_to_float(r.get("cost")) for r in held)
+    amounts = [(usable_decimal(r.get("market_val")), usable_decimal(r.get("cost"))) for r in held]
+    if any(mv is None or cost is None or safe_finite(mv) is None or safe_finite(cost) is None
+           for mv, cost in amounts):
+        logger.warning("今日快照数值非有限或缺失(%s)，本轮不写入历史", scope)
+        return
+    total_market = sum(mv for mv, _ in amounts)
+    total_cost = sum(cost for _, cost in amounts)
     if total_market <= 0:
         return
     # v1.8.3:按市场(A股/美股/海外其他)分桶今日市值 —— 供汇总页市场卡走势线(by_market 每日序列)。
@@ -462,10 +466,10 @@ def record_daily_snapshot(monitor_data: dict, store):
     # 写入前锁内再按此刻的资料现算一份指纹核对:资料在这期间变了(或刚才没读出来)→ 本轮不写、不置标记。
     market_evidence = market_facts.table()
     by_market: dict = {}
-    for r in held:
+    for r, (mv, _) in zip(held, amounts):
         mg = resolve_market_group(r.get("name"), mg_overrides.get(r.get("code")), r.get("code"),
                                   evidence=market_evidence)
-        by_market[mg] = by_market.get(mg, 0.0) + _to_float(r.get("market_val"))
+        by_market[mg] = by_market.get(mg, Decimal(0)) + mv
     # 取含分红的 cost-weighted pnl_rate（与持仓分析顶部 total_rate 同口径）
     from web.fund_ops import build_positions_payload
     positions = build_positions_payload(monitor_data, store=store)
@@ -487,18 +491,18 @@ def record_daily_snapshot(monitor_data: dict, store):
         contribs = []
         for r in pos_list:
             if r.get("official_daily_pnl") is not None:
-                contribs.append(r.get("official_daily_pnl"))
+                contribs.append(strict_decimal(r.get("official_daily_pnl")))
             elif r.get("market_closed_today"):
-                contribs.append(0.0)  # 休市是已知 0，不是估值
+                contribs.append(Decimal(0))  # 休市是已知 0，不是估值
             else:
                 contribs.append(None)  # → 下方 all 闸拦截
         if all(c is not None for c in contribs):  # 每只都贡献了 → 完整,才写
             real_total = sum(contribs)
     # 虚拟行只累加 official；任何一行未确认都使组合今日实际收益保持未记账。
-    virtual_total = 0.0
+    virtual_total = Decimal(0)
     virtual_complete = True
     for r in virtual_list:
-        off = r.get("official_daily_pnl")
+        off = strict_decimal(r.get("official_daily_pnl"))
         if off is not None:
             virtual_total += off
         else:
@@ -539,9 +543,9 @@ def record_daily_snapshot(monitor_data: dict, store):
             # inf / nan 原样写成 Infinity / NaN(_to_float 对 1e310 份额静默给 inf),此后读侧
             # allow_nan=False 永久 500。市值 / 成本 / 分桶任一非有限 → 本轮不写今日点(告警,
             # 当天后续轮次重算);pnl_rate / actual_daily_pnl 非有限 → None(缺值留空,不按 0)。
-            finite_market = safe_finite(total_market)
-            finite_cost = safe_finite(total_cost)
-            finite_by_market = {k: safe_finite(v) for k, v in by_market.items()}
+            finite_market = _round_finite(total_market, 2)
+            finite_cost = _round_finite(total_cost, 2)
+            finite_by_market = {k: _round_finite(v, 2) for k, v in by_market.items()}
             if finite_market is None or finite_cost is None or any(v is None for v in finite_by_market.values()):
                 logger.warning(
                     "今日快照数值非有限(%s):market=%r cost=%r by_market=%r —— 本轮不写入历史",
@@ -550,14 +554,14 @@ def record_daily_snapshot(monitor_data: dict, store):
                 return
             snap = {
                 "date": today,
-                "market_val": round(finite_market, 2),
-                "total_cost": round(finite_cost, 2),
+                "market_val": finite_market,
+                "total_cost": finite_cost,
                 "fund_count": len(held),
                 "pnl_rate": _round_finite(pnl_rate, 4),
                 # 收益率只覆盖有可靠持有收益的持仓，分母可能小于全账户总成本。
-                "holding_pnl_cost": safe_finite(f"{pnl_cost:.2f}") if pnl_cost is not None else None,
+                "holding_pnl_cost": _round_finite(pnl_cost, 2),
                 "actual_daily_pnl": _round_finite(today_daily, 2),
-                "by_market": {k: round(v, 2) for k, v in finite_by_market.items()},
+                "by_market": finite_by_market,
             }
             if not complete:
                 # 只在残缺时挂,完整的历史点保持原样(前端不认识的字段会忽略,
@@ -607,8 +611,12 @@ _POINT_NUMERIC_FIELDS = ("market_val", "total_cost", "holding_pnl_cost", "pnl_ra
 
 def _round_finite(value, ndigits):
     """有限 → round;None / 非有限 → None(v1.10.21 T42 写侧兜底,缺值留空不按 0)。"""
-    f = safe_finite(value)
-    return round(f, ndigits) if f is not None else None
+    amount = strict_decimal(value)
+    if amount is None or safe_finite(amount) is None:
+        return None
+    with localcontext() as ctx:
+        ctx.prec = max(40, amount.adjusted() + ndigits + 2)
+        return safe_finite(amount.quantize(Decimal(1).scaleb(-ndigits), rounding=ROUND_HALF_EVEN))
 
 
 def _sanitize_history_point(point: dict) -> dict:
@@ -755,7 +763,7 @@ def _fetch_all_nav_and_ljjz(
                 if total_return:
                     all_ljjz[code] = (
                         [item["date"] for item in total_return],
-                        [float(item["wealth"]) for item in total_return],
+                        [item["wealth"] for item in total_return],
                     )
                 else:
                     all_dwjz.pop(code, None)
@@ -791,7 +799,7 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
         mv_f(d)   = shares_today × NAV_today × LJJZ(d)/LJJZ_today
                     （LJJZ 缺时回退 NAV 比率；非分红基金 LJJZ ≈ NAV，结果等价；做过份额折算的
                     基金由 `_fetch_all_nav_and_ljjz` 换成复权总回报指数，v1.12.59）
-        cost_f    = shares_today × cost_today
+        cost_f    = 持仓总成本真源（旧布局由加载器投影）
 
     分红修正必要性：朴素 `shares_today × DWJZ(d)` 把今日 shares 套到分红/拆分前
     的高 DWJZ 上会虚高。已踩坑：160213 国泰纳斯达克 100 在 2024-10-17 NAV=8.449，
@@ -815,8 +823,8 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
 
     # R19-P1#3 同类:created 是用户可编辑字段,按日历键排序(int/混格式不炸不错序)
     sorted_funds = sorted(held_funds, key=lambda f: ymd_sort_key(f.get("created")))
-    shares_map = {f["code"]: _to_float(f.get("shares")) for f in sorted_funds}
-    cost_map = {f["code"]: _to_float(f.get("cost")) for f in sorted_funds}
+    shares_map = {f["code"]: usable_decimal(f.get("shares"), positive=True) for f in sorted_funds}
+    cost_map = {f["code"]: holding_total_cost(f)[0] for f in sorted_funds}
     # R19-P1#3 同类:created 先归一成 dash 形态再参与下面 `> d` 的比较 —— legacy
     # "20260101" 与 dash 净值日字典序比较恒判「未建仓」(该基金从整条回填曲线消失),
     # int 直接 TypeError。缺失/非法沿用原语义回落 earliest(从头计入)。
@@ -838,16 +846,16 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
     ljjz_today = {}
     for code in shares_map:
         if code in all_dwjz and all_dwjz[code][1]:
-            nav_today[code] = all_dwjz[code][1][-1]
+            nav_today[code] = usable_decimal(all_dwjz[code][1][-1], positive=True)
         if code in all_ljjz and all_ljjz[code][1]:
-            ljjz_today[code] = all_ljjz[code][1][-1]
+            ljjz_today[code] = usable_decimal(all_ljjz[code][1][-1], positive=True)
 
     def lookup(series_map, code, d):
         if code not in series_map:
             return None
         dates, values = series_map[code]
         v = _ljjz_at_or_before(dates, values, d)
-        return v if (v and v > 0) else None
+        return usable_decimal(v, positive=True)
 
     def mv_at(code, d):
         nav_t = nav_today.get(code)
@@ -862,7 +870,11 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
             if nav_d is None:
                 return None
             ratio = nav_d / nav_t
-        return shares_map[code] * nav_t * ratio
+        shares = shares_map[code]
+        if shares is None or safe_finite(shares) is None or cost_map[code] is None:
+            logger.warning("回算快照 %s 金额非有限或缺失，跳过该基金", code)
+            return None
+        return shares * nav_t * ratio
 
     all_dates = sorted({d for navs in all_nav.values() for d in navs if d >= earliest})
     if not all_dates:
@@ -870,9 +882,7 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
 
     snapshots = []
     for d in all_dates:
-        mv_d = 0.0
-        cost_d = 0.0
-        div_d = 0.0
+        mv_d = cost_d = div_d = Decimal(0)
         active_count = 0
         mv_by_market: dict = {}
         for f in sorted_funds:
@@ -887,29 +897,29 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
                 continue
             mv_d += mv
             if recorded is not None:
-                div_d += float(recorded.amount)
-            cost_d += shares_map[code] * cost_map[code]
+                div_d += recorded.amount
+            cost_d += cost_map[code]
             active_count += 1
             mg = market_map[code]
-            mv_by_market[mg] = mv_by_market.get(mg, 0.0) + mv
+            mv_by_market[mg] = mv_by_market.get(mg, Decimal(0)) + mv
         if active_count == 0 or cost_d <= 0:
             continue
         # v1.10.21 T42(自审 D 项):本函数是 `_maybe_repair_stale_partials`(record 每轮都调)的
         # 产点口,不经 record_daily_snapshot 的写侧守门直接 `history[i] = nb` 落盘;
         # `_to_float("1e310")` 静默给 inf(串形态不抛 OverflowError)。任一汇总量非有限 → 该日不产点。
-        pnl_rate_d = (mv_d + div_d - cost_d) / cost_d * 100.0
-        if not all(math.isfinite(v) for v in (mv_d, cost_d, pnl_rate_d, *mv_by_market.values())):
+        pnl_rate_d = (mv_d + div_d - cost_d) / cost_d * 100
+        if not all(safe_finite(v) is not None for v in (mv_d, cost_d, pnl_rate_d, *mv_by_market.values())):
             logger.warning("回算快照 %s 数值非有限(mv=%r cost=%r),该日不产点", d, mv_d, cost_d)
             continue
-        point_cost = round(cost_d, 2)
+        point_cost = _round_finite(cost_d, 2)
         snapshots.append({
             "date": d,
-            "market_val": round(mv_d, 2),
+            "market_val": _round_finite(mv_d, 2),
             "total_cost": point_cost,
             "holding_pnl_cost": point_cost,
             "fund_count": active_count,
-            "pnl_rate": round(pnl_rate_d, 4),
-            "by_market": {k: round(v, 2) for k, v in mv_by_market.items()},
+            "pnl_rate": _round_finite(pnl_rate_d, 4),
+            "by_market": {k: _round_finite(v, 2) for k, v in mv_by_market.items()},
         })
 
     # v1.12.12:收益日历改由 earnings_service 按官方净值日计算，不再读快照点上的
