@@ -127,7 +127,7 @@ def retry_failed_buy_entry(code, payload, store):
     code = _normalize_code(code)
     with _funds_lock(store):
         funds = _load(store)
-        idx, item = get_fund_or_404(funds, code)
+        _, item = get_fund_or_404(funds, code)
         require_writable_containers(item, "history", "pending_buys", "failed_pending_buys")
         if sum(canonical_code(row) == code for row in funds) != 1 or cost_order.review_invalid(item):
             raise HTTPException(status_code=409, detail="持仓记录不完整，先核对持仓")
@@ -141,12 +141,12 @@ def retry_failed_buy_entry(code, payload, store):
             funds_schema.checked(funds_schema.PendingBuy, new_entry, what="重试申购")
         except funds_schema.SchemaWriteError as exc:
             raise HTTPException(status_code=409, detail="申购记录不完整，无法重试") from exc
-        # 保留原始列表中的隔离条目，写失败时也不提前改变读缓存中的记录。
-        updated = dict(item)
-        updated["failed_pending_buys"] = [row for row in item["failed_pending_buys"] if row is not entry]
-        updated["pending_buys"] = [*item.get("pending_buys", []), new_entry]
+        # _load 在锁内读出独立的 FundList。保留整表与行的身份，保存时才能校验隔离行、
+        # 按原槽位还原本行及其他基金的异常金额。仅替换两条队列，保留其中未选条目。
         before = _funds_event_before_token(store)
-        _save(store, [*funds[:idx], updated, *funds[idx + 1:]])
+        item["failed_pending_buys"] = [row for row in item["failed_pending_buys"] if row is not entry]
+        item["pending_buys"] = [*item.get("pending_buys", []), new_entry]
+        _save(store, funds)
         invalidate_read_cache(*WRITE_INVALIDATION_KEYS, scope=_scope(store))
         invalidate_today_snapshot(scope=_scope(store))
         ticket = _register_funds_event(store, (code,), before)

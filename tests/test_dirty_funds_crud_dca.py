@@ -758,6 +758,28 @@ def _assert_money_dirty_intact(store):
 
 
 class TestDirtyAmountSurvivesEveryWriter:
+    def test_retry_preserves_original_amounts_and_quarantined_rows(self, store):
+        rows = _rows()
+        rows[4].update({
+            "cost": "原成本待核", "dca": {"amount": "原定投金额待核"},
+            "failed_pending_buys": [{"buy_date": "2024-03-12", "buy_amount": "125.00",
+                                     "fee_rate": "0", "retry_count": 10}],
+        })
+        rows.append(_money_dirty_row())
+        with store.lock:
+            store.save_funds(rows)
+        history = fund_service.get_fund_history_payload(TARGET, store)["history"]
+        retry_id, = [row["retry_id"] for row in history if "retry_id" in row]
+        fund_service.retry_failed_buy_entry(TARGET, SimpleNamespace(retry_id=retry_id), store)
+
+        saved = _raw_rows(store)
+        _assert_dirty_head_intact(saved)
+        assert not saved[4]["failed_pending_buys"]
+        assert saved[4]["pending_buys"][0]["buy_amount"] == "125.00"
+        _assert_money_dirty_intact(store)
+        assert saved[4]["cost"] == "原成本待核"
+        assert saved[4]["dca"]["amount"] == "原定投金额待核"
+
     def test_crud_update_of_another_fund(self, env):
         s = UserStore("alice")
         s.ensure_dirs()
