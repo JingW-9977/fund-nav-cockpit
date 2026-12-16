@@ -38,7 +38,8 @@
 - `GET /api/funds/{code}/buy-fee`
 - `POST /api/funds/{code}/dca-records/check`
 - `POST /api/funds/{code}/dca-records/void`
-- `GET /api/funds/{code}/history`
+- `GET /api/funds/{code}/history` 可重试的手工失败申购带 `retry_id`，只对应本次读取的那一笔。
+- `POST /api/funds/{code}/failed-buys/retry` 只接收 `retry_id`。确认已扣款且没有另行补录后，将原单放回待结算队列，不下单、不立即增加份额。定投预判、损坏或已变更的记录不能重试。重复操作返回 409，刷新后核对。
 - `GET /api/funds/{code}/holdings`
 - `GET /api/funds/{code}/nav-history`
 - `POST /api/funds/{code}/sell`

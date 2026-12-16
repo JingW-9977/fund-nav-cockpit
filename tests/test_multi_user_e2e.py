@@ -293,3 +293,46 @@ def test_shared_session_refuses_old_tab_before_write_or_download(env):
         assert all(r.status_code == 409 and r.headers["X-FC-Account"] == "bob" for r in calls)
         assert path.read_bytes() == before
     assert client.get("/api/export/funds.csv", headers=current).status_code == 200
+
+
+def test_retry_failed_buy_requires_fresh_manual_row_and_preserves_monetary_facts(env):
+    from core.user_store import UserStore
+    from core.engine.monitor import LiveMonitorEngine
+    from core.money import D
+
+    code = "990885"
+    client = _client()
+    headers = _login(client, "alice", "alice-pass-123")
+    store = UserStore("alice")
+    original = {"buy_date": "2024-03-12", "buy_amount": "125.00", "fee_rate": "0",
+                "retry_count": 10, "last_error": "example"}
+    with store.lock:
+        store.save_funds([{"code": code, "name": "示例", "shares": "100", "cost": "1", "total_cost": "100",
+                           "failed_pending_buys": [original, dict(original), {**original, "src": "dca_prediction"},
+                                                   {**original, "buy_amount": "0"}]}])
+    url = f"/api/funds/{code}/failed-buys/retry"
+    rows = client.get(f"/api/funds/{code}/history").json()["history"]
+    tokens = [row["retry_id"] for row in rows if "retry_id" in row]
+    assert len(tokens) == len(set(tokens)) == 2
+    body = {"retry_id": tokens[1]}
+    before = store.funds_file.read_bytes()
+    viewer = _client()
+    readonly = _login(viewer, "viewer", "viewer-pass-123")
+    assert viewer.post(url, headers=readonly, json=body).status_code == 403
+    assert client.post(url, headers=headers, json={**body, "buy_amount": 5}).status_code == 422
+    assert client.post(url, headers=headers, json={"retry_id": "f" * 64}).status_code == 409
+    assert store.funds_file.read_bytes() == before
+    assert client.post(url, headers=headers, json=body).status_code == 200
+    for token in tokens:
+        assert client.post(url, headers=headers, json={"retry_id": token}).status_code == 409
+    # 重开存储后，仍只有原单在等待结算，保留未选择的归档记录。
+    item, = UserStore("alice").load_funds()
+    assert item["total_cost"] == item["shares"] == D("100")
+    assert len(item["failed_pending_buys"]) == 3
+    pending, = item["pending_buys"]
+    assert pending["retry_count"] == 0 and pending["buy_amount"] == original["buy_amount"]
+    assert pending["buy_date"] == original["buy_date"] and pending["last_error"] is None
+    cache = {code: {"actual": {"date": original["buy_date"], "nav": D("1.25")}}}
+    assert LiveMonitorEngine()._settle_pending_buys([item], cache)[1]
+    assert item["total_cost"] == D("225") and item["shares"] == D("200")
+    assert not LiveMonitorEngine()._settle_pending_buys([item], cache)[1]

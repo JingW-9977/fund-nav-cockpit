@@ -9,9 +9,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import HistoryList from './HistoryList'
 
 const apiGet = vi.fn()
+const apiPost = vi.fn()
 vi.mock('../../api/client', () => ({
   api: {
     get: (...args: unknown[]) => apiGet(...args),
+    post: (...args: unknown[]) => apiPost(...args),
   },
   ApiError: class extends Error {
     status: number
@@ -24,6 +26,7 @@ vi.mock('../../api/client', () => ({
 
 beforeEach(() => {
   apiGet.mockReset()
+  apiPost.mockReset()
 })
 afterEach(() => cleanup())
 
@@ -394,4 +397,22 @@ describe('HistoryList', () => {
     expect(screen.getByText('200.00')).toBeTruthy()
     expect(screen.getByText('300.00')).toBeTruthy()
   })
+})
+
+
+it('仅手工失败申购有重试入口，确认后只交回原记录标识并刷新', async () => {
+  const entry = { date: '2024-03-12', type: 'buy', stage: 'failed', pending: true, amount: '125.00' }
+  apiGet.mockResolvedValueOnce({ code: '990885', name: '示例', history: [
+    { ...entry, retry_id: 'a'.repeat(64) }, { ...entry, dca_status: 'unchecked' }, entry,
+  ] }).mockResolvedValue({ code: '990885', name: '示例', history: [] })
+  apiPost.mockResolvedValue({ message: '已放回待结算队列' })
+  const changed = vi.fn()
+  render(<HistoryList code="990885" onChanged={changed} />)
+  fireEvent.click(await screen.findByRole('button', { name: '重试结算' }))
+  expect(apiPost).not.toHaveBeenCalled()
+  fireEvent.click(await screen.findByRole('button', { name: '已核对，重试结算' }))
+  await screen.findByText('已放回待结算队列')
+  expect(apiPost).toHaveBeenCalledWith('/api/funds/990885/failed-buys/retry', { retry_id: 'a'.repeat(64) })
+  expect(changed).toHaveBeenCalledTimes(1)
+  expect(apiGet).toHaveBeenCalledTimes(2)
 })

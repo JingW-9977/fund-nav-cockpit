@@ -1,3 +1,5 @@
+import hashlib
+import json
 import logging
 import uuid
 import time
@@ -95,14 +97,74 @@ def get_fund_detail(code, store):
     return {"fund": fund}
 
 
+def _manual_retry_ids(store, item):
+    """在资金锁内绑定账户、文件版本、归档下标和原单，同日同金额也能逐笔处理。"""
+    from web.services.api_service import funds_revision_of
+
+    failed = rows_of(item, "failed_pending_buys")
+    if not failed:
+        return {}
+    revision = funds_revision_of(store)
+    if not revision or revision == "missing":
+        return {}
+    result = {}
+    for index, entry in enumerate(failed):
+        if entry.get("src") is not None or "original_type" in entry or "raw" in entry:
+            continue
+        day = parse_ymd(entry.get("buy_date"))
+        if day is None or day > now_bjt().date() or stored_decimal(entry.get("buy_amount"), "amount")[0] is None:
+            continue
+        fee = entry.get("fee_rate")
+        if fee is not None and stored_decimal(fee, "fee_rate")[0] is None:
+            continue
+        raw = json.dumps([store.username, item["code"], revision, index, entry], sort_keys=True, default=str)
+        result[id(entry)] = hashlib.sha256(raw.encode()).hexdigest()
+    return result
+
+
+def retry_failed_buy_entry(code, payload, store):
+    """只把原单移回在途。金额、成交日和费率不可由请求改写，份额仍等官方净值结算。"""
+    code = _normalize_code(code)
+    with _funds_lock(store):
+        funds = _load(store)
+        idx, item = get_fund_or_404(funds, code)
+        require_writable_containers(item, "history", "pending_buys", "failed_pending_buys")
+        if sum(canonical_code(row) == code for row in funds) != 1 or cost_order.review_invalid(item):
+            raise HTTPException(status_code=409, detail="持仓记录不完整，先核对持仓")
+        ids = _manual_retry_ids(store, item)
+        failed = rows_of(item, "failed_pending_buys")
+        entry = next((row for row in failed if ids.get(id(row)) == payload.retry_id), None)
+        if entry is None:
+            raise HTTPException(status_code=409, detail="失败记录已变化或无法重试，刷新后重新核对")
+        new_entry = {**entry, "last_error": None, "retry_count": 0}
+        try:
+            funds_schema.checked(funds_schema.PendingBuy, new_entry, what="重试申购")
+        except funds_schema.SchemaWriteError as exc:
+            raise HTTPException(status_code=409, detail="申购记录不完整，无法重试") from exc
+        # 保留原始列表中的隔离条目，写失败时也不提前改变读缓存中的记录。
+        updated = dict(item)
+        updated["failed_pending_buys"] = [row for row in item["failed_pending_buys"] if row is not entry]
+        updated["pending_buys"] = [*item.get("pending_buys", []), new_entry]
+        before = _funds_event_before_token(store)
+        _save(store, [*funds[:idx], updated, *funds[idx + 1:]])
+        invalidate_read_cache(*WRITE_INVALIDATION_KEYS, scope=_scope(store))
+        invalidate_today_snapshot(scope=_scope(store))
+        ticket = _register_funds_event(store, (code,), before)
+    _submit_funds_event(ticket)
+    _await_funds_event(ticket)
+    return {"ok": True, "date": entry["buy_date"], "message": "已放回待结算队列，等待官方净值核对"}
+
+
 def get_fund_history_payload(code, store):
     # v1.9.44 第二批:单基金交易历史的投影段(读 funds + pending/failed 队列归并 + 日期字符串化)。
     # 用显式起止而非 with,是为了不给这段既有逻辑做整体缩进改写(与 dashboard_aggregate 同法);
     # 早退的 400/404 不计阶段 —— 那条路径没有投影可言。
     started = time.perf_counter()
     code = _normalize_code(code)
-    fund_list = _load(store)
-    _, item = get_fund_or_404(fund_list, code)
+    with _funds_lock(store):
+        fund_list = _load(store)
+        _, item = get_fund_or_404(fund_list, code)
+        retry_ids = _manual_retry_ids(store, item)
     # v1.9.23 codex R5-P1:history 为显式 null / 非 list 时 list() 会抛 → 交易历史抽屉 500
     affected = cost_order.affected_sale_ids(item)
     history = [{**row, "cost_review_pending": True} if id(row) in affected else row
@@ -164,6 +226,7 @@ def get_fund_history_payload(code, store):
             "pending": True,
             "amount": pb.get("buy_amount"),
             "origin": buy_origin(pb),
+            **({"retry_id": retry_ids[id(pb)]} if id(pb) in retry_ids else {}),
             # v1.15.3:定投预判的在途也可核对 / 撤销
             **({"dca_status": dca_records.dca_status(pb)} if dca_records.dca_status(pb) else {}),
             **pending_meta(pb, buy_date, failed=id(pb) in failed_buy_ids),

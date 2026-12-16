@@ -4,7 +4,7 @@ from decimal import Decimal
 
 import pytest
 
-from core.config import FUNDS_STATUS_OK
+from tests.store_helpers import FakeStore
 from core.fund_sanitizer import pending_sell_rows
 from core.money import DirtyDecimal
 from core.pending_projection import (
@@ -72,20 +72,6 @@ def _funds():
 
 def _cache():
     return {"005827": {"actual": {"nav": "1.8", "date": "2026-08-21"}}}
-
-
-class _FakeStore:
-    """最小 UserStore 替身:只提供单基金 history 读链要用的表面。"""
-
-    def __init__(self, funds, username="alice"):
-        self._funds = funds
-        self.username = username
-
-    def load_funds(self):
-        return self._funds
-
-    def load_funds_with_status(self):
-        return self._funds, FUNDS_STATUS_OK
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -190,5 +176,5 @@ def test_funds_row_pending_flag_covers_active_sell_or_buy():
 
 def test_history_endpoint_merges_only_one_fund():
     """单基金 history 只覆盖一只基金的在途,不会把别的基金混进来。"""
-    hist = get_fund_history_payload("017730", store=_FakeStore(_funds()))["history"]
+    hist = get_fund_history_payload("017730", store=FakeStore(_funds()))["history"]
     assert [h["date"] for h in hist] == ["2026-08-19"]
