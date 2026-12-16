@@ -36,16 +36,20 @@ _FUND_US_NAV_DAY_CONFIG = {
     # 2026-07-06 kline 对表(平移+1 MAE 全面碾压基准,见模块 docstring);判定器 45 日窗复核
     # (nav_day_mode_probe,same vs next):016452 0.48/1.77、160213 0.51/1.80、539001 0.46/1.84、
     # 050025 0.083/1.03。
-    "016452": {  # 南方纳斯达克100发起(QDII)
+    "016452": {
+        "single_us_market": True,  # 南方纳斯达克100发起(QDII)
         "mode": NAV_DAY_MODE_US_SAME, "changed_at": "2026-07-06T00:00:00Z",
     },
-    "160213": {  # 国泰纳斯达克100指数
+    "160213": {
+        "single_us_market": True,  # 国泰纳斯达克100指数
         "mode": NAV_DAY_MODE_US_SAME, "changed_at": "2026-07-06T00:00:00Z",
     },
-    "539001": {  # 建信纳斯达克100(QDII)A
+    "539001": {
+        "single_us_market": True,  # 建信纳斯达克100(QDII)A
         "mode": NAV_DAY_MODE_US_SAME, "changed_at": "2026-07-06T00:00:00Z",
     },
-    "050025": {  # 博时标普500ETF联接A
+    "050025": {
+        "single_us_market": True,  # 博时标普500ETF联接A
         "mode": NAV_DAY_MODE_US_SAME, "changed_at": "2026-07-06T00:00:00Z",
     },
     # 多腿(M3 白名单)2026-07-06 判定器篮子对表(US 腿两种映射整篮 MAE,same vs next):
@@ -103,6 +107,14 @@ def us_nav_day_mode(fund_code) -> str:
     if not isinstance(config, dict) or config.get("mode") not in NAV_DAY_MODES:
         raise RuntimeError("US NAV-day mode 配置非法")
     return config["mode"]
+
+
+def single_us_market_mode(fund_code) -> str | None:
+    """收益日历只对明确跟踪单一美股市场的产品承接休市。多市场的美股腿仅供估值。"""
+    config = _FUND_US_NAV_DAY_CONFIG.get(fund_code)
+    if isinstance(config, dict) and config.get("single_us_market") is True:
+        return us_nav_day_mode(fund_code)
+    return None
 
 
 def has_explicit_us_nav_day_config(fund_code) -> bool:

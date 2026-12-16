@@ -434,9 +434,12 @@ class TestMonthlyEngine:
         assert _day(result, "2026-03-03")["status"] == DAY_COMPLETE
         late = _day(result, "2026-03-04")
         assert late["status"] == DAY_PENDING and late["pending_codes"] == ["NEW"]
-        # 没有任何已确认持仓的账户不凭空出行
-        assert build_monthly_earnings([], end_day=date(2026, 3, 4),
-                                      unsettled_buys={"NEW": date(2026, 3, 3)})["days"] == []
+        # 仅有在途：买入日无收益，次日起显示待公布，金额不能补零。
+        only = build_monthly_earnings([], end_day=date(2026, 3, 4),
+                                      unsettled_buys={"NEW": date(2026, 3, 3)})
+        assert [row["date"] for row in only["days"]] == [date(2026, 3, 4)]
+        assert only["days"][0]["status"] == DAY_PENDING and only["months"][0]["pnl"] is None
+        assert not build_monthly_earnings([], end_day=date(2026, 3, 4), unsettled_buys={"X": date.min})["days"]
 
     def test_days_without_any_holding_produce_no_rows(self):
         sold = _fund("S", 0, [_buy("2026-03-02", 100), _sell("2026-03-04", 100)])
@@ -914,3 +917,26 @@ class TestEarningsService:
         assert "000003" in fetch[0]["codes"]
         assert "000003" in result["unavailable_codes"]
         assert result["months"][0]["status"] == "partial"
+
+
+def test_only_verified_single_market_can_freeze_holiday(tmp_path, monkeypatch):
+    from core.valuation import nav_alignment
+    code = "990882"
+    fund = _fund(code, 1000, [_buy("2026-04-01", 1000)], name="示例标普全球指数")
+    store = FakeStore([fund], root=tmp_path)
+    monkeypatch.setattr(es, "today_bjt", lambda: date(2026, 4, 8))
+    monkeypatch.setattr(es, "fetch_official_nav_records", lambda *a, **kw: OfficialNavFetch(
+        records_by_code={code: _records(("2026-04-01", "1", {}), ("2026-04-02", "1.02", {}),
+                                       ("2026-04-07", "1.04", {}))}))
+    store.earnings_ledger_file.write_text(json.dumps({
+        "schema": es._LEDGER_SCHEMA, "enabled_from": "2026-04-01", "days": {}}))
+    cfg = {"mode": NAV_DAY_MODE_US_SAME}
+    monkeypatch.setitem(nav_alignment._FUND_US_NAV_DAY_CONFIG, code, cfg)
+    before = es.ledger_fingerprint([fund])
+    es.compute_monthly_earnings(store, [fund], before)
+    assert _ledger(store)["days"] == {"2026-04-02": "20.00"}
+    cfg["single_us_market"] = True
+    assert es.ledger_fingerprint([fund]) != before
+    fund["name"] = "示例改名"
+    es.compute_monthly_earnings(store, [fund], es.ledger_fingerprint([fund]))
+    assert _ledger(store)["days"]["2026-04-03"] == "0.00"
