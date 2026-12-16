@@ -104,7 +104,7 @@ def parse_official_records(records, *, today=None) -> tuple[dict | None, dict]:
     days = [official_window.compact_ymd(row.get("FSRQ")) if isinstance(row, Mapping) else ""
             for row in records]
     if not all(days) or max(days) > limit or days[0] != max(days):
-        return None, {}
+        return None, {"invalid_dates": True}
     window, win_diag = official_window.build_official_window(records)
     # 最新两日用于快照与金额计算。前一日只有涨幅冲突时仍可使用一致的单位净值。
     # 原始窗口仍保留全部日期与诊断，不能因去重选中了某一行而掩盖冲突。
@@ -130,7 +130,7 @@ def parse_official_records(records, *, today=None) -> tuple[dict | None, dict]:
         return None, win_diag
     records = distinct
     if official_window.compact_ymd(records[1]["FSRQ"]) != max(d for d in days if d != latest):
-        return None, win_diag
+        return None, {**win_diag, "invalid_dates": True}
     nav = _strict_nav(records[0]["DWJZ"], "DWJZ")
     ljjz_raw = records[0].get("LJJZ")
     # 累计净值缺失 / 空串仍按旧口径用单位净值兜底;有值但非法(含 `--`)整份拒绝,

@@ -183,9 +183,7 @@ def us_session_in_progress(now_et=None):
 
     v1.10.14 估值列在途展示用(方案 A′):北京 21:30(夏令时;冬令时 22:30)起美股开盘,
     这一场要到次日凌晨才收,`last_closed_us_session` 按设计不会选中它 —— 本 helper 把它
-    单独标出来,只供 `web.services.daily_pnl_service.echo_valuation_override` 的估值列在途
-    分支消费。**当日收益 / 组合预览 / 误差配对一律不读它**,那三条链的「在途绝不选中」语义
-    不变(见 docs/LOGIC.md §十.11)。
+    单独标出来。与估值列、北京零点后的当日预览以及隔夜快照的写入判断共用收盘时钟。
 
     判定 = 工作日 ∧ 09:30 <= 美东时刻 < 当日收盘(收盘时刻同样走 session_schedule,半日盘
     13:00 即算收盘)。与 last_closed_us_session 严格互斥:同一只钟下,要么某日在途、要么

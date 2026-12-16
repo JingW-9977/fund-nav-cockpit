@@ -1105,8 +1105,9 @@ class LiveMonitorEngine:
     @staticmethod
     def _disk_nav_fallback(code, cache):
         cached_val = _cache_actual(cache, code)
-        if cached_val is not None:
-            _NAV_SOURCE.set(official_guard.SOURCE_DISK_FALLBACK)
+        if not official_guard.basic_valid(cached_val, today_bjt()):
+            return None
+        _NAV_SOURCE.set(official_guard.SOURCE_DISK_FALLBACK)
         return cached_val
 
     def _poll_actual_nav(self, code, cache, poll):
@@ -1117,7 +1118,7 @@ class LiveMonitorEngine:
         cached = self._nav_cache.get(code)
         # LRUCache.get 返回 Optional，default 不参与类型推断；显式 or 0 让下游类型确定
         cached_ts = self._nav_cache_ts.get(code, 0) or 0
-        if cached and poll.retry_m is None:
+        if cached and poll.retry_m is None and official_guard.basic_valid(cached, today_bjt()):
             age = now - cached_ts
             if age < self._nav_cache_ttl(cached.get("date")):
                 disk = _cache_actual(cache, code)
@@ -1136,6 +1137,11 @@ class LiveMonitorEngine:
             # v1.13.9 C1:records → actual 的整理逐字搬到 core.engine.official_fetch(周期与官净流共用);
             # 不足 2 条返回 None,与旧 `if len(records) >= 2` 一样落到下面的磁盘回退。
             result, win_diag = official_fetch.parse_official_records(records, today=today_bjt())
+            if result is None and win_diag.get("invalid_dates"):
+                # 与原短周期一致，只缓存重试时刻，不复用错误的价格与日期。
+                poll.retry_m = monotonic() + self._NAV_CACHE_TTL_STALE
+                logger.warning("官净日期无效或顺序异常(%s)，保留可信旧值", code)
+                return self._disk_nav_fallback(code, cache)
             if result is None and win_diag.get("unusable"):
                 unusable = tuple(win_diag["unusable"])
                 if self._nav_window_unusable_logged.get(code) != unusable:

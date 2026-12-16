@@ -16,7 +16,7 @@ def _bjt(text):
 def _records(nav_date):
     return [
         {"FSRQ": nav_date, "DWJZ": "1.1000", "LJJZ": "1.1000", "JZZZL": "0.50"},
-        {"FSRQ": "2026-01-05", "DWJZ": "1.0945", "LJJZ": "1.0945", "JZZZL": "0.10"},
+        {"FSRQ": "2024-01-05", "DWJZ": "1.0945", "LJJZ": "1.0945", "JZZZL": "0.10"},
     ]
 
 
@@ -35,6 +35,7 @@ def fetch_log(monkeypatch):
 
 def _at(monkeypatch, text):
     monkeypatch.setattr(monitor_mod, "_now_bjt", lambda: _bjt(text))
+    monkeypatch.setattr(monitor_mod, "today_bjt", lambda: _bjt(text).date())
 
 
 class TestLatestPublishableNavDate:
@@ -108,8 +109,6 @@ class TestNavCacheTtl:
         ("2024-06-30 12:00", "2024-06-28"),   # 半年末逢周末:自然日净值随时可能到
         ("2026-10-12 15:30", "2026-10-09"),   # 收盘后当日净值随时可能到
         ("2026-10-13 10:00", "2026-10-09"),   # 上一交易日净值还没到(晚披露 / QDII)
-        ("2026-10-12 21:00", "2026-10-13"),   # 晚于今天的异常日期不算已出
-        ("2026-10-12 21:00", ""),             # 缺日期
     ])
     def test_older_nav_waits_with_short_ttl(self, monkeypatch, fetch_log, now, nav_date):
         _at(monkeypatch, now)
@@ -119,6 +118,24 @@ class TestNavCacheTtl:
         eng._nav_cache_ts["000001"] = time.time() - 301
         eng.get_actual_nav("000001")
         assert fetch_log["calls"] == ["000001"]                # 过 5 分钟重抓等新值
+
+    @pytest.mark.parametrize("bad_day", ["", "2026-10-13", "2026x10x09"])
+    def test_bad_date_throttles_without_caching_or_overwriting(self, monkeypatch, fetch_log, bad_day):
+        _at(monkeypatch, "2026-10-12 21:00")
+        now = 0
+        monkeypatch.setattr(monitor_mod, "monotonic", lambda: now)
+        engine = LiveMonitorEngine()
+        code = "990889"
+        fetch_log["nav_dates"][code] = bad_day
+        old = {"date": "2026-10-09", "nav": "1.02"}
+        assert engine.get_actual_nav(code, {code: {"actual": old}}) is old
+        assert engine._nav_cache.get(code) is None
+        now = 299
+        assert engine.get_actual_nav(code) is None and fetch_log["calls"] == [code]
+        now = 301
+        fetch_log["nav_dates"][code] = "2026-10-12"
+        assert engine.get_actual_nav(code)["date"] == "2026-10-12"
+        assert fetch_log["calls"] == [code, code]
 
 
 class TestCacheCapacity:
