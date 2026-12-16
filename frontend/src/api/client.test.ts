@@ -146,6 +146,23 @@ describe('写请求去重标识(v1.14.3)', () => {
   })
 })
 
+it('同一账户能下载原始文件，普通页面响应不作为附件交付', async () => {
+  const { observeAccount } = await import('./sessionLifecycle')
+  observeAccount('demo_a')
+  const filename = '持仓 12.csv'
+  const headers = {
+    'X-FC-Account': 'demo_a',
+    'Content-Disposition': "attachment; filename=\"demo.csv\"; filename*=UTF-8''" + encodeURIComponent(filename),
+  }
+  const send = vi.fn()
+    .mockResolvedValueOnce(new Response('test-data', { headers }))
+    .mockResolvedValueOnce(new Response('<html></html>'))
+  vi.stubGlobal('fetch', send)
+  const result = await api.download('/api/export/positions.csv')
+  expect(result.name).toBe(filename)
+  expect(await result.blob.text()).toBe('test-data')
+  await expect(api.download('/api/backup/download')).rejects.toThrow('下载响应无法确认')
+})
 
 it('写请求和导出都绑定本页账户，切换账户后不交付下载内容', async () => {
   const { observeAccount } = await import('./sessionLifecycle')
