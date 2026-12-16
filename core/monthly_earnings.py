@@ -224,7 +224,7 @@ def _expected_nav_days(start: date, end: date) -> set[date]:
     return days
 
 
-def _grid(funds: Sequence[EarningsFund], end_day: date) -> list[date]:
+def _grid(funds: Sequence[EarningsFund], end_day: date, unsettled: Mapping[str, date]) -> list[date]:
     holding_days = [
         step_day
         for fund in funds
@@ -234,6 +234,8 @@ def _grid(funds: Sequence[EarningsFund], end_day: date) -> list[date]:
     # 被顺延的流水按原记录日参与网格：首笔买入记在缺净值日、被顺延到下一官净日时，
     # 受顺延影响的区间同样要出行，不能因网格从生效日才开始而被跳过。
     holding_days.extend(raw for fund in funds for raw, _effective in fund.timeline.adjusted_flows)
+    # 仅有在途申购时也需要买入日作基线。未知日期哨兵只阻止固化，不能拿来生成两千年日历。
+    holding_days.extend(day for day in unsettled.values() if date.min < day < end_day)
     if not holding_days:
         return []
     holding_start = min(holding_days)
@@ -243,7 +245,8 @@ def _grid(funds: Sequence[EarningsFund], end_day: date) -> list[date]:
         for point in fund.nav.points
         if point.day <= end_day
     }
-    expected = _expected_nav_days(holding_start - timedelta(days=_BASELINE_LOOKBACK_DAYS), end_day)
+    baseline_start = date.fromordinal(max(1, holding_start.toordinal() - _BASELINE_LOOKBACK_DAYS))
+    expected = _expected_nav_days(baseline_start, end_day)
     candidates = sorted(nav_days | expected)
     if not candidates:
         return []
@@ -301,7 +304,7 @@ def build_monthly_earnings(
     whole_period = {fund.code: timeline_approximate_reasons(fund.timeline) for fund in usable}
     approximate_seen: dict[str, set[str]] = {}
 
-    grid = _grid(usable, end_day)
+    grid = _grid(usable, end_day, unsettled_buys or {})
     rows: dict[date, dict] = {}
     for previous_day, current_day in zip(grid, grid[1:]):
         if current_day in frozen_days:

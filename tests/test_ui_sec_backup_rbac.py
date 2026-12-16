@@ -138,6 +138,7 @@ def _login(client: TestClient, user: str, pw: str) -> dict:
     assert r.status_code == 200, r.text
     csrf = client.cookies.get("fccsrf")
     assert csrf
+    client.headers["X-FC-Account"] = user
     return {"x-csrf-token": csrf, "origin": "http://testserver"}
 
 

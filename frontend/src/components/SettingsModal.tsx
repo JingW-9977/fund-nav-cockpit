@@ -1,16 +1,12 @@
 import { useRef, useState } from 'react'
-import { isSessionEnding, redirectToLogin, subscribeSessionEnd } from '../api/sessionLifecycle'
+import { api, ApiError } from '../api/client'
+import { isSessionEnding } from '../api/sessionLifecycle'
 import { useAuth } from './AuthContext'
 import Modal from './Modal'
 import { useConfirmDialog } from './useConfirmDialog'
 
 // 数据与设置:CSV 导出 + 账户备份下载与持仓恢复。全部走现成运维端点(ops_routes)。
-// 导出/下载是 GET(带 cookie 的普通链接即可);恢复是 raw body POST,需手动带 CSRF + X-Filename。
-function readCsrf(): string {
-  const m = document.cookie.match(/(?:^|;)\s*fccsrf\s*=\s*([^;]+)/)
-  return m ? decodeURIComponent(m[1]) : ''
-}
-
+// 下载和恢复走同一请求层，提交前绑定本页账户，收到响应后复核。
 const EXPORTS = [
   { href: '/api/export/positions.csv', label: '持仓 CSV' },
   { href: '/api/export/funds.csv', label: '基金 CSV' },
@@ -28,6 +24,25 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
   // 原生 confirm 在 iOS Safari 系统弹窗里 zindex 异常 / 触发 visualViewport resize,
   // 移动端体验割裂;改成同款 .modal-scrim Modal 后视觉与 SettingsModal 一致。
   const { confirm, dialog: confirmDialog } = useConfirmDialog()
+
+  const download = async (path: string) => {
+    setErr(null)
+    try {
+      const { name, blob } = await api.download(path)
+      if (isSessionEnding()) return
+      const url = URL.createObjectURL(blob)
+      try {
+        const link = document.createElement('a')
+        link.download = name
+        link.href = url
+        link.click()
+      } finally {
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      }
+    } catch (error) {
+      if (!isSessionEnding()) setErr(error instanceof Error ? error.message : '下载失败')
+    }
+  }
 
   const onPickFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
@@ -53,40 +68,20 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
     setRestoring(true)
     setMsg(null)
     setErr(null)
-    const controller = new AbortController()
-    const timeoutId = window.setTimeout(() => controller.abort(), 30_000)
-    const unsubscribe = subscribeSessionEnd(() => controller.abort())
     try {
-      const resp = await fetch('/api/backup/upload', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'X-CSRF-Token': readCsrf(), 'X-Filename': encodeURIComponent(file.name) },
-        body: file,
-        signal: controller.signal,
-      })
-      if (resp.status === 401) { redirectToLogin(); return }
-      let body: unknown
-      try {
-        body = await resp.json()
-      } catch (parseError) {
-        if (controller.signal.aborted) throw new DOMException('请求超时', 'AbortError')
-        if (!resp.ok) throw new Error(`恢复失败(${resp.status})`)
-        throw new Error('恢复响应无法确认；请核对当前数据后再操作')
-      }
-      if (controller.signal.aborted) throw new DOMException('请求超时', 'AbortError')
+      const body = await api.uploadBackup(file)
+      if (isSessionEnding()) return
       const result = body && typeof body === 'object' ? body as Record<string, unknown> : null
-      if (!resp.ok) throw new Error(typeof result?.detail === 'string' ? result.detail : `恢复失败(${resp.status})`)
       if (!result || !Number.isInteger(result.fund_count) || (result.fund_count as number) < 0) {
         throw new Error('恢复响应无法确认；请核对当前数据后再操作')
       }
       setMsg(`恢复成功:导入 ${result.fund_count} 只基金，正在更新页面数据。`)
       window.dispatchEvent(new Event('fc:data-restored'))
     } catch (e2) {
-      setErr(controller.signal.aborted || (e2 && typeof e2 === 'object' && 'name' in e2 && e2.name === 'AbortError')
-        ? '恢复请求超时；请核对当前数据后再操作' : e2 instanceof Error ? e2.message : '恢复失败')
+      if (!isSessionEnding()) setErr(e2 instanceof ApiError
+        ? e2.status === 408 ? '恢复请求超时；请核对当前数据后再操作' : e2.message
+        : '恢复响应无法确认；请核对当前数据后再操作')
     } finally {
-      unsubscribe()
-      window.clearTimeout(timeoutId)
       setRestoring(false)
     }
   }
@@ -103,7 +98,8 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
         <h4>导出 CSV</h4>
         <div className="set-links">
           {EXPORTS.map((x) => (
-            <a key={x.href} className="btn btn-sm" href={x.href} download>{x.label}</a>
+            <button key={x.href} type="button" className="btn btn-sm" disabled={restoring}
+              onClick={() => void download(x.href)}>{x.label}</button>
           ))}
         </div>
       </div>
@@ -115,7 +111,8 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
           <h4>账户备份</h4>
           <p className="form-hint">备份包含基金与持仓数据，并归档已有的组合历史和收益日历账本。网页恢复仅导入基金与持仓数据。</p>
           <div className="set-links">
-            <a className="btn btn-sm" href="/api/backup/download" download>下载备份(.zip)</a>
+            <button type="button" className="btn btn-sm" disabled={restoring}
+              onClick={() => void download('/api/backup/download')}>下载备份(.zip)</button>
             <button className="btn btn-sm" onClick={() => fileRef.current?.click()} disabled={restoring}>
               {restoring ? '恢复中…' : '从备份恢复持仓…'}
             </button>
@@ -128,9 +125,9 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
             />
           </div>
           {msg ? <div className="form-hint down">{msg}</div> : null}
-          {err ? <div className="form-error">{err}</div> : null}
         </div>
       ) : null}
+      {err ? <div className="form-error" role="alert">{err}</div> : null}
     </Modal>
     {/* v1.6.8 P1-3:useConfirmDialog 渲染插槽 — DOM source order 在 SettingsModal Modal 之后,
         同 z-index=30 但盖到上面;onClose 走自己的 resolve(false) 不影响 SettingsModal。 */}

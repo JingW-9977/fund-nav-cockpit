@@ -20,7 +20,7 @@
       (那发生在任何 fixture 之前,连事后基线都晚了)。
 
 ★ R9 的解法不是继续列写函数,而是**把可写运行时根整个挪走**:
-  `pytest_configure`(在**收集之前**跑)把 `core.config.DATA_DIR` 指到一个进程级
+  `pytest_configure`(在**收集之前**跑)把纯路径模块与 `core.config.DATA_DIR` 都指到一个进程级
   临时目录。所有可写路径都已收敛成「从 DATA_DIR 派生」(R9 顺手把 auth / audit /
   snapshot 三处各自算 `__file__ / "data"` 的重复根定义也收了),所以改一处即可。
   常量在 import 期求值 —— 而 import 发生在收集期,晚于 `pytest_configure`,时序成立。
@@ -47,7 +47,7 @@ _TMP_DATA_ROOT: "tempfile.TemporaryDirectory | None" = None
 def _redirect_data_root() -> Path:
     """把 `core.config` 的可写根指到临时目录。
 
-    只改 `core.config` 四个模块属性(三个路径常量 + FUNDS_LOCK,后者见下方 R10 注):
+    先设 runtime_paths.DATA_DIR，再重定向 core.config 的三个路径常量和 FUNDS_LOCK。
     其余可写路径要么在 import 期从 DATA_DIR 派生(`nav_confirm_log` / `anchor_resolver` /
     `auth` / `audit` / `snapshot_service` / `promote_shadow_anchors`),要么每次调用现算
     (`user_store` / `anchor_overrides` / `migrate_multi_user` / `page_routes` readyz)。
@@ -57,11 +57,13 @@ def _redirect_data_root() -> Path:
     _TMP_DATA_ROOT = tempfile.TemporaryDirectory(prefix="fc-test-data-")
     root = Path(_TMP_DATA_ROOT.name)
 
+    from core import runtime_paths
+    runtime_paths.DATA_DIR = root  # 离线账本工具也走临时根，且无需加载运行时配置。
     from core import config
     config.DATA_DIR = root
     config.CACHE_FILE = root / "quant_engine_cache.json"
     config.FUNDS_FILE = root / "funds.json"
-    # ★ v1.9.23 codex R10-P1#4:FUNDS_LOCK 在 core.config **import 期**就用真实路径
+    # 如 config 早于重定向导入，FUNDS_LOCK 可能已经用真实路径
     # 构造好了(`_InterProcessRLock` 惰性开文件:每次取锁 open(self._lock_path, "a+b"),
     # 会**创建/清空**真实 `data/funds.json.lock`,还可能与本机正跑着的服务争锁)。
     # 只改三个路径常量不重建锁,「全部可写路径落 tmp」就不成立 —— 而事后审计恰好
@@ -116,7 +118,7 @@ def _assert_not_real_data(path) -> None:
 
 @pytest.fixture(scope="session", autouse=True)
 def _block_writes_to_real_data_dir():
-    """钩住三个「会动磁盘」的入口。
+    """钩住「会动磁盘」的入口。
 
     `save_funds_at` 必须单独钩:它**先轮转 `.bak` / `.bak.1` 再**调 JSON 写原语
     (`core/config.py` 里 backup 段在 `save_json_file` 之前),只钩写原语的话,
@@ -124,6 +126,15 @@ def _block_writes_to_real_data_dir():
     """
     from core import config
     from web.services import snapshot_service
+
+    from core.valuation import ledger_v3
+
+    # 两种账本布局都会在写入前经过布局锁，锁本身也会创建文件。
+    real_layout_guard = ledger_v3.layout_guard
+
+    def guarded_layout(path):
+        _assert_not_real_data(path)
+        return real_layout_guard(path)
 
     real_atomic = config._atomic_write_json
     real_save_history = snapshot_service._save_history
@@ -143,12 +154,14 @@ def _block_writes_to_real_data_dir():
         _assert_not_real_data(funds_file)      # 在备份轮转**之前**
         return real_save_funds_at(funds_file, fl)
 
+    ledger_v3.layout_guard = guarded_layout
     config._atomic_write_json = guarded_atomic
     config.save_funds_at = guarded_save_funds_at
     snapshot_service._save_history = guarded_save_history
     try:
         yield
     finally:
+        ledger_v3.layout_guard = real_layout_guard
         config._atomic_write_json = real_atomic
         config.save_funds_at = real_save_funds_at
         snapshot_service._save_history = real_save_history

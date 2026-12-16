@@ -30,6 +30,8 @@ class _Client:
 
 class _Req:
     def __init__(self, path: str = "/api/funds", token: str | None = None, csrf: str | None = None):
+        self.scope = {}
+        self.method = "GET"
         self.state = State()
         self.url = _URL(path=path)
         self.client = _Client()

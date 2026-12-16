@@ -81,8 +81,13 @@ class TestDecide:
             got = og.decide(baseline, _act("2026-10-29"), from_network=True, today=TODAY)
             assert not got.accept, baseline
 
-    def test_unparseable_dates_keep_today_behaviour(self):
-        assert og.decide(_act("2026-10-30"), _act(""), from_network=True, today=TODAY).reason == "candidate_date_unparseable"
+    @pytest.mark.parametrize("bad", ["", None, "2026x10x30", "2026-10-31", "2026-02-30"])
+    def test_invalid_candidate_cannot_replace_or_initialize(self, bad):
+        for current in (None, _act("2026-10-29")):
+            for network in (True, False):
+                assert not og.decide(current, _act(bad), from_network=network, today=TODAY).accept
+
+    def test_invalid_baseline_can_be_repaired(self):
         assert og.decide(_act(None), _act("2026-10-29"), from_network=False, today=TODAY).reason == "baseline_date_unparseable"
 
 
@@ -124,6 +129,16 @@ class TestApplyOfficialCandidate:
         assert eng._apply_official_candidate(cache, "000001", _act("2026-10-29"), og.SOURCE_NETWORK, TODAY, latest) is False
         assert cache["000001"]["actual"]["date"] == "2026-10-30" and cache["000001"]["actual"]["rate"] is None
         assert "000001" in eng._nav_cache                       # 网络来源的拒绝不动进程缓存
+
+    @pytest.mark.parametrize("candidate", [_act("2026-10-29"), "bad", None])
+    def test_invalid_disk_is_not_forwarded_on_rejection(self, candidate):
+        eng = self._engine()
+        disk = _act("2026-10-31")
+        cache = {"000001": {"actual": disk}}
+        latest = {}
+        assert not eng._apply_official_candidate(cache, "000001", candidate, og.SOURCE_DISK_FALLBACK, TODAY, latest)
+        assert latest == {}
+        assert cache["000001"]["actual"] is disk
 
     def test_network_corrects_future_dated_disk_value(self):
         eng = self._engine()

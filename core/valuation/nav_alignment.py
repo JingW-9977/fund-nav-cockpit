@@ -31,21 +31,26 @@ _FUND_US_NAV_DAY_CONFIG = {
 
 
     "018966": {
+        "single_us_market": True,  # 纳指 100 联接，同日净值已对表。
         "mode": NAV_DAY_MODE_US_SAME, "changed_at": "2026-09-06T00:00:00Z",
     },
     # 2026-07-06 kline 对表(平移+1 MAE 全面碾压基准,见模块 docstring);判定器 45 日窗复核
     # (nav_day_mode_probe,same vs next):016452 0.48/1.77、160213 0.51/1.80、539001 0.46/1.84、
     # 050025 0.083/1.03。
     "016452": {  # 南方纳斯达克100发起(QDII)
+        "single_us_market": True,
         "mode": NAV_DAY_MODE_US_SAME, "changed_at": "2026-07-06T00:00:00Z",
     },
     "160213": {  # 国泰纳斯达克100指数
+        "single_us_market": True,
         "mode": NAV_DAY_MODE_US_SAME, "changed_at": "2026-07-06T00:00:00Z",
     },
     "539001": {  # 建信纳斯达克100(QDII)A
+        "single_us_market": True,
         "mode": NAV_DAY_MODE_US_SAME, "changed_at": "2026-07-06T00:00:00Z",
     },
     "050025": {  # 博时标普500ETF联接A
+        "single_us_market": True,
         "mode": NAV_DAY_MODE_US_SAME, "changed_at": "2026-07-06T00:00:00Z",
     },
     # 多腿(M3 白名单)2026-07-06 判定器篮子对表(US 腿两种映射整篮 MAE,same vs next):
@@ -103,6 +108,14 @@ def us_nav_day_mode(fund_code) -> str:
     if not isinstance(config, dict) or config.get("mode") not in NAV_DAY_MODES:
         raise RuntimeError("US NAV-day mode 配置非法")
     return config["mode"]
+
+
+def single_us_market_mode(fund_code) -> str | None:
+    """收益日历只对明确跟踪单一美股市场的产品承接休市。多市场的美股腿仅供估值。"""
+    config = _FUND_US_NAV_DAY_CONFIG.get(fund_code)
+    if isinstance(config, dict) and config.get("single_us_market") is True:
+        return us_nav_day_mode(fund_code)
+    return None
 
 
 def has_explicit_us_nav_day_config(fund_code) -> bool:
@@ -171,9 +184,7 @@ def us_session_in_progress(now_et=None):
 
     v1.10.14 估值列在途展示用(方案 A′):北京 21:30(夏令时;冬令时 22:30)起美股开盘,
     这一场要到次日凌晨才收,`last_closed_us_session` 按设计不会选中它 —— 本 helper 把它
-    单独标出来,只供 `web.services.daily_pnl_service.echo_valuation_override` 的估值列在途
-    分支消费。**当日收益 / 组合预览 / 误差配对一律不读它**,那三条链的「在途绝不选中」语义
-    不变(见 docs/LOGIC.md §十.11)。
+    单独标出来。与估值列、北京零点后的当日预览以及隔夜快照的写入判断共用收盘时钟。
 
     判定 = 工作日 ∧ 09:30 <= 美东时刻 < 当日收盘(收盘时刻同样走 session_schedule,半日盘
     13:00 即算收盘)。与 last_closed_us_session 严格互斥:同一只钟下,要么某日在途、要么

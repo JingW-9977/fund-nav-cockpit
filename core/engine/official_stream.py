@@ -672,8 +672,6 @@ class OfficialStream:
     def _is_regress(self, st: _CodeState, act) -> bool:
         """调用方持 `_lock`:这次响应的净值日是否比影子已记下的还早(上游回退)。判据与正式流程写回前的日期守卫
         (`official_guard.decide`,来源 = 网络)完全相同:已记下的那份基础有效且候选日期更早 → 不采用。"""
-        if not isinstance(st.last, Mapping):
-            return False
         return not official_guard.decide(st.last, act, from_network=True, today=self._today_date()).accept
 
     def _day_bump(self, wall, key: str, n: int = 1) -> None:
@@ -1033,7 +1031,7 @@ class OfficialStream:
         act = None
         try:
             try:
-                act, _diag = official_fetch.parse_official_records(self._fetch_raw(code, gen))
+                act, _diag = official_fetch.parse_official_records(self._fetch_raw(code, gen), today=self._today_date())
             except Exception as exc:  # noqa: BLE001 — 上游任何异常都按失败退避
                 logger.debug("官净流影子抓取失败 %s: %s", code, exc)
                 act = None
@@ -2736,6 +2734,9 @@ class OfficialStream:
         wm = raw.get("mirror_wm")
         if isinstance(wm, dict) and isinstance(wm.get("d"), str):
             st.mirror_wm = {"d": wm.get("d"), "n": wm.get("n"), "r": wm.get("r")}
+            # 旧文件缺字段仍为未知；同日涨幅暂缺时保留原有不借旧涨幅的判据。
+            if wm.get("basis") in ("nav", "event"):
+                st.mirror_wm["basis"] = wm["basis"]
         st.accepted_ledger = marks("accepted_ledger")
         st.pair_orphans = marks("pair_orphans")
         st.missed_days = marks("missed_days")

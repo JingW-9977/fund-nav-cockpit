@@ -199,7 +199,7 @@ class TestSnapshotHistoryChain:
         assert snaps == []
         assert any("非有限" in r.getMessage() for r in caplog.records)
         # 对照:正常份额照常产点
-        held_ok = [{**held[0], "shares": "100"}]
+        held_ok = [{**held[0], "shares": "100", "total_cost": "100"}]
         snaps_ok = _build_daily_snapshots(held_ok, all_nav, all_ljjz, all_dwjz, "2026-01-01")
         assert [s["market_val"] for s in snaps_ok] == [100.0, 110.0]
 

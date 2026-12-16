@@ -11,7 +11,7 @@ from web.services.snapshot_service import _build_daily_snapshots
 
 
 def _fund(code, name, shares, created, cost=1.0):
-    return {"code": code, "name": name, "shares": shares, "cost": cost, "created": created}
+    return {"code": code, "name": name, "shares": shares, "cost": cost, "total_cost": shares * cost, "created": created}
 
 
 def _nav(codes_dates_vals):
@@ -72,7 +72,7 @@ def test_by_market_manual_override_wins(monkeypatch):
     dates = ["2026-01-01", "2026-01-02"]
     held = [
         # 名不含任何海外关键字 → classify 会判 A股;手动覆盖标成 海外其他
-        {"code": "OD01", "name": "某某优选混合A", "shares": 100, "cost": 1.0,
+        {"code": "OD01", "name": "某某优选混合A", "shares": 100, "cost": 1.0, "total_cost": 100,
          "created": "2026-01-01", "market_group": "海外"},
         _fund("CN01", "华夏中证500ETF联接A", 50, "2026-01-01"),
     ]
@@ -90,9 +90,21 @@ def test_by_market_invalid_override_falls_back(monkeypatch):
     """脏 override(手编 funds.json 写了未知桶名)静默回退按名派生,不产生未知桶。"""
     dates = ["2026-01-01"]
     held = [
-        {"code": "CN02", "name": "华夏中证500ETF联接A", "shares": 100, "cost": 1.0,
+        {"code": "CN02", "name": "华夏中证500ETF联接A", "shares": 100, "cost": 1.0, "total_cost": 100,
          "created": "2026-01-01", "market_group": "port股"},
     ]
     all_nav, all_ljjz, all_dwjz = _nav({"CN02": (dates, [1.0])})
     snaps = _build_daily_snapshots(held, all_nav, all_ljjz, all_dwjz, "2026-01-01")
     assert list(snaps[-1]["by_market"].keys()) == ["A股"]
+
+
+def test_repair_uses_recorded_total_and_decimal_rounding():
+    day = "2026-04-01"
+    fund = _fund("990883", "示例指数", 1000000, day)
+    fund["total_cost"] = "1000049.00500000"
+    inputs = _nav({fund["code"]: ([day], [1.1])})
+    point, = _build_daily_snapshots([fund], *inputs, day)
+    assert point["total_cost"] == point["holding_pnl_cost"] == 1000049.00
+    assert point["pnl_rate"] == 9.9946
+    fund["total_cost"] = None
+    assert _build_daily_snapshots([fund], *inputs, day) == []

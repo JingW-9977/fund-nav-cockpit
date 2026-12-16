@@ -22,6 +22,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _API_FRONTEND_CONTRACTS = {
     "web/schemas.py",
+    "web/auth.py",
+    "web/fund_ops.py",
+    "web/services/fund_service.py",
+    "web/services/daily_pnl_service.py",
+    "web/services/portfolio_returns_service.py",
+    "web/services/earnings_service.py",
     "web/services/api_service.py",
 }
 _TOOLING_FILES = {
@@ -102,7 +108,7 @@ def _normalise_path(raw_path: str) -> str | None:
 
 
 def _is_docs_path(path: str) -> bool:
-    return path.startswith("docs/") or ("/" not in path and path.lower().endswith(".md"))
+    return (path.startswith("docs/") or "/" not in path) and path.lower().endswith(".md")
 
 
 def _classify_one(path: str) -> tuple[bool, bool, bool, bool]:
@@ -112,6 +118,9 @@ def _classify_one(path: str) -> tuple[bool, bool, bool, bool]:
     tooling = False
 
     docs = _is_docs_path(path)
+    if path.startswith("docs/") and not docs:
+        # 计划数据、配置与脚本都可能改变行为，保守覆盖两端。
+        tooling = True
 
     if path.startswith(("core/", "web/", "tests/")):
         backend = True

@@ -5,6 +5,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 
 from core import cache_schema
+from core.timeutil import parse_ymd
 
 SOURCE_PROCESS_CACHE = "process_cache"
 SOURCE_NETWORK = "network"
@@ -31,20 +32,21 @@ def basic_valid(actual, today: date) -> bool:
     """基础有效性:`date` 可解析且不晚于 `today`(北京日期),`nav` 为有限正数。不看 rate / 标签。"""
     if not isinstance(actual, Mapping):
         return False
-    day = cache_schema.normalized_date(actual.get("date"))
-    if day is None or day > today.isoformat():
+    day = parse_ymd(actual.get("date"))
+    if day is None or day > today:
         return False
     return _finite_positive_nav(actual.get("nav"))
 
 
 def decide(current, candidate, *, from_network: bool, today: date) -> GuardDecision:
     """盘上 `current` 与候选 `candidate` → 是否允许写回。"""
+    # 首次抓取、进程命中也要验证，不能等下一份正确净值来纠错。
+    if not basic_valid(candidate, today):
+        return GuardDecision(False, "invalid_candidate")
     if not isinstance(current, Mapping):
         return GuardDecision(True, "no_baseline")
-    cand_day = cache_schema.normalized_date(candidate.get("date")) if isinstance(candidate, Mapping) else None
-    cur_day = cache_schema.normalized_date(current.get("date"))
-    if cand_day is None:
-        return GuardDecision(True, "candidate_date_unparseable")
+    cand_day = parse_ymd(candidate["date"])
+    cur_day = parse_ymd(current.get("date"))
     if cur_day is None:
         return GuardDecision(True, "baseline_date_unparseable")
     if (cand_day == cur_day and not from_network

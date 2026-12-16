@@ -484,3 +484,25 @@ class TestStageMeta:
     def test_failed_entries_keep_the_usual_wording(self):
         meta = pending_stage_meta({"last_error": "x"}, DAY, failed=True, today=date(2026, 8, 20))
         assert (meta["stage_label"], meta["next_action"]) == ("自动结算失败", "核对官方净值与交易日期")
+
+
+def test_settlement_window_ends_today(monkeypatch, fetch):
+    monkeypatch.setattr("core.data.today_bjt", lambda: date(2026, 8, 7))
+    got, sess = fetch(_lsjz([]), _lsjz(_rows(("2026-08-08", "1.25"))))
+    assert got is None and sess.calls[-1]["endDate"] == NEXT
+    sess = _Session(_lsjz(_rows(("2026-08-08", "1.25"))))
+    got = FETCHER.get_settle_nav("990881", "2026-08-08", session=sess)
+    assert got is None and not sess.calls
+
+
+@pytest.mark.parametrize("latest,landing", [("2026-08-08", "20260807"), ("2026-08-07", "20260808")])
+def test_future_quote_or_landing_keeps_both_queues(monkeypatch, latest, landing):
+    monkeypatch.setattr("core.engine.monitor.today_bjt", lambda: date(2026, 8, 7))
+    item = _buy_item("990881", _pending_buy(DAY))
+    item["pending_sells"] = [{"sell_date": DAY, "sell_shares": "1", "old_cost": "1.5", "fee_rate": "0"}]
+    cache = {"990881": {"actual": _act(latest, base_date="2026-08-05")}}
+    prices = {("990881", "20260806"): (landing, D("1.25"))}
+    engine = LiveMonitorEngine()
+    assert engine._settle_pending_buys([item], cache, exact_navs=prices) == ([], False)
+    assert engine._settle_pending_sells([item], cache, exact_navs=prices) == ([], False)
+    assert "history" not in item and item["pending_buys"] and item["pending_sells"]

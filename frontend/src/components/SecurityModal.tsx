@@ -26,6 +26,7 @@ const ACTION_LABELS: Record<string, string> = {
   batch_update_funds: '批量更新基金',
   reorder_funds: '调整排序',
   buy: '买入',
+  retry_failed_buy: '重试申购结算',
   sell: '卖出',
   backup_download: '下载备份',
   backup_upload: '恢复备份',

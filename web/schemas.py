@@ -535,6 +535,11 @@ class SellPayload(BaseModel):
     # core/engine/monitor.py _settle_pending_sells 治本(仅当结算时 shares≈0 才抹 cost)。
 
 
+class RetryFailedBuyPayload(BaseModel):
+    model_config = {"extra": "forbid"}
+    retry_id: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+
+
 class DcaRecordPayload(BaseModel):
     """v1.15.3:定投记录核对 / 撤销 —— 指明哪一天(YYYY-MM-DD)。格式由 core/dca_records 校验。"""
     date: str = Field(..., max_length=32)

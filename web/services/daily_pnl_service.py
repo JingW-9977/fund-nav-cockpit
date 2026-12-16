@@ -30,7 +30,7 @@ from core.valuation import display_evidence, holding_basket, nav_alignment, offi
 from core.valuation import overseas_sessions as osx
 from core.valuation import shadow as valuation_shadow
 from web.decimal_utils import D
-from web.fund_sanitizer import container_entries, history_rows, legacy_pending_sell_row, rows_of
+from web.fund_sanitizer import container_entries, history_rows, legacy_pending_sell_row, pending_sell_rows, rows_of
 from web.services.valuation_semantics import derive_data_status, is_lifecycle_source
 
 _D_ZERO = Decimal("0")
@@ -789,34 +789,7 @@ def _classify_pnl_confidence(row, snapshot_is_today, est_pnl, name=None):
     return "high", "有效盘中估值"
 
 
-def _official_per_share_delta(act, *, nav_override=None):
-    """官方单份日收益；除息/折算日用复权涨幅把现金分红加回。
-
-    ``nav_override`` 是即时卖出的实际成交净值。发生分红时仍保留成交价相对官净的
-    差异，只把从单位净值中除掉的现金分配加回，不能直接拿整日复权收益覆盖成交价。
-    """
-    if not isinstance(act, dict):
-        return None
-    actual_nav = strict_decimal(act.get("nav"))
-    base_nav = strict_decimal(act.get("base_nav"))
-    if actual_nav is None or base_nav is None or actual_nav <= 0 or base_nav <= 0:
-        return None
-    delta = actual_nav - base_nav
-    rate = strict_decimal(act.get("rate")) if act.get("rate") is not None else None
-    distribution_adjustment = _D_ZERO
-    if rate is not None and official_sanity.pnl_rate_basis(act) != "nav":
-        try:
-            implied_pct = delta / base_nav * _D_HUNDRED
-            if abs(implied_pct - rate) > Decimal("0.05"):
-                distribution_adjustment = base_nav * rate / _D_HUNDRED - delta
-        except decimal.DecimalException:
-            return None
-    if nav_override is None:
-        return delta + distribution_adjustment
-    override = strict_decimal(nav_override)
-    if override is None or override <= 0:
-        return None
-    return override - base_nav + distribution_adjustment
+_official_per_share_delta = official_sanity.official_per_share_delta
 
 
 def _locked_snapshot_base_nav(snapshot, act, today_dash, fallback_nav, snap_rate):
@@ -995,7 +968,7 @@ def _compute_position_daily_pnl(code, cache, row, today_ymd, shares, nav, market
                             sell_nav = strict_decimal(history_row.get("nav"))
                             if sold is not None and sold > 0 and sell_nav is not None and sell_nav > 0:
                                 monitor_basis += sold
-                    for pending_sell in rows_of(item, "pending_sells"):
+                    for pending_sell in pending_sell_rows(item):
                         if pending_sell.get("sell_date") == today_dash:
                             sold = strict_decimal(pending_sell.get("sell_shares"))
                             if sold is not None and sold > 0:
@@ -1518,7 +1491,7 @@ def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_ses
         )
         any_value = True
 
-    for pending_sell in rows_of(item, "pending_sells"):
+    for pending_sell in pending_sell_rows(item):
         if pending_sell.get("sell_date") != today_dash:
             continue
         try:
@@ -1555,7 +1528,7 @@ def _build_cleared_today_virtual_position(item, cache, row_map, today_ymd, close
     # /api/portfolio,连带 /api/dashboard(当时还有依赖 portfolio 的 /api/health/data)。
     # 两个变量下面 :899 / :916 还要用,所以是收口取值、不是删掉。
     history = history_rows(item)
-    pending = rows_of(item, "pending_sells")
+    pending = pending_sell_rows(item)
     has_today_sell = (
         any(h.get("type") == "sell" and h.get("date") == today_dash for h in history)
         or any(p.get("sell_date") == today_dash for p in pending)
@@ -1784,7 +1757,7 @@ def _compute_today_realized_sell_drift(fund_list, cache, today_ymd, row_map=None
             if official_ready:
                 off_drift += ss * _official_per_share_delta(act, nav_override=sn)
                 off_any = True
-        for ps in rows_of(item, "pending_sells"):
+        for ps in pending_sell_rows(item):
             if ps.get("sell_date") != today_dash:
                 continue
             try:
@@ -1985,7 +1958,7 @@ def _compute_preview_partial_sell_pnl(positions, fund_list, cache, today_ymd, ro
             )
             or any(
                 s.get("sell_date") == today_dash
-                for s in rows_of(item, "pending_sells")
+                for s in pending_sell_rows(item)
             )
         )
         if not has_today_sell:

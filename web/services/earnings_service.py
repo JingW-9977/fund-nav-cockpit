@@ -55,8 +55,7 @@ from core.pending_projection import active_buy_entries, failed_buy_entries
 from core.portfolio_returns import OfficialNavSeries, build_share_timeline
 from core.timeutil import parse_ymd, today_bjt
 from core.user_store import require_store
-from core.valuation.nav_alignment import us_nav_day_mode
-from core.valuation.regions import classify_region
+from core.valuation.nav_alignment import single_us_market_mode
 from web.observability import bind_observation, start_observation, unbind_observation
 from web.services.official_nav_history import (
     _holding_start,
@@ -153,13 +152,13 @@ def _unsettled_buy_starts(funds: FundViews) -> dict[str, date]:
 
 
 def ledger_fingerprint(funds: FundViews, unsettled_buys: Mapping[str, date] | None = None) -> str:
-    """影响月度收益的原始流水事实(含名称：它决定海外休市规则)。未结算买入只在存在时进入指纹：
-    没有在途买入的账户指纹与此前相同，已有的计算缓存照常可用。"""
+    """指纹包含逐基金休市依据，旧算法缓存自然失效。只有存在未结算买入时才加入其起算日。"""
     rows = [
         {name: fund.get(name) for name in _LEDGER_FIELDS if name in fund}
         for fund in sorted(funds, key=lambda item: item["code"])
     ]
-    facts: dict = {"algorithm": ALGORITHM_VERSION, "rows": rows}
+    facts: dict = {"algorithm": ALGORITHM_VERSION, "rows": rows,
+                   "closure_modes": {row["code"]: single_us_market_mode(row["code"]) for row in rows}}
     if unsettled_buys:
         facts["unsettled_buys"] = {code: day.isoformat() for code, day in sorted(unsettled_buys.items())}
     payload = json.dumps(
@@ -363,7 +362,7 @@ def compute_monthly_earnings(store, funds: FundViews, fingerprint: str, *,
     for fund in funds:
         code = fund["code"]
         nav = nav_by_code.get(code, OfficialNavSeries((), ()))
-        mode = us_nav_day_mode(code) if classify_region(fund.get("name")) == "US" else None
+        mode = single_us_market_mode(code)
         inputs.append(EarningsFund(code, build_share_timeline(fund, nav), nav, mode, code in stale))
     ledger = _load_ledger(store)
     raw = build_monthly_earnings(

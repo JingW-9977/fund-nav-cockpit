@@ -9,7 +9,7 @@ from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parent
 DATA_DIR = PROJECT_DIR / "data"
-DATA_DIR.mkdir(exist_ok=True)
+DATA_DIR.mkdir(mode=0o700, exist_ok=True)
 PID_FILE = DATA_DIR / ".fund_cockpit_web.pid"
 LOG_FILE = DATA_DIR / ".fund_cockpit_web.log"
 
@@ -252,4 +252,5 @@ def main():
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     main()

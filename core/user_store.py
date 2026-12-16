@@ -143,7 +143,7 @@ class UserStore:
         return self.funds_file.exists()
 
     def ensure_dirs(self):
-        self.root.mkdir(parents=True, exist_ok=True)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     # ── funds.json ─────────────────────────────────────────────────────
 
@@ -230,7 +230,7 @@ class UserStore:
         before = money_fact_memo.file_identity(self.user_cache_file)
         config.save_json_file(
             self.user_cache_file,
-            {"_schema_version": USER_CACHE_SCHEMA_VERSION, "funds": funds_map},
+            {"_schema_version": USER_CACHE_SCHEMA_VERSION, "funds": funds_map}, mode=0o600,
         )
         # v1.12.53:仍在调用方持有的用户写锁内，登记新身份下的金额依据字段(首页不必重读)。
         money_fact_memo.note_user_cache_written(self.user_cache_file, before, funds_map)

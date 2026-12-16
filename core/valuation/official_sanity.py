@@ -4,6 +4,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import date as _date, timedelta
 
+from decimal import Decimal, DecimalException
+
+from core.money import strict_decimal
 from core.safe_num import safe_finite
 from core.valuation import official_window
 
@@ -106,6 +109,25 @@ def pnl_rate_basis(act) -> str:
     if event is None:
         return "unknown"
     return "event" if event else "nav"
+
+
+def official_per_share_delta(act, *, nav_override=None):
+    """官方单份日收益。卖出成交价替代单位净值时，仍只加回官净实际除掉的分配。"""
+    if not isinstance(act, Mapping):
+        return None
+    nav = strict_decimal(act.get("nav"))
+    base = strict_decimal(act.get("base_nav"))
+    price = nav if nav_override is None else strict_decimal(nav_override)
+    if nav is None or base is None or price is None or min(nav, base, price) <= 0:
+        return None
+    rate = strict_decimal(act.get("rate"))
+    try:
+        delta = nav - base
+        if rate is not None and pnl_rate_basis(act) != "nav" and abs(delta / base * 100 - rate) > Decimal("0.05"):
+            return price - nav + base * rate / 100
+        return price - base
+    except DecimalException:
+        return None
 
 
 def b1_threshold(act, nav_date: str, window=None) -> float:

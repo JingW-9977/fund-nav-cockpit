@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from core import cache_schema, quant_cache_store, stage_timing
+from core import cache_schema, quant_cache_store, runtime_paths, stage_timing
 from core.funds_schema import classify_fund_row, is_dropped   # funds_schema 不 import config,无环
 from core.money import (
     D as _coerce_decimal,
@@ -45,8 +45,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 
 load_dotenv(BASE_DIR / ".env", override=False)
-DATA_DIR = BASE_DIR / "data"
-DATA_DIR.mkdir(exist_ok=True)
+DATA_DIR = runtime_paths.DATA_DIR
+DATA_DIR.mkdir(mode=0o700, exist_ok=True)
 CACHE_FILE = DATA_DIR / "quant_engine_cache.json"
 # RLock：允许调用方在 with CACHE_LOCK 块里再调 load_cache/save_cache，
 # 消除 load→mutate→save 之间的空窗（否则陈旧快照会覆盖他人的新写入）
@@ -97,7 +97,7 @@ class _InterProcessRLock:
         if self._missing_parent:
             fh = None
             try:
-                Path(self._lock_path).parent.mkdir(parents=True, exist_ok=True)
+                Path(self._lock_path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 fh = open(self._lock_path, "a+b")
                 import fcntl
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
@@ -298,12 +298,31 @@ def chmod_best_effort(path, mode=0o600):
         pass
 
 
+def tighten_rotated_backup(path: Path) -> None:
+    """旧备份已轮转。尽力收紧权限，不跟随符号链接，也不把权限失败当作轮转失败。"""
+    try:
+        path.chmod(0o600, follow_symlinks=False)
+    except (OSError, NotImplementedError) as exc:
+        logger.warning("旧备份权限未能收紧到 0600，轮转已完成 (%s): %s", path.name, exc)
+
+
+def private_opener(path, flags):
+    """账户文件在创建时即限制为当前用户可读写，旧临时文件也先收紧。"""
+    fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _atomic_write_json(file_path, data, *, mode=None):
     p = Path(file_path)
     # 临时文件名带 pid + 随机 token，避免多进程同时写入时互相覆盖 .tmp 导致丢更新
     temp_file = p.with_name(f"{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
-        with temp_file.open("w", encoding="utf-8") as f:
+        with open(temp_file, "w", encoding="utf-8", opener=private_opener if mode else None) as f:
             # 敏感 JSON 在首个字节写入前先收紧临时文件；chmod 失败会直接退出，
             # finally 清理空临时文件，绝不 replace 目标。
             if mode is not None:
@@ -1081,10 +1100,12 @@ def save_funds_at(funds_file, fl):
                     _replace_with_retry(bak1, bak2)
                 except Exception as e:
                     logger.warning("funds 备份轮转失败(.bak→.bak.1): %s", e)
+                else:
+                    tighten_rotated_backup(bak2)
             # current → bak: tmp + fsync + rename,保证 .bak 要么是完整旧版要么不存在
             bak_tmp = bak1.with_name(f"{bak1.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
             try:
-                with funds_file.open("rb") as src, bak_tmp.open("wb") as dst:
+                with funds_file.open("rb") as src, open(bak_tmp, "wb", opener=private_opener) as dst:
                     dst.write(src.read())
                     dst.flush()
                     try:
@@ -1100,7 +1121,7 @@ def save_funds_at(funds_file, fl):
                         pass
         except Exception as e:
             logger.warning("funds 备份失败: %s", e)
-    save_json_file(funds_file, {"_schema_version": FUNDS_SCHEMA_VERSION, "funds": fl})
+    save_json_file(funds_file, {"_schema_version": FUNDS_SCHEMA_VERSION, "funds": fl}, mode=0o600)
 
 
 # v1.10.18 T57:单用户时代的 load_funds() / load_funds_with_status() / save_funds() 全局包装

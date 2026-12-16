@@ -479,7 +479,7 @@ class TestTodaySellPnlAdjUnits:
         """v1.6.63 自审扫同类(同 get_fund_history_payload 的 problem4):pending_sells 混入
         非 dict 脏条目不应 AttributeError 打挂,只计合法 dict 条目。"""
         today = str(today_bjt())  # 被测代码按北京日判定,不能用本机时区 date.today()
-        act = {"base_nav": "1.0000", "nav": "1.1000", "rate": 2.0}
+        act = {"base_nav": "1.0000", "nav": "1.1000", "rate": 2.0, "nav_event": False}
         item = {
             "history": [],
             "pending_sells": ["garbage", None, 42, {"sell_date": today, "sell_shares": "50"}],
@@ -488,3 +488,14 @@ class TestTodaySellPnlAdjUnits:
         # 只有合法 dict 条目计入:actual = 50 ×(1.10 − 1.00),est = 50 × 1.10 × 2.0 / 100
         assert actual == D("50") * (D("1.1000") - D("1.0000"))
         assert est == D("50") * D("1.1000") * D("2.0") / D("100")
+
+
+def test_sell_distribution_uses_same_delta_for_history_and_legacy_pending():
+    day = str(today_bjt())
+    act = {"date": day, "nav": "0.95", "base_nav": "1", "nav_event": True, "rate": "0"}
+    pending = {"sell_date": day, "sell_shares": "100"}
+    item = {"history": [{"date": day, "type": "sell", "nav": "0.96", "shares": "100"}],
+            "pending_sell": pending}
+    assert LiveMonitorEngine._today_sell_pnl_adj(item, act, 0)[0] == D("1")
+    act["nav_event"] = False
+    assert LiveMonitorEngine._today_sell_pnl_adj(item, act, 0)[0] == D("-9")

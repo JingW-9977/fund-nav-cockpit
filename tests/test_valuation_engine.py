@@ -885,6 +885,7 @@ class TestCandidateWinnerV13:
         assert cache["700000"]["pending_estimates"]["20260520"] == old_slot
 
     def test_bond_average_unknown_calendar_year_does_not_open_slot(self, monkeypatch):
+        monkeypatch.setattr("core.engine.monitor.today_bjt", lambda: date(2027, 5, 20))
         eng = LiveMonitorEngine()
         cache = {"700000": {
             "strategy": {"algo_id": "BOND", "anchor": "sh000300", "desc": "债基均值"},
@@ -1423,3 +1424,8 @@ class TestAnchorDayContextConsistencyV1814:
         prices = {"sh000300": {"date": "20260703", "change_pct": 1.2}}
         fit, pair, fx_adj = self._trio(strat, "20260702", prices, self.FX)
         assert fit == 1.2 and pair == ("20260703", "20260703") and fx_adj == (0.0, None)
+
+
+@pytest.mark.parametrize("hour,minute,live", [(12, 59, True), (13, 0, False), (13, 30, False)])
+def test_early_close_matches_inflight_clock(hour, minute, live):
+    assert LiveMonitorEngine._us_in_session(datetime(2026, 12, 24, hour, minute)) is live

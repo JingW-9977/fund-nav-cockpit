@@ -60,7 +60,7 @@ def _login(client: TestClient, user: str, pw: str):
     assert r.status_code == 200, r.text
     csrf = client.cookies.get("fccsrf")
     assert csrf
-    return {"x-csrf-token": csrf, "origin": "http://testserver"}
+    return {"x-csrf-token": csrf, "origin": "http://testserver", "x-fc-account": user}
 
 
 def _client():
@@ -264,3 +264,85 @@ class TestWriteRejectionOnCorruptFunds:
         left = store.load_user_cache()
         assert " 005827 " not in left, "直接删除后原样 key 的 user_cache entry 仍残留(孤儿)"
         assert "017193" in left, "只许清被删基金的 entry,别的不许动"
+
+
+def test_shared_session_refuses_old_tab_before_write_or_download(env):
+    from core.user_store import UserStore
+
+    client = _client()
+    old = _login(client, "alice", "alice-pass-123")
+    current = _login(client, "bob", "bob-pass-1234")
+    assert client.post("/api/funds", headers=current,
+                       json={"code": "990884", "shares": "1", "cost": "1"}).status_code == 200
+    path = UserStore("bob").funds_file
+    before = path.read_bytes()
+    # 旧页拿到新会话的防伪标记也不能写；旧客户端完全不传账户同样拒绝。
+    for expected in (old["x-fc-account"], None):
+        headers = current.copy()
+        if expected:
+            headers["x-fc-account"] = expected
+        else:
+            headers.pop("x-fc-account")
+        calls = [
+            client.delete("/api/funds/990884", headers=headers),
+            client.post("/api/backup/upload", headers={**headers, "x-filename": "demo.json"},
+                        content=b'{"funds":[]}'),
+            client.get("/api/backup/download", headers=headers),
+            client.get("/api/export/funds.csv", headers=headers),
+        ]
+        assert all(r.status_code == 409 and r.headers["X-FC-Account"] == "bob" for r in calls)
+        assert path.read_bytes() == before
+    assert client.get("/api/export/funds.csv", headers=current).status_code == 200
+
+
+def test_retry_failed_buy_requires_fresh_manual_row_and_preserves_monetary_facts(env, monkeypatch):
+    from core.user_store import UserStore
+    from core.engine.monitor import LiveMonitorEngine
+    from core.money import D
+
+    code = "990885"
+    client = _client()
+    headers = _login(client, "alice", "alice-pass-123")
+    store = UserStore("alice")
+    original = {"buy_date": "2024-03-12", "buy_amount": "125.00", "fee_rate": "0",
+                "retry_count": 10, "last_error": "example"}
+    with store.lock:
+        store.save_funds([{"code": code, "name": "示例", "shares": "100", "cost": "1", "total_cost": "100",
+                           "failed_pending_buys": [original, dict(original), {**original, "src": "dca_prediction"},
+                                                   {**original, "buy_amount": "0"}]}])
+    url = f"/api/funds/{code}/failed-buys/retry"
+    rows = client.get(f"/api/funds/{code}/history").json()["history"]
+    tokens = [row["retry_id"] for row in rows if "retry_id" in row]
+    assert len(tokens) == len(set(tokens)) == 2
+    body = {"retry_id": tokens[1]}
+    before = store.funds_file.read_bytes()
+    viewer = _client()
+    readonly = _login(viewer, "viewer", "viewer-pass-123")
+    assert viewer.post(url, headers=readonly, json=body).status_code == 403
+    assert client.post(url, headers=headers, json={**body, "buy_amount": 5}).status_code == 422
+    audits = []
+    monkeypatch.setattr("web.routes.fund_routes.audit", lambda user, action, details, **kwargs:
+                        audits.append((action, details, kwargs.get("ok", True))))
+    stale = client.post(url, headers=headers, json={"retry_id": "f" * 64})
+    assert stale.status_code == 409
+    assert audits[-1][0] == "retry_failed_buy" and not audits[-1][2]
+    assert audits[-1][1]["error"] == stale.json()["detail"]
+    missing = client.post("/api/funds/990887/failed-buys/retry", headers=headers, json=body)
+    assert missing.status_code == 404
+    assert audits[-1][1]["error"] == missing.json()["detail"] != stale.json()["detail"]
+    assert store.funds_file.read_bytes() == before
+    assert client.post(url, headers=headers, json=body).status_code == 200
+    assert audits[-1][2] and "error" not in audits[-1][1]
+    for token in tokens:
+        assert client.post(url, headers=headers, json={"retry_id": token}).status_code == 409
+    # 重开存储后，仍只有原单在等待结算，保留未选择的归档记录。
+    item, = UserStore("alice").load_funds()
+    assert item["total_cost"] == item["shares"] == D("100")
+    assert len(item["failed_pending_buys"]) == 3
+    pending, = item["pending_buys"]
+    assert pending["retry_count"] == 0 and pending["buy_amount"] == original["buy_amount"]
+    assert pending["buy_date"] == original["buy_date"] and pending["last_error"] is None
+    cache = {code: {"actual": {"date": original["buy_date"], "nav": D("1.25")}}}
+    assert LiveMonitorEngine()._settle_pending_buys([item], cache)[1]
+    assert item["total_cost"] == D("225") and item["shares"] == D("200")
+    assert not LiveMonitorEngine()._settle_pending_buys([item], cache)[1]

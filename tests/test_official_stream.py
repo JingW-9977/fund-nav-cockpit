@@ -4082,3 +4082,28 @@ class TestExpiredDiskActual:
         assert h3.stream._persist(h3.gen, final=True)
         after = json.loads(osm.shadow_file_path().read_text(encoding="utf-8"))["codes"][CODE]
         assert (after["noticed"], after["reported"]) == (before["noticed"], before["reported"])
+
+
+@pytest.mark.parametrize("basis", ["nav", "event", None, "invalid"])
+def test_mirror_basis_survives_restart(basis):
+    day = "2026-10-12"
+    act = {"date": day, "base_date": "2026-10-09", "nav": 1.01, "base_nav": 1.0,
+           "rate": 5.0, "nav_event": False}
+    previous = {"last_seen_date": act["base_date"], "last_seen_nav": 1.0, "events": []}
+    mirror = ncl.plan_events({CODE: previous}, {CODE: act}, day).baseline[CODE]
+    state = osm._CodeState(baseline_done=True, mirror_wm=osm._mirror_wm(mirror))
+    state.base_ledger_sigs = {osm._sig(e) for e in mirror["events"]}
+    if basis is None:
+        state.mirror_wm.pop("basis")
+    else:
+        state.mirror_wm["basis"] = basis
+    saved = json.loads(json.dumps(osm.OfficialStream._state_extra(state)))
+    restored = osm._CodeState()
+    osm.OfficialStream._install_extra(restored, saved, 0, 0)
+    rebuilt = osm.OfficialStream()._rebuild_mirror(CODE, mirror, restored)
+    assert rebuilt.get("last_seen_basis") == (basis if basis in ("nav", "event") else None)
+    if basis == "nav":
+        # 同日上游撤掉涨幅和事件标记，不能把已经排除的异常涨幅重新借回来。
+        partial = {**act, "rate": None}
+        partial.pop("nav_event")
+        assert ncl.plan_events({CODE: rebuilt}, {CODE: partial}, day).appended == 0

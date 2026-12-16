@@ -719,7 +719,7 @@ def settle_wait_reason(today: str, trade_day: str, nav_day: str) -> str | None:
     """按北京日期和已知官净日判断是否尚未到结算窗，日期均为 YYYYMMDD。"""
     if today <= trade_day:
         return "trade_day"
-    if nav_day and nav_day < trade_day:
+    if nav_day and (nav_day < trade_day or nav_day > today):
         return "nav_day"
     return None
 
@@ -1105,8 +1105,9 @@ class LiveMonitorEngine:
     @staticmethod
     def _disk_nav_fallback(code, cache):
         cached_val = _cache_actual(cache, code)
-        if cached_val is not None:
-            _NAV_SOURCE.set(official_guard.SOURCE_DISK_FALLBACK)
+        if not official_guard.basic_valid(cached_val, today_bjt()):
+            return None
+        _NAV_SOURCE.set(official_guard.SOURCE_DISK_FALLBACK)
         return cached_val
 
     def _poll_actual_nav(self, code, cache, poll):
@@ -1117,7 +1118,7 @@ class LiveMonitorEngine:
         cached = self._nav_cache.get(code)
         # LRUCache.get 返回 Optional，default 不参与类型推断；显式 or 0 让下游类型确定
         cached_ts = self._nav_cache_ts.get(code, 0) or 0
-        if cached and poll.retry_m is None:
+        if cached and poll.retry_m is None and official_guard.basic_valid(cached, today_bjt()):
             age = now - cached_ts
             if age < self._nav_cache_ttl(cached.get("date")):
                 disk = _cache_actual(cache, code)
@@ -1135,7 +1136,12 @@ class LiveMonitorEngine:
             records = FETCHER.get_nav_raw(code, page_size=3)
             # v1.13.9 C1:records → actual 的整理逐字搬到 core.engine.official_fetch(周期与官净流共用);
             # 不足 2 条返回 None,与旧 `if len(records) >= 2` 一样落到下面的磁盘回退。
-            result, win_diag = official_fetch.parse_official_records(records)
+            result, win_diag = official_fetch.parse_official_records(records, today=today_bjt())
+            if result is None and win_diag.get("invalid_dates"):
+                # 与原短周期一致，只缓存重试时刻，不复用错误的价格与日期。
+                poll.retry_m = monotonic() + self._NAV_CACHE_TTL_STALE
+                logger.warning("官净日期无效或顺序异常(%s)，保留可信旧值", code)
+                return self._disk_nav_fallback(code, cache)
             if result is None and win_diag.get("unusable"):
                 unusable = tuple(win_diag["unusable"])
                 if self._nav_window_unusable_logged.get(code) != unusable:
@@ -1194,7 +1200,7 @@ class LiveMonitorEngine:
         current = entry.get("actual")
         # 缺涨幅时网络历史窗口允许借同一份盘上最新涨幅，保留刚补全的历史标签。
         merged_disk = (source == official_guard.SOURCE_DISK_FALLBACK
-                       and official_fetch.same_nav_with_rate(current, act)
+                       and isinstance(act, Mapping) and official_fetch.same_nav_with_rate(current, act)
                        and current.get("rate") == act.get("rate"))
         decision = official_guard.decide(
             current, act, from_network=source == official_guard.SOURCE_NETWORK or merged_disk, today=today,
@@ -1204,7 +1210,7 @@ class LiveMonitorEngine:
             latest_acts[code] = act
             return True
         key = (
-            cache_schema.normalized_date(act.get("date")),
+            cache_schema.normalized_date(act.get("date")) if isinstance(act, Mapping) else None,
             cache_schema.normalized_date(current.get("date")) if isinstance(current, Mapping) else None,
             decision.reason,
         )
@@ -1218,7 +1224,7 @@ class LiveMonitorEngine:
             self._nav_cache.discard(code)
             self._nav_cache_ts.discard(code)
         kept = _cache_actual(cache, code)
-        if kept is not None:
+        if official_guard.basic_valid(kept, today):
             latest_acts[code] = kept
         return False
 
@@ -1247,7 +1253,8 @@ class LiveMonitorEngine:
             v = exact_navs.get((code, sell_date))
             if isinstance(v, tuple):
                 nav_day, nav = v
-                if isinstance(nav_day, str) and len(nav_day) == 8 and nav_day.isdigit() and nav_day >= sell_date:
+                if (isinstance(nav_day, str) and len(nav_day) == 8 and parse_ymd(nav_day) is not None
+                        and sell_date <= nav_day <= nav_date):
                     return D(nav), nav_day
             elif v is not None:
                 return D(v), sell_date
@@ -3591,12 +3598,8 @@ class LiveMonitorEngine:
 
     @staticmethod
     def _us_in_session(now_us=None):
-        """美东当前是否在常规交易时段(09:30~16:00)。纯钟点判定,不含假日(假日由
-        _us_has_today_quote 排)。用于「隔夜盘是否已收盘」:盘中(尤其北京凌晨 00:00~04:00,
-        美东 12:00~16:00)该笔尚未定盘,不能当今晨快照存盘(codex P2)。now_us 可注入(测试用)。
-        """
-        now_us = now_us or _us_now_aware()
-        return "0930" <= now_us.strftime("%H%M") < "1600"
+        """与估值列共用美股场次时钟，含半日市；假日另由报价日期判断。"""
+        return nav_alignment.us_session_in_progress(now_us or _us_now_aware()) is not None
 
     @staticmethod
     def _is_overnight_carry_window(us_is_trading, us_in_session, now_bjt=None):
@@ -5206,7 +5209,7 @@ class LiveMonitorEngine:
         金额全程 Decimal；est_rate 是 float（百分比），参与 Decimal 运算时先转 Decimal。
         """
         today_str = str(today_bjt())
-        base_nav = D(act["base_nav"])
+        delta = official_sanity.official_per_share_delta(act)
         nav_now = D(act["nav"])
         est_rate_d = D(est_rate)
         add_actual = _D_ZERO
@@ -5218,17 +5221,20 @@ class LiveMonitorEngine:
             if h.get("type") == "sell" and h.get("date") == today_str and h.get("nav") is not None and h.get("shares") is not None:
                 sh = D(h["shares"])
                 nv = D(h["nav"])
-                add_actual += sh * (nv - base_nav)
+                sold_delta = official_sanity.official_per_share_delta(act, nav_override=nv)
+                if sold_delta is not None:
+                    add_actual += sh * sold_delta
                 add_est += sh * nv * est_rate_d / _D_HUNDRED
         # v1.6.63 自审扫同类(同 get_fund_history_payload 的 problem4):pending_sells 可能
         # 混入非 dict 脏条目(跨版本写错,LOGIC.md 已承认、_settle_pending_sells 会前置归档
         # failed_pending);无守门 ps.get() 会 AttributeError 打挂当日卖出收益补偿。
         # v1.9.23 codex R3:原先的 `isinstance(ps, dict)` 只挡条目、挡不住**容器**类型,
         # 判据统一交给 rows_of(条目 + 容器两层一起挡,与全库同源)。
-        for ps in fund_sanitizer.rows_of(item, fund_sanitizer.FIELD_PENDING_SELLS):
+        for ps in fund_sanitizer.pending_sell_rows(item):
             if ps.get("sell_date") == today_str and ps.get("sell_shares") is not None:
                 sh = D(ps["sell_shares"])
-                add_actual += sh * (nav_now - base_nav)
+                if delta is not None:
+                    add_actual += sh * delta
                 add_est += sh * nav_now * est_rate_d / _D_HUNDRED
         return add_actual, add_est
 
@@ -5269,7 +5275,7 @@ class LiveMonitorEngine:
                 ):
                     entry.pop(field, None)
         act = entry.get("actual")
-        if not act:
+        if not official_guard.basic_valid(act, today_bjt()):
             return None
         fx_rates = candidates.bind_session_fx(
             entry, prices, fx_rates,
@@ -7058,14 +7064,14 @@ class LiveMonitorEngine:
             return None
         act = vr.actual
         act_nav = D(act["nav"])
-        act_base_nav = D(act["base_nav"])
         est_rate_d = D(vr.est_rate)
         total_cost, _total_why = holding_total_cost(item)
         if total_cost is None:
             total_cost = _D_ZERO
         market_val = shares * act_nav if shares else _D_ZERO
         daily_est_pnl = shares * act_nav * est_rate_d / _D_HUNDRED if shares else _D_ZERO
-        daily_actual_pnl = shares * (act_nav - act_base_nav) if shares else _D_ZERO
+        delta = official_sanity.official_per_share_delta(act)
+        daily_actual_pnl = shares * delta if shares and delta is not None else _D_ZERO
         adj_actual, adj_est = self._today_sell_pnl_adj(item, act, vr.est_rate)
         daily_est_pnl += adj_est
         daily_actual_pnl += adj_actual
@@ -7400,14 +7406,14 @@ class LiveMonitorEngine:
         act = entry.get("actual") if isinstance(entry, dict) else None
         act = act if isinstance(act, dict) else {}
         nav = D(act.get("nav")) if act.get("nav") is not None else None
-        base_nav = D(act.get("base_nav")) if act.get("base_nav") is not None else None
+        delta = official_sanity.official_per_share_delta(act)
         # Decimal 乘法在 Emax 之外抛 decimal.Overflow(ArithmeticError):份额本身极端(如 1e999999)时
         # 这里也算不出 —— 市值 / 盈亏按 0,行仍要出(success=False 明示),不把它再抛回隔离层。
         try:
             market_val = shares * nav if (shares and nav is not None) else _D_ZERO
             cost_total = stored_total_cost if stored_total_cost is not None else _D_ZERO
             daily_actual_pnl = (
-                shares * (nav - base_nav) if (shares and nav is not None and base_nav is not None) else _D_ZERO
+                shares * delta if shares and delta is not None else _D_ZERO
             )
         except ArithmeticError:
             market_val = cost_total = daily_actual_pnl = _D_ZERO

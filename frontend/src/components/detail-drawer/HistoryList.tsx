@@ -51,6 +51,7 @@ interface HistoryItem {
   order_date_inferred?: boolean
   expected_trade_date?: string | null
   stage?: 'waiting_nav' | 'retrying' | 'failed'
+  retry_id?: string
   stage_label?: string
   next_action?: string
   /** v1.14.3:原定成交日。有值 = 那天这只基金没有净值，结算顺延到 date(其后最早的净值日)。 */
@@ -145,6 +146,31 @@ export default function HistoryList({
       setDcaBusy(null)
     }
   }
+  const retryBuy = async (row: HistoryItem) => {
+    if (!row.retry_id || !canWrite || dcaBusy || loading || error || data?.code !== code) return
+    const ok = await confirm({
+      title: '重试申购结算',
+      msg: `${data.name}（${code}）${row.date} 申购 ¥${mm(fmtNum(row.amount, 2))}。已核对实际扣款且没有另行补录？确认后只重新核对官方净值，不会再次下单。`,
+      confirmLabel: '已核对，重试结算',
+    })
+    if (!ok) return
+    setDcaBusy(row.retry_id)
+    setDcaNote(null)
+    try {
+      const result = await api.post<{ message: string }>(`/api/funds/${code}/failed-buys/retry`, { retry_id: row.retry_id })
+      setDcaNote({ text: result.message })
+      onChanged?.()
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 401)) {
+        setDcaNote({ text: e instanceof ApiError && e.status === 409 ? e.message : '重试结果未确认，核对最新交易记录后再操作' })
+      }
+    } finally {
+      setDcaBusy(null)
+      setLoading(true)
+      retry()
+    }
+  }
+
   if (loading && !data) return <p className="drawer-empty">加载交易记录…</p>
   if (error && !data) {
     return (
@@ -237,6 +263,10 @@ export default function HistoryList({
                     ) : h.type === 'buy' ? '✓ 买入' : '✓ 卖出'}
                     {h.type === 'sell' && h.cost_review_pending ? (
                       <div className="dca-check"><span className="tag tag-pending">卖出收益待核对</span></div>
+                    ) : null}
+                    {canWrite && h.pending && h.type === 'buy' && h.stage === 'failed' && h.retry_id && !h.dca_status ? (
+                      <button type="button" className="acc-chip" disabled={pendingRead || dcaBusy !== null || data?.code !== code}
+                        onClick={() => void retryBuy(h)}>重试结算</button>
                     ) : null}
                     {h.dca_status ? (
                       <div className="dca-check" title="定投是系统按净值或交易日自动记下的，公布净值不能证明那天真的扣了款">
