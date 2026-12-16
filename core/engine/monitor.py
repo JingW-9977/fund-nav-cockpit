@@ -719,7 +719,7 @@ def settle_wait_reason(today: str, trade_day: str, nav_day: str) -> str | None:
     """按北京日期和已知官净日判断是否尚未到结算窗，日期均为 YYYYMMDD。"""
     if today <= trade_day:
         return "trade_day"
-    if nav_day and nav_day < trade_day:
+    if nav_day and (nav_day < trade_day or nav_day > today):
         return "nav_day"
     return None
 
@@ -1135,7 +1135,7 @@ class LiveMonitorEngine:
             records = FETCHER.get_nav_raw(code, page_size=3)
             # v1.13.9 C1:records → actual 的整理逐字搬到 core.engine.official_fetch(周期与官净流共用);
             # 不足 2 条返回 None,与旧 `if len(records) >= 2` 一样落到下面的磁盘回退。
-            result, win_diag = official_fetch.parse_official_records(records)
+            result, win_diag = official_fetch.parse_official_records(records, today=today_bjt())
             if result is None and win_diag.get("unusable"):
                 unusable = tuple(win_diag["unusable"])
                 if self._nav_window_unusable_logged.get(code) != unusable:
@@ -1247,7 +1247,8 @@ class LiveMonitorEngine:
             v = exact_navs.get((code, sell_date))
             if isinstance(v, tuple):
                 nav_day, nav = v
-                if isinstance(nav_day, str) and len(nav_day) == 8 and nav_day.isdigit() and nav_day >= sell_date:
+                if (isinstance(nav_day, str) and len(nav_day) == 8 and parse_ymd(nav_day) is not None
+                        and sell_date <= nav_day <= nav_date):
                     return D(nav), nav_day
             elif v is not None:
                 return D(v), sell_date
@@ -3591,12 +3592,8 @@ class LiveMonitorEngine:
 
     @staticmethod
     def _us_in_session(now_us=None):
-        """美东当前是否在常规交易时段(09:30~16:00)。纯钟点判定,不含假日(假日由
-        _us_has_today_quote 排)。用于「隔夜盘是否已收盘」:盘中(尤其北京凌晨 00:00~04:00,
-        美东 12:00~16:00)该笔尚未定盘,不能当今晨快照存盘(codex P2)。now_us 可注入(测试用)。
-        """
-        now_us = now_us or _us_now_aware()
-        return "0930" <= now_us.strftime("%H%M") < "1600"
+        """与估值列共用美股场次时钟，含半日市；假日另由报价日期判断。"""
+        return nav_alignment.us_session_in_progress(now_us or _us_now_aware()) is not None
 
     @staticmethod
     def _is_overnight_carry_window(us_is_trading, us_in_session, now_bjt=None):
@@ -5269,7 +5266,7 @@ class LiveMonitorEngine:
                 ):
                     entry.pop(field, None)
         act = entry.get("actual")
-        if not act:
+        if not official_guard.basic_valid(act, today_bjt()):
             return None
         fx_rates = candidates.bind_session_fx(
             entry, prices, fx_rates,

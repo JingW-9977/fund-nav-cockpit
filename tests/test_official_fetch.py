@@ -82,7 +82,7 @@ _RECORD_CASES = {
 }
 
 
-@pytest.mark.parametrize("name", sorted(set(_RECORD_CASES) - {"window_same_day_conflict"}))
+@pytest.mark.parametrize("name", sorted(set(_RECORD_CASES) - {"window_same_day_conflict", "fsrq_none", "window_pseudo_date"}))
 def test_parse_matches_legacy_inline_logic(name):
     records = _RECORD_CASES[name]
     expected = _legacy_parse(copy.deepcopy(records))
@@ -531,3 +531,8 @@ def test_no_synthetic_cumulative_evidence_when_latest_ljjz_missing():
     act, _ = official_fetch.parse_official_records(records)
     assert official_sanity.nav_event(act) is None
     assert act["ljjz"] == act["nav"]
+
+
+@pytest.mark.parametrize("case", ["fsrq_none", "window_pseudo_date"])
+def test_bad_dates_do_not_supply_a_window(case):
+    assert official_fetch.parse_official_records(_RECORD_CASES[case])[0] is None

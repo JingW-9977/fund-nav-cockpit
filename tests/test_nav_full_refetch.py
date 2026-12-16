@@ -314,3 +314,14 @@ class TestHistoryPolicy:
 
         with pytest.raises(core_data.NavHistoryBudgetExhausted):
             core_data.NavHistoryPolicy(session=_Session(), deadline=0.0).get("https://example.invalid/lsjz")
+
+
+@pytest.mark.parametrize("bad", [20240301, None, "2024-02-31"])
+def test_invalid_dates_never_reach_sort_or_cache(monkeypatch, bad):
+    pages = _three_pages()
+    pages[1][0]["FSRQ"] = bad
+    monkeypatch.setattr(FETCHER, "session", _Upstream(45, pages))
+    for strict in (False, True):
+        rows = FETCHER.get_nav_full("990881", require_complete=strict)
+        assert len(rows) == (0 if strict else 44)
+        assert FETCHER._nav_full_cache.get("990881") is None

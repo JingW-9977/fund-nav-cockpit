@@ -22,6 +22,7 @@ from core.benchmark_catalog import (
 )
 from core.config import HEADERS, SESSION, is_domestic_qt
 from core.safe_num import safe_finite
+from core.timeutil import today_bjt
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -727,7 +728,7 @@ def _nav_full_bad_pages(pages, total_count, total_pages):
         page_dates = []
         for record in records:
             value = record.get("FSRQ") if isinstance(record, dict) else None
-            if not (isinstance(value, str) and _NAV_DATE_RE.fullmatch(value)):
+            if not _iso_day(value):
                 bad.add(page)
                 page_dates = []
                 break
@@ -1138,6 +1139,9 @@ class DataFetcher:
             if not isinstance(date_str, str) or not _NAV_DATE_RE.fullmatch(date_str):
                 return None
             start = datetime.strptime(date_str, "%Y-%m-%d")
+            today = today_bjt().isoformat()
+            if date_str > today:
+                return None
             base = {"fundCode": fund_code, "pageIndex": 1, "pageSize": _LSJZ_PAGE_CAP, "startDate": date_str}
             rows, total = _lsjz_rows(_safe_lsjz_json(_get({**base, "endDate": date_str})))
             if rows is None:
@@ -1150,7 +1154,9 @@ class DataFetcher:
                 return (date_str, nav) if nav is not None else None
             if total != 0:
                 return None      # 没有行、却也没明说 0 条:不当作「当天没有净值」
-            end = (start + timedelta(days=_SETTLE_NEXT_WINDOW_DAYS)).strftime("%Y-%m-%d")
+            end = min(today, (start + timedelta(days=_SETTLE_NEXT_WINDOW_DAYS)).strftime("%Y-%m-%d"))
+            if end <= date_str:
+                return None
             rows, total = _lsjz_rows(_safe_lsjz_json(_get({**base, "endDate": end})))
             if not rows or total is None or total != len(rows):
                 return None      # 之后还没有净值 / 没取全
@@ -1159,7 +1165,7 @@ class DataFetcher:
             for row in rows:
                 day = row.get("FSRQ")
                 nav = _positive_nav(row.get("DWJZ"))
-                in_window = isinstance(day, str) and _NAV_DATE_RE.fullmatch(day) and date_str <= day <= end
+                in_window = _iso_day(day) and date_str <= day <= end
                 if not in_window or nav is None or day in seen:
                     return None      # 同一天出现两行时行数对得上 TotalCount 也不算取全
                 seen.add(day)
@@ -1393,7 +1399,8 @@ class DataFetcher:
             )
             bad_pages = still_bad
         page_failed = bool(bad_pages)  # v1.6.16:序列不完整 → 不写缓存
-        all_records = [record for page in sorted(pages) for record in (pages[page] or [])]
+        all_records = [record for page in sorted(pages) for record in (pages[page] or [])
+                       if isinstance(record, dict) and _iso_day(record.get("FSRQ"))]
 
         # 由于并发乱序，需根据 FSRQ 重新排序
         all_records.sort(key=lambda x: x.get("FSRQ", ""), reverse=True)

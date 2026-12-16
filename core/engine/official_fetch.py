@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 
 from core import dividend_events
+from core.timeutil import today_bjt
 from core.money import D, usable_decimal
 from core.valuation import official_sanity, official_window
 
@@ -88,7 +89,7 @@ def _event_evidence(record) -> bool | None:
     return dividend_events.record_has_event(record)
 
 
-def parse_official_records(records) -> tuple[dict | None, dict]:
+def parse_official_records(records, *, today=None) -> tuple[dict | None, dict]:
     """原始 lsjz records → `(result, win_diag)`;records 不足 2 条返回 `(None, {})`。
 
     分红字段缺失时不写无事件标志；内部前日判据与最新行同源。其余字段沿用原缓存格式
@@ -97,6 +98,12 @@ def parse_official_records(records) -> tuple[dict | None, dict]:
     供调用方决定要不要打「不可配对日期」日志。
     """
     if len(records) < 2:
+        return None, {}
+    # 日期缺失不能当作跳过该净值日的证据，否则会错误清理待配槽。
+    limit = (today or today_bjt()).strftime("%Y%m%d")
+    days = [official_window.compact_ymd(row.get("FSRQ")) if isinstance(row, Mapping) else ""
+            for row in records]
+    if not all(days) or max(days) > limit or days[0] != max(days):
         return None, {}
     window, win_diag = official_window.build_official_window(records)
     # 最新两日用于快照与金额计算。前一日只有涨幅冲突时仍可使用一致的单位净值。
@@ -122,6 +129,8 @@ def parse_official_records(records) -> tuple[dict | None, dict]:
     if len(distinct) < 2:
         return None, win_diag
     records = distinct
+    if official_window.compact_ymd(records[1]["FSRQ"]) != max(d for d in days if d != latest):
+        return None, win_diag
     nav = _strict_nav(records[0]["DWJZ"], "DWJZ")
     ljjz_raw = records[0].get("LJJZ")
     # 累计净值缺失 / 空串仍按旧口径用单位净值兜底;有值但非法(含 `--`)整份拒绝,
@@ -134,8 +143,7 @@ def parse_official_records(records) -> tuple[dict | None, dict]:
         "rate": official_window._rate(records[0].get("JZZZL")),
         "nav": D(nav),
         "ljjz": D(ljjz),
-        # FSRQ 在异常状态可能是 None;统一兜底为 "" 让下游 re.sub 不崩
-        "date": records[0].get("FSRQ") or "",
+        "date": records[0]["FSRQ"],
         "base_nav": D(base_nav),
         # v1.6.16:base_nav 对应的发布日。结算时据此判断 base_nav 是否恰好是
         # sell_date 的净值(仅"紧邻下一发布日"时成立);多日 gap 下 base_date != sell_date,

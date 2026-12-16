@@ -81,8 +81,13 @@ class TestDecide:
             got = og.decide(baseline, _act("2026-10-29"), from_network=True, today=TODAY)
             assert not got.accept, baseline
 
-    def test_unparseable_dates_keep_today_behaviour(self):
-        assert og.decide(_act("2026-10-30"), _act(""), from_network=True, today=TODAY).reason == "candidate_date_unparseable"
+    @pytest.mark.parametrize("bad", ["", None, "2026x10x30", "2026-10-31", "2026-02-30"])
+    def test_invalid_candidate_cannot_replace_or_initialize(self, bad):
+        for current in (None, _act("2026-10-29")):
+            for network in (True, False):
+                assert not og.decide(current, _act(bad), from_network=network, today=TODAY).accept
+
+    def test_invalid_baseline_can_be_repaired(self):
         assert og.decide(_act(None), _act("2026-10-29"), from_network=False, today=TODAY).reason == "baseline_date_unparseable"
 
 
