@@ -21,7 +21,19 @@ def test_every_writable_runtime_path_is_redirected():
     from core.user_store import UserStore
     from web import audit, auth
 
+    from core.valuation import champion_display, champion_state, display_evidence, display_switch, evidence_ledger
+    from core.valuation import ledger_v3, profile_store
+    from web.services import system_fund_scope
+
     probes = {
+        "evidence_ledger": evidence_ledger.DEFAULT_PATH,
+        "ledger_v3": ledger_v3.directory(evidence_ledger.DEFAULT_PATH),
+        "champion_state": champion_state.STATE_DIR,
+        "champion_display": champion_display.DATA_DIR,
+        "display_evidence": display_evidence.DISPLAY_EVIDENCE_FILE,
+        "display_switch": display_switch.SWITCH_FILE,
+        "profile_store": profile_store.PROFILE_FILE,
+        "system_fund_scope": system_fund_scope.DATA_DIR,
         "config.DATA_DIR": config.DATA_DIR,
         "config.FUNDS_FILE": config.FUNDS_FILE,
         "config.CACHE_FILE": config.CACHE_FILE,
@@ -169,3 +181,10 @@ def test_fingerprint_sees_new_changed_removed_and_backup_files(tmp_path, monkeyp
 def test_real_data_dir_points_at_the_repo_data_folder():
     assert REAL_DATA_DIR.name == "data"
     assert REAL_DATA_DIR == Path(__file__).resolve().parent.parent / "data"
+
+
+def test_ledger_guard_rejects_real_path_before_creating_layout_lock():
+    from core.valuation import ledger_v3
+    with pytest.raises(AssertionError, match="真实数据目录"):
+        with ledger_v3.layout_guard(REAL_DATA_DIR / "probe.json"):
+            pytest.fail("不应取到真实目录的锁")

@@ -116,7 +116,7 @@ def _assert_not_real_data(path) -> None:
 
 @pytest.fixture(scope="session", autouse=True)
 def _block_writes_to_real_data_dir():
-    """钩住三个「会动磁盘」的入口。
+    """钩住「会动磁盘」的入口。
 
     `save_funds_at` 必须单独钩:它**先轮转 `.bak` / `.bak.1` 再**调 JSON 写原语
     (`core/config.py` 里 backup 段在 `save_json_file` 之前),只钩写原语的话,
@@ -124,6 +124,15 @@ def _block_writes_to_real_data_dir():
     """
     from core import config
     from web.services import snapshot_service
+
+    from core.valuation import ledger_v3
+
+    # 两种账本布局都会在写入前经过布局锁，锁本身也会创建文件。
+    real_layout_guard = ledger_v3.layout_guard
+
+    def guarded_layout(path):
+        _assert_not_real_data(path)
+        return real_layout_guard(path)
 
     real_atomic = config._atomic_write_json
     real_save_history = snapshot_service._save_history
@@ -143,12 +152,14 @@ def _block_writes_to_real_data_dir():
         _assert_not_real_data(funds_file)      # 在备份轮转**之前**
         return real_save_funds_at(funds_file, fl)
 
+    ledger_v3.layout_guard = guarded_layout
     config._atomic_write_json = guarded_atomic
     config.save_funds_at = guarded_save_funds_at
     snapshot_service._save_history = guarded_save_history
     try:
         yield
     finally:
+        ledger_v3.layout_guard = real_layout_guard
         config._atomic_write_json = real_atomic
         config.save_funds_at = real_save_funds_at
         snapshot_service._save_history = real_save_history

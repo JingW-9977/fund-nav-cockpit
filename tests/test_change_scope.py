@@ -47,7 +47,12 @@ def test_backend_and_frontend_paths_are_independent():
 
 
 def test_api_contract_paths_trigger_backend_and_frontend():
-    for path in ("web/routes/api_routes.py", "web/schemas.py", "web/services/api_service.py"):
+    for path in (
+        "web/routes/api_routes.py", "web/schemas.py", "web/services/api_service.py",
+        "web/auth.py", "web/fund_ops.py", "web/services/fund_service.py",
+        "web/services/earnings_service.py", "web/services/portfolio_returns_service.py",
+        "web/services/daily_pnl_service.py",
+    ):
         scope = classify_paths([path])
         assert scope.backend is True, path
         assert scope.frontend is True, path
@@ -178,3 +183,9 @@ def test_dependency_lock_files_trigger_backend():
     for path in ("requirements.lock", "requirements.prod-pins.txt", ".python-version"):
         scope = classify_paths([path])
         assert scope.backend is True and scope.full is False, path
+
+
+def test_docs_scripts_and_plans_require_code_checks():
+    for path in ("docs/tasks/apply.py", "docs/tasks/run.sh", "docs/plan.json", "docs/config.yaml"):
+        scope = classify_paths(["docs/notes.md", path])
+        assert scope.tooling and not scope.docs_only
