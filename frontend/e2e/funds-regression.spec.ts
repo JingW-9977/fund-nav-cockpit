@@ -42,86 +42,66 @@ test.describe('Funds regression', () => {
     expect(hits['/api/portfolio'] ?? 0).toBe(0)
   })
 
-  test('refresh 防竞态:慢请求被快请求取代,最终只保留快请求结果', async ({ page }, testInfo) => {
-    // v1.6.7 P1-3:useFundsData 加 AbortController + seq guard,自动刷新和手动
-    // 刷新并发时慢请求不能覆盖快请求结果。
-    //
-    // v1.6.45:自动刷新间隔不再可配(localStorage 'fc-refresh' 旋钮已删)—— 改用「盘中 5s」:
-    // payload 的 market_times.cn 置「交易中」→ 首载后 refreshSec=5,interval 自然驱动。
-    //
-    // 时间线:
-    //   T=0  mount → idx=1 → INITIAL 立即返回(market_times 盘中 → 启 5s interval)
-    //   T=5s tick → idx=2 → SLOW 慢 7s 才返回(7s > 5s 间隔,确保跨过下一个 tick)
-    //   T=10s tick → idx=3 → FAST 立即返回(AbortController 应取消 idx=2,seq guard 应丢 idx=2 setState)
-    //   T=12s SLOW 终于到达,但 seq 已老 → 不 setData
-    // 期望:最终展示 FAST 的基金名,SLOW 不应出现
-    desktopOnly(testInfo, 'no need to dup on mobile')
-    test.setTimeout(60000)   // v1.6.45:5s 自动间隔下时间线拉长到 ~14s,放宽兜底超时
-    let dashCount = 0
-    // 盘中标记:cn 交易中 → useFundsData 推导 refreshSec=5
-    const trading = {
-      ...dashboardPayload.valuation.market_times,
-      cn: { status: '交易中', text: 'A股交易中', indices: [] },
-    }
-    const initial = {
-      ...dashboardPayload,
-      valuation: { ...dashboardPayload.valuation, market_times: trading },
-    }
-    const slow = {
-      ...dashboardPayload,
-      valuation: {
-        ...dashboardPayload.valuation,
-        market_times: trading,
-        funds: [{ ...dashboardPayload.valuation.funds[0], code: 'SLOW001', name: '慢请求基金' }],
-      },
-    }
-    const fast = {
-      ...dashboardPayload,
-      valuation: {
-        ...dashboardPayload.valuation,
-        market_times: trading,
-        funds: [{ ...dashboardPayload.valuation.funds[0], code: 'FAST001', name: '快请求基金' }],
-      },
-    }
-    await page.unrouteAll({ behavior: 'ignoreErrors' })
-    await page.route('**/*', async (route) => {
-      const path = new URL(route.request().url()).pathname
-      if (path === '/api/auth/status') {
-        await route.fulfill({ json: { authenticated: true, user: 'admin' } })
-        return
+  for (const manual of [false, true]) {
+    test(manual ? '手动刷新抢占慢请求，旧响应不回写' : '自动轮询跳过在途请求，完成后恢复', async ({ page }, testInfo) => {
+      desktopOnly(testInfo, 'no need to dup on mobile')
+      await mockApi(page)
+      await page.clock.install({ time: new Date('2026-04-01T02:00:00Z') })
+      await page.clock.pauseAt(new Date('2026-04-01T02:01:00Z'))
+      const payload = (name: string) => {
+        const data = structuredClone(dashboardPayload)
+        data.valuation.market_times.cn.status = '交易中'
+        data.valuation.funds[0].name = data.watchlist.funds[0].name = data.portfolio.positions[0].name = name
+        return data
       }
-      if (path === '/api/dashboard') {
-        const idx = ++dashCount
-        if (idx === 1) {
-          await route.fulfill({ json: initial })
-        } else if (idx === 2) {
-          await page.waitForTimeout(7000)
-          await route.fulfill({ json: slow })
+      let polling = false
+      let polls = 0
+      let release!: () => void
+      const blocked = new Promise<void>(resolve => { release = resolve })
+      let finished!: () => void
+      const settled = new Promise<void>(resolve => { finished = resolve })
+      await page.route('**/api/dashboard', async route => {
+        if (!polling) return route.fulfill({ json: payload('首屏示例') })
+        if (++polls === 1) {
+          await blocked
+          try {
+            await route.fulfill({ json: payload('慢响应示例') })
+          } finally {
+            finished()
+          }
         } else {
-          await route.fulfill({ json: fast })
+          await route.fulfill({ json: payload('新响应示例') })
         }
-        return
+      })
+      await page.goto('/')
+      const visible = (name: string) => page.getByText(name, { exact: true }).first()
+      await expect(visible('首屏示例')).toBeVisible()
+      // 首屏完成以后才计数，开发环境的重复挂载不参与断言。
+      polling = true
+      try {
+        await page.clock.runFor(5000)
+        await expect.poll(() => polls).toBe(1)
+        if (manual) {
+          await page.getByRole('button', { name: /^刷新/ }).click()
+          await expect(visible('新响应示例')).toBeVisible()
+        } else {
+          await page.clock.runFor(5000)
+          expect(polls).toBe(1)
+          await expect(visible('首屏示例')).toBeVisible()
+        }
+      } finally {
+        release()
       }
-      if (path.startsWith('/api/')) {
-        await route.fulfill({ json: {} })
-        return
+      await settled
+      if (!manual) {
+        await expect(visible('慢响应示例')).toBeVisible()
+        await page.clock.runFor(5000)
       }
-      await route.continue()
+      await expect(visible('新响应示例')).toBeVisible()
+      await expect(visible('慢响应示例')).toHaveCount(0)
+      expect(polls).toBe(2)
     })
-    await page.goto('/')
-    // 首屏 INITIAL 渲染就绪
-    await expect(page.locator('.fund-card').first()).toBeVisible()
-    // 等 14s — 5s/10s 两轮 tick 把 idx=2(慢)和 idx=3(快)都打出去 + slow 12s 到达被丢弃
-    await page.waitForTimeout(14000)
-    // 至少 3 次 dashboard 请求被触发(首屏 + ≥2 次 tick)
-    expect(dashCount).toBeGreaterThanOrEqual(3)
-    // v1.8.12:默认 tab 改 'holding' 后,FAST001(无持仓)在持仓 tab 不可见 —— 本用例
-    // 意图是防竞态非 tab 语义,切到「自选」(无持仓基金归属地)再断言。
-    await page.locator('.vtab').filter({ hasText: '自选' }).click()
-    // FAST 应显示;SLOW 应被 abort + seq guard 双重过滤掉,永不出现
-    await expect(page.getByText('快请求基金')).toBeVisible()
-    await expect(page.getByText('慢请求基金')).not.toBeVisible()
-  })
+  }
 
   test('分组/标签即便估值 row 缺失也展示(watchMeta 派生)', async ({ page }, testInfo) => {
     // v1.6.7 P1-4:groups / allTags 旧实现 for funds (valuation) ... watchMeta[code],
