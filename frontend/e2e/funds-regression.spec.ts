@@ -43,8 +43,7 @@ test.describe('Funds regression', () => {
   })
 
   for (const manual of [false, true]) {
-    test(manual ? '手动刷新抢占慢请求，旧响应不回写' : '自动轮询跳过在途请求，完成后恢复', async ({ page }, testInfo) => {
-      desktopOnly(testInfo, 'no need to dup on mobile')
+    test(manual ? '手动刷新抢占慢请求，旧响应不回写' : '自动轮询跳过在途请求，完成后恢复', async ({ page }) => {
       await mockApi(page)
       await page.clock.install({ time: new Date('2026-04-01T02:00:00Z') })
       await page.clock.pauseAt(new Date('2026-04-01T02:01:00Z'))
@@ -74,7 +73,7 @@ test.describe('Funds regression', () => {
         }
       })
       await page.goto('/')
-      const visible = (name: string) => page.getByText(name, { exact: true }).first()
+      const visible = (name: string) => page.getByText(name, { exact: true }).filter({ visible: true }).first()
       await expect(visible('首屏示例')).toBeVisible()
       // 首屏完成以后才计数，开发环境的重复挂载不参与断言。
       polling = true
@@ -98,7 +97,7 @@ test.describe('Funds regression', () => {
         await page.clock.runFor(5000)
       }
       await expect(visible('新响应示例')).toBeVisible()
-      await expect(visible('慢响应示例')).toHaveCount(0)
+      await expect(page.getByText('慢响应示例', { exact: true })).toHaveCount(0)
       expect(polls).toBe(2)
     })
   }
