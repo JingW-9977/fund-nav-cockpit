@@ -130,6 +130,16 @@ class TestApplyOfficialCandidate:
         assert cache["000001"]["actual"]["date"] == "2026-10-30" and cache["000001"]["actual"]["rate"] is None
         assert "000001" in eng._nav_cache                       # 网络来源的拒绝不动进程缓存
 
+    @pytest.mark.parametrize("candidate", [_act("2026-10-29"), "bad", None])
+    def test_invalid_disk_is_not_forwarded_on_rejection(self, candidate):
+        eng = self._engine()
+        disk = _act("2026-10-31")
+        cache = {"000001": {"actual": disk}}
+        latest = {}
+        assert not eng._apply_official_candidate(cache, "000001", candidate, og.SOURCE_DISK_FALLBACK, TODAY, latest)
+        assert latest == {}
+        assert cache["000001"]["actual"] is disk
+
     def test_network_corrects_future_dated_disk_value(self):
         eng = self._engine()
         cache = {"000001": {"actual": _act("2026-10-31"), "actual_ts": 1.0}}

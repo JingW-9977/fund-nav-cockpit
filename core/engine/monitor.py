@@ -1200,7 +1200,7 @@ class LiveMonitorEngine:
         current = entry.get("actual")
         # 缺涨幅时网络历史窗口允许借同一份盘上最新涨幅，保留刚补全的历史标签。
         merged_disk = (source == official_guard.SOURCE_DISK_FALLBACK
-                       and official_fetch.same_nav_with_rate(current, act)
+                       and isinstance(act, Mapping) and official_fetch.same_nav_with_rate(current, act)
                        and current.get("rate") == act.get("rate"))
         decision = official_guard.decide(
             current, act, from_network=source == official_guard.SOURCE_NETWORK or merged_disk, today=today,
@@ -1210,7 +1210,7 @@ class LiveMonitorEngine:
             latest_acts[code] = act
             return True
         key = (
-            cache_schema.normalized_date(act.get("date")),
+            cache_schema.normalized_date(act.get("date")) if isinstance(act, Mapping) else None,
             cache_schema.normalized_date(current.get("date")) if isinstance(current, Mapping) else None,
             decision.reason,
         )
@@ -1224,7 +1224,7 @@ class LiveMonitorEngine:
             self._nav_cache.discard(code)
             self._nav_cache_ts.discard(code)
         kept = _cache_actual(cache, code)
-        if kept is not None:
+        if official_guard.basic_valid(kept, today):
             latest_acts[code] = kept
         return False
 
