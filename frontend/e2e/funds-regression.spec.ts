@@ -55,19 +55,10 @@ test.describe('Funds regression', () => {
       }
       let polling = false
       let polls = 0
-      let release!: () => void
-      const blocked = new Promise<void>(resolve => { release = resolve })
-      let finished!: () => void
-      const settled = new Promise<void>(resolve => { finished = resolve })
       await page.route('**/api/dashboard', async route => {
         if (!polling) return route.fulfill({ json: payload('首屏示例') })
         if (++polls === 1) {
-          await blocked
-          try {
-            await route.fulfill({ json: payload('慢响应示例') })
-          } finally {
-            finished()
-          }
+          await route.fulfill({ json: payload('慢响应示例'), headers: { 'X-Test-Slow': '1' } })
         } else {
           await route.fulfill({ json: payload('新响应示例') })
         }
@@ -75,24 +66,48 @@ test.describe('Funds regression', () => {
       await page.goto('/')
       const visible = (name: string) => page.getByText(name, { exact: true }).filter({ visible: true }).first()
       await expect(visible('首屏示例')).toBeVisible()
+      // 在浏览器读完响应体后暂扣结果，确保手动刷新即使取消了旧请求，
+      // 旧结果也真的迟到，能检验页面的序号保护。只拦带测试标记的这一份。
+      const slow = await page.evaluateHandle(() => {
+        let release!: () => void
+        const blocked = new Promise<void>(resolve => { release = resolve })
+        let ready = false
+        const read = Response.prototype.json
+        Response.prototype.json = async function () {
+          const value = await read.call(this)
+          if (this.headers.get('X-Test-Slow') === '1') {
+            Response.prototype.json = read
+            ready = true
+            await blocked
+          }
+          return value
+        }
+        return { ready: () => ready, release }
+      })
+      const status = page.locator('.fc-refresh-status')
       // 首屏完成以后才计数，开发环境的重复挂载不参与断言。
       polling = true
       try {
         await page.clock.runFor(5000)
-        await expect.poll(() => polls).toBe(1)
+        await expect.poll(() => slow.evaluate(gate => gate.ready())).toBe(true)
+        expect(polls).toBe(1)
         if (manual) {
           await page.getByRole('button', { name: /^刷新/ }).click()
           await expect(visible('新响应示例')).toBeVisible()
+          await expect(status).toContainText(/已更新|数据未变/)
         } else {
           await page.clock.runFor(5000)
           expect(polls).toBe(1)
           await expect(visible('首屏示例')).toBeVisible()
         }
       } finally {
-        release()
+        await slow.evaluate(gate => gate.release())
       }
-      await settled
-      if (!manual) {
+      if (manual) {
+        // 推进到成功提示收起，等页面完成下一次渲染，但不进入下一次 5 秒轮询。
+        await page.clock.runFor(3000)
+        await expect(status).toBeEmpty()
+      } else {
         await expect(visible('慢响应示例')).toBeVisible()
         await page.clock.runFor(5000)
       }
