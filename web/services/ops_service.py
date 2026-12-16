@@ -579,11 +579,11 @@ def _persist_funds_with_rollover(
         #    锁内快照即真相,不二次 stat)
         if bak1 in snapshots:
             try:
-                bak1.chmod(0o600, follow_symlinks=False)
                 _replace_with_retry(bak1, bak2)
             except Exception as e:
                 logger.error("恢复前 .bak → .bak.1 轮转失败,中止: %s", e, exc_info=True)
                 raise HTTPException(status_code=500, detail=f"恢复前备份轮转失败: {e}") from e
+            _core_config.tighten_rotated_backup(bak2)
             # ★ R18-P1#1 验收:replace 不抛 ≠ 成功,.bak.1 回读必须 == 原 .bak
             try:
                 rotated_ok = bak2.read_bytes() == snapshots[bak1]

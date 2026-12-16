@@ -4,6 +4,9 @@
 世界可读)。收紧到 0600;目录 0700。
 """
 import stat
+from pathlib import Path
+
+import pytest
 
 
 def _mode(path):
@@ -50,3 +53,41 @@ def test_account_files_private_even_with_open_umask(tmp_path, monkeypatch):
         assert all(_mode(path) == 0o600 for path in paths)
     finally:
         os.umask(old)
+
+
+@pytest.mark.parametrize("restore", [False, True])
+@pytest.mark.parametrize("failure", [PermissionError, NotImplementedError])
+def test_backup_rotation_survives_chmod_failure(tmp_path, monkeypatch, caplog, restore, failure):
+    from core import config
+    from core.user_store import UserStore
+    from web.services import ops_service
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    store = UserStore("probe")
+    path = store.funds_file
+    bak, older = (path.with_name(path.name + suffix) for suffix in (".bak", ".bak.1"))
+    with store.lock:
+        store.save_funds([])
+        old_bytes = path.read_bytes()
+        store.save_funds([{"code": "990886", "shares": "1", "cost": "1", "total_cost": "1"}])
+        current_bytes = path.read_bytes()
+    assert bak.read_bytes() == old_bytes != current_bytes
+    chmod = Path.chmod
+
+    def fail_backup_chmod(self, mode, *, follow_symlinks=True):
+        if self in (bak, older):
+            assert not follow_symlinks
+            raise failure("simulated")
+        return chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "chmod", fail_backup_chmod)
+    if restore:
+        ops_service.restore_from_uploaded_bytes("funds.json", old_bytes, store)
+    else:
+        with store.lock:
+            store.save_funds([])
+    assert store.load_funds() == []
+    assert older.read_bytes() == old_bytes
+    assert bak.read_bytes() == current_bytes
+    assert _mode(bak) == _mode(path) == 0o600
+    assert "备份权限" in caplog.text

@@ -298,6 +298,14 @@ def chmod_best_effort(path, mode=0o600):
         pass
 
 
+def tighten_rotated_backup(path: Path) -> None:
+    """旧备份已轮转。尽力收紧权限，不跟随符号链接，也不把权限失败当作轮转失败。"""
+    try:
+        path.chmod(0o600, follow_symlinks=False)
+    except (OSError, NotImplementedError) as exc:
+        logger.warning("旧备份权限未能收紧到 0600，轮转已完成 (%s): %s", path.name, exc)
+
+
 def private_opener(path, flags):
     """账户文件在创建时即限制为当前用户可读写，旧临时文件也先收紧。"""
     fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
@@ -1089,10 +1097,11 @@ def save_funds_at(funds_file, fl):
             # bak → bak.1（存在才滚）
             if bak1.exists():
                 try:
-                    bak1.chmod(0o600, follow_symlinks=False)
                     _replace_with_retry(bak1, bak2)
                 except Exception as e:
                     logger.warning("funds 备份轮转失败(.bak→.bak.1): %s", e)
+                else:
+                    tighten_rotated_backup(bak2)
             # current → bak: tmp + fsync + rename,保证 .bak 要么是完整旧版要么不存在
             bak_tmp = bak1.with_name(f"{bak1.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
             try:
