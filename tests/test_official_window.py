@@ -275,10 +275,25 @@ class TestGetActualNavWiring:
             raise RuntimeError("upstream down")
 
         monkeypatch.setattr(monitor_mod.FETCHER, "get_nav_raw", boom)
-        stored = {"date": "2026-09-11", "rate": 0.5, ow.OFFICIAL_WINDOW_KEY: {"20260911": 0.5, "20260910": 1.0}}
+        stored = {"date": "2026-09-11", "nav": "1.0050", "rate": 0.5,
+                  ow.OFFICIAL_WINDOW_KEY: {"20260911": 0.5, "20260910": 1.0}}
         act = self._engine().get_actual_nav("000001", cache={"000001": {"actual": stored}})
         assert act is stored
         assert ow.pairable_rates(act) == {"20260910": 1.0, "20260911": 0.5}
+
+    @pytest.mark.parametrize("fields", [
+        {"date": "2026-09-11"},
+        {"date": "2026-09-31", "nav": "1.0050"},
+        {"date": "2999-09-11", "nav": "1.0050"},
+    ])
+    def test_fetch_failure_rejects_invalid_disk_actual(self, monkeypatch, fields):
+        def boom(code, page_size=3):
+            raise RuntimeError("upstream down")
+
+        monkeypatch.setattr(monitor_mod.FETCHER, "get_nav_raw", boom)
+        stored = {**fields, "rate": 0.5, ow.OFFICIAL_WINDOW_KEY: {"20260910": 1.0}}
+        assert self._engine().get_actual_nav("000001", cache={"000001": {"actual": stored}}) is None
+        assert stored[ow.OFFICIAL_WINDOW_KEY] == {"20260910": 1.0}
 
     def test_window_rates_are_json_safe(self, monkeypatch):
         monkeypatch.setattr(monitor_mod.FETCHER, "get_nav_raw", lambda code, page_size=3: [
