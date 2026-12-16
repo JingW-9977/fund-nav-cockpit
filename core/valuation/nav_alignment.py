@@ -31,6 +31,7 @@ _FUND_US_NAV_DAY_CONFIG = {
 
 
     "018966": {
+        "single_us_market": True,  # 纳指 100 联接，同日净值已对表。
         "mode": NAV_DAY_MODE_US_SAME, "changed_at": "2026-09-06T00:00:00Z",
     },
     # 2026-07-06 kline 对表(平移+1 MAE 全面碾压基准,见模块 docstring);判定器 45 日窗复核

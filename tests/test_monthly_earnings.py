@@ -940,3 +940,24 @@ def test_only_verified_single_market_can_freeze_holiday(tmp_path, monkeypatch):
     fund["name"] = "示例改名"
     es.compute_monthly_earnings(store, [fund], es.ledger_fingerprint([fund]))
     assert _ledger(store)["days"]["2026-04-03"] == "0.00"
+
+
+def test_verified_us_index_carries_thanksgiving_without_losing_next_day(tmp_path, monkeypatch):
+    from core.valuation.nav_alignment import single_us_market_mode
+
+    # 使用已有的产品配置，交易、名称和净值全部虚构。
+    code = "018966"
+    fund = _fund(code, 1000, [_buy("2026-11-24", 1000)], created="2026-11-24")
+    store = FakeStore([fund], root=tmp_path)
+    monkeypatch.setattr(es, "today_bjt", lambda: date(2026, 12, 1))
+    records = _records(("2026-11-24", "1", {}), ("2026-11-25", "1.02", {}),
+                       ("2026-11-27", "1.04", {}), ("2026-11-30", "1.05", {}))
+    monkeypatch.setattr(es, "fetch_official_nav_records", lambda *a, **kw: OfficialNavFetch(
+        records_by_code={code: records}))
+    result = es.compute_monthly_earnings(store, [fund], es.ledger_fingerprint([fund]))
+    month = next(row for row in result.payload["months"] if row["month"] == "2026-11")
+    assert month["pnl"] == 50.0
+    assert month["status"] == PERIOD_COMPLETE and not month["missing_dates"]
+    assert single_us_market_mode(code) == NAV_DAY_MODE_US_SAME
+    for multi_market in ("014002", "017730", "270023", "018229"):
+        assert single_us_market_mode(multi_market) is None
