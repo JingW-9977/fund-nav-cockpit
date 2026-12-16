@@ -60,7 +60,7 @@ def _login(client: TestClient, user: str, pw: str):
     assert r.status_code == 200, r.text
     csrf = client.cookies.get("fccsrf")
     assert csrf
-    return {"x-csrf-token": csrf, "origin": "http://testserver"}
+    return {"x-csrf-token": csrf, "origin": "http://testserver", "x-fc-account": user}
 
 
 def _client():
@@ -264,3 +264,32 @@ class TestWriteRejectionOnCorruptFunds:
         left = store.load_user_cache()
         assert " 005827 " not in left, "直接删除后原样 key 的 user_cache entry 仍残留(孤儿)"
         assert "017193" in left, "只许清被删基金的 entry,别的不许动"
+
+
+def test_shared_session_refuses_old_tab_before_write_or_download(env):
+    from core.user_store import UserStore
+
+    client = _client()
+    old = _login(client, "alice", "alice-pass-123")
+    current = _login(client, "bob", "bob-pass-1234")
+    assert client.post("/api/funds", headers=current,
+                       json={"code": "990884", "shares": "1", "cost": "1"}).status_code == 200
+    path = UserStore("bob").funds_file
+    before = path.read_bytes()
+    # 旧页拿到新会话的防伪标记也不能写；旧客户端完全不传账户同样拒绝。
+    for expected in (old["x-fc-account"], None):
+        headers = current.copy()
+        if expected:
+            headers["x-fc-account"] = expected
+        else:
+            headers.pop("x-fc-account")
+        calls = [
+            client.delete("/api/funds/990884", headers=headers),
+            client.post("/api/backup/upload", headers={**headers, "x-filename": "demo.json"},
+                        content=b'{"funds":[]}'),
+            client.get("/api/backup/download", headers=headers),
+            client.get("/api/export/funds.csv", headers=headers),
+        ]
+        assert all(r.status_code == 409 and r.headers["X-FC-Account"] == "bob" for r in calls)
+        assert path.read_bytes() == before
+    assert client.get("/api/export/funds.csv", headers=current).status_code == 200

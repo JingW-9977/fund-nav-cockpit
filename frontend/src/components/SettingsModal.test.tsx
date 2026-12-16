@@ -57,7 +57,7 @@ describe('SettingsModal 备份区可见性', () => {
     expect(screen.getByText(/下载备份/)).toBeTruthy()
     expect(screen.getByText('从备份恢复持仓…')).toBeTruthy()
     expect(screen.getByText(/网页恢复仅导入基金与持仓数据/)).toBeTruthy()
-    expect(document.querySelector('a[href="/api/backup/download"]')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /下载备份/ })).toBeTruthy()
   })
 
   it('admin:备份区可见', async () => {
@@ -97,6 +97,7 @@ describe('SettingsModal 恢复响应确认', () => {
     await screen.findByText('账户备份')
     await pickAndConfirm()
     expect(await screen.findByText(/恢复成功:导入 2 只基金/)).toBeTruthy()
+    expect(new Headers(fetchMock.mock.calls[0][1].headers).get('X-FC-Account')).toBe('alice')
     expect(reloaded).toHaveBeenCalledTimes(1)
     window.removeEventListener('fc:data-restored', reloaded)
   })

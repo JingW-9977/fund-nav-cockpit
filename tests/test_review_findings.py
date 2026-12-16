@@ -294,7 +294,8 @@ def test_verified_request_keeps_owner_from_same_auth_snapshot(tmp_path, monkeypa
     old_config = {"users": {"reader": {"role": "read_only", "owner": "owner_a"}}}
     config.save_auth_config(auth_file, old_config)
     token, _ = auth._issue_session("reader", role="read_only")
-    request = Request({"type": "http", "headers": [(b"cookie", f"fctoken={token}".encode())]})
+    request = Request({"type": "http", "method": "GET", "path": "/api/funds",
+                       "headers": [(b"cookie", f"fctoken={token}".encode())]})
     monkeypatch.setattr(auth, "_cleanup_expired", lambda: None)
     user = auth.verify_session(request)
     config.save_auth_config(auth_file, {"users": {"reader": {"role": "read_only", "owner": "owner_b"}}})

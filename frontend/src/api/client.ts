@@ -2,7 +2,7 @@
 // (读 fccsrf cookie,后端 httponly=False 可读)命中现有 verify_csrf;
 // 401 → 整页跳服务端 /login(沿用旧登录页 + M5 Google 按钮,非 SPA 路由)。
 
-import { isSessionEnding, observeAccount, redirectToLogin, subscribeSessionEnd } from './sessionLifecycle'
+import { currentAccount, isSessionEnding, observeAccount, redirectToLogin, subscribeSessionEnd } from './sessionLifecycle'
 
 /** v1.12.41:后端在核实过会话的 /api 响应上标注本次请求的登录账户(百分号编码)。 */
 export const ACCOUNT_HEADER = 'X-FC-Account'
@@ -67,12 +67,19 @@ export function formatApiErrorDetail(detail: unknown): string | null {
 
 interface RequestOptions extends RequestInit { timeoutMs?: number; idempotencyKey?: string; idempotencyRetry?: boolean }
 
-async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+async function request<T>(
+  path: string, options: RequestOptions = {}, readBody?: (resp: Response) => Promise<T>,
+): Promise<T> {
   const method = (options.method ?? 'GET').toUpperCase()
   // 仅放行退出本身；计时器 / 迟到回调在导航完成前也不能再发送业务请求。
   const isLogout = path === '/api/logout' && method === 'POST'
   if (isSessionEnding() && !isLogout) throw new ApiError(401, '未登录')
   const headers = new Headers(options.headers)
+  const account = currentAccount()
+  if (account && (method !== 'GET' || readBody)) {
+    headers.set(ACCOUNT_HEADER, encodeURIComponent(account).replace(/[!'()*]/g, (c) =>
+      '%' + c.charCodeAt(0).toString(16).toUpperCase()))
+  }
   if (method !== 'GET' && method !== 'HEAD') {
     const csrf = readCookie('fccsrf')
     if (csrf) headers.set('X-CSRF-Token', csrf)
@@ -143,6 +150,11 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       }
       throw new ApiError(resp.status, detail, retryAfterMs)
     }
+    if (readBody) {
+      const result = await readBody(resp)
+      if (isSessionEnding() || controller.signal.aborted) throw new DOMException('已中止', 'AbortError')
+      return result
+    }
     const body = await resp.json()
     if (isSessionEnding() && !isLogout) throw new ApiError(401, '未登录')
     // 后台尚无可用结果，调用方继续加载并短轮询，不能把它当作业务 payload。
@@ -170,6 +182,16 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 interface ReqOpts { signal?: AbortSignal; timeoutMs?: number; idempotencyKey?: string; idempotencyRetry?: boolean }
 
 export const api = {
+  uploadBackup: (file: File) => request<unknown>('/api/backup/upload', {
+    method: 'POST', body: file, timeoutMs: 30_000,
+    headers: { 'X-Filename': encodeURIComponent(file.name), 'Content-Type': 'application/octet-stream' },
+  }, (resp) => resp.json()),
+  download: (path: string) => request(path, { timeoutMs: 30_000 }, async (resp) => {
+    const disposition = resp.headers.get('Content-Disposition') ?? ''
+    const name = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1]
+    if (!name || !/^attachment\b/i.test(disposition)) throw new Error('下载响应无法确认')
+    return { name: decodeURIComponent(name), blob: await resp.blob() }
+  }),
   get: <T>(path: string, opts?: ReqOpts) => request<T>(path, opts ?? {}),
   post: <T>(path: string, body?: unknown, opts?: ReqOpts) =>
     request<T>(path, { method: 'POST', body: body == null ? undefined : JSON.stringify(body), ...(opts ?? {}) }),

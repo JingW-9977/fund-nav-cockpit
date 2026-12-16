@@ -51,3 +51,40 @@ test('另一标签页切换账户后，本页收起旧数据并整页重载为�
   await expect(page.getByRole('button', { name: 'admin 账户菜单' })).toHaveCount(0)
   expect(documentRequests).toBe(2)
 })
+
+
+test('旧页面确认恢复时仍提交原账户，切换后拒绝恢复且不提示成功', async ({ page, context }) => {
+  await mockApi(page)
+  let account = 'demo_a'
+  let writes = 0
+  await page.route('**/api/auth/status', route => route.fulfill({
+    json: { logged_in: true, role: 'user', user: account },
+  }))
+  await page.route('**/api/backup/upload', async route => {
+    if (route.request().headers()['x-fc-account'] === account) writes++
+    await route.fulfill({
+      status: 409, headers: { 'X-FC-Account': account }, json: { detail: '账户已切换' },
+    })
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'demo_a 账户菜单' }).click()
+  await page.getByRole('menuitem', { name: /数据与设置/ }).click()
+  await page.locator('input[type=file]').setInputFiles({
+    name: 'sample.json', mimeType: 'application/json', buffer: Buffer.from('{"funds":[]}'),
+  })
+  const other = await context.newPage()
+  await mockApi(other)
+  account = 'demo_b'
+  await other.route('**/api/auth/status', route => route.fulfill({
+    json: { logged_in: true, role: 'user', user: account },
+  }))
+  await other.goto('/')
+  await expect(other.getByRole('button', { name: 'demo_b 账户菜单' })).toBeVisible()
+  await page.bringToFront()
+  const submitted = page.waitForRequest('**/api/backup/upload')
+  await page.getByRole('button', { name: '恢复', exact: true }).click({ noWaitAfter: true })
+  expect((await submitted).headers()['x-fc-account']).toBe('demo_a')
+  await expect(page.getByRole('button', { name: 'demo_b 账户菜单' })).toBeVisible()
+  expect(writes).toBe(0)
+  await expect(page.getByText(/恢复成功/)).toHaveCount(0)
+})

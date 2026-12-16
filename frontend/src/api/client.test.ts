@@ -145,3 +145,17 @@ describe('写请求去重标识(v1.14.3)', () => {
     expect(seen.map((call) => call.headers.get('Idempotency-Retry'))).toEqual(['1', null, null])
   })
 })
+
+
+it('写请求和导出都绑定本页账户，切换账户后不交付下载内容', async () => {
+  const { observeAccount } = await import('./sessionLifecycle')
+  observeAccount('demo_a')
+  const send = vi.fn(async (_path: string, _init: RequestInit) =>
+    new Response('{}', { headers: { 'X-FC-Account': 'demo_a' } }))
+  vi.stubGlobal('fetch', send)
+  await api.del('/api/funds/990884')
+  send.mockResolvedValueOnce(new Response('{}', { status: 409, headers: { 'X-FC-Account': 'demo_b' } }))
+  await expect(api.download('/api/export/funds.csv')).rejects.toMatchObject({ status: 401 })
+  expect(send.mock.calls.map(([, init]) => new Headers(init.headers).get('X-FC-Account')))
+    .toEqual(['demo_a', 'demo_a'])
+})

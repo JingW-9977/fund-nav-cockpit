@@ -510,6 +510,12 @@ def verify_session(request: Request):
         raise HTTPException(status_code=401, detail="登录已过期")
     request.state.verified_data_identity = (session["user"], session["data_username"])
     request.state.verified_role = _session_role(session)
+    # Cookie 与 CSRF 均可能已被另一页换新，写入与导出前必须核对发起页面的身份。
+    # 只比较已认证的登录账户，不用客户端的值选择数据目录。
+    path = getattr(request.scope.get("route"), "path", None) or request.url.path
+    if request.method not in ("GET", "HEAD", "OPTIONS") or path.startswith("/api/export/") or path == "/api/backup/download":
+        if request.headers.getlist(ACCOUNT_HEADER) != [session_account_header(request)]:
+            raise HTTPException(status_code=409, detail="页面账户未确认或已切换，刷新后再操作")
     return session["user"]
 
 
