@@ -1197,12 +1197,30 @@ def _mutual_row_fields(code, cache) -> dict:
 
     ``nav_only`` 为真表示此刻只有单价，没有可展示的官方涨跌幅；``daily_ready`` 为真表示
     参与今日预估与入账汇总。前端按它们分流，不再凭代码前缀一律跳过；缺键的旧快照按不参与处理。
+    ``official_pending`` 说明最新净值日的官方涨跌幅为什么还空着：``dividend`` 两处来源在分红上对不上，
+    ``coverage`` 核对材料还没取全（窗口边界同样归这里）；涨幅已核实或只有单价时为 None。
+    页面据此区分「分红待核」「证据不足」与「参照指数待核」，不必自己解析 actual。
     """
     if not hk_mutual.is_mutual(code):
         return {}
     entry = cache_schema.entry_of(cache, code)
     return {"nav_only": mutual_identity.entry_price_only(entry, code),
-            "daily_ready": not hk_mutual.daily_excluded(entry, code)}
+            "daily_ready": not hk_mutual.daily_excluded(entry, code),
+            "official_pending": _mutual_official_pending(code, entry)}
+
+
+def _mutual_official_pending(code, entry):
+    if mutual_identity.entry_price_only(entry, code):
+        return None
+    actual = mutual_identity.verified_actual(code, entry.get("actual"))
+    if not isinstance(actual, dict) or optional_finite_float(actual.get("rate")) is not None:
+        return None
+    pending = actual.get("rate_pending")
+    if pending == "dividend":
+        return "dividend"
+    # coverage、boundary 都是「净值已出、证据还没取全」；涨幅缺失却没写原因的也按证据不足说明，
+    # 不让页面只剩一道横线。
+    return "coverage"
 
 
 def normalize_fund(item, cache=None, weighted_navs=None, store=None):

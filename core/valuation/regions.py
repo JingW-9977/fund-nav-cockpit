@@ -153,11 +153,17 @@ def is_qdii_region(region) -> bool:
     return region in QDII_REGIONS
 
 
+# 香港互认份额(region=MRF)不是 QDII,但同样投资境外、白天只能拿一个外盘指数近似估值;
+# 主动管理的互认份额和主动 QDII 一样,指数与基金经理的持仓之间有成段偏差。
+MUTUAL_REGION = "MRF"
+
+
 def is_active_qdii(region, name) -> bool:
-    """主动管理型跨境基金:跨境属性且名称不是指数 / ETF / 联接等被动产品(`core.tags` 同一判据)。
+    """主动管理型跨境基金:跨境属性(含香港互认份额)且名称不是指数 / ETF / 联接等被动产品
+    (`core.tags` 同一判据)。
 
     「QDII Alpha 风险」只对它判定;指数基金估值偏差大时由模型可信度提示,不标主动管理风险。"""
-    return is_qdii_region(region) and not is_index_fund_name(name)
+    return (is_qdii_region(region) or region == MUTUAL_REGION) and not is_index_fund_name(name)
 
 
 MARKET_GROUPS = ("A股", "海外")

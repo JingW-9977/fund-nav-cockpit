@@ -1,5 +1,5 @@
 import type { Position } from '../../../api/types'
-import { dirClass, estStampShort, fmtDate, fmtMoney, fmtNav, fmtPct, quotePresentation, srcShort, toNum } from '../../../format'
+import { dirClass, estStampShort, fmtDate, fmtMD, fmtMoney, fmtNav, fmtPct, MUTUAL_GAP_TEXT, mutualGap, mutualRateMissing, quotePresentation, srcShort, toNum } from '../../../format'
 import { abnormalRowBadge, deriveRowStatus } from '../rowStatus'
 import { clearedPreviewNote, clearedPreviewText, clearedPreviewTitle, dailyPnlTagClass, dailyPnlTooltip, displayDailyPnl, formatDateSpan, holdingPnlRate, isNotableDailyPnlError, pnlAmount, signed } from '../utils'
 import type { FundsRow } from '../types'
@@ -60,6 +60,11 @@ export default function FundsMobileList({ sorted, posMap, mask, onSelect, onOpen
         const stamp = quote.official ? quote.date : estStampShort(f.effective_date, f.est_time, f.est_accumulation)
         const src = srcShort(f.est_source)
         const rate = toNum(f.est_rate)
+        // 互认份额没有可用涨跌幅时与桌面表格同口径：涨跌幅位置放「—」、净值日与原因，单位净值写在日期后。
+        const gap = mutualGap(f)
+        const gapText = gap ? MUTUAL_GAP_TEXT[gap] : null
+        const rateMissing = mutualRateMissing(f)
+        const mutualNavDay = fmtMD(f.actual?.date ?? f.effective_date) || '未知'
         const pnlNavDate = td.date ? fmtDate(td.date.slice(0, 10)) : null
         const estimateNavDate = f.effective_date ? fmtDate(f.effective_date) : null
         const dates = [...new Set(pos?.booking_preview?.nav_dates ?? [])]
@@ -99,10 +104,10 @@ export default function FundsMobileList({ sorted, posMap, mask, onSelect, onOpen
             <Estimate className={`mrow-estimate${canOpenPnl ? ' tag-btn' : ''}`} type={canOpenPnl ? 'button' : undefined}
               title={`${pos ? dailyPnlTooltip(pos) : `${quote.rateLabel} ${fmtPct(rate)} · 来源 ${src || '未知'}`}；数据时间 ${stamp || '未知'}`}
               onClick={canOpenPnl ? (e) => { e.stopPropagation(); onOpenDailyPnl?.(f) } : undefined}>
-              {f.actual?.nav_only ? <>
-                <span className="mrow-caption">单位净值</span>
-                <strong className="mrow-rate">{fmtNav(f.actual.nav)}</strong>
-                <small className="mrow-time">{watchStampLabel(stamp, f.effective_date)}</small>
+              {rateMissing ? <>
+                <span className="mrow-caption" title={gapText?.detail}>官方涨跌幅 · {gapText?.label ?? '待核实'}</span>
+                <strong className="mrow-rate flat">—</strong>
+                <small className="mrow-time">净值日 {mutualNavDay}{toNum(f.actual?.nav) !== null ? ` · 净值 ${fmtNav(f.actual?.nav)}` : ''}</small>
               </> : pos ? <>
                 {/* 最近确认 / 待披露的金额不属于今日，所属净值日紧跟在标题后(标题过长时先省略标题、日期不丢)。 */}
                 <span className={`mrow-caption${td.kind ? ` ${dailyPnlTagClass(td)}` : ''}`}>

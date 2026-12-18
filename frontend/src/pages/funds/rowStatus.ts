@@ -220,6 +220,12 @@ export function deriveRowStatus(f: RowStatusInput, pos: Position | undefined): R
         title: 'QDII 基金归属；主动 QDII 风险筛选仅含主动管理型海外基金',
       })
     }
+  } else if (f.region === 'MRF' && isQdiiAlphaRisk(f)) {
+    // 香港互认份额不是 QDII，不挂 QDII 归属标；主动管理的份额同样用外盘指数近似估值，挂同一档风险提示。
+    hits.set('qdii_alpha', {
+      kind: 'qdii_alpha', label: '互认 ⚠', tone: 'risk', cls: 'tag-qdii tag-qdii-alpha',
+      title: '主动管理型香港互认基金,用指数近似估值,白天估值仅供参考,可能与晚间 NAV 偏差较大', riskKey: 'qdii',
+    })
   }
   if (f.anomaly) {
     hits.set('anomaly', {

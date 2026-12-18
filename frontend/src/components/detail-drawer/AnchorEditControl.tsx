@@ -60,7 +60,7 @@ export default function AnchorEditControl({ code, currentAnchor, onChanged, onSa
     <span className="anchor-edit">
       <input
         className="input anchor-edit-input" value={draft} maxLength={20} disabled={saving || confirmAnchor !== null}
-        onChange={(e) => setDraft(e.target.value)} placeholder="如 sh000300" aria-label="手动锚代码"
+        onChange={(e) => setDraft(e.target.value)} placeholder={mutual ? '如 usNDX 或 hkHSI' : '如 sh000300'} aria-label="手动锚代码"
       />
       {mutual ? (
         <select className="input" value={hedge} disabled={saving || confirmAnchor !== null}
@@ -70,7 +70,7 @@ export default function AnchorEditControl({ code, currentAnchor, onChanged, onSa
           <option value="unhedged">非对冲（叠加汇率）</option>
         </select>
       ) : null}
-      <span className="muted">系统级锚，操作会影响所有账户并重建该基金误差样本。{mutual ? '互认份额没有自动识别，撤销后只显示官方净值。' : ''}</span>
+      <span className="muted">系统级锚，操作会影响所有账户并重建该基金误差样本。{mutual ? '互认份额只支持美股或港股指数作参照，没有自动识别，撤销后只显示官方净值。' : ''}</span>
       {confirmAnchor === null ? <>
       <button type="button" className="btn" onClick={() => setConfirmAnchor(draft.trim())} disabled={saving}>确定</button>
       <button type="button" className="btn" onClick={() => setConfirmAnchor('')} disabled={saving} title={mutual ? '撤销登记的参照指数，只显示官方净值' : '清手动锚,系统重新自动识别'}>{mutual ? '撤销登记' : '恢复自动'}</button>

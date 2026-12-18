@@ -8,7 +8,7 @@ import DrawerActions from './detail-drawer/DrawerActions'
 import HistoryList from './detail-drawer/HistoryList'
 import ErrorBoundary from './ErrorBoundary'
 import { useDialogA11y, useEscapeStack, useBodyScrollLock } from './useDialog'
-import { dirClass, fmtNav, fmtPct, isDailyExcluded, isMutualFund, isNavOnly, quotePresentation, toNum } from '../format'
+import { dirClass, fmtNav, fmtPct, isDailyExcluded, isMutualFund, MUTUAL_GAP_TEXT, mutualGap, mutualRateMissing, quotePresentation, toNum } from '../format'
 import { displayDailyPnl, officialNavOf } from '../pages/funds/utils'
 
 type DrawerTab = 'chart' | 'hold' | 'mine'
@@ -101,6 +101,9 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
 
   const quote = quotePresentation(fund)
   const navAvailable = toNum(fund.est_nav) !== null
+  // 互认份额缺官方涨跌幅或不出估值的原因：分红待核 / 证据不足 / 只有单位净值 / 参照指数待核。
+  const gap = mutualGap(fund)
+  const gapText = gap ? MUTUAL_GAP_TEXT[gap] : null
   // 入账日预览和历史回显展示的是净值日，不占用行情估值时间的位置。
   const visiblePnlTime = dtab === 'mine' && position && !position.booking_preview && !displayDailyPnl(position).echo
     ? position.estimated_daily_pnl_time : null
@@ -130,8 +133,10 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
               <div className="hero-rate">{fmtNav(fund.actual?.nav)}</div>
             </div>
             <div className="hero-meta">
-              {isNavOnly(fund)
-                ? '香港互认基金 · 目前只有单位净值'
+              {gap === 'nav_only'
+                ? '香港互认基金 · 目前只有单位净值，涨跌幅待核实'
+                : mutualRateMissing(fund) && gapText
+                ? <>香港互认基金 · {gapText.label}：{gapText.detail}{gap === 'dividend' || gap === 'coverage' ? ' · 参照指数待核实，暂无盘中估值' : ''}</>
                 : <>香港互认基金 · 官方涨跌幅 <span className={dirClass(fund.est_rate)}>{fmtPct(fund.est_rate)}</span> · 参照指数待核实，暂无盘中估值</>}
             </div>
           </div>
@@ -143,6 +148,9 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
           </div>
           {navAvailable ? (
             <div className="hero-meta">{quote.navLabel} <b>{fmtNav(fund.est_nav)}</b></div>
+          ) : null}
+          {gapText && (gap === 'dividend' || gap === 'coverage') ? (
+            <div className="hero-meta">最新净值日 {fund.actual?.date ?? '未知'} · {gapText.label}：{gapText.detail}</div>
           ) : null}
         </div>
 

@@ -297,10 +297,9 @@ def project_valuation(data, cache, fund_rows):
 
 
         price_only = mutual_identity.entry_price_only(cache.get(code), code)
-        if hk_mutual.is_mutual(code):
-            # 前端据此分流：只有单价时不展示涨跌与估值；参与今日汇总的与普通基金同样处理。
-            projected["nav_only"] = price_only
-            projected["daily_ready"] = not hk_mutual.daily_excluded(cache.get(code), code)
+        # 前端据此分流：只有单价时不展示涨跌与估值；参与今日汇总的与普通基金同样处理；
+        # 涨幅待核时按 official_pending 说明原因。与持仓行、自选清单同一函数，三处口径不会分叉。
+        projected.update(_mutual_row_fields(code, cache))
         if price_only:
             # 只展示单价，不是涨幅异常，也不形成模型证据。
             projected.update(est_rate=None, est_rate_raw=None, est_nav=None, official_rate_unusable=False)
@@ -316,9 +315,12 @@ def project_valuation(data, cache, fund_rows):
         # v1.8.3 市场分组视图:market_group(A股/美股/海外其他)投影后追加(与白名单字段独立)。
         # v1.8.12 #11:手动覆盖优先,否则按名派生(resolve_market_group)。
         projected["market_group"] = resolve_market_group(projected.get("name"), mg_overrides.get(code), code)
-        # v1.12.17 #13:主动管理型跨境基金(US / QDII 区域且非指数基金)。前端「QDII ⚠」与主动 QDII
-        # 风险筛选只对它判定,与持仓收益置信度的「QDII Alpha 风险」同一判据。
-        projected["active_qdii"] = regions.is_active_qdii(projected.get("region"), projected.get("name"))
+        # v1.12.17 #13:主动管理型跨境基金(US / QDII 区域,以及香港互认份额 MRF,且非指数基金)。前端
+        # 「QDII ⚠」与主动 QDII 风险筛选只对它判定,与持仓收益置信度的「QDII Alpha 风险」同一判据。
+        # 互认份额只有真在用参照指数估值时(参与今日汇总)才谈得上「指数近似」的风险;只有单价、
+        # 或参照指数未核实不出估值的份额不标,免得把「没有估值」说成「估值不准」。
+        projected["active_qdii"] = (regions.is_active_qdii(projected.get("region"), projected.get("name"))
+                                    and projected.get("daily_ready") is not False)
         funds.append(projected)
     # 最终展示证据必须在 echo / 官净不可用投影之后采集。一次请求整批合并、至多一次原子写，
     # 同代码由全局账本按「目标净值日 × 展示策略版本」去重；训练 error_history 完全不动。

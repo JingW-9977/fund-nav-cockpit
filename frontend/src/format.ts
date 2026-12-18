@@ -1,5 +1,5 @@
 // 数字/文案格式化。后端金额常规为 JSON number,少数路径为定点字符串(见 api/types.ts Num),这里统一吃 number|string|null。
-import type { EstAccumulation, ValuationFund } from './api/types'
+import type { EstAccumulation, MutualOfficialPending, ValuationFund } from './api/types'
 import { bjtDateDaysAgo } from './businessDate'
 
 /** 互认份额操作入口分流。币种与是否可添加由后端核验。 */
@@ -8,7 +8,7 @@ export function isMutualFund(code?: string | null) {
 }
 
 /** 后端给互认份额行带的状态标记(普通基金没有)。 */
-type MutualFlags = { code?: string | null; nav_only?: boolean; daily_ready?: boolean }
+type MutualFlags = { code?: string | null; nav_only?: boolean; daily_ready?: boolean; official_pending?: MutualOfficialPending | null }
 
 /** 互认份额此刻是否只有单位净值、没有可展示的官方涨跌幅。普通基金恒为 false；缺标记的旧数据按只有单价处理。 */
 export function isNavOnly(row?: MutualFlags | null, code?: string | null) {
@@ -19,6 +19,33 @@ export function isNavOnly(row?: MutualFlags | null, code?: string | null) {
  *  缺标记的旧数据、没有持仓行的持仓都按不参与处理，金额和成本分母因此保持同一批基金。 */
 export function isDailyExcluded(row?: MutualFlags | null, code?: string | null) {
   return isMutualFund(row?.code ?? code) && row?.daily_ready !== true
+}
+
+/** 互认份额此刻没有可用官方涨跌幅或不出估值的原因(普通基金、一切就绪的份额为 null)。
+ *  只读后端行字段 official_pending / nav_only / daily_ready，不自己解析 actual。
+ *  涨幅待核排在前面：它说明官方收益本身为什么缺；参照指数待核只是不出估值，官方涨跌幅照常有。 */
+export type MutualGap = MutualOfficialPending | 'nav_only' | 'unanchored'
+
+export function mutualGap(row?: MutualFlags | null, code?: string | null): MutualGap | null {
+  if (!isMutualFund(row?.code ?? code)) return null
+  if (row?.official_pending === 'dividend' || row?.official_pending === 'coverage') return row.official_pending
+  if (isNavOnly(row, code)) return 'nav_only'
+  if (isDailyExcluded(row, code)) return 'unanchored'
+  return null
+}
+
+/** 每种原因的短标签(表格、卡片、手机列表)与一句话说明(悬停、详情)。 */
+export const MUTUAL_GAP_TEXT: Record<MutualGap, { label: string; detail: string }> = {
+  dividend: { label: '分红待核', detail: '两处官方来源在分红上对不上，官方涨跌幅暂不展示，核对一致后补上' },
+  coverage: { label: '证据不足', detail: '净值已公布，核对涨跌幅的资料还没取全，取全后补上' },
+  nav_only: { label: '只有单位净值', detail: '目前只有单位净值，涨跌幅待核实' },
+  unanchored: { label: '参照指数待核', detail: '官方记录完整，参照指数还没核实，暂不做盘中估值' },
+}
+
+/** 互认份额此刻涨跌幅位置是否只能放「—」：只有单价，或涨幅待核且没有别的可展示数值。 */
+export function mutualRateMissing(row?: (MutualFlags & { est_rate?: unknown }) | null, code?: string | null): boolean {
+  if (!isMutualFund(row?.code ?? code)) return false
+  return isNavOnly(row, code) || toNum(row?.est_rate) === null
 }
 
 /** 名称和日期跟随展示来源；不重新计算或替换收益数值。 */
