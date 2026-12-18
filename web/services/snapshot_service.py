@@ -8,7 +8,7 @@ from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from pathlib import Path
 from threading import Lock
 
-from core import funds_schema
+from core import funds_schema, hk_mutual
 from core.config import private_opener
 from core.funds_schema import FundViews
 from core.money import holding_total_cost, strict_decimal, usable_decimal
@@ -244,6 +244,39 @@ def _inherit_persisted_earnings_fact(previous: dict, replacement: dict) -> dict:
     return merged
 
 
+def _repair_nav_only(held, stale):
+    """先核对互认单价，再决定哪些日期值得抓取普通基金完整历史。"""
+    from core.data import FETCHER
+
+    eligible = set(stale)
+    unit_prices = {}
+    for fund in held:
+        code = fund["code"]
+        if not hk_mutual.is_mutual(code):
+            continue
+        created = parse_ymd(fund.get("created"))
+        needed = {d for d in eligible if not created or d >= created.isoformat()}
+        if not needed:
+            continue
+        if (not created or holding_total_cost(fund)[0] is None
+                or usable_decimal(fund.get("shares"), positive=True) is None):
+            eligible.difference_update(needed)
+            continue
+        prices = hk_mutual.snapshot_prices(FETCHER.mutual_session, code.strip(), max(needed))
+        days = sorted(prices)
+        # 和普通份额一样在历史区间内找不晚于目标日的官净。不向尚未覆盖的未来外推。
+        covered = {}
+        for day in needed:
+            index = bisect_right(days, day) - 1
+            if index >= 0 and day <= days[-1]:
+                covered[day] = prices[days[index]]
+            else:
+                eligible.discard(day)
+        if covered:
+            unit_prices[code] = covered
+    return eligible, unit_prices
+
+
 def _maybe_repair_stale_partials(store, scope: str, today: str) -> None:
     """把**过往日**的 partial 快照点用官方净值反推法重算覆盖(R20-P1#4)。
 
@@ -269,12 +302,29 @@ def _maybe_repair_stale_partials(store, scope: str, today: str) -> None:
         held = [f for f in _load_funds_for(store) if _to_float(f.get("shares")) > 0]
         if not held:
             return
-        all_nav, all_ljjz, all_dwjz = _fetch_all_nav_and_ljjz(held)
+        # 持仓已移除或建仓日晚于残缺点时，重建覆盖数可能永远达不到原要求。
+        # 只在存在互认份额时加这个预检，普通组合继续沿用原有修复流程。
+        if any(hk_mutual.is_mutual(f["code"]) for f in held):
+            starts = sorted((parse_ymd(f.get("created")) or parse_ymd(stale[0])).isoformat() for f in held)
+            possible = {day for h in history if isinstance(h, dict) and h.get("partial")
+                        and (day := _canonical_history_day(h.get("date")))
+                        and type(count := h.get("expected_fund_count")) is int
+                        and 0 < count <= bisect_right(starts, day)}
+            stale = [day for day in stale if day in possible]
+            if not stale:
+                return
+        eligible, unit_prices = _repair_nav_only(held, stale)
+        if not eligible:
+            return
+        ordinary = [f for f in held if not hk_mutual.is_mutual(f["code"])]
+        all_nav, all_ljjz, all_dwjz = _fetch_all_nav_and_ljjz(ordinary)
+        all_nav.update(unit_prices)
         if not all_nav:
             logger.warning("partial 快照修复:净值抓取失败,%s 保持残缺待明日重试", stale)
             return
         rebuilt = {s["date"]: s
-                   for s in _build_daily_snapshots(held, all_nav, all_ljjz, all_dwjz, stale[0])}
+                   for s in _build_daily_snapshots(held, all_nav, all_ljjz, all_dwjz, min(eligible))
+                   if s["date"] in eligible}
         with _SNAP_LOCK, _funds_lock_of(store):
             # ★ R22-P1#4:应用前在锁内复核持仓 —— 网络抓取窗口里 CRUD 可能已改
             # funds,旧 held 反推出的点会以过时持仓覆盖 partial。指纹不一致就放弃
@@ -299,7 +349,7 @@ def _maybe_repair_stale_partials(store, scope: str, today: str) -> None:
                 # 完整。expected_fund_count 是当日应有持仓数(写 partial 时记下),
                 # 重建覆盖数达标才替换;缺 expected(手改/异版)保守不替换。
                 expected = h.get("expected_fund_count")
-                if not isinstance(expected, int) or expected <= 0 \
+                if type(expected) is not int or expected <= 0 \
                         or nb.get("fund_count", 0) < expected:
                     logger.warning(
                         "partial 快照修复:%s 重建覆盖 %s 只 < 应有 %s,保持残缺待明日",
@@ -815,6 +865,9 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
     截至日之前收到多少无从还原，该基金当日跳过(点保持残缺、不被修复);字段坏则整段跳过。截至日后按官方
     记录加回的分红与分红修正基金一样不在回补里体现(既有近似)。
 
+    互认基金同样按当前持仓回算资产。只用已核验的单位净值补市值、市场桶和资产成本；
+    历史实收分红无从确认，不把价差、填写的分红或这部分成本计入历史持有收益。
+
     早期 NAV(d) << cost_today 时曲线为负（"今日成本视角下那时还没回本"）；
     加仓日 cost_d 扩张但市值未跟涨 → 下台阶，反映"新成本稀释"的真实事件。"""
 
@@ -839,6 +892,7 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
     market_map = {f["code"]: resolve_market_group(f.get("name"), f.get("market_group"), f.get("code"))
                   for f in sorted_funds}
     recorded_map = {f["code"]: recorded_cash_dividend(f) for f in sorted_funds}
+    nav_only = {code for code in shares_map if hk_mutual.is_mutual(code)}
 
     # 各基金"今日"基准：序列最后一条；与监控接口的实时 NAV 可能差 1 天，
     # 由 record_daily_snapshot 的实时估值覆盖回填占位。
@@ -883,21 +937,31 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
     snapshots = []
     for d in all_dates:
         mv_d = cost_d = div_d = Decimal(0)
+        pnl_market = pnl_cost = Decimal(0)
         active_count = 0
         mv_by_market: dict = {}
         for f in sorted_funds:
             code = f["code"]
             if created_map[code] > d:
                 continue
-            recorded = recorded_map[code]
-            if recorded is CASH_DIVIDEND_INVALID or (recorded is not None and d < recorded.as_of):
-                continue
-            mv = mv_at(code, d)
-            if mv is None:
-                continue
+            if code in nav_only:
+                price = usable_decimal(all_nav.get(code, {}).get(d), positive=True)
+                shares = shares_map[code]
+                if price is None or shares is None or cost_map[code] is None:
+                    continue
+                mv = shares * price
+            else:
+                recorded = recorded_map[code]
+                if recorded is CASH_DIVIDEND_INVALID or (recorded is not None and d < recorded.as_of):
+                    continue
+                mv = mv_at(code, d)
+                if mv is None:
+                    continue
+                pnl_market += mv
+                pnl_cost += cost_map[code]
+                if recorded is not None:
+                    div_d += recorded.amount
             mv_d += mv
-            if recorded is not None:
-                div_d += recorded.amount
             cost_d += cost_map[code]
             active_count += 1
             mg = market_map[code]
@@ -907,8 +971,9 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
         # v1.10.21 T42(自审 D 项):本函数是 `_maybe_repair_stale_partials`(record 每轮都调)的
         # 产点口,不经 record_daily_snapshot 的写侧守门直接 `history[i] = nb` 落盘;
         # `_to_float("1e310")` 静默给 inf(串形态不抛 OverflowError)。任一汇总量非有限 → 该日不产点。
-        pnl_rate_d = (mv_d + div_d - cost_d) / cost_d * 100
-        if not all(safe_finite(v) is not None for v in (mv_d, cost_d, pnl_rate_d, *mv_by_market.values())):
+        pnl_rate_d = (pnl_market + div_d - pnl_cost) / pnl_cost * 100 if pnl_cost > 0 else None
+        if (not all(safe_finite(v) is not None for v in (mv_d, cost_d, pnl_cost, *mv_by_market.values()))
+                or (pnl_rate_d is not None and safe_finite(pnl_rate_d) is None)):
             logger.warning("回算快照 %s 数值非有限(mv=%r cost=%r),该日不产点", d, mv_d, cost_d)
             continue
         point_cost = _round_finite(cost_d, 2)
@@ -916,7 +981,7 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
             "date": d,
             "market_val": _round_finite(mv_d, 2),
             "total_cost": point_cost,
-            "holding_pnl_cost": point_cost,
+            "holding_pnl_cost": _round_finite(pnl_cost, 2),
             "fund_count": active_count,
             "pnl_rate": _round_finite(pnl_rate_d, 4),
             "by_market": {k: _round_finite(v, 2) for k, v in mv_by_market.items()},

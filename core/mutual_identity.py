@@ -45,4 +45,5 @@ def _nav(value):
 
 def actual_of(entry, code):
     """读取缓存单价。普通基金保持原口径，互认基金不接受未经核验的旧值。"""
-    return verified_actual(code, entry.get("actual")) if isinstance(entry, Mapping) else None
+    actual = entry.get("actual") if isinstance(entry, Mapping) else None
+    return verified_actual(code, actual) if isinstance(actual, Mapping) else None

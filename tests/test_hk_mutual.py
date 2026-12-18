@@ -171,7 +171,7 @@ def test_paging_and_restart_preserve_history(feed, monkeypatch):
     FETCHER.session.get.side_effect = original
     clock = hk_mutual.time.monotonic()
     monkeypatch.setattr(hk_mutual.time, "monotonic", lambda: clock)
-    for partial in (reply([PRICE], 2), reply([PRICE])):
+    for partial in (reply([PRICE], 2), reply([PRIOR])):
         clock += 61
         feed["MethodJZ"] = partial
         result = restarted.get_nav_chart_data(CNY)
@@ -304,10 +304,10 @@ def test_history_confirms_withdrawal_and_rejects_regression(feed, monkeypatch, r
     now = hk_mutual.time.time()
     monkeypatch.setattr(hk_mutual.time, "time", lambda: now)
     monkeypatch.setattr(hk_mutual.time, "monotonic", lambda: now)
-    old = [PRICE, PRIOR, {**PRIOR, "PDATE": "2025-01-02"}]
+    old = [PRICE, PRIOR, {**PRIOR, "PDATE": "2025-01-02"}, {**PRIOR, "PDATE": "2024-12-31"}]
     feed["MethodJZ"] = reply(old)
     prices, stale = hk_mutual.history(session, CNY)
-    assert not stale and len(prices) == 3
+    assert not stale and len(prices) == 4
     now += 301
     new_day = "2025-01-07"
     changed = [{**PRICE, "PDATE": new_day}, *(r for r in old if r["PDATE"] != removed)]
@@ -364,3 +364,191 @@ def test_mixed_daily_cost_and_contribution_use_same_funds(store, monkeypatch):
     assert summary["daily_cost"] == 90000 and summary["total_cost"] == 100000
     assert summary["preview_daily_pnl"] == 900 and summary["preview_daily_pnl_pct"] == 1
     assert summary["preview_missing_count"] == summary["daily_pnl_missing_count"] == 0
+
+
+def test_corrupt_history_refetched_without_trusting_bad_days(feed):
+    session = FETCHER.mutual_session
+    path = config.DATA_DIR / "hk_mutual" / f"{CNY}.json"
+    path.parent.mkdir(exist_ok=True)
+    config.save_json_file(path, {"ts": hk_mutual.time.time(), "code": CNY, "key": KEY,
+                                 "rows": {DAY: "abc", "2999-01-01": "123"}})
+    prices, stale = hk_mutual.history(session, CNY)
+    assert not stale and prices == {DAY: PRICE["NAV"], PRIOR["PDATE"]: PRIOR["NAV"]}
+    assert hk_mutual._snapshot(path)["rows"] == prices
+
+
+def test_bad_client_revision_does_not_block_valid_chart_or_amount_entry(feed, monkeypatch):
+    now = hk_mutual.time.time()
+    monkeypatch.setattr(hk_mutual.time, "time", lambda: now)
+    assert FETCHER.get_nav_chart_data(CNY)["nav_list"]
+    now += 301
+    feed["MethodJZ"] = reply([{**PRICE, "NAV": "1.25"}, PRIOR])
+    wrong = FETCHER.get_nav_chart_data(CNY, expected_date=DAY, expected_nav="7")
+    assert not wrong["official_revision_matched"] and wrong["history_refresh_failed"]
+    FETCHER.mutual_session.get.reset_mock()
+    for expected in ("1.25", None):
+        current = FETCHER.get_nav_chart_data(CNY, expected_date=DAY, expected_nav=expected)
+        assert not current["history_refresh_failed"] and current["official_revision_matched"]
+        assert current["nav_list"][-1]["nav"] == Decimal("1.25")
+    FETCHER.mutual_session.get.assert_not_called()
+
+
+def test_rolling_window_retains_full_prefix_and_uses_new_prices(feed, monkeypatch):
+    now = hk_mutual.time.time()
+    monkeypatch.setattr(hk_mutual.time, "time", lambda: now)
+    monkeypatch.setattr(hk_mutual.time, "monotonic", lambda: now)
+    session = FETCHER.mutual_session
+    feed["MethodJZ"] = reply([PRICE, PRIOR, {**PRIOR, "PDATE": "2025-01-02"}])
+    original, stale = hk_mutual.history(session, CNY)
+    assert not stale and len(original) == 3
+    today = "2025-01-07"
+    feed["MethodJZ"] = reply([{**PRICE, "PDATE": today}, {**PRICE, "NAV": "1.25"}])
+    now += 301
+    for _ in range(3):
+        prices, stale = hk_mutual.history(session, CNY)
+        assert not stale and prices == {**original, DAY: "1.25", today: PRICE["NAV"]}
+        now += 61
+    assert hk_mutual._snapshot(config.DATA_DIR / "hk_mutual" / f"{CNY}.json")["rows"] == prices
+
+
+def test_cross_process_history_older_response_cannot_overwrite(tmp_path):
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    path = tmp_path / f"{CNY}.json"
+    ready, resume = ctx.Event(), ctx.Event()
+    worker = ctx.Process(target=_delayed_history_write, args=(path, ready, resume))
+    worker.start()
+    try:
+        assert ready.wait(15)
+        hk_mutual._save(path, hk_mutual.time.time(), {DAY: "1.25"}, code=CNY, key=KEY)
+    finally:
+        resume.set()
+        worker.join(15)
+        if worker.is_alive():
+            worker.terminate()
+            worker.join()
+    assert worker.exitcode == 0
+    assert hk_mutual._snapshot(path)["rows"] == {DAY: "1.25"}
+
+
+def _delayed_history_write(path, ready, resume):
+    started = hk_mutual.time.time() - 1
+    ready.set()
+    assert resume.wait(20)
+    hk_mutual._save(path, started, {DAY: "1.11"}, code=CNY, key=KEY)
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+def test_snapshot_repair_keeps_nav_only_value_out_of_return(store, monkeypatch, mixed):
+    from web.services import snapshot_service as snap
+
+    fund = {"code": CNY, "name": "示例分派", "shares": 100, "cost": 1, "total_cost": 100,
+            "created": PRIOR["PDATE"], "cash_dividend": "10", "cash_dividend_date": "2025-01-07"}
+    other = {"code": "990001", "name": "示例普通", "shares": 100, "cost": 1, "total_cost": 100,
+             "created": PRIOR["PDATE"], "market_group": "A股"}
+    store.save_funds([fund, other] if mixed else [fund])
+    monkeypatch.setattr(snap, "_PARTIAL_REPAIR_ATTEMPT", {})
+    snap._save_history([{"date": DAY, "partial": True, "fund_count": int(mixed),
+                         "expected_fund_count": 1 + int(mixed), "actual_pnl_basis": "official_ljjz_v1",
+                         "actual_daily_pnl": "1.23"}], store)
+    ordinary = Mock(return_value=[{"FSRQ": DAY, "DWJZ": "1.10", "LJJZ": "1.10"}])
+    monkeypatch.setattr(FETCHER, "get_nav_full", ordinary)
+    assert not hk_mutual.history(FETCHER.mutual_session, CNY)[1]
+    FETCHER.mutual_session.get.reset_mock()
+    for day in ("2025-01-07", "2025-01-08", "2025-01-09"):
+        snap._maybe_repair_stale_partials(store, snap._scope_of(store), day)
+    point, = snap._load_history(store)
+    assert "partial" not in point and point["fund_count"] == 1 + int(mixed)
+    assert point["market_val"] == (233.45 if mixed else 123.45)
+    assert point["by_market"]["海外"] == 123.45
+    assert point["total_cost"] == (200 if mixed else 100)
+    assert point["holding_pnl_cost"] == (100 if mixed else 0)
+    assert point["pnl_rate"] == (10.0 if mixed else None)
+    assert point["actual_daily_pnl"] == "1.23"
+    assert [call.args[0] for call in ordinary.call_args_list] == (["990001"] if mixed else [])
+    FETCHER.mutual_session.get.assert_not_called()
+
+
+def test_missing_mutual_price_keeps_partial_without_reloading_every_fund(store, feed, monkeypatch):
+    from web.services import snapshot_service as snap
+
+    store.save_funds([{"code": code, "name": "示例", "shares": 100, "cost": 1,
+                       "total_cost": 100, "created": PRIOR["PDATE"]} for code in (CNY, "990001")])
+    monkeypatch.setattr(snap, "_PARTIAL_REPAIR_ATTEMPT", {})
+    point = {"date": DAY, "partial": True, "fund_count": 1, "expected_fund_count": 2}
+    snap._save_history([point], store)
+    feed["MethodJZ"] = reply([])
+    ordinary = Mock(return_value=[])
+    monkeypatch.setattr(FETCHER, "get_nav_full", ordinary)
+    for day in ("2025-01-07", "2025-01-08", "2025-01-09"):
+        snap._maybe_repair_stale_partials(store, snap._scope_of(store), day)
+    assert snap._load_history(store) == [point]
+    ordinary.assert_not_called()
+
+
+@pytest.mark.parametrize("advance", [False, True])
+def test_shorter_history_never_discards_earliest_day_or_repeats_fetch(feed, monkeypatch, advance):
+    session = FETCHER.mutual_session
+    now = hk_mutual.time.time()
+    monkeypatch.setattr(hk_mutual.time, "time", lambda: now)
+    monkeypatch.setattr(hk_mutual.time, "monotonic", lambda: now)
+    original, stale = hk_mutual.history(session, CNY)
+    assert not stale and len(original) == 2
+    extra = [{**PRICE, "PDATE": "2025-01-07"}] if advance else []
+    feed["MethodJZ"] = reply([*extra, PRICE])
+    now += 301
+    session.get.reset_mock()
+    for _ in range(4):
+        prices, stale = hk_mutual.history(session, CNY)
+        assert not stale and prices[PRIOR["PDATE"]] == PRIOR["NAV"]
+        assert max(prices) == ("2025-01-07" if advance else DAY)
+        now += 61
+    assert sum(c.kwargs["params"].get("m") == "MethodJZ" for c in session.get.call_args_list) == 1
+
+
+def test_snapshot_dates_before_entry_and_after_last_price_repair_independently(store, feed, monkeypatch):
+    from web.services import snapshot_service as snap
+
+    ordinary = {"code": "990001", "name": "示例普通", "shares": 100, "cost": 1,
+                "total_cost": 100, "created": "2025-01-01"}
+    mutual = {**ordinary, "code": CNY, "name": "示例分派", "created": DAY}
+    store.save_funds([ordinary, mutual])
+    monkeypatch.setattr(snap, "_PARTIAL_REPAIR_ATTEMPT", {})
+    late = "2025-01-07"
+    points = [{"date": d, "partial": True, "fund_count": 0, "expected_fund_count": count}
+              for d, count in [(PRIOR["PDATE"], 1), (DAY, 2), (late, 2)]]
+    snap._save_history(points, store)
+    full = Mock(return_value=[{"FSRQ": p["date"], "DWJZ": "1.10", "LJJZ": "1.10"} for p in reversed(points)])
+    monkeypatch.setattr(FETCHER, "get_nav_full", full)
+    now = hk_mutual.time.time()
+    monkeypatch.setattr(hk_mutual.time, "time", lambda: now)
+    snap._maybe_repair_stale_partials(store, snap._scope_of(store), "2025-01-08")
+    first, second, last = snap._load_history(store)
+    assert first["market_val"] == 110 and first["fund_count"] == 1
+    assert second["market_val"] == 233.45 and second["fund_count"] == 2
+    assert last == points[-1] and full.call_count == 1
+    # 重建进程第一次看到的历史尚未覆盖最后一日，不能重抓普通基金或回填较早价格。
+    monkeypatch.setattr(snap, "_PARTIAL_REPAIR_ATTEMPT", {})
+    snap._maybe_repair_stale_partials(store, snap._scope_of(store), "2025-01-08")
+    assert full.call_count == 1
+    now += 301
+    feed["MethodJZ"] = reply([{**PRICE, "PDATE": late, "NAV": "1.50"}, PRICE, PRIOR])
+    snap._maybe_repair_stale_partials(store, snap._scope_of(store), "2025-01-09")
+    new = snap._load_history(store)
+    assert new[:2] == [first, second] and new[2]["market_val"] == 260
+    assert new[2]["pnl_rate"] == 10 and "partial" not in new[2]
+    assert full.call_count == 2
+
+
+def test_pending_withdrawal_does_not_repair_assets(feed, monkeypatch):
+    session = FETCHER.mutual_session
+    now = hk_mutual.time.time()
+    monkeypatch.setattr(hk_mutual.time, "time", lambda: now)
+    start = {**PRIOR, "PDATE": "2024-12-31"}
+    feed["MethodJZ"] = reply([PRICE, PRIOR, start])
+    assert hk_mutual.snapshot_prices(session, CNY, DAY)
+    now += 301
+    feed["MethodJZ"] = reply([PRICE, start])
+    assert hk_mutual.history(session, CNY)[1]
+    assert not hk_mutual.snapshot_prices(session, CNY, DAY)

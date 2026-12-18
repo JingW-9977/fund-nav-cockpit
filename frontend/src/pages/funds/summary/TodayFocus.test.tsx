@@ -197,19 +197,24 @@ describe('Demo2 首页今日焦点', () => {
     expect(splitFills()).toEqual([['tf-split-fill down', '25%'], ['tf-split-fill up', '75%']])
   })
 
-  it('互认基金不进入市场待确认数，贡献率按参与成本计算', () => {
+  it.each([
+    [{}, '+0.90%'],
+    [{ daily_cost: null }, '+0.90%'],
+    [{ daily_cost: 0 }, ''],
+    [{ daily_cost: 90000 }, '+1.00%'],
+  ] as const)('互认基金不进入市场待确认数，贡献率按参与成本计算 %j', (cost, expected) => {
     const rows = [{ code: 'A', market_group: '海外' }, { code: '968998', market_group: '海外' }] as FundsRow[]
     const positions = {
       A: { code: 'A', total_cost: 90000, preview_daily_pnl: 900, preview_kind: 'live' },
       '968998': { code: '968998', total_cost: 10000, preview_kind: 'missing' },
     } as unknown as Record<string, Position>
     const meta = { has_position: true, market_group: '海外' } as WatchMeta
-    render(<TodayFocus summary={summary({ total_cost: 100000, daily_cost: 90000, preview_daily_pnl: 900, preview_daily_pnl_pct: 1 })}
+    render(<TodayFocus summary={summary({ total_cost: 100000, ...cost, preview_daily_pnl: 900, preview_daily_pnl_pct: 1 })}
       rows={rows} posMap={positions} watchMeta={{ A: meta, '968998': meta }} mask={false} />)
     expect(screen.getByText(/未纳入 1 只互认基金/)).toBeTruthy()
     const market = screen.getByTestId('today-focus').querySelector('.today-focus-markets > *')
     expect(market?.textContent).toContain('海外1 只')
-    expect(market?.textContent).toContain('1.00%')
+    expect(market?.querySelector('.tf-mkt-pct')?.textContent).toBe(expected)
     expect(market?.textContent).not.toContain('部分')
   })
 

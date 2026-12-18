@@ -1,7 +1,7 @@
 """天天基金香港互认基金。仅接人民币份额的单位净值，不提供复权收益或结算证据。
 
 目录按内地份额代码绑定香港编号和币种。最新官净随 monitor 的 actual 事务续接，
-走势图另存完整分页快照；只在同一编号、撤日经二次确认且请求未被更新请求超越时替换。
+走势图按份额保存完整分页结果，保留上游滚动窗口以前的历史，窗口内撤日需二次确认。
 """
 from __future__ import annotations
 
@@ -63,27 +63,41 @@ def _snapshot(path: Path):
     return data
 
 
+def _checked_prices(snap, code, key):
+    """读盘和写入前使用同一判据。损坏的快照不能阻止完整响应替换它。"""
+    rows = snap.get("rows")
+    if snap.get("code") != code or snap.get("key") != key or not isinstance(rows, dict):
+        return {}
+    try:
+        return dict(sorted((_day(day), _nav(value)) for day, value in rows.items()))
+    except ValueError:
+        logger.warning("互认基金 %s 的历史快照损坏，等待重新抓取", code)
+        return {}
+
+
 def _save(path, started, rows, **identity):
     # 文件锁仅守读改写。较晚发出的有效响应或撤日观察优先。
     with config.state_file_lock(path):
         previous = _snapshot(path)
         if previous["ts"] > started:
             return previous
-        old = previous.get("rows")
-        same = identity and all(previous.get(k) == v for k, v in identity.items())
-        if same and isinstance(old, dict) and old:
+        old = _checked_prices(previous, **identity) if identity else {}
+        if old:
             pending = previous.get("pending")
             observed = pending.get("ts") if isinstance(pending, dict) else None
             if not isinstance(observed, (int, float)) or not 0 < observed <= time.time():
                 observed = 0
             if observed > started:
                 return previous
+            if not rows or max(rows) < max(old) or not old.keys() & rows.keys():
+                raise ValueError("历史净值回退或无交集")
+            # 只在新响应覆盖的窗口内判断撤日。上游保留期缩短时不删除此前已核验的前缀；
+            # 同日更正取新价，只有窗口内部缺日才要等待下一次独立确认。
+            first = min(rows)
+            if first > min(old):
+                rows = {**{d: v for d, v in old.items() if d < first}, **rows}
             removed = old.keys() - rows.keys()
             if removed:
-                # 回退、纯截短和整段无交集不能替换历史。撤日必须有两次相隔足够久的完整响应。
-                if (not rows or max(rows) < max(old) or not old.keys() & rows.keys()
-                        or (max(rows) == max(old) and min(rows) > min(old))):
-                    raise ValueError("历史净值截断")
                 digest = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
                 if not observed or pending.get("digest") != digest:
                     previous["pending"] = {"ts": started, "digest": digest}
@@ -299,17 +313,12 @@ def _history(session, code, row, expected_date, expected_nav):
     prices = {}
     started = time.time()
 
-    def checked(snap):
-        if snap.get("code") != code or snap.get("key") != key or not isinstance(snap.get("rows"), dict):
-            return {}
-        return dict(sorted((_day(day), _nav(value)) for day, value in snap["rows"].items()))
-
     try:
         snap = _snapshot(path)
         key = row["HKFCODE"] if row else snap.get("key")
         if not isinstance(key, str) or not re.fullmatch(r"[0-9]{10}", key):
             return {}, True
-        prices = checked(snap)
+        prices = _checked_prices(snap, code, key)
         if not row:
             # 目录过期且不可用。只读此前已逐行核验的同一份额，不用于新增、折算或刷新。
             disk = _snapshot(path.with_name("catalog.json"))
@@ -327,19 +336,34 @@ def _history(session, code, row, expected_date, expected_nav):
         if retry and retry[0] == path and time.monotonic() < retry[1]:
             return prices, True
         fresh = _prices(session, row, history=True)
-        if not matches(fresh, expected_date, expected_nav):
-            _history_retry[code] = (path, time.monotonic() + _RETRY_SECONDS)
-            return prices or dict(sorted(fresh.items())), True
+        # 来源、份额和币种已由 _prices 核实。客户端版本只决定本次是否匹配，
+        # 不得拒存完整新历史，也不得让其他用户的正常请求进入失败退避。
         saved = _save(path, started, fresh, code=code, key=key)
-        prices = checked(saved)
+        prices = _checked_prices(saved, code, key)
         if saved.get("pending"):
             _history_retry[code] = (path, time.monotonic() + _RETRY_SECONDS)
             return prices, True
-        return prices, not matches(prices, expected_date, expected_nav)
+        return prices, not prices or not matches(prices, expected_date, expected_nav)
     except _ERRORS as exc:
         _history_retry[code] = (path, time.monotonic() + _RETRY_SECONDS)
         logger.warning("香港基金历史净值暂不可用 %s (%s)", code, type(exc).__name__)
         return prices, True
+
+
+def snapshot_prices(session, code, through):
+    """资产历史只用已核实、无待确认撤日的单价。已覆盖目标日时复用落盘历史。"""
+    if not is_mutual(code) or code != code.strip():
+        return {}
+    directory = config.DATA_DIR / "hk_mutual"
+    rows, _ = _local_catalog(directory / "catalog.json", time.time())
+    if code in rows:
+        snap = _snapshot(directory / f"{code}.json")
+        if not snap.get("pending"):
+            prices = _checked_prices(snap, code, rows[code]["HKFCODE"])
+            if prices and max(prices) >= through:
+                return prices
+    prices, stale = history(session, code)
+    return {} if stale else prices
 
 
 def matches(prices, day, nav):
