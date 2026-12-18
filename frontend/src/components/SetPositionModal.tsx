@@ -2,7 +2,7 @@ import { useMask } from './MaskContext'
 import { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { ApiError, api } from '../api/client'
 import type { CostReview, NavHistoryPayload, Position } from '../api/types'
-import { dirClass, fmtMoney, fmtNav, fmtPct, toNum } from '../format'
+import { dirClass, fmtMoney, fmtNav, fmtPct, isMutualFund, toNum } from '../format'
 import { bjtDateDaysAgo } from '../businessDate'
 import { holdingPnlRate, pnlAmount, signed } from '../pages/funds/utils'
 import Modal from './Modal'
@@ -298,12 +298,14 @@ export default function SetPositionModal({ code, name, position: livePosition, c
   const [checked, setChecked] = useState(false)
   const [basisPending, setBasisPending] = useState(livePending)
   const position = basis
+  const mutual = isMutualFund(code)
   const hasPosition = (toNum(position?.shares) ?? 0) > 0
 
   // 折算用最新**官方**单位净值(与持有金额的展示口径一致),不用盘中估值。调用方已知时直接用
   // (搜索结果 / 页面数据自带,秒开);否则取净值走势末点 —— 新基金首次取可能要几十秒。
   // 净值文本同样先展开科学计数写法(与 decimalText 同一处理)，后面的折算只认普通十进制文本。
-  const knownNav = officialNav && Number(officialNav.nav) > 0
+  // 初次添加互认份额时，目录快照只作搜索提示。折算改用核过香港编号与币种的历史末点。
+  const knownNav = !(create && mutual) && officialNav && Number(officialNav.nav) > 0
     ? { ...officialNav, nav: expandExponent(String(officialNav.nav).trim()) } : null
   const [official, setOfficial] = useState<{ nav: string; date: string } | null>(knownNav)
   const [navState, setNavState] = useState<'loading' | 'ok' | 'error'>(knownNav ? 'ok' : 'loading')
@@ -316,7 +318,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
       .then((payload) => {
         if (!alive) return
         const last = payload?.nav_list?.[payload.nav_list.length - 1]
-        if (last && Number.isFinite(last.nav) && last.nav > 0) {
+        if (last && Number.isFinite(last.nav) && last.nav > 0 && !(payload.nav_only && payload.history_refresh_failed)) {
           setOfficial({ nav: expandExponent(String(last.nav)), date: last.date })
           setNavState('ok')
         } else {
@@ -342,10 +344,12 @@ export default function SetPositionModal({ code, name, position: livePosition, c
   const sharesText = sharesInput ?? current?.sharesText ?? (hasPosition ? decimalText(position?.shares) ?? '' : '')
   const unitText = unitInput ?? current?.unitText ?? ''
   const valueText = valueInput ?? current?.valueText ?? ''
-  const profitText = profitInput ?? current?.profitText ?? ''
+  const pendingProfit = mutual && !!current && current.pnl === null
+  const profitText = profitInput ?? (pendingProfit ? '' : current?.profitText ?? '')
   const dividendText = dividendInput ?? current?.dividendText ?? ''
   // 已收现金分红只在录入 / 调整的「份额 + 成本价」里填(新加入的基金走 POST,没有持有期分红)。
   const showDividend = !create && mode === 'unit'
+  const [confirmedDay, setConfirmedDay] = useState('')
 
   const [fundName, setFundName] = useState('')
   // 调整时首次买入日期默认收起(不改就沿用原日期);新录入直接展开。
@@ -387,6 +391,10 @@ export default function SetPositionModal({ code, name, position: livePosition, c
     const countedAsOf = current?.countedAsOf ?? null
     if (mode === 'value') {
       if (!valueText.trim()) return null
+      if (pendingProfit && !profitText.trim()) {
+        if (current && kept && sameEntry(valueText, current.valueText)) return { target: kept }
+        return { error: '持有收益待核对，修改金额时需填写渠道收益或改用份额和成本价' }
+      }
       if (current && kept && sameEntry(valueText, current.valueText) && sameEntry(profitText, current.profitText, true)) return { target: kept }
       if (!official) return { error: navState === 'loading' ? '正在获取最新净值，稍候再保存' : '暂取不到最新净值，可改用份额填写' }
       // 「金额 + 收益」不改已收分红:收益按 持有金额 − 摊薄成本 反算，分红计回总成本。
@@ -396,12 +404,15 @@ export default function SetPositionModal({ code, name, position: livePosition, c
     if (!sharesText.trim() || !unitText.trim()) return null
     // 已收现金分红:留空 = 不填(原来填过则清除);与回填值等价时沿用计入合计的原始精度。
     const dividendSame = current ? sameEntry(dividendText, current.dividendText) : !dividendText.trim()
+    const renewed = mutual && !!official?.date && confirmedDay === official.date && dividendSame && !!countedDividend
     let dividend: string | null = null
     let dividendAsOf: string | null = null
     if (dividendSame) {
       dividend = countedDividend
-      dividendAsOf = countedAsOf
+      dividendAsOf = renewed ? confirmedDay : countedAsOf
     } else if (dividendText.trim()) {
+      if (mutual && !official?.date) return { error: '官方净值日待确认，暂无法核对分红' }
+      if (mutual && official) dividendAsOf = official.date
       const parsed = parseDecimal(dividendText)
       if (!parsed) return { error: '已收现金分红需为 ≥ 0 的数字,没有可留空' }
       dividend = formatDecimal(parsed)
@@ -409,7 +420,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
     if (current && kept && sameEntry(unitText, current.unitText, true)) {
       // 成本价没动(含只改写法):按原始单位成本(摊薄成本 ÷ 份额,不取 4 位)换算;份额也没动就是原值。
       const sharesSame = sameEntry(sharesText, current.sharesText)
-      if (sharesSame && dividendSame) return { target: kept }
+      if (sharesSame && dividendSame && !renewed) return { target: kept }
       const shares = sharesSame ? current.shares : roundShares(sharesText)
       const sharesDec = shares ? parseDecimal(shares) : null
       const baseDec = parseDecimal(current.baseTotal, true)
@@ -425,7 +436,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
     }
     const result = convertUnitCost(sharesText, unitText, dividend)
     return 'error' in result ? result : { target: { ...result, dividend, dividendAsOf } }
-  }, [mode, current, official, navState, sharesText, unitText, valueText, profitText, dividendText])
+  }, [mode, current, official, navState, sharesText, unitText, valueText, profitText, dividendText, mutual, confirmedDay, pendingProfit])
 
   const target = resolved && 'target' in resolved ? resolved.target : null
   const prevDividend = current?.dividend ?? null
@@ -565,7 +576,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
   // 保存后的持有收益由后端重算、这里不预估:改了首次买入日期(没有买入流水的份额以它为买入基线),
   // 或改了份额(后端按新份额重建清仓点、覆盖率与加权买入净值,成本法 / 分红修正可能互相切换),
   // 或清除了已收现金分红(改回按官方分红记录)。只改成本时这些基线都不变,按原每份价值估算是准的。
-  const recompute = exactProfit === undefined && (!!createdPreview.created
+  const recompute = exactProfit === undefined && (mutual || !!createdPreview.created
     || (!!current && !!target && (!sameDecimalText(target.shares, current.shares) || dividendChanged)))
   const after = afterBase && recompute ? { ...afterBase, profit: '待重算', profitNum: null, rate: '待重算' } : afterBase
   const showDividendRows = !!before && (before.hasDividend || !!after?.hasDividend)
@@ -653,7 +664,8 @@ export default function SetPositionModal({ code, name, position: livePosition, c
           </tbody>
         </table>
       ) : null}
-      {create && !name ? (
+      {mutual && <div className="form-note">人民币互认基金按官方净值计算市值。填写的持有收益只用于折算成本，实收分红待核对时不计持有收益。</div>}
+      {create && !name && !mutual ? (
         <div className="form-row">
           <label className="form-label" htmlFor={`${uid}-name`}>名称(可选)</label>
           <input id={`${uid}-name`} className="input" value={fundName} onChange={(e) => setFundName(e.target.value)} placeholder="留空自动获取" />
@@ -674,8 +686,8 @@ export default function SetPositionModal({ code, name, position: livePosition, c
             <input id={`${uid}-value`} className="input" value={valueText} onChange={(e) => setValueInput(e.target.value)} placeholder="如 10000" inputMode="decimal" autoFocus />
           </div>
           <div className="form-row">
-            <label className="form-label" htmlFor={`${uid}-profit`}>{current?.dividendAdjusted ? '持有收益(元,不含分红)' : '持有收益(元)'}</label>
-            <input id={`${uid}-profit`} className="input" value={profitText} onChange={(e) => setProfitInput(e.target.value)} placeholder="亏损填负数,不填按 0" inputMode="decimal" />
+            <label className="form-label" htmlFor={`${uid}-profit`}>{pendingProfit ? '渠道持有收益(元，仅用于折算成本)' : current?.dividendAdjusted ? '持有收益(元,不含分红)' : '持有收益(元)'}</label>
+            <input id={`${uid}-profit`} className="input" value={profitText} onChange={(e) => setProfitInput(e.target.value)} placeholder={pendingProfit ? '待核对，原金额留空保留原成本' : '亏损填负数,不填按 0'} inputMode="decimal" />
           </div>
         </div>
       ) : (
@@ -694,7 +706,17 @@ export default function SetPositionModal({ code, name, position: livePosition, c
         <div className="form-row">
           <label className="form-label" htmlFor={`${uid}-dividend`}>已收现金分红(元)</label>
           <input id={`${uid}-dividend`} className="input" value={dividendText} onChange={(e) => setDividendInput(e.target.value)} placeholder="没有可留空" inputMode="decimal" />
-          <div className="form-note">App 分红记录里的现金分红合计(红利再投资不算),截至今天;成本价照 App 的摊薄成本价填</div>
+          {mutual ? <>
+            <div className="form-note">填写截至{official?.date ?? '官方净值日'}的实收现金分红合计，确认没有填 0，待核对留空。成本价填渠道摊薄成本价。</div>
+            {official?.date && current?.dividend != null && current.storedAsOf !== official.date &&
+              sameEntry(dividendText, current.dividendText) ? (
+                <label className="form-label form-label-check">
+                  <input type="checkbox" checked={confirmedDay === official.date}
+                    onChange={e => setConfirmedDay(e.target.checked ? official.date : '')} />
+                  已核对至 {official.date}，实收分红合计不变
+                </label>
+              ) : null}
+          </> : <div className="form-note">App 分红记录里的现金分红合计(红利再投资不算),截至今天;成本价照 App 的摊薄成本价填</div>}
         </div>
       ) : null}
       {create && createPreview && mask ? (

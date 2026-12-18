@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
-from core import cache_schema, config, dividend_events, redeem_fee
+from core import cache_schema, config, dividend_events, hk_mutual, redeem_fee
 from core import user_cache_guard
 from core.config import CACHE_LOCK, load_cache, save_cache
 from core.user_store import extract_user_fields, overlay_user_cache, require_store
@@ -488,6 +488,8 @@ def _iter_missing_buy_ljjz(fund_list, cache):
     """
     for item in fund_list:
         code = item["code"]
+        if hk_mutual.is_mutual(code):
+            continue
         cc = cache.get(code, {})
         ljjz_map = cc.get("buy_ljjz_map", {})
         stored = cc.get("buy_ljjz_info")
@@ -633,7 +635,7 @@ def _collect_div_events_need(fund_list: FundViews, cache, fetched_ljjz=None, *, 
     seen = set()
     for item in fund_list:
         code = item["code"]
-        if code in seen or not _needs_dividend_records(item, cache, fetched_ljjz):
+        if hk_mutual.is_mutual(code) or code in seen or not _needs_dividend_records(item, cache, fetched_ljjz):
             continue
         seen.add(code)
         recorded = recorded_cash_dividend(item)
@@ -913,6 +915,10 @@ def _calc_holding_pnl(nav, cost, act, item, cache, weighted_navs=None):
     recorded = recorded_cash_dividend(item)
     if recorded is CASH_DIVIDEND_INVALID:
         return HoldingPnl(0.0, PNL_METHOD_UNAVAILABLE, PNL_REASON_CASH_DIVIDEND_INVALID)
+    if hk_mutual.is_mutual(item.get("code")):
+        # 不推算派息，也不把累计净值缺失当作无分红。仅采纳与净值日对齐的实收合计。
+        if recorded is None or recorded.as_of != act.get("date") or not act.get("nav_only"):
+            return HoldingPnl(0.0, PNL_METHOD_UNAVAILABLE, PNL_REASON_DIVIDEND_RECORDS_MISSING)
     if recorded is not None:
         return _recorded_dividend_pnl(nav_d, cost_d, act, item, cache, recorded)
     ljjz_now_raw = act.get("ljjz")
@@ -1160,6 +1166,8 @@ def resolve_market_group(name, override=None, code=None, *, evidence=None):
     mg = (override or "").strip() if isinstance(override, str) else ""
     if mg in MARKET_GROUPS:
         return mg
+    if hk_mutual.is_mutual(code):
+        return "海外"
     if not isinstance(code, str) or not code:
         official = None
     elif evidence is not None:
@@ -1191,7 +1199,8 @@ def normalize_fund(item, cache=None, weighted_navs=None, store=None):
         # 本函数只按这只基金的代码取缓存:只读它自己的分片,不整读全站缓存(写链与详情每次只投影一只)。
         with config.cache_read_scope((item["code"],)):
             cache = _overlaid_cache(store)
-    act = cache.get(item["code"], {}).get("actual") or {}
+    code = item["code"]
+    act = hk_mutual.verified_actual(code, cache_schema.entry_of(cache, code).get("actual")) or {}
     shares = D(item.get("shares"))
     nav_raw = act.get("nav")
     nav = D(nav_raw) if nav_raw is not None else None
@@ -1960,7 +1969,8 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
                 virtual.update(_row_pending_fields(item))
                 positions.append(virtual)
             continue
-        act = cache.get(item["code"], {}).get("actual")
+        code = item["code"]
+        act = hk_mutual.verified_actual(code, cache_schema.entry_of(cache, code).get("actual"))
         if not act:
             continue
         nav = D(act["nav"])

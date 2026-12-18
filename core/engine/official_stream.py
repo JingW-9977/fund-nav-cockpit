@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from core import cache_schema, config, fund_sanitizer, nav_confirm_log, quant_cache_store
+from core import cache_schema, config, fund_sanitizer, hk_mutual, nav_confirm_log, quant_cache_store
 from core.data import FETCHER, is_simple_fund_code
 from core.engine import official_fetch
 from core.engine.monitor import LiveMonitorEngine, settle_wait_reason
@@ -1031,7 +1031,9 @@ class OfficialStream:
         act = None
         try:
             try:
-                act, _diag = official_fetch.parse_official_records(self._fetch_raw(code, gen), today=self._today_date())
+                act, _diag = official_fetch.parse_official_records(
+                    self._fetch_raw(code, gen), today=self._today_date(), nav_only=hk_mutual.is_mutual(code),
+                )
             except Exception as exc:  # noqa: BLE001 — 上游任何异常都按失败退避
                 logger.debug("官净流影子抓取失败 %s: %s", code, exc)
                 act = None

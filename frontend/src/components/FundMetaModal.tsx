@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from 'react'
+import { isMutualFund } from '../format'
 import { ApiError, api } from '../api/client'
 import { useMask } from './MaskContext'
 import Modal from './Modal'
@@ -25,6 +26,7 @@ export default function FundMetaModal({
 }: { code: string; name: string; groups?: string[]; onClose: () => void; onSaved: () => void }) {
   // a11y(v1.6.28 #10):label↔input 显式关联(htmlFor/id),读屏点 label 聚焦对应输入框。
   const uid = useId()
+  const mutual = isMutualFund(code)
   const [original, setOriginal] = useState<FundDetail | null>(null)
   const mask = useMask()
   const [revealDca, setRevealDca] = useState(false)
@@ -98,7 +100,7 @@ export default function FundMetaModal({
     if (marketGroup !== (original.market_group ?? '')) patch.market_group = marketGroup
     const prior = original.dca
     const wasOn = !!prior && Number(prior.amount) > 0
-    const planChanged = dcaOn !== wasOn || (dcaOn && (
+    const planChanged = dcaOn !== wasOn || (!mutual && dcaOn && (
       dcaAmount.trim() !== String(prior?.amount) || dcaFreq !== prior?.freq
       || (dcaFreq !== 'daily' && dcaDay !== String(prior?.day ?? ''))
     ))
@@ -206,12 +208,13 @@ export default function FundMetaModal({
               {MARKET_GROUP_OPTIONS.map((g) => <option key={g} value={g}>{g}</option>)}
             </select>
           </div>
+          {mutual && !original?.dca ? <div className="form-hint muted">香港互认基金暂未接入定投记账</div> :
           <div className="form-row">
             <label className="form-label form-label-check">
-              <input type="checkbox" checked={dcaOn} onChange={(e) => setDcaOn(e.target.checked)} /> 定投计划
+              <input type="checkbox" checked={dcaOn} onChange={(e) => setDcaOn(e.target.checked)} /> {mutual ? '保留原定投计划（暂不自动记账，取消勾选可关闭）' : '定投计划'}
             </label>
-          </div>
-          {dcaOn && mask && !revealDca ? (
+          </div>}
+          {mutual ? null : dcaOn && mask && !revealDca ? (
             <button type="button" className="btn" onClick={() => setRevealDca(true)}>仅在本次编辑显示定投金额</button>
           ) : dcaOn ? (
             <>

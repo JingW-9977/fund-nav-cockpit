@@ -156,6 +156,7 @@ export interface EstAccumulation {
 
 /** 官方结算口径(估值台 row 自带):单位净值 + 当日官方涨幅 + 净值日期。 */
 export interface FundActual {
+  nav_only?: boolean
   nav?: Num
   ljjz?: Num
   rate?: Num
@@ -639,7 +640,9 @@ export interface NavHistorySummary {
 
 export interface NavHistoryPayload {
   code: string
-  nav_list: NavPoint[]
+  /** 互认基金仅有单位净值，不把价格涨跌标成含分红收益。 */
+  nav_only?: boolean
+  nav_list: (NavPoint | { date: string; nav: number; daily_return_pct?: never; return_pct?: never })[]
   date_range: string
   count?: number
   target_date?: string | null

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
+import { isMutualFund } from '../../../format'
 import { createPortal } from 'react-dom'
 import type { Position } from '../../../api/types'
 import { useAuth } from '../../../components/AuthContext'
@@ -80,7 +81,10 @@ export default function RowActionSheet(p: Props) {
   const rows = (
     <>
       <div className="sortsheet-head">{f.name} · {f.code}</div>
-      {canWrite ? (
+      {canWrite && isMutualFund(f.code) ? (
+        p.onSetPosition && <button className="sortsheet-row" disabled={isCleared || pos?.refresh_pending}
+          onClick={() => { p.onSetPosition?.(f); onClose() }}>{pos ? '调整持仓' : '录入持仓'}</button>
+      ) : canWrite ? (
         <>
           <button className="sortsheet-row" onClick={() => { p.onBuy(f); onClose() }}>买入</button>
           {!pos && p.onSetPosition ? (

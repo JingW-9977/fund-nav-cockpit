@@ -65,6 +65,7 @@ export function holdingPnlMethodHint(p: Position | undefined, maskAmount: (text:
     }
   }
   if (method === 'unavailable') {
+    if (reason === 'dividend_records_missing') return '实收分红待核对，暂不计算持有收益'
     if (reason === 'nav_missing') return '暂无官方净值,持有收益待计算'
     if (reason === 'cash_dividend_invalid') return '已收现金分红资料异常,持有收益待计算(可在「调整」里重新填写)'
     // cost_invalid:零份额(自选 / 已清仓)行没有持有收益可言,静默;有份额却成本非正是账本

@@ -33,7 +33,7 @@ from core.config import (
     load_cache,
     save_cache,
 )
-from core import anchor_catalog
+from core import anchor_catalog, hk_mutual
 from core import anchor_overrides
 from core import cache_schema
 from core import fund_sanitizer
@@ -248,7 +248,7 @@ def _cache_actual(cache, code):
     entry = cache.get(code)
     if not isinstance(entry, Mapping):
         return None
-    actual = entry.get("actual")
+    actual = hk_mutual.verified_actual(code, entry.get("actual"))
     return actual if isinstance(actual, Mapping) else None
 
 
@@ -1136,7 +1136,9 @@ class LiveMonitorEngine:
             records = FETCHER.get_nav_raw(code, page_size=3)
             # v1.13.9 C1:records → actual 的整理逐字搬到 core.engine.official_fetch(周期与官净流共用);
             # 不足 2 条返回 None,与旧 `if len(records) >= 2` 一样落到下面的磁盘回退。
-            result, win_diag = official_fetch.parse_official_records(records, today=today_bjt())
+            result, win_diag = official_fetch.parse_official_records(
+                records, today=today_bjt(), nav_only=hk_mutual.is_mutual(code),
+            )
             if result is None and win_diag.get("invalid_dates"):
                 # 与原短周期一致，只缓存重试时刻，不复用错误的价格与日期。
                 poll.retry_m = monotonic() + self._NAV_CACHE_TTL_STALE
@@ -1268,8 +1270,8 @@ class LiveMonitorEngine:
         # 先扫出 gap 情形需要精确取价的 (code, sd_digits, sd_dash) 去重列表(纯判断、不抓网络)
         need = {}  # (code, sd) -> 规范 YYYY-MM-DD,去重
         for item in fund_list:
-            if cost_order.review_invalid(item):
-                # 核对记录需要人工修复，保留原队列，不消耗行情失败重试次数。
+            if hk_mutual.is_mutual(item.get("code")) or cost_order.review_invalid(item):
+                # 互认份额只读单价。旧在途与待核对记录原样保留，不消耗重试次数。
                 continue
             # v1.9.23 R5 codex R3:pending 容器在磁盘上可以是任意 JSON 类型(行级 sanitizer
             #   只管到 dict + code/name,管不到子容器)。旧写法 `item.get("pending_sells") or [...]`
@@ -1386,8 +1388,8 @@ class LiveMonitorEngine:
         dirty = False
         today_settle = re.sub(r"\D", "", str(today_bjt()))[:8]
         for item in fund_list:
-            if cost_order.review_invalid(item):
-                # 核对记录需要人工修复，保留原队列，不消耗行情失败重试次数。
+            if hk_mutual.is_mutual(item.get("code")) or cost_order.review_invalid(item):
+                # 互认份额只读单价。旧在途与待核对记录原样保留，不消耗重试次数。
                 continue
             # ☠ v1.9.23 R5 codex R3(本轮唯一**数据损坏**风险,不只是 500):
             #   pending 容器在磁盘上可以是任意 JSON 类型。旧写法 `item.get("pending_sells", [])`
@@ -1686,8 +1688,8 @@ class LiveMonitorEngine:
         dirty = False
         today_settle = re.sub(r"\D", "", str(today_bjt()))[:8]
         for item in fund_list:
-            if cost_order.review_invalid(item):
-                # 核对记录需要人工修复，保留原队列，不消耗行情失败重试次数。
+            if hk_mutual.is_mutual(item.get("code")) or cost_order.review_invalid(item):
+                # 互认份额只读单价。旧在途与待核对记录原样保留，不消耗重试次数。
                 continue
             # ☠ 同 _settle_pending_sells 的 fail-closed 口径(见那里的长注释):容器非 list
             #   一律跳过该基金结算、原样保留字段、不归档其内容。
@@ -2151,6 +2153,8 @@ class LiveMonitorEngine:
         resolved_table = peek_all_resolved()
         for item in fund_list:
             code = item["code"]
+            if hk_mutual.is_mutual(code):
+                continue  # 互认身份不能推断投资市场；不按名称设置指数
             # R10-P2#2:overrides 表的 key 现恒为规范身份(load_overrides 归一),
             # 磁盘行 code 带空白时原样 get 必 miss → 按规范身份补一次。cache 的
             # key(下一行 setdefault)故意保持原样值,两个身份域各归各(R9-P1#4)。
@@ -2721,6 +2725,8 @@ class LiveMonitorEngine:
                 code = item.get("code")
                 if not isinstance(code, str) or not code:
                     continue
+                if hk_mutual.is_mutual(code):
+                    continue
                 if (code in self._anchor_refresh_recent
                         or code in self._anchor_refresh_failed
                         or code in self._anchor_refresh_inflight):
@@ -2957,6 +2963,8 @@ class LiveMonitorEngine:
             funds_schema.view_codes(fund_list), cache)
         needed.update(display_qt)
         for item in fund_list:
+            if hk_mutual.is_mutual(item["code"]):
+                continue
             strat = cache_schema.strategy_of(cache, item["code"])
             if strat.get("algo_id") != "BOND":
                 anchor = strat.get("anchor", "sh000300")
@@ -5248,6 +5256,16 @@ class LiveMonitorEngine:
         v0.5.64 P0-1:fx_rates 由 run_monitor 一次性抓取后透传(60s TTL);None 时退化到无 FX 调整。
         """
         entry = cache.setdefault(code, {})
+        if hk_mutual.is_mutual(code):
+            act = _cache_actual(cache, code)
+            if act is None:
+                return None
+            return ValuationResult(
+                fund_code=code, name=name, effective_date=act["date"].replace("-", ""),
+                est_rate=0.0, est_nav=None, est_source="官方", selected_method="仅展示官方净值",
+                official_rate_unusable=True, no_estimate=True, is_today_real=False,
+                region="MRF", desc="香港互认基金 · 人民币", adapt_status="not_applicable", actual=act,
+            )
         # candidate_formula_version 是 active evidence 的失效轴：在任何择源/
         # fit_mae 消费前先清异版本；无版本存量保持 rollout 旧语义，不升级为当前证据。
         evaluation.ensure_candidate_formula_versions(entry)

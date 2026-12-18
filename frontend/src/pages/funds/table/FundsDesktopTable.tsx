@@ -1,5 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Position } from '../../../api/types'
+import { isMutualFund } from '../../../format'
 import SortTh from '../../../components/SortTh'
 import { COL_META, type ColKey } from '../constants'
 import type { FundsRow, WatchMeta } from '../types'
@@ -141,7 +142,7 @@ export default function FundsDesktopTable(p: Props) {
                     type="button"
                     className="row-more"
                     aria-label={`${f.name} 操作`}
-                    title="买入 / 卖出 / 详情 / 删除"
+                    title={isMutualFund(f.code) ? '持仓 / 详情 / 删除' : '买入 / 卖出 / 详情 / 删除'}
                     onClick={(e) => p.onOpenAction(f, e.currentTarget.getBoundingClientRect())}
                   >⋯</button>
                 </td>

@@ -22,7 +22,7 @@
 - `GET /api/export/portfolio-history.csv` 的「收益率对应成本」只含能计算持有收益的持仓。历史未记录时留空，不能用整笔持仓成本替代。
 - `GET /api/export/positions.csv`
 - `GET /api/export/transactions.csv`
-- `GET /api/fund-search`
+- `GET /api/fund-search` 可按代码、名称或「香港互认基金」搜人民币互认份额。添加时按目录核对币种和份额身份，手填名称不能覆盖目录。仅支持自选、录入和调整持仓，买卖、自动结算、定投和跟踪基准暂未接入。
 - `GET /api/funds`
 - `POST /api/funds`
 - `POST /api/funds/batch-delete`
@@ -41,7 +41,8 @@
 - `GET /api/funds/{code}/history` 可重试的手工失败申购带 `retry_id`，只对应本次读取的那一笔。
 - `POST /api/funds/{code}/failed-buys/retry` 只接收 `retry_id`。确认已扣款且没有另行补录后，将原单放回待结算队列，不下单、不立即增加份额。定投预判、损坏或已变更的记录不能重试。重复操作返回 409，刷新后核对。
 - `GET /api/funds/{code}/holdings`
-- `GET /api/funds/{code}/nav-history`
+- `GET /api/funds/{code}/nav-history` 人民币互认份额返回 `nav_only=true`，`nav_list` 每点仅有 `date` 和 `nav`，`summary` 与 `benchmark` 为空。估值行的 `actual.nav_only` 同步标识，估值与日收益为空。仅在实收现金分红截至日与官净日一致时计算持有收益，未核对时 `pnl_method=unavailable`。
+  净值主源为天天基金香港专区，新浪可用时核对最新同日单价。目录和各份额的完整历史保存在 `data/hk_mutual/`，加锁原子更新。刷新失败保留旧快照，历史图用 `history_refresh_failed` 标记。
 - `POST /api/funds/{code}/sell`
 - `POST /api/login`
 - `POST /api/logout`

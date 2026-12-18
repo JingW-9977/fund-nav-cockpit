@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, api } from '../../api/client'
-import { dirClass, fmtDate, fmtNav, fmtNum, fmtSignedNum, toNum } from '../../format'
+import { dirClass, fmtDate, fmtNav, fmtNum, fmtSignedNum, isMutualFund, toNum } from '../../format'
 import { maskMoney, useMask } from '../MaskContext'
 import { useAuth } from '../AuthContext'
 import { useConfirmDialog } from '../useConfirmDialog'
@@ -77,7 +77,8 @@ export default function HistoryList({
   // v1.9.4 #2:金额脱敏接入 —— 卖出盈亏 / 待结算申购金额是金额,此前不受 fc-mask 控制
   const mask = useMask()
   const mm = maskMoney(mask)
-  const { canWrite } = useAuth()
+  const mutual = isMutualFund(code)
+  const canWrite = useAuth().canWrite && !mutual
   const { confirm, dialog } = useConfirmDialog()
   const [dcaBusy, setDcaBusy] = useState<string | null>(null)
   const [dcaNote, setDcaNote] = useState<{ text: string; masked?: string } | null>(null)
@@ -258,7 +259,8 @@ export default function HistoryList({
                         <span className={`pending-stage pending-stage-${h.stage ?? 'waiting_nav'}`}>
                           阶段：{h.stage_label ?? '等待官方净值'}
                         </span>
-                        <span className="pending-next">下一步：{h.next_action ?? '官方净值公布后系统自动结算'}</span>
+                        <span className="pending-next">{mutual ? '保留原记录，互认基金暂不自动结算' :
+                          <>下一步：{h.next_action ?? '官方净值公布后系统自动结算'}</>}</span>
                       </div>
                     ) : h.type === 'buy' ? '✓ 买入' : '✓ 卖出'}
                     {h.type === 'sell' && h.cost_review_pending ? (

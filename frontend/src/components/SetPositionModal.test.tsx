@@ -415,6 +415,39 @@ const RECORDED = { ...DIVIDEND_POSITION, total_cost: 3284, cash_dividend: 82.50,
   pnl_rate: (640.30 / 3284) * 100, pnl_method: 'recorded_dividend' }
 
 describe('SetPositionModal 已收现金分红(v1.12.59)', () => {
+  it('互认基金按明示的净值日保存已核对分红，金额未变也能续接', async () => {
+    const position = { ...RECORDED, cash_dividend_date: '2025-01-03', pnl_method: 'unavailable', pnl_rate: 0 }
+    render(<SetPositionModal code="968998" name="示例分派" position={position as never}
+      officialNav={{ date: '2025-01-06', nav: '2.4' }} onClose={() => {}} onDone={() => {}} />)
+    fireEvent.click(screen.getByRole('checkbox', { name: /已核对至 2025-01-06/ }))
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(apiPut).toHaveBeenCalledWith('/api/funds/968998', expect.objectContaining({
+      cash_dividend: { amount: '82.5', date: '2025-01-06' },
+    })))
+  })
+
+  it('互认基金待核对不回填价差当收益，切换填法不改成本', async () => {
+    const onClose = vi.fn()
+    const position = { shares: 100, total_cost: 100, nav: 1.2345, pnl_method: 'unavailable', pnl_rate: 0 }
+    render(<SetPositionModal code="968998" name="示例分派" position={position as never}
+      officialNav={{ date: '2025-01-06', nav: '1.2345' }} onClose={onClose} onDone={() => {}} />)
+    fireEvent.click(screen.getByRole('button', { name: '金额 + 收益' }))
+    expect((screen.getByLabelText(/渠道持有收益/) as HTMLInputElement).value).toBe('')
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    expect(onClose).toHaveBeenCalled()
+    expect(apiPut).not.toHaveBeenCalled()
+  })
+
+  it('互认基金主动填写零分红也保留净值日', async () => {
+    render(<SetPositionModal code="968998" name="示例分派" position={DIVIDEND_POSITION as never}
+      officialNav={{ date: '2025-01-06', nav: '2.4' }} onClose={() => {}} onDone={() => {}} />)
+    fireEvent.change(screen.getByLabelText('已收现金分红(元)'), { target: { value: '0' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(apiPut).toHaveBeenCalledWith('/api/funds/968998', expect.objectContaining({
+      cash_dividend: { amount: '0', date: '2025-01-06' },
+    })))
+  })
+
   it('录入已收现金分红:原始投入 = 份额 × 成本价 + 分红,收益不变、收益率按原始投入', async () => {
     renderHeld(DIVIDEND_POSITION, {}, DIVIDEND_POSITION_NAV)
     expect((screen.getByLabelText('已收现金分红(元)') as HTMLInputElement).value).toBe('')

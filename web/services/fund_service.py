@@ -7,7 +7,7 @@ from decimal import Decimal
 
 from fastapi import HTTPException
 
-from core import anchor_overrides
+from core import anchor_overrides, hk_mutual
 from core import config as _core_config
 from core import cost_order, dca_plan, dca_records, funds_schema, purchase_fee, redeem_fee, user_cache_guard
 from core.user_store import require_store
@@ -125,6 +125,7 @@ def _manual_retry_ids(store, item):
 def retry_failed_buy_entry(code, payload, store):
     """只把原单移回在途。金额、成交日和费率不可由请求改写，份额仍等官方净值结算。"""
     code = _normalize_code(code)
+    _require_trade_support(code)
     with _funds_lock(store):
         funds = _load(store)
         _, item = get_fund_or_404(funds, code)
@@ -311,6 +312,8 @@ def get_nav_chart_payload(
         )
     else:
         data = FETCHER.get_nav_chart_data(code, days=days)
+    if data.get("nav_only"):
+        return {"code": code, **data, "summary": None, "benchmark": None}
     nav_list = list(data.get("nav_list") or [])
     benchmark = None
 
@@ -543,6 +546,22 @@ def _adapt_disclosure_async(code, name):
         logger.warning("加基金 %s 后台定更新档位失败(稍后由定时刷新补定,不影响添加)", code, exc_info=True)
 
 
+def _mutual_name(code):
+    """手填名称也须核对币种，防止外币单价以人民币入账。仅在资金锁外使用。"""
+    rows = hk_mutual.catalog(FETCHER.session)
+    if not rows:
+        raise HTTPException(status_code=503, detail="香港互认基金目录暂不可用，稍后重试")
+    match = hk_mutual.search_item(rows.get(code))
+    if not match:
+        raise HTTPException(status_code=400, detail="当前仅支持已核实的香港互认基金人民币份额")
+    return match["name"]
+
+
+def _require_trade_support(code):
+    if hk_mutual.is_mutual(code):
+        raise HTTPException(status_code=400, detail="香港互认基金暂支持录入和调整持仓，尚未接入买卖与在途结算")
+
+
 def create_fund_entry(payload, store):
     from core.timeutil import today_bjt
     # v1.12.26(Review R1 P2 同类):缺省建仓日按请求进入时的日期，不受下面查基金名等出网耗时跨零点影响
@@ -562,7 +581,8 @@ def create_fund_entry(payload, store):
     # lookup_fund_name 是出站 HTTP(fundsuggest timeout=5 + 共享 SESSION 的 Retry,最坏更久),必须在
     # FUNDS_LOCK **之前**完成:旧实现把它放进跨进程写锁内,上游慢时会堵住 cron 定投对账、
     # monitor 结算、其他用户的买卖/改名等所有 funds.json 写操作(deep-audit race)。
-    name = (payload.name or "").strip() or lookup_fund_name(code)
+    name = (_mutual_name(code) if hk_mutual.is_mutual(code)
+            else (payload.name or "").strip() or lookup_fund_name(code))
     if not name:
         raise HTTPException(status_code=400, detail="无法自动获取基金名称，请手动填写")
     # 统一走 quantize，与 fund_ops 里买卖逻辑的精度常量保持一致
@@ -599,9 +619,9 @@ def create_fund_entry(payload, store):
             retire_after_hard_write(store)
     # v1.7.3:加基金后台单只解析对口 anchor(锁外 fire-and-forget,不阻塞响应);解析落盘后
     # 二次失效缓存让新 anchor 立即生效(否则要等 monitor 按 code 入队刷新)。单只不碰限流铁律。
-    GLOBAL_FETCH_POOL.submit(_resolve_anchor_async, code, name, store)
-    # v1.16.0:同样锁外后台,拉官方最新净值与正式基金类型当场定更新档位(不等攒样本)。
-    GLOBAL_FETCH_POOL.submit(_adapt_disclosure_async, code, name)
+    if not hk_mutual.is_mutual(code):
+        GLOBAL_FETCH_POOL.submit(_resolve_anchor_async, code, name, store)
+        GLOBAL_FETCH_POOL.submit(_adapt_disclosure_async, code, name)
     return {"ok": True, "fund": normalize_fund(item, store=store), "message": f"已添加 {name}"}
 
 
@@ -750,6 +770,11 @@ def update_fund_entry(code, payload, allow_anchor=False, *, store):
     if payload.anchor is not None and not allow_anchor:
         raise HTTPException(status_code=403, detail="手动锚为系统级设置,仅 admin 账号可修改")
     code = _normalize_code(code)
+    if hk_mutual.is_mutual(code):
+        if payload.anchor is not None or payload.dca:
+            raise HTTPException(status_code=400, detail="香港互认基金暂未接入定投和跟踪基准")
+        if payload.shares is not None and payload.shares > 0:
+            _mutual_name(code)
     with _funds_lock(store):
         fund_list = _load(store)
         _, item = get_fund_or_404(fund_list, code)
@@ -1059,6 +1084,7 @@ def delete_fund_entry(code, store):
 def _dca_record_write(code, day, store, action, *, purge_user_cache=False):
     """定投记录核对 / 撤销的共用写路径(持用户锁读改写,硬资金写入登记首页资金事件)。"""
     code = _normalize_code(code)
+    _require_trade_support(code)
     with _funds_lock(store):
         fund_list = _load(store)
         _idx, item = get_fund_or_404(fund_list, code)
@@ -1376,6 +1402,7 @@ def buy_fund_entry(code, payload, store, request_key=None, request_retry=False):
     返回体带 `replayed: True`(顺序与各状态的处理见 web/services/write_requests.py)。`request_retry`
     (请求头 `Idempotency-Retry: 1`)= 客户端标明这个标识此前已经发过、结果未知。"""
     code = _normalize_code(code)
+    _require_trade_support(code)
     request = write_requests.WriteRequest(store, request_key, action="buy", code=code, payload=payload,
                                           retry=request_retry)
     # v1.12.26 Review R1 P2:提交时刻在任何出网之前锁定 —— 待结算的 15:00 截止判定与 submitted_at、即时买入的
@@ -1495,6 +1522,7 @@ def sell_fund_entry(code, payload, store, request_key=None, request_retry=False)
     """卖出。返回体额外带 `fee_lots`(审计用的先进先出批次明细，路由写审计后从响应里移除，不入 funds.json)。
     `request_key` / `request_retry`(v1.14.3)同买入;重试的返回体带 `replayed: True`、不带 `fee_lots`。"""
     code = _normalize_code(code)
+    _require_trade_support(code)
     request = write_requests.WriteRequest(store, request_key, action="sell", code=code, payload=payload,
                                           retry=request_retry)
     # 提交时刻在任何出网之前锁定(同买入 v1.12.26 Review R1 P2):默认成交日、未来日校验的「今天」与 submitted_at

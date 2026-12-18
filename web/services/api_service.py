@@ -10,7 +10,7 @@
 import logging
 import time
 
-from core import cache_schema, config, cost_order, funds_schema
+from core import cache_schema, config, cost_order, funds_schema, hk_mutual
 from core.funds_schema import FundViews
 from core.config import load_cache_readonly
 from core.user_store import require_store
@@ -293,7 +293,10 @@ def project_valuation(data, cache, fund_rows):
         identity_inputs[code] = (row.get("display_identity"), bool(override))
 
 
-        if row.get("official_rate_unusable"):
+        if hk_mutual.is_mutual(code):
+            # 互认基金只展示单价，不是涨幅异常，也不形成模型证据。
+            projected.update(est_rate=None, est_rate_raw=None, est_nav=None, official_rate_unusable=False)
+        elif row.get("official_rate_unusable"):
             projected["official_rate_unusable"] = True
             projected["est_rate"] = None
             # R6 P3-1:raw 同为引擎 0.0 占位,详情页「修正前估值」直接 fmtPct 会显 0.00% → 同样透 None(渲染「—」)
@@ -353,6 +356,8 @@ def project_valuation(data, cache, fund_rows):
     capture_rows = []
     for row in funds:
         code = row.get("code")
+        if hk_mutual.is_mutual(code):
+            continue
         target = cache_schema.normalized_date(row.get("effective_date"))
         entry = cache.get(code) if code else None
         pending = entry.get("pending_estimates") if isinstance(entry, dict) else None
@@ -540,7 +545,7 @@ def get_watchlist_payload(store, *, _snapshot=None):
         funds.append({
             "code": code,
             "name": item["name"],
-            "region": regions.classify_region(item["name"]),
+            "region": "MRF" if hk_mutual.is_mutual(code) else regions.classify_region(item["name"]),
             # v1.8.3:市场分组视图系统桶 —— 与 region 同款「不依赖估值可用性」口径(自选/估值缺失
             # 基金也有桶,避免市场 tab/卡漏基金)。v1.8.12 #11:手动覆盖优先(resolve_market_group)。
             "market_group": resolve_market_group(item["name"], item.get("market_group"), item.get("code")),
