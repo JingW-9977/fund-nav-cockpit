@@ -36,6 +36,7 @@ from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from typing import Mapping, Sequence
 
+from core.mutual_identity import is_mutual
 from core.portfolio_returns import (
     PRECISION_INFERRED,
     PRECISION_UNAVAILABLE,
@@ -290,6 +291,9 @@ def build_monthly_earnings(
     返回值仍含 Decimal 与 ``date``；日收益已量化到 0.01 元，序列化交给服务层。
     """
 
+    # 只对参与收益核算的份额判完整性。既有固化日仍按原金额投影。
+    funds = [fund for fund in funds if not is_mutual(fund.code)]
+    unsettled_buys = {code: day for code, day in (unsettled_buys or {}).items() if not is_mutual(code)}
     frozen_days = {
         day: quantize_pnl(amount)
         for day, amount in (frozen or {}).items()

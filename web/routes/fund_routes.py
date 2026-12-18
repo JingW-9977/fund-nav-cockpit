@@ -38,9 +38,9 @@ def get_funds(user: str = Depends(verify_session), store: UserStore = Depends(cu
 
 
 @router.get("/api/fund-search")
-def fund_search(q: str = "", limit: int = 10, user: str = Depends(verify_session)):
+def fund_search(q: str = "", limit: int = 10, user: str = Depends(verify_session), offset: int = 0):
     """按关键字模糊搜基金,服务于"添加基金"补全场景。"""
-    return search_funds_payload(q, limit=limit)
+    return search_funds_payload(q, limit=limit, offset=offset)
 
 
 @router.get("/api/funds/{code}/holdings")

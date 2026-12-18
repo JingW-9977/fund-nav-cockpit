@@ -590,3 +590,9 @@ def test_the_halt_batch_is_remembered_after_it_leaves_the_recent_window(tmp_path
     assert state.evicted == (days[1], frozenset({"sh000905"})) and days[2] in nightly.ingest_factor_history(state, {})["sh000300"]
     # 日线已经标成不能用的日子(值为空),批次并入时不覆盖
     assert nightly.ingest_factor_history(state, {"sh000300": {days[2]: None}})["sh000300"][days[2]] is None
+
+
+def test_mutual_is_not_a_training_label_even_with_legacy_window():
+    cache = _cache([_history_row(DAY, 1.0)], {"20261118": 1.0}, {"date": DAY}, code="968998")
+    assert not pairing.paired_labels(cache)
+    assert not pairing.latest_official(cache)

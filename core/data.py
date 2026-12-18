@@ -794,6 +794,7 @@ class DataFetcher:
 
     def __init__(self):
         self.session = SESSION
+        self.mutual_session = NAV_HISTORY_SESSION
         self._holdings_cache = LRUCache(maxsize=FUND_CODE_CACHE_SIZE)  # {"holdings:<code>": {"data": dict, "ts": float}}
         self._index_kline_cache = LRUCache(maxsize=100)
         self._csi_derivative_cache = LRUCache(maxsize=100)
@@ -1016,7 +1017,7 @@ class DataFetcher:
         收到 3xx 按「无数据」返回 []。两参数都不传时走 `self.session`,与原实现相同。
         """
         if hk_mutual.is_mutual(fund_code):
-            return hk_mutual.latest(self.session if session is None else session, fund_code.strip(), on_request)
+            return hk_mutual.latest(self.mutual_session if session is None else session, fund_code.strip(), on_request)
         # 更新档位的旁路：这只基金还没有定档依据时在稳定时段看一眼；不改变请求、返回值或官净流影子的配对。
         from core import disclosure_timing
         request_started = time.time()
@@ -1742,7 +1743,7 @@ class DataFetcher:
         if hk_mutual.is_mutual(fund_code):
             revision = self._normalize_nav_revision(expected_date, expected_nav, None)
             day, nav = revision[:2] if revision else (None, None)
-            prices, stale = hk_mutual.history(self.session, fund_code.strip(), day, nav)
+            prices, stale = hk_mutual.history(self.mutual_session, fund_code.strip(), day, nav)
             points = [{"date": d, "nav": Decimal(p)} for d, p in prices.items()]
             target = self._chart_target_date(date.fromisoformat(points[-1]["date"]), days) if points else None
             if target:
@@ -2115,10 +2116,8 @@ class DataFetcher:
         kw = (keyword or "").strip()
         if not kw:
             return []
-        if re.fullmatch(r"968[0-9]{0,3}", kw) or kw in ("香港互认", "互认基金", "香港互认基金"):
-            rows = hk_mutual.catalog(self.session)
-            codes = [code for code in sorted(rows) if not kw.isdigit() or code.startswith(kw)]
-            return [hk_mutual.search_item(rows[code]) for code in codes[:max(1, limit)]]
+        if hk_mutual.catalog_query(kw):
+            return hk_mutual.search_page(self.mutual_session, kw, max(1, limit))[0]
         url = "https://fundsuggest.eastmoney.com/FundSearch/api/FundSearchAPI.ashx"
         try:
             r = self.session.get(
@@ -2151,7 +2150,7 @@ class DataFetcher:
             if hk_mutual.is_mutual(code):
                 if str(it.get("CATEGORY")) == "780":
                     if mutual is None:
-                        mutual = hk_mutual.catalog(self.session)
+                        mutual = hk_mutual.catalog(self.mutual_session)
                     match = hk_mutual.search_item(mutual.get(code))
                     if match and not any(r["code"] == code for r in out):
                         out.append(match)

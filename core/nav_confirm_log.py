@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import Lock
 
 from core import config
+from core.mutual_identity import is_mutual
 from core.config import DATA_DIR, load_json_file, save_json_file
 from core.timeutil import today_bjt
 from core.valuation.official_sanity import official_per_share_delta, pnl_rate_basis
@@ -280,7 +281,7 @@ def plan_events(funds: dict, acts: dict, today: str) -> PlanResult:
         return result
     appended = 0
     for code, act in acts.items():
-        if not isinstance(act, dict):
+        if is_mutual(code) or not isinstance(act, dict):
             continue
         date = act.get("date")
         if not _valid_date(date):
@@ -483,6 +484,9 @@ def observe_batch(acts: dict, today_iso: str | None = None) -> int:
 
 def _observe_batch_inner(acts: dict, today_iso: str | None) -> int:
     if not isinstance(acts, dict) or not acts:
+        return 0
+    acts = {code: act for code, act in acts.items() if not is_mutual(code)}
+    if not acts:
         return 0
     # 快路径:全部 code 的 date 与进程内镜像一致 → 零磁盘 IO 直接返回。
     with _MEM_GUARD:

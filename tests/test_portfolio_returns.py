@@ -645,3 +645,18 @@ def test_cleared_fund_with_invalid_history_is_not_silently_dropped():
     assert result["summary"]["precision"] == PRECISION_UNAVAILABLE
     assert result["degraded_codes"] == ["A"]
     assert _point(result, DAY_2)["quality"] == QUALITY_UNAVAILABLE
+
+
+@pytest.mark.parametrize("shares", [1, 5, 10, 50, 500])
+@pytest.mark.parametrize("scope", [SCOPE_ALL, SCOPE_OVERSEAS])
+def test_mutual_never_dilutes_or_invalidates_coverage(shares, scope):
+    funds = [_fund("A", 100)]
+    code = "968998"
+    scopes = {"A": SCOPE_OVERSEAS, code: SCOPE_OVERSEAS}
+    nav = {"A": _nav((DAY_1, 1, {}), (DAY_2, D("1.01"), {}), (DAY_3, D("1.02"), {}))}
+    expected = _build(funds, nav, scope_by_code=scopes, requested_scope=scope)
+    assert _point(expected, DAY_2)["coverage_pct"] == D("100")
+    for fallback in ({}, {code: D("1")}):
+        result = _build([*funds, _fund(code, shares)], nav, scope_by_code=scopes, requested_scope=scope,
+                        fallback_nav_by_code=fallback)
+        assert result == expected

@@ -961,3 +961,25 @@ def test_verified_us_index_carries_thanksgiving_without_losing_next_day(tmp_path
     assert single_us_market_mode(code) == NAV_DAY_MODE_US_SAME
     for multi_market in ("014002", "017730", "270023", "018229"):
         assert single_us_market_mode(multi_market) is None
+
+
+def test_only_unit_nav_does_not_block_ordinary_freeze(store, fetch, monkeypatch):
+    mutual = _fund("968998", 1000, [_buy("2026-03-02", 1000)], created="2026-03-02")
+    nav = _nav(("2026-03-02", "1.00", {}), ("2026-03-03", "1.10", {}))
+    raw = build_monthly_earnings(
+        [_input(store.funds[0], nav), _input(mutual, OfficialNavSeries((), ()))],
+        end_day=TODAY, unsettled_buys={"968998": date(2026, 3, 2)},
+    )
+    day = _day(raw, "2026-03-03")
+    assert day["status"] == DAY_COMPLETE and not day["missing_codes"]
+    store.funds.append(mutual)
+    tasks = es.MonthlyEarningsTasks()
+    result = tasks.read(store)["result"]
+    assert result["nav_only_excluded_count"] == 1
+    assert fetch[0]["codes"] == ["000001"] and not result["months"][0]["missing_codes"]
+    monkeypatch.setattr(es, "today_bjt", lambda: date(2026, 3, 12))
+    records = NAV_RECORDS + _records(("2026-03-10", "1.40", {}), ("2026-03-11", "1.50", {}))
+    monkeypatch.setattr(es, "fetch_official_nav_records", lambda *a, **k: OfficialNavFetch(
+        records_by_code={"000001": records}))
+    assert tasks.read(store, force=True)["state"] == es.STATE_READY
+    assert _ledger(store)["days"] == {"2026-03-10": "10.00", "2026-03-11": "10.00"}

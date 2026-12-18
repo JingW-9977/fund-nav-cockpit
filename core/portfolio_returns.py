@@ -22,6 +22,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation, localcontext
 from typing import Iterable, Mapping, Sequence
 
+from core.mutual_identity import is_mutual
 from core.fund_sanitizer import (
     FIELD_FAILED_PENDING,
     FIELD_HISTORY,
@@ -728,6 +729,8 @@ def build_portfolio_return_series(
         code = fund.get("code")
         if not isinstance(code, str) or not code:
             continue
+        if is_mutual(code):
+            continue  # 仅单价份额没有复权序列，不能以市值稀释收益率或降低覆盖率。
         fund_scope = scope_by_code.get(code, SCOPE_A_SHARE)
         if not _scope_matches(fund_scope, requested_scope):
             continue

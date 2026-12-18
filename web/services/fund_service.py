@@ -265,7 +265,7 @@ def get_fund_history_payload(code, store):
     return {"code": item["code"], "name": display_name_or_code(item), "history": history}
 
 
-def search_funds_payload(keyword: str, limit: int = 10):
+def search_funds_payload(keyword: str, limit: int = 10, offset: int = 0):
     """关键字搜基金。借鉴 x2rr/funds 用法,见 core/data.search_funds 注释。
     长度限制 32(防上游 414 / 接口异常),limit 强制 [1, 20]。"""
     from core.data import FETCHER
@@ -273,6 +273,9 @@ def search_funds_payload(keyword: str, limit: int = 10):
     n = max(1, min(int(limit or 10), 20))
     if not kw:
         return {"keyword": "", "results": []}
+    if hk_mutual.catalog_query(kw):
+        items, total = hk_mutual.search_page(FETCHER.mutual_session, kw, n, max(0, offset))
+        return {"keyword": kw, "results": items, "total": total}
     return {"keyword": kw, "results": FETCHER.search_funds(kw, limit=n)}
 
 
@@ -548,7 +551,7 @@ def _adapt_disclosure_async(code, name):
 
 def _mutual_name(code):
     """手填名称也须核对币种，防止外币单价以人民币入账。仅在资金锁外使用。"""
-    rows = hk_mutual.catalog(FETCHER.session)
+    rows = hk_mutual.catalog(FETCHER.mutual_session)
     if not rows:
         raise HTTPException(status_code=503, detail="香港互认基金目录暂不可用，稍后重试")
     match = hk_mutual.search_item(rows.get(code))

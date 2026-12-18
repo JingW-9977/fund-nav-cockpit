@@ -947,3 +947,21 @@ class TestHoldings:
         with_holdings = profile.classify(facts("混合型-偏股", holdings=holdings), AS_OF)
         assert with_holdings["decision"] == plain["decision"] == "combination", "持仓与指纹不参与判定"
         assert with_holdings["dims"]["holdings_fingerprint"] == holdings["fingerprint"]
+
+
+def test_nav_only_excluded_from_refresh_without_erasing_old_profile(tmp_path, capsys):
+    code = "968998"
+    _seed(tmp_path, [*FUNDS, (code, "示例分派", "", "")])
+    path = tmp_path / "valuation_profile.json"
+    session = FakeSession(BASE_INFO, ALLOCATION)
+    vp.cmd_refresh(_args(tmp_path), clock=lambda: NOW, session=session, sleep=lambda s: None)
+    result = json.loads(capsys.readouterr().out)
+    assert result["funds"] == len(FUNDS) and code not in result["failed"]
+    payload = profile_store.read_payload(path)
+    assert code not in payload["funds"]
+    original = payload["funds"][FUNDS[0][0]]
+    payload["funds"][code] = original
+    profile_store.write_payload(payload, path)
+    vp.cmd_refresh(_args(tmp_path, no_network=True), clock=lambda: NOW, session=session, sleep=lambda s: None)
+    assert json.loads(capsys.readouterr().out)["classified"] == len(FUNDS)
+    assert profile_store.read_payload(path)["funds"][code] == original

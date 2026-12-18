@@ -1,21 +1,24 @@
 """天天基金香港互认基金。仅接人民币份额的单位净值，不提供复权收益或结算证据。
 
 目录按内地份额代码绑定香港编号和币种。最新官净随 monitor 的 actual 事务续接，
-走势图另存完整分页快照；只在同一编号、没有丢日且请求未被更新请求超越时替换。
+走势图另存完整分页快照；只在同一编号、撤日经二次确认且请求未被更新请求超越时替换。
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
 import time
-from collections.abc import Mapping
-from datetime import date
+from collections import Counter
 from decimal import Decimal
 from pathlib import Path
+from threading import Lock
 
 import requests
 
 from core import config
+from core.mutual_identity import _day, _nav, is_mutual, verified_actual as verified_actual
 from core.timeutil import today_bjt
 
 logger = logging.getLogger(__name__)
@@ -24,41 +27,13 @@ _HEADERS = {**config.HEADERS, "Referer": "https://overseas.1234567.com.cn/"}
 _PAGE = 500
 _CATALOG_TTL = 900
 _HISTORY_TTL = 300
+_RETRY_SECONDS = 60
+_catalog_lock = Lock()
+_catalog_memory = None
+_catalog_retry = None
+_history_locks = tuple(Lock() for _ in range(32))
+_history_retry: dict[str, tuple[Path, float]] = {}
 _ERRORS = (requests.RequestException, ValueError, OSError, RuntimeError, ArithmeticError)
-
-
-def is_mutual(code) -> bool:
-    """前缀只用来分流。是否人民币必须另查目录。"""
-    return isinstance(code, str) and re.fullmatch(r"968[0-9]{3}", code.strip()) is not None
-
-
-def verified_actual(code, actual):
-    """互认份额只用新取数路径核验过身份的价格；旧缓存留存但不用于计算。"""
-    if not is_mutual(code):
-        return actual
-    if not isinstance(actual, Mapping) or actual.get("nav_only") is not True:
-        return None
-    try:
-        _day(actual.get("date"))
-        _nav(actual.get("nav"))
-    except ValueError:
-        return None
-    return actual
-
-
-def _day(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
-        raise ValueError("净值日格式错误")
-    if not date(1990, 1, 1) <= date.fromisoformat(value) <= today_bjt():
-        raise ValueError("净值日越界")
-    return value
-
-
-def _nav(value):
-    raw = str(value)
-    if not re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,10})?", raw) or Decimal(raw) <= 0:
-        raise ValueError("单位净值无效")
-    return raw
 
 
 def _fetch(session, params, on_request=None):
@@ -72,7 +47,7 @@ def _fetch(session, params, on_request=None):
     if not isinstance(data, dict) or str(data.get("Code")) != "1":
         raise ValueError("香港基金接口报错")
     rows, n = data.get("Data"), data.get("TotalCount")
-    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+    if not isinstance(rows, list):
         raise ValueError("香港基金列表格式错误")
     if not re.fullmatch(r"[0-9]{1,6}", str(n)) or not len(rows) <= int(n) <= 10000:
         raise ValueError("香港基金记录总数异常")
@@ -89,63 +64,115 @@ def _snapshot(path: Path):
 
 
 def _save(path, started, rows, **identity):
-    # 不持文件锁等待网络。晚返回的旧请求绝不覆盖先落盘的新结果。
+    # 文件锁仅守读改写。较晚发出的有效响应或撤日观察优先。
     with config.state_file_lock(path):
         previous = _snapshot(path)
         if previous["ts"] > started:
             return previous
         old = previous.get("rows")
-        if identity and isinstance(old, dict) and all(previous.get(k) == v for k, v in identity.items()):
-            if old.keys() - rows.keys():
-                raise ValueError("历史快照缺少原有净值日")
+        same = identity and all(previous.get(k) == v for k, v in identity.items())
+        if same and isinstance(old, dict) and old:
+            pending = previous.get("pending")
+            observed = pending.get("ts") if isinstance(pending, dict) else None
+            if not isinstance(observed, (int, float)) or not 0 < observed <= time.time():
+                observed = 0
+            if observed > started:
+                return previous
+            removed = old.keys() - rows.keys()
+            if removed:
+                # 回退、纯截短和整段无交集不能替换历史。撤日必须有两次相隔足够久的完整响应。
+                if (not rows or max(rows) < max(old) or not old.keys() & rows.keys()
+                        or (max(rows) == max(old) and min(rows) > min(old))):
+                    raise ValueError("历史净值截断")
+                digest = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+                if not observed or pending.get("digest") != digest:
+                    previous["pending"] = {"ts": started, "digest": digest}
+                    config.save_json_file(path, previous, mode=0o600)
+                    return previous
+                if started - observed < _RETRY_SECONDS:
+                    return previous
+                logger.warning("互认基金 %s 两次完整历史一致，确认撤回 %s", identity["code"], sorted(removed))
         result = {"ts": started, "rows": rows, **identity}
         config.save_json_file(path, result, mode=0o600)
         return result
 
 
 def _catalog_rows(rows):
-    seen = set()
-    result = {}
+    # 编号冲突的各方均不可用；不把其他份额或无关的外币坏行一起隔离。
     if not isinstance(rows, list):
-        raise ValueError("目录结构错误")
-    for row in rows:
-        if not isinstance(row, dict):
-            raise ValueError("目录行错误")
-        code, key = row.get("FCODE"), row.get("HKFCODE")
-        if not is_mutual(code) or code != code.strip() or not isinstance(key, str) or not re.fullmatch(r"[0-9]{10}", key):
-            raise ValueError("互认份额编号错误")
-        if key in seen or code in result:
-            raise ValueError("互认份额编号重复")
-        seen.add(key)
-        name = row.get("SHORTNAME")
-        if not isinstance(name, str) or not 0 < len(name.strip()) <= 100 or re.search(r"[\x00-\x1f<>]", name):
-            raise ValueError("互认份额名称错误")
+        return {}
+    valid = [r for r in rows if isinstance(r, dict)]
+    codes = Counter(r["FCODE"].strip() for r in valid if isinstance(r.get("FCODE"), str))
+    keys = Counter(r["HKFCODE"].strip() for r in valid if isinstance(r.get("HKFCODE"), str))
+    result = {}
+    for row in valid:
+        code, key, name = row.get("FCODE"), row.get("HKFCODE"), row.get("SHORTNAME")
+        if (row.get("CURRENCY") != "人民币" or not is_mutual(code) or code != code.strip()
+                or not isinstance(key, str) or not re.fullmatch(r"[0-9]{10}", key)
+                or codes[code] != 1 or keys[key] != 1
+                or not isinstance(name, str) or not 0 < len(name.strip()) <= 100
+                or any(ord(ch) < 32 or ch in "<>" for ch in name)):
+            continue
         result[code] = row
-    return {code: row for code, row in result.items() if row.get("CURRENCY") == "人民币"}
+    return result
+
+
+def _local_catalog(path, now):
+    snap = _snapshot(path)
+    age = now - snap["ts"]
+    return (_catalog_rows(snap.get("rows")) if 0 <= age < 86400 else {}), age
 
 
 def catalog(session, on_request=None):
-    """目录失败不放行未知币种。已保存的目录可短时续用，净值仍须另核双编号。"""
+    """不同进程共享目录快照。进程内合并并发请求，失败退避时仍检查其他进程的新快照。"""
+    global _catalog_memory, _catalog_retry
     path = config.DATA_DIR / "hk_mutual" / "catalog.json"
-    cached = {}
-    started = time.time()
-    try:
-        snap = _snapshot(path)
-        age = started - snap["ts"]
-        if age < 86400 and snap.get("rows"):
-            cached = _catalog_rows(snap["rows"])
-            if age < _CATALOG_TTL:
+    with _catalog_lock:
+        started = time.time()
+        cached = {}
+        try:
+            if _catalog_memory is not None:
+                saved_path, saved_ts, rows = _catalog_memory
+                if path == saved_path and 0 <= started - saved_ts < _CATALOG_TTL:
+                    return rows
+            cached, age = _local_catalog(path, started)
+            if cached and age < _CATALOG_TTL:
+                _catalog_memory = (path, started - age, cached)
                 return cached
-        day = today_bjt().isoformat()
-        rows, total = _fetch(session, dict(m="MethodFundList", action=1, pageindex=0, pagesize=5000,
-                                          dy=1, date1=day, date2=day, sortfield="Y", sorttype=-1, isbuy=0),
-                            on_request)
-        if not rows or total != len(rows) or not _catalog_rows(rows):
-            raise ValueError("目录不完整")
-        return _catalog_rows(_save(path, started, rows)["rows"])
-    except _ERRORS as exc:
-        logger.warning("香港基金目录暂不可用 (%s)", type(exc).__name__)
-        return cached
+            if _catalog_retry and _catalog_retry[0] == path and started < _catalog_retry[1]:
+                return cached if _catalog_retry[2] else {}
+            if on_request is not None and not on_request():
+                return {}
+            day = today_bjt().isoformat()
+            rows, total = _fetch(session, dict(m="MethodFundList", action=1, pageindex=0, pagesize=5000,
+                                              dy=1, date1=day, date2=day, sortfield="Y", sorttype=-1, isbuy=0))
+            if not rows or total != len(rows):
+                raise ValueError("目录不完整")
+            accepted = _catalog_rows(rows)
+            if not accepted:
+                _catalog_retry = (path, started + _RETRY_SECONDS, False)
+                return {}
+            snap = _save(path, started, list(accepted.values()))
+            current = _catalog_rows(snap["rows"])
+            _catalog_memory = (path, snap["ts"], current)
+            _catalog_retry = None
+            return current
+        except _ERRORS as exc:
+            _catalog_retry = (path, time.time() + _RETRY_SECONDS, True)
+            logger.warning("香港基金目录暂不可用 (%s)", type(exc).__name__)
+            return cached
+
+
+def catalog_query(keyword):
+    return bool(re.fullmatch(r"968[0-9]{0,3}", keyword)) or keyword in ("香港互认", "互认基金", "香港互认基金")
+
+
+def search_page(session, keyword, limit, offset=0):
+    rows = catalog(session)
+    codes = [c for c in sorted(rows) if not keyword.isdigit() or c.startswith(keyword)]
+    return [search_item(rows[c]) for c in codes[offset:offset + limit]], len(codes)
+
+
 
 
 def search_item(row):
@@ -201,7 +228,7 @@ def _check_latest(session, code, prices, on_request):
     raise ValueError("同日单位净值冲突")
 
 
-def _prices(session, row, *, history=False, on_request=None):
+def _prices(session, row, *, history=False, on_request=None, secondary=True):
     size = _PAGE if history else 20
     prices = {}
     count = None
@@ -216,7 +243,7 @@ def _prices(session, row, *, history=False, on_request=None):
             raise ValueError("净值分页不完整")
         count = total
         for raw in rows:
-            if (raw.get("FCODE") != row["FCODE"] or raw.get("HKFCODE") != row["HKFCODE"]
+            if (not isinstance(raw, dict) or raw.get("FCODE") != row["FCODE"] or raw.get("HKFCODE") != row["HKFCODE"]
                     or raw.get("CURRENCY") not in ("元", "人民币")):
                 raise ValueError("净值身份或币种不符")
             day = _day(raw.get("PDATE"))
@@ -225,7 +252,8 @@ def _prices(session, row, *, history=False, on_request=None):
             prices[day] = _nav(raw.get("NAV"))
             previous = day
         if not history or len(prices) == count:
-            _check_latest(session, row["FCODE"], prices, on_request)
+            if secondary:
+                _check_latest(session, row["FCODE"], prices, on_request)
             return prices
     raise ValueError("净值超出分页限制")
 
@@ -243,12 +271,30 @@ def latest(session, code, on_request=None):
         return []
 
 
+def shadow_latest(session, code, on_request):
+    """影子每枚令牌最多访问一次主源，目录未预热或过期就跳过。"""
+    try:
+        rows, _ = _local_catalog(config.DATA_DIR / "hk_mutual" / "catalog.json", time.time())
+        if code not in rows:
+            return []
+        prices = _prices(session, rows[code], on_request=on_request, secondary=False)
+        return [{"FSRQ": day, "DWJZ": nav} for day, nav in prices.items()]
+    except _ERRORS:
+        return []
+
+
 def history(session, code, expected_date=None, expected_nav=None):
-    """返回升序单位净值、是否刷新失败。没有完整的新快照时只回读同一份额的历史。"""
-    row = catalog(session).get(code)
-    if not row:
+    """按份额合并查询。客户传入的校验值仅用于对照，不能连续触发全量请求。"""
+    if not is_mutual(code) or code != code.strip():
         return {}, True
-    key = row["HKFCODE"]
+    rows = catalog(session)
+    if rows and code not in rows:
+        return {}, True
+    with _history_locks[int(code) % len(_history_locks)]:
+        return _history(session, code, rows.get(code), expected_date, expected_nav)
+
+
+def _history(session, code, row, expected_date, expected_nav):
     path = config.DATA_DIR / "hk_mutual" / f"{code}.json"
     prices = {}
     started = time.time()
@@ -260,17 +306,38 @@ def history(session, code, expected_date=None, expected_nav=None):
 
     try:
         snap = _snapshot(path)
+        key = row["HKFCODE"] if row else snap.get("key")
+        if not isinstance(key, str) or not re.fullmatch(r"[0-9]{10}", key):
+            return {}, True
         prices = checked(snap)
+        if not row:
+            # 目录过期且不可用。只读此前已逐行核验的同一份额，不用于新增、折算或刷新。
+            disk = _snapshot(path.with_name("catalog.json"))
+            known = _catalog_rows(disk.get("rows")).get(code)
+            if disk.get("rows") and (not known or known["HKFCODE"] != key):
+                return {}, True
+            return prices, True
         age = started - snap["ts"]
-        if prices and age < _HISTORY_TTL and (
-            age < 60 or matches(prices, expected_date, expected_nav)
-        ):
-            return prices, False
+        if prices and not snap.get("pending") and age < _HISTORY_TTL:
+            if matches(prices, expected_date, expected_nav):
+                return prices, False
+            if age < _RETRY_SECONDS:
+                return prices, True
+        retry = _history_retry.get(code)
+        if retry and retry[0] == path and time.monotonic() < retry[1]:
+            return prices, True
         fresh = _prices(session, row, history=True)
         if not matches(fresh, expected_date, expected_nav):
+            _history_retry[code] = (path, time.monotonic() + _RETRY_SECONDS)
             return prices or dict(sorted(fresh.items())), True
-        return checked(_save(path, started, fresh, code=code, key=key)), False
+        saved = _save(path, started, fresh, code=code, key=key)
+        prices = checked(saved)
+        if saved.get("pending"):
+            _history_retry[code] = (path, time.monotonic() + _RETRY_SECONDS)
+            return prices, True
+        return prices, not matches(prices, expected_date, expected_nav)
     except _ERRORS as exc:
+        _history_retry[code] = (path, time.monotonic() + _RETRY_SECONDS)
         logger.warning("香港基金历史净值暂不可用 %s (%s)", code, type(exc).__name__)
         return prices, True
 

@@ -22,7 +22,7 @@
 - `GET /api/export/portfolio-history.csv` 的「收益率对应成本」只含能计算持有收益的持仓。历史未记录时留空，不能用整笔持仓成本替代。
 - `GET /api/export/positions.csv`
 - `GET /api/export/transactions.csv`
-- `GET /api/fund-search` 可按代码、名称或「香港互认基金」搜人民币互认份额。添加时按目录核对币种和份额身份，手填名称不能覆盖目录。仅支持自选、录入和调整持仓，买卖、自动结算、定投和跟踪基准暂未接入。
+- `GET /api/fund-search` 可按代码、名称或「香港互认基金」搜人民币互认份额。互认目录关键词及 `968` 代码前缀支持从零开始的 `offset`，每次 `limit` 为 1 至 20，`total` 是匹配总数。添加时按目录核对币种和份额身份，手填名称不能覆盖目录。仅支持自选、录入和调整持仓，买卖、自动结算、定投和跟踪基准暂未接入。
 - `GET /api/funds`
 - `POST /api/funds`
 - `POST /api/funds/batch-delete`
@@ -41,7 +41,10 @@
 - `GET /api/funds/{code}/history` 可重试的手工失败申购带 `retry_id`，只对应本次读取的那一笔。
 - `POST /api/funds/{code}/failed-buys/retry` 只接收 `retry_id`。确认已扣款且没有另行补录后，将原单放回待结算队列，不下单、不立即增加份额。定投预判、损坏或已变更的记录不能重试。重复操作返回 409，刷新后核对。
 - `GET /api/funds/{code}/holdings`
-- `GET /api/funds/{code}/nav-history` 人民币互认份额返回 `nav_only=true`，`nav_list` 每点仅有 `date` 和 `nav`，`summary` 与 `benchmark` 为空。估值行的 `actual.nav_only` 同步标识，估值与日收益为空。仅在实收现金分红截至日与官净日一致时计算持有收益，未核对时 `pnl_method=unavailable`。
+- `GET /api/funds/{code}/nav-history` 人民币互认份额返回 `nav_only=true`，`nav_list` 每点仅有 `date` 和 `nav`，`summary` 与 `benchmark` 为空。估值行的 `actual.nav_only` 同步标识，估值与日收益为空。仅在实收现金分红截至日与官净日一致时计算持有收益，未核对时 `pnl_method=unavailable`。已除息但未收到款项时，等到账再确认，提前确认会少计尚未收到的分红。
+  - 市值和总成本包含有核验净值的互认持仓。仅已核对分红的份额计入持有收益及对应成本。今日收益、预估、入账、更新节奏学习和缺数统计均排除互认份额，行级 `data_status` 及估算和官方日收益状态为 `not_applicable`，无 `preview_kind`。今日各收益率和分组贡献率的分母 `daily_cost` 是参与今日计算的持仓成本合计，为零时百分比为空。
+  - 收益曲线与日历不使用单价推算复权收益。互认份额不进入敞口、覆盖率、缺失名单或固化完整性判断。曲线按范围、日历按账户在结果中返回 `nav_only_excluded_count`。已固化的历史不回写。
+  - 目录失效时仅可回读同份额已核实的历史，标记 `history_refresh_failed=true`。历史末日回退拒绝替换，撤日需间隔至少 60 秒的两次完整响应一致才接受。官净版本不符时短时退避，未匹配的历史不能用于金额折算。
   净值主源为天天基金香港专区，新浪可用时核对最新同日单价。目录和各份额的完整历史保存在 `data/hk_mutual/`，加锁原子更新。刷新失败保留旧快照，历史图用 `history_refresh_failed` 标记。
 - `POST /api/funds/{code}/sell`
 - `POST /api/login`

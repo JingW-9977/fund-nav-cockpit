@@ -1199,7 +1199,7 @@ class LiveMonitorEngine:
     def _apply_official_candidate(self, cache, code, act, source, today, latest_acts) -> bool:
         '官净候选写回前的日期单调守卫。'
         entry = cache.setdefault(code, {})
-        current = entry.get("actual")
+        current = _cache_actual(cache, code)
         # 缺涨幅时网络历史窗口允许借同一份盘上最新涨幅，保留刚补全的历史标签。
         merged_disk = (source == official_guard.SOURCE_DISK_FALLBACK
                        and isinstance(act, Mapping) and official_fetch.same_nav_with_rate(current, act)
@@ -2826,7 +2826,7 @@ class LiveMonitorEngine:
                 ):
                     entry[field] = copy.deepcopy(latest)
                     current = entry[field]
-                act = entry.get("actual")
+                act = hk_mutual.verified_actual(code, entry.get("actual"))
                 act_day = cache_schema.normalized_date(act.get("date")) if isinstance(act, dict) else None
                 if act_day is None or not convertible_mix.refresh_needed(current, act_day):
                     continue
@@ -7421,7 +7421,7 @@ class LiveMonitorEngine:
         name = (item.get("name") if isinstance(item, dict) else None) or code
         shares = D(item.get("shares")) if isinstance(item, dict) else _D_ZERO
         stored_total_cost, _total_why = holding_total_cost(item)
-        act = entry.get("actual") if isinstance(entry, dict) else None
+        act = hk_mutual.verified_actual(code, entry.get("actual")) if isinstance(entry, dict) else None
         act = act if isinstance(act, dict) else {}
         nav = D(act.get("nav")) if act.get("nav") is not None else None
         delta = official_sanity.official_per_share_delta(act)

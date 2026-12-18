@@ -4107,3 +4107,32 @@ def test_mirror_basis_survives_restart(basis):
         partial = {**act, "rate": None}
         partial.pop("nav_event")
         assert ncl.plan_events({CODE: rebuilt}, {CODE: partial}, day).appended == 0
+
+
+def test_shadow_mutual_uses_one_token_and_never_fetches_directory(data_root, monkeypatch):
+    from unittest.mock import Mock
+    from core import hk_mutual
+
+    code = "968998"
+    key = "9999999998"
+    _store("alice", [_row(code)])
+    _save_cache({code: _cache_entry(_disk_act())})  # 未核验的旧 actual 不能阻止新官净
+    h = Harness(codes=(code,))
+    h.stream._fetch_raw_fn = None
+    fake = Mock()
+    monkeypatch.setattr(osm, "_shadow_session", lambda: fake)
+    assert h.stream._fetch_raw(code, h.gen) == []
+    fake.get.assert_not_called()
+    row = {"FCODE": code, "HKFCODE": key, "CURRENCY": "人民币", "SHORTNAME": "示例分派"}
+    hk_mutual._save(config.DATA_DIR / "hk_mutual" / "catalog.json", time.time(), [row])
+    response = Mock(status_code=200, content=b"{}")
+    response.json.return_value = {"Code": 1, "TotalCount": 1, "Data": [{**row, "PDATE": TODAY, "NAV": "1.23"}]}
+    fake.get.return_value = response
+    h.fetch(code)
+    fake.get.assert_called_once()
+    assert fake.get.call_args.kwargs["params"]["m"] == "MethodJZ"
+    assert not fake.get.call_args.kwargs["allow_redirects"]
+    assert len(h.decisions("actual")) == 1
+    h.gen.stop_event.set()
+    assert not h.stream._fetch_raw(code, h.gen)
+    fake.get.assert_called_once()

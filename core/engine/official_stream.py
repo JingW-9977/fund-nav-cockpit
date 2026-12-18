@@ -650,6 +650,10 @@ class OfficialStream:
     def _fetch_raw(self, code, gen: _Generation | None = None):
         if self._fetch_raw_fn is not None:
             return self._fetch_raw_fn(code)
+        if hk_mutual.is_mutual(code):
+            # 仅用已核验的本地目录，不补抓目录或副源；缺目录等主轮刷新。
+            return hk_mutual.shadow_latest(_shadow_session(), code,
+                                           lambda: gen is None or not gen.stop_event.is_set())
         # 专用会话:不自动重试、不跟随跳转 → 一次抓取恰好一次 HTTP = 调度已扣的那一枚令牌(final_consistency P2);停机即不发。
         return FETCHER.get_nav_raw(code, page_size=3, session=_shadow_session(),
                                    on_request=lambda: gen is None or not gen.stop_event.is_set())
@@ -1251,7 +1255,7 @@ class OfficialStream:
         actual, actual_fresh = None, False
         if entry is not None:
             now_wall = self._wall()
-            raw_act = entry.get("actual")
+            raw_act = hk_mutual.verified_actual(code, entry.get("actual"))
             if isinstance(raw_act, Mapping):
                 actual = raw_act
                 actual_fresh = not cache_schema.field_expired(entry, cache_schema.ACTUAL, now_wall)

@@ -49,6 +49,7 @@ def feed(monkeypatch, tmp_path):
         return result
 
     monkeypatch.setattr(FETCHER.session, "get", Mock(side_effect=get))
+    monkeypatch.setattr(FETCHER.mutual_session, "get", FETCHER.session.get)
     return payloads
 
 
@@ -92,6 +93,8 @@ def test_old_unverified_quotes_and_history_are_ignored(store, monkeypatch):
     assert info["pnl_method"] == "unavailable"
     assert official_nav_of(cache, CNY) is None
     assert LiveMonitorEngine._disk_nav_fallback(CNY, cache) is None
+    degraded = LiveMonitorEngine._degraded_row(funds[0], cache[CNY], ValueError())
+    assert not degraded["actual"] and not degraded["market_val"]
     assert fund_ops._build_positions_from_cache(cache, funds, {"results": []})["total_market"] == 0
     old = {CNY: {"max_pages": 5, "records": [{"FSRQ": DAY, "DWJZ": "2"}], "refreshed_at": hk_mutual.time.time()}}
     monkeypatch.setattr(official_nav_history, "_load_returns_nav_cache", lambda *args: old)
@@ -166,20 +169,27 @@ def test_paging_and_restart_preserve_history(feed, monkeypatch):
     FETCHER.session.get.assert_not_called()
     monkeypatch.setattr(hk_mutual, "_HISTORY_TTL", 0)
     FETCHER.session.get.side_effect = original
+    clock = hk_mutual.time.monotonic()
+    monkeypatch.setattr(hk_mutual.time, "monotonic", lambda: clock)
     for partial in (reply([PRICE], 2), reply([PRICE])):
+        clock += 61
         feed["MethodJZ"] = partial
         result = restarted.get_nav_chart_data(CNY)
         assert result["history_refresh_failed"] and result["nav_list"] == chart["nav_list"]
+    clock += 61
     assert not restarted.get_nav_chart_data(CNY, expected_date=DAY, expected_nav="2")["official_revision_matched"]
+    # 过了身份不符的退避期后，同日改值仍能生效。
+    clock += 61
     monkeypatch.setattr(hk_mutual, "_PAGE", 500)
     feed["MethodJZ"] = reply([{**PRICE, "NAV": "1.2356"}, PRIOR])
     assert restarted.get_nav_chart_data(CNY)["nav_list"][-1]["nav"] == Decimal("1.2356")
 
 
-def test_broken_catalog_denied_and_budget_respected(feed):
+def test_broken_catalog_denied_and_budget_respected(feed, monkeypatch):
     assert not FETCHER.get_nav_raw(CNY, on_request=lambda: False)
     FETCHER.session.get.assert_not_called()
     for bad in (reply([ENTRY, FOREIGN], 3), reply([ENTRY, ENTRY]), reply([ENTRY, {**FOREIGN, "HKFCODE": KEY}])):
+        monkeypatch.setattr(hk_mutual, "_catalog_retry", None)
         feed["MethodFundList"] = bad
         assert not FETCHER.search_funds(CNY)
 
@@ -228,3 +238,129 @@ def test_no_auto_settlement_and_no_reinvestment_series(store):
         with pytest.raises(HTTPException, match="在途"):
             write(CNY, DcaRecordPayload(date=DAY), store)
     assert not store.load_funds()
+
+
+def test_update_rejects_legacy_foreign_holding(store):
+    store.save_funds([{"code": USD, "name": "示例外币", "shares": 10, "cost": 1, "total_cost": 10}])
+    original = store.load_funds()
+    with pytest.raises(HTTPException, match="人民币"):
+        fund_service.update_fund_entry(USD, FundUpdatePayload(shares=20, cost=1), store=store)
+    assert store.load_funds() == original
+
+
+def test_catalog_pages_isolate_bad_rows_and_duplicate_identity(feed):
+    rows = [{**ENTRY, "FCODE": f"968{i:03}", "HKFCODE": f"{i:010}"} for i in range(27)]
+    feed["MethodFundList"] = reply([FOREIGN, None, {"FCODE": []}, *rows, rows[-1]])
+    first = fund_service.search_funds_payload("香港互认", 50)
+    last = fund_service.search_funds_payload("香港互认", 20, 20)
+    assert first["total"] == last["total"] == 26
+    assert len(first["results"]) == 20
+    assert [r["code"] for r in first["results"] + last["results"]] == [r["FCODE"] for r in rows[:-1]]
+    assert not FETCHER.search_funds(rows[-1]["FCODE"])
+
+
+def test_catalog_single_flight_retry_and_corrupt_disk(feed, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = config.DATA_DIR / "hk_mutual" / "catalog.json"
+    path.parent.mkdir(exist_ok=True)
+    config.save_json_file(path, {"ts": hk_mutual.time.time(), "rows": [{"bad": True}]})
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(FETCHER.search_funds, [CNY] * 6))
+    assert all(r[0]["code"] == CNY for r in results)
+    assert FETCHER.session.get.call_count == 1
+    monkeypatch.setattr(hk_mutual, "_CATALOG_TTL", 0)
+    feed["MethodFundList"] = {}
+    for _ in range(5):
+        assert FETCHER.search_funds(CNY)
+    assert FETCHER.session.get.call_count == 2
+    assert FETCHER.mutual_session.get_adapter(hk_mutual._URL).max_retries.total == 0
+
+
+def test_history_revision_mismatch_backoff_across_client_values(feed):
+    for price in ("2", "3", "4", "5"):
+        chart = FETCHER.get_nav_chart_data(CNY, expected_date=DAY, expected_nav=price)
+        assert chart["history_refresh_failed"] and not chart["official_revision_matched"]
+    calls = FETCHER.session.get.call_args_list
+    assert sum(c.kwargs["params"].get("m") == "MethodJZ" for c in calls) == 1
+
+
+def test_history_stale_read_after_catalog_expiry_and_no_identity_fallback(feed, monkeypatch):
+    prices, stale = hk_mutual.history(FETCHER.mutual_session, CNY)
+    assert not stale and len(prices) == 2
+    now = hk_mutual.time.time() + 86401
+    monkeypatch.setattr(hk_mutual.time, "time", lambda: now)
+    feed["MethodFundList"] = {}
+    assert not FETCHER.search_funds(CNY)
+    assert hk_mutual.history(FETCHER.mutual_session, CNY) == (prices, True)
+    path = config.DATA_DIR / "hk_mutual" / f"{CNY}.json"
+    config.save_json_file(path, {**hk_mutual._snapshot(path), "key": FOREIGN["HKFCODE"]})
+    assert hk_mutual.history(FETCHER.mutual_session, CNY) == ({}, True)
+
+
+@pytest.mark.parametrize("removed", ["2025-01-02", "2025-01-03"])
+def test_history_confirms_withdrawal_and_rejects_regression(feed, monkeypatch, removed):
+    session = FETCHER.mutual_session
+    now = hk_mutual.time.time()
+    monkeypatch.setattr(hk_mutual.time, "time", lambda: now)
+    monkeypatch.setattr(hk_mutual.time, "monotonic", lambda: now)
+    old = [PRICE, PRIOR, {**PRIOR, "PDATE": "2025-01-02"}]
+    feed["MethodJZ"] = reply(old)
+    prices, stale = hk_mutual.history(session, CNY)
+    assert not stale and len(prices) == 3
+    now += 301
+    new_day = "2025-01-07"
+    changed = [{**PRICE, "PDATE": new_day}, *(r for r in old if r["PDATE"] != removed)]
+    feed["MethodJZ"] = reply(changed)
+    assert hk_mutual.history(session, CNY) == (prices, True)
+    session.get.reset_mock()
+    now += 30
+    assert hk_mutual.history(session, CNY) == (prices, True)
+    session.get.assert_not_called()
+    now += 31
+    monkeypatch.setattr(hk_mutual, "_history_retry", {})  # 模拟重启，撤日证据仍在
+    revised, stale = hk_mutual.history(session, CNY, new_day, PRICE["NAV"])
+    assert not stale and max(revised) == new_day and removed not in revised
+    path = config.DATA_DIR / "hk_mutual" / f"{CNY}.json"
+    assert hk_mutual._save(path, now - 1, prices, code=CNY, key=KEY)["rows"] == revised
+    feed["MethodJZ"] = reply(changed[1:])
+    for _ in range(2):
+        now += 301
+        assert hk_mutual.history(session, CNY) == (revised, True)
+    assert hk_mutual._snapshot(path)["rows"] == revised
+
+
+def test_auto_daily_excludes_nav_only_even_when_held(store, monkeypatch):
+    from core import disclosure_timing
+
+    monkeypatch.setattr(disclosure_timing, "mode", lambda: "auto")
+    fund_service.create_fund_entry(FundCreatePayload(code=CNY, shares=10000, cost=1, created=DAY), store)
+    funds = store.load_funds()
+    cache = {CNY: {"actual": LiveMonitorEngine().get_actual_nav(CNY)}}
+    summary = fund_ops._build_positions_from_cache(cache, funds, {"results": []})
+    pos = summary["positions"][0]
+    assert pos["data_status"] == pos["official_daily_pnl_status"] == "not_applicable"
+    assert not pos.get("preview_kind") and not pos.get("booking_preview")
+    assert summary["total_cost"] == 10000 and summary["daily_cost"] == 0
+    assert summary["preview_missing_count"] == summary["daily_pnl_missing_count"] == summary["booked_missing_count"] == 0
+    preview = summary["booking_preview"]
+    assert preview["complete"] and preview["missing_count"] == preview["learning_count"] == 0
+
+
+def test_mixed_daily_cost_and_contribution_use_same_funds(store, monkeypatch):
+    from datetime import datetime
+    from core.timeutil import BJT
+
+    monkeypatch.setattr(fund_ops, "now_bjt", lambda: datetime(2026, 7, 22, 14, 15, tzinfo=BJT))
+    fund_service.create_fund_entry(FundCreatePayload(code=CNY, shares=10000, cost=1, created=DAY), store)
+    ordinary = {"code": "000001", "name": "示例普通", "shares": 90000, "cost": 1, "total_cost": 90000,
+                "created": DAY}
+    cache = {CNY: {"actual": LiveMonitorEngine().get_actual_nav(CNY)},
+             "000001": {"actual": {"date": "2026-07-21", "nav": "1", "base_nav": "0.99", "rate": 1}}}
+    data = {"results": [{"code": "000001", "name": "示例普通", "is_today_real": True,
+                         "est_nav": "1.01", "est_rate": 1}]}
+    mixed = fund_ops._build_positions_from_cache(cache, [*store.load_funds(), ordinary], data)
+    summary = api_service.portfolio_from_positions(mixed)["summary"]
+    assert summary["daily_cost"] == 90000 and summary["total_cost"] == 100000
+    assert summary["preview_daily_pnl"] == 900 and summary["preview_daily_pnl_pct"] == 1
+    assert summary["preview_missing_count"] == summary["daily_pnl_missing_count"] == 0

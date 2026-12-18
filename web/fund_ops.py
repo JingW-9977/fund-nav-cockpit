@@ -595,7 +595,7 @@ def _needs_dividend_records(item, cache, fetched_ljjz=None):
     累计净值差 —— 差值里多半是截至日前已填写的分红，不能说明截至日后的情况。"""
     if D(item.get("shares")) <= 0:
         return False
-    act = cache_schema.entry_of(cache, item["code"]).get("actual")
+    act = hk_mutual.verified_actual(item["code"], cache_schema.entry_of(cache, item["code"]).get("actual"))
     if not isinstance(act, dict):
         return False
     recorded = recorded_cash_dividend(item)
@@ -645,7 +645,7 @@ def _collect_div_events_need(fund_list: FundViews, cache, fetched_ljjz=None, *, 
         start = min(day for day, _shares in lots)
         entry = cache_schema.entry_of(cache, code)
         cached = dividend_events.from_cache(entry.get(dividend_events.CACHE_FIELD))
-        act_date = cache_schema.normalized_date((entry.get("actual") or {}).get("date"))
+        act_date = cache_schema.normalized_date((hk_mutual.verified_actual(code, entry.get("actual")) or {}).get("date"))
         if cached is None or not cached.covers(start):
             mode = "deep"
         elif act_date is not None and cached.end < act_date:
@@ -2029,7 +2029,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
 
 
     # unavailable 的 0 是旧客户端兼容值。收益分子分母只用同一批可算的持仓，
-    # 不能改组合总成本（今日预估的分母仍是全账户）。
+    # 不能改组合总成本。今日预估分母另排除仅单价持仓。
     confirmed = [p for p in positions if not p.get("cleared_today")
                  and p.get("pnl_method") != PNL_METHOD_UNAVAILABLE
                  and p.get("pnl_rate") is not None and p["total_cost"] > 0]
@@ -2039,23 +2039,26 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
     # 在任何汇总前显式生成补齐部分卖出当日收益的持仓副本。两个聚合器随后只读同一批行，
     # 避免调用顺序决定是否双计，也让行、市场卡、legacy summary 与 preview summary 对平。
     # v1.12.34:payload_now 同一只钟穿透,当日快照 live/locked 在行与卖出补差两处一致。
+    daily_funds = [f for f in fund_list if not hk_mutual.is_mutual(f.get("code"))]
     positions = _with_partial_sell_adjustments(
-        positions, fund_list, cache, today_ymd, row_map=row_map,
+        positions, daily_funds, cache, today_ymd, row_map=row_map,
         closed_session=closed_us_session, inflight_session=inflight_us_session,
         payload_now=payload_now_bjt,
     )
     # v1.5.0:组合 summary 加 6 个 daily pnl 字段(estimated/official/error + 3 个 _pct);
     # 非 None 贡献求和(部分持仓缺估值时仍给出"已知部分"的小计,前端能识别 partial 状态)。
     # v1.6.56:fund_list 仍用于校验当前持仓覆盖完整性；卖出浮动已在上方逐行补齐。
+    daily_positions = [p for p in positions if not hk_mutual.is_mutual(p.get("code"))]
+    daily_cost = sum((p["total_cost"] for p in daily_positions), _D_ZERO)
     pnl_summary = _aggregate_summary_daily_pnl(
-        positions, total_cost_agg,
-        fund_list=fund_list, cache=cache, today_ymd=today_ymd, row_map=row_map,
+        daily_positions, daily_cost,
+        fund_list=daily_funds, cache=cache, today_ymd=today_ymd, row_map=row_map,
         closed_session=closed_us_session, partial_sell_adjusted=True,
         inflight_session=inflight_us_session, payload_now=payload_now_bjt,
     )
     preview_summary = _aggregate_preview_daily_pnl(
-        positions, total_cost_agg,
-        fund_list=fund_list, cache=cache, today_ymd=today_ymd, row_map=row_map,
+        daily_positions, daily_cost,
+        fund_list=daily_funds, cache=cache, today_ymd=today_ymd, row_map=row_map,
         closed_session=closed_us_session, partial_sell_adjusted=True,
         inflight_session=inflight_us_session, payload_now=payload_now_bjt,
     )
@@ -2070,7 +2073,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
         if nav_before != dashboard_identity.file_identity(nav_path):
             reject_projection_proof()
         record_projection_read("nav", nav_before, lambda: dashboard_identity.file_identity(nav_path))
-    booked = compute_booked_daily_pnl(fund_list, nav_log, today_dash)
+    booked = compute_booked_daily_pnl(daily_funds, nav_log, today_dash)
     booked_total = sum((v["amount"] for v in booked["per_code"].values()), _D_ZERO)
     # 自动更新节奏只增加一份入账日预览；不改原行情预览、估值留样或官方收益。
     from core import disclosure_timing
@@ -2093,14 +2096,14 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
             lambda: disclosure_timing.file_identities(codes),
         )
         booking_preview = build_preview(
-            fund_list, positions, cache, row_map, booked, nav_log,
-            timing_snapshot["profiles"], payload_now_bjt, closed_us_session, total_cost_agg,
+            daily_funds, daily_positions, cache, row_map, booked, nav_log,
+            timing_snapshot["profiles"], payload_now_bjt, closed_us_session, daily_cost,
         )
     # codex round-7 P2:冷启动(booked_date=None)时**不给行挂 booked 字段** —— 前端
     # computeStat/compact 用「字段是否存在」判 booked 模式,挂了 null 会把卡片切到
     # booked 显示 `--`,而不是像头条一样回落旧口径。有入账日才挂,冷启动全链回落。
     if booked["booked_date"]:
-        for item in positions:
+        for item in daily_positions:
             b = booked["per_code"].get(item["code"])
             item["booked_daily_pnl"] = safe_finite(b["amount"]) if b else None
             item["booked_nav_dates"] = b["nav_dates"] if b else None
@@ -2112,7 +2115,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
                           if c not in position_codes), _D_ZERO)
     return {
         "positions": positions, "total_market": total_market,
-        "total_cost": total_cost_agg, "total_rate": total_rate,
+        "total_cost": total_cost_agg, "total_rate": total_rate, "daily_cost": daily_cost,
         "holding_pnl_cost": holding_pnl_cost, "holding_pnl_count": len(confirmed),
         # v1.6.39:pending 赎回中市值 + 笔数,前端 FundsSummaryBar 副标签用。
         "pending_market": pending_market, "pending_count": pending_count,
@@ -2124,8 +2127,8 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
         **preview_summary,
         "preview_as_of": payload_now_bjt.isoformat(timespec="seconds"),
         "booked_daily_pnl": safe_finite(booked_total) if booked["booked_date"] else None,
-        "booked_daily_pnl_pct": (safe_finite(booked_total / total_cost_agg * _D_HUNDRED)
-                                 if booked["booked_date"] and total_cost_agg > 0 else None),
+        "booked_daily_pnl_pct": (safe_finite(booked_total / daily_cost * _D_HUNDRED)
+                                 if booked["booked_date"] and daily_cost > 0 else None),
         **({"booking_preview": booking_preview} if booking_preview is not None else {}),
         "booked_date": booked["booked_date"],
         "booked_count": booked["booked_count"],

@@ -23,6 +23,7 @@ from threading import Lock
 from typing import Mapping, Sequence
 
 from core import funds_schema
+from core.mutual_identity import is_mutual
 from core.funds_schema import FundViews
 from core.data import FETCHER
 from core.user_store import require_store
@@ -167,6 +168,7 @@ def get_portfolio_returns_cache_token(*, user: str, store) -> dict:
     codes = dashboard_identity.fund_codes(resolved)
     sources = {
         "business_date": today_bjt().isoformat(),
+        "exclude_nav_only": True,
         "funds": _file_content_token(resolved.funds_file),
         "history": _file_content_token(resolved.history_file),
         # 账户相关分片的 actual、买入累计净值与入账账本共同构成官方金额依据；
@@ -211,6 +213,8 @@ def _position_official_navs(positions_data: Mapping) -> dict[str, Decimal]:
         if not isinstance(position, Mapping):
             continue
         code = position.get("code")
+        if is_mutual(code):
+            continue
         nav = strict_decimal(position.get("nav"))
         if isinstance(code, str) and code and nav is not None and nav > 0:
             result[code] = nav
@@ -974,9 +978,8 @@ def _project_returns_payloads(
     comparison_domain = _comparison_domain(serialized_by_scope, preview_by_scope)
     results = {}
     for scope, serialized in serialized_by_scope.items():
-        serialized["summary"]["holding_return"] = _holding_return(
-            positions_data, _scope_codes(funds, scope_by_code, scope), scope,
-        )
+        all_codes = {code for code, market in scope_by_code.items() if scope == SCOPE_ALL or market == scope}
+        serialized["summary"]["holding_return"] = _holding_return(positions_data, all_codes, scope)
         selected_codes = _scope_codes(funds, scope_by_code, scope)
         nav_degraded = set(bundle.get("nav_unavailable") or ()) & selected_codes
         earnings_degraded = set(bundle.get("earnings_degraded_codes") or ()) & selected_codes
@@ -987,6 +990,7 @@ def _project_returns_payloads(
         results[scope] = {
             "formula_version": FORMULA_VERSION,
             "as_of": serialized["official_as_of"],
+            "nav_only_excluded_count": sum(is_mutual(code) for code in all_codes),
             "scope": scope,
             "range": {
                 "period": period,
@@ -1028,6 +1032,8 @@ def get_portfolio_returns_payloads(days=30, period=PERIOD_DAYS, *, store) -> dic
     positions_data = get_positions_result(store=store)
     funds = _relevant_funds(_funds_view(store))
     scope_by_code = {fund["code"]: _fund_scope(fund) for fund in funds}
+    # 范围映射保留所有相关份额，用于持有收益和未纳入说明。取数、时间网格与预览只看可核算部分。
+    funds = [fund for fund in funds if not is_mutual(fund.get("code"))]
     # positions 的 nav 是最近已确认官方单位净值；同时服务 NAV 全段失败时的 coverage
     # 分母与下方 holding/preview，避免第二套抓取或重复 monitor。
     fallback_nav_by_code = _position_official_navs(positions_data)
@@ -1088,6 +1094,8 @@ def get_portfolio_returns_bootstrap(*, store, positions_data=None) -> dict:
         positions_data = get_positions_result(store=store)
     funds = _relevant_funds(_funds_view(store))
     scope_by_code = {fund["code"]: _fund_scope(fund) for fund in funds}
+    # 范围映射保留所有相关份额，用于持有收益和未纳入说明。取数、时间网格与预览只看可核算部分。
+    funds = [fund for fund in funds if not is_mutual(fund.get("code"))]
     fallback_nav_by_code = _position_official_navs(positions_data)
     transaction_fingerprint = _transaction_fingerprint(funds, scope_by_code)
     specs = [

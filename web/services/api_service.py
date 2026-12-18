@@ -511,6 +511,7 @@ def portfolio_from_positions(data):
     return {
         "positions": data.get("positions") or [],
         "summary": {**{k: data.get(k) for k in summary_keys},
+                    **({"daily_cost": data["daily_cost"]} if "daily_cost" in data else {}),
                     **({"booking_preview": data["booking_preview"]} if data.get("booking_preview") is not None else {})},
     }
 
