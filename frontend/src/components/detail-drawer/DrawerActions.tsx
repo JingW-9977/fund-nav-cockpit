@@ -139,7 +139,7 @@ export default function DrawerActions({ code, name, position, unavailable, onRet
           {moreOpen ? (
             <div className="drawer-more-menu" role="menu" aria-label="更多基金操作">
               <button type="button" role="menuitem" onClick={() => openMoreAction('edit')}>编辑基金</button>
-              {isAdmin && !mutual ? <button type="button" role="menuitem" onClick={() => openMoreAction('anchor')}>维护跟踪基准</button> : null}
+              {isAdmin ? <button type="button" role="menuitem" onClick={() => openMoreAction('anchor')}>维护跟踪基准</button> : null}
               <button type="button" role="menuitem" className="danger" onClick={() => openMoreAction('delete')}>删除基金</button>
             </div>
           ) : null}

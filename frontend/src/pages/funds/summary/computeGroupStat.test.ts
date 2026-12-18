@@ -499,3 +499,19 @@ it('互认持仓保留市值和核对后的收益，不进入今日金额、缺�
   expect(result).toMatchObject({ assets: 11110, todayKind: 'preview', todayAmt: 900, todayPct: 1,
     todayMissingCount: 0, unpricedCount: 1, pnlMissingCount: 1, pnlAmt: 10000 })
 })
+
+it('参与今日汇总的互认持仓与普通基金同一口径相加，未参与的照旧单列', () => {
+  const code = '968998'
+  const funds = [fund(), fund({ code, est_rate: 1.2, nav_only: false, daily_ready: true }), fund({ code: '968997', est_rate: 5 })]
+  const positions = {
+    A: pos({ total_cost: 90000, preview_kind: 'live', preview_daily_pnl: 900 }),
+    [code]: pos({ code, market_val: 12000, total_cost: 10000, preview_kind: 'live', preview_daily_pnl: 120,
+      nav_only: false, daily_ready: true }),
+    '968997': pos({ code: '968997', market_val: 5000, total_cost: 5000, preview_kind: 'live', preview_daily_pnl: 50 }),
+  }
+  const result = computeStat('g', 'g', funds, positions, false, 100000, ['A', code, '968997'])
+  // 90,000 + 10,000 的成本、900 + 120 的预估：合计 1,020 元、1.02%；没有标记的那只不进金额也不算缺数。
+  expect(result).toMatchObject({ todayKind: 'preview', todayAmt: 1020, todayPct: 1.02, todayMissingCount: 0 })
+  // 涨跌家数：带官方涨跌幅的互认份额计入；没有标记(只有单位净值)的那只即使带着数也不计。
+  expect(result.up).toBe(1)
+})

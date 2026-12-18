@@ -7,6 +7,20 @@ export function isMutualFund(code?: string | null) {
   return typeof code === 'string' && /^968[0-9]{3}$/.test(code.trim())
 }
 
+/** 后端给互认份额行带的状态标记(普通基金没有)。 */
+type MutualFlags = { code?: string | null; nav_only?: boolean; daily_ready?: boolean }
+
+/** 互认份额此刻是否只有单位净值、没有可展示的官方涨跌幅。普通基金恒为 false；缺标记的旧数据按只有单价处理。 */
+export function isNavOnly(row?: MutualFlags | null, code?: string | null) {
+  return isMutualFund(row?.code ?? code) && row?.nav_only !== false
+}
+
+/** 互认份额是否不参与今日预估与入账汇总(只有单价，或参照指数尚未核实)。普通基金恒为 false；
+ *  缺标记的旧数据、没有持仓行的持仓都按不参与处理，金额和成本分母因此保持同一批基金。 */
+export function isDailyExcluded(row?: MutualFlags | null, code?: string | null) {
+  return isMutualFund(row?.code ?? code) && row?.daily_ready !== true
+}
+
 /** 名称和日期跟随展示来源；不重新计算或替换收益数值。 */
 export function quotePresentation(fund: Pick<ValuationFund, 'est_source' | 'effective_date'>) {
   const source = fund.est_source?.replace('·海外', '') ?? ''

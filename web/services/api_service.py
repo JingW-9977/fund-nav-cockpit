@@ -24,7 +24,10 @@ from core.engine import quote_stream
 from web import dashboard_identity
 from web.projection_facts import record_projection_read, reject_projection_proof
 from web.decimal_utils import D
-from web.fund_ops import _row_pending_fields, dashboard_positions_copy, finish_positions_capture, resolve_market_group
+from web.fund_ops import (
+    _mutual_row_fields, _row_pending_fields, dashboard_positions_copy, finish_positions_capture,
+    resolve_market_group,
+)
 from web.observability import record_stage, stage, stage_elapsed_ms
 from web.services import build_jobs
 from web.services.daily_pnl_service import echo_valuation_override
@@ -552,6 +555,7 @@ def get_watchlist_payload(store, *, _snapshot=None):
             "code": code,
             "name": item["name"],
             "region": "MRF" if hk_mutual.is_mutual(code) else regions.classify_region(item["name"]),
+            **_mutual_row_fields(code, cache),
             # v1.8.3:市场分组视图系统桶 —— 与 region 同款「不依赖估值可用性」口径(自选/估值缺失
             # 基金也有桶,避免市场 tab/卡漏基金)。v1.8.12 #11:手动覆盖优先(resolve_market_group)。
             "market_group": resolve_market_group(item["name"], item.get("market_group"), item.get("code")),

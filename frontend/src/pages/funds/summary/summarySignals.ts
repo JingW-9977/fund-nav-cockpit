@@ -1,4 +1,4 @@
-import { isMutualFund } from '../../../format'
+import { isDailyExcluded } from '../../../format'
 import type { Position } from '../../../api/types'
 import { isDataMissing, isModelLowConfidence } from '../rowStatus'
 import type { FundsRow } from '../types'
@@ -33,7 +33,7 @@ export function deriveSummaryDataStatus(
   const waiting = new Set<string>()
   for (const row of rows) {
     const pos = posMap[row.code]
-    if (!pos || pos.cleared_today || isMutualFund(row.code)) continue
+    if (!pos || pos.cleared_today || isDailyExcluded(pos, row.code)) continue
     if (pos.official_daily_pnl_status === 'stale') waiting.add(row.code)
     if (isDataMissing(row, pos)) {
       attention.set(row.code, 'missing')

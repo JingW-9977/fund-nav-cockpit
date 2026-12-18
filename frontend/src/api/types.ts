@@ -38,6 +38,9 @@ export type MarketGroup = 'A股' | '海外'
 /** /api/valuation 的单只基金(白名单 _VALUATION_FIELDS 投影,不含持仓字段)。 */
 export interface ValuationFund {
   code: string
+  /** 仅香港互认份额带：只有单位净值 / 是否参与今日预估与入账汇总。 */
+  nav_only?: boolean
+  daily_ready?: boolean
   name: string
   effective_date: string | null
   est_rate: Num
@@ -227,6 +230,9 @@ export interface WatchlistFund {
   code: string
   name: string
   region: string
+  /** 仅香港互认份额带：只有单位净值 / 是否参与今日预估与入账汇总。 */
+  nav_only?: boolean
+  daily_ready?: boolean
   // v1.8.3:市场分组视图系统桶 —— 全量自选清单口径,供估值缺失的持仓兜底落桶(不从市场视图消失)。
   market_group?: MarketGroup | null
   has_position: boolean
@@ -388,6 +394,9 @@ export interface BookingPreviewSummary {
 
 export interface Position extends Partial<DailyPnlFields> {
   booking_preview?: BookingPreview | null
+  /** 仅香港互认份额带：只有单位净值 / 是否参与今日预估与入账汇总。 */
+  nav_only?: boolean
+  daily_ready?: boolean
   code: string
   name: string
   shares: Num

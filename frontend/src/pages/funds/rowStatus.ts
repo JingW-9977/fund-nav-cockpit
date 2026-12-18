@@ -1,5 +1,5 @@
 import type { DataStatus, Position } from '../../api/types'
-import { isMutualFund, isQdiiAlphaRisk, isQdiiRegion } from '../../format'
+import { isDailyExcluded, isQdiiAlphaRisk, isQdiiRegion } from '../../format'
 
 /**
  * v1.9.40 UI-SEMANTICS:行级状态徽标的**单一真源**。
@@ -113,7 +113,7 @@ const PRIORITY: RowStatusKind[] = [
  * 只认后端 `data_status`(单一真源,valuation_semantics.derive_data_status;持仓行恒带)。
  */
 export function isDataMissing(_f: RowStatusInput, pos: Position | undefined): boolean {
-  if (!pos || pos.cleared_today || isMutualFund(pos.code ?? _f.code)) return false
+  if (!pos || pos.cleared_today || isDailyExcluded(pos, _f.code)) return false
   return pos.data_status === 'missing'
 }
 
@@ -146,7 +146,7 @@ const WAIT_LABELS: Partial<Record<DataStatus, { label: string; title: string }>>
 }
 
 export function deriveRowStatus(f: RowStatusInput, pos: Position | undefined): RowStatus {
-  if (isMutualFund(f.code ?? pos?.code)) return { primary: null, secondary: null, all: [] }
+  if (isDailyExcluded(pos ?? f, f.code ?? pos?.code)) return { primary: null, secondary: null, all: [] }
   const hits = new Map<RowStatusKind, RowStatusBadge>()
 
   if (isDataMissing(f, pos)) {

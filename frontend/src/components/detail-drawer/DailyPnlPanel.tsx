@@ -1,5 +1,5 @@
 import type { Position } from '../../api/types'
-import { isMutualFund, dirClass, estimateDateTime, fmtMD, fmtMoney, fmtNav, fmtNum, fmtPct } from '../../format'
+import { isDailyExcluded, dirClass, estimateDateTime, fmtMD, fmtMoney, fmtNav, fmtNum, fmtPct } from '../../format'
 import { maskMoney, useMask } from '../MaskContext'
 import {
   dailyPnlBigLabel, dailyPnlTagClass, dailyPnlTooltip, disclosureBasisText, displayDailyPnl, explainDailyPnl,
@@ -59,7 +59,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
   const hasDividend = position.pnl_method === 'recorded_dividend'
   const methodHint = hasDividend || position.pnl_fallback_reason ? holdingPnlMethodHint(position, mm) : null
   // 入账逐只:金额原样取后端行级值(零份额「今日已卖」行也按后端给的值),null/缺字段不显示。
-  const mutual = isMutualFund(position.code)
+  const mutual = isDailyExcluded(position)
   const booked = typeof position.booked_daily_pnl === 'number' && Number.isFinite(position.booked_daily_pnl)
     ? position.booked_daily_pnl : null
   const bookedNavMDs = (position.booked_nav_dates ?? []).map((d) => fmtMD(d)).filter((d) => d !== '')
@@ -70,7 +70,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
           <div className="myret-k">持有收益</div>
           <div className={`myret-v ${dirClass(pnl)}`}>{mm(signed(pnl))} <span className="myret-pct">{fmtPct(holdingPnlRate(position))}</span></div>
         </div>
-        {mutual ? <div className="myret-k">暂不计算今日收益</div> : <div>
+        {mutual ? <div className="myret-k" title="只有单位净值，或参照指数尚未核实">暂未纳入今日收益</div> : <div>
           <div className="myret-k">
             {position.booking_preview ? '入账日预览' : dailyPnlBigLabel(meta.kind, meta.echo)}
             {meta.kind ? (
