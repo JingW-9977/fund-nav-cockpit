@@ -171,6 +171,9 @@ class FundUpdatePayload(BaseModel):
     group: str | None = Field(None, max_length=20)            # 分组;'' = 移出分组
     dca: dict | None = None                                   # 定投计划 {amount, freq[, day]};{} = 清除
     anchor: str | None = Field(None, max_length=20)           # v1.7.4 手动锚覆盖(高级纠正);'' = 恢复自动适配
+    # 香港互认份额登记外币口径的参照指数时说明份额是否人民币对冲(对冲份额估值不叠加汇率);
+    # 目录名称已写明的可不传。普通基金不使用。
+    anchor_fx_hedge: Literal["hedged", "unhedged"] | None = None
     # v1.8.12 #11:市场归属手动覆盖(A股/美股/海外其他);'' = 恢复按名自动派生。
     # 冷门海外基金名不含关键字会误落 A股(v1.8.3 押后项①),类比 anchor 手动锚给改口。
     market_group: str | None = Field(None, max_length=10)

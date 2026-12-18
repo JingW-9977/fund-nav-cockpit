@@ -21,7 +21,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from core.money import is_dirty_zero, strict_decimal
-from core.mutual_identity import actual_of, is_mutual
+from core.hk_mutual import daily_excluded
+from core.mutual_identity import actual_of
 from core.safe_num import safe_finite, strict_finite
 # v1.10.21 T42:本模块所有「金额 / 比率 Decimal → float」出口一律走 safe_finite ——
 # Decimal 算术不溢出(1e310 份额是合法有限值),但 float(Decimal) 会静默成 inf,再到
@@ -830,8 +831,8 @@ def _compute_position_daily_pnl(code, cache, row, today_ymd, shares, nav, market
     'v1.5.0:为单只持仓算 11 个 daily pnl 字段。'
     cache_entry = cache.get(code) or {}
     act = actual_of(cache_entry, code)
-    if is_mutual(code):
-        # 仅单价不使用任何旧估值或卖出快照，和「应该更新、尚未公布」分开。
+    if daily_excluded(cache_entry, code):
+        # 只有单价或参照指数未核实：不使用任何旧估值或卖出快照，和「应该更新、尚未公布」分开。
         return {
             "estimated_daily_pnl_status": "not_applicable", "official_daily_pnl_status": "not_applicable",
             "data_status": "not_applicable", "official_nav_date": (act or {}).get("date"),
@@ -1545,10 +1546,10 @@ def _build_cleared_today_virtual_position(item, cache, row_map, today_ymd, close
         any(h.get("type") == "sell" and h.get("date") == today_dash for h in history)
         or any(p.get("sell_date") == today_dash for p in pending)
     )
-    if is_mutual(code) or not has_today_sell:
+    cache_entry = (cache.get(code) or {}) if cache else {}
+    if not has_today_sell or daily_excluded(cache_entry, code):
         return None
 
-    cache_entry = (cache.get(code) or {}) if cache else {}
     row = (row_map or {}).get(code) or {}
     act = actual_of(cache_entry, code)
     est_rate, has_est_rate = _resolve_today_est_rate(
@@ -1699,9 +1700,9 @@ def _compute_today_realized_sell_drift(fund_list, cache, today_ymd, row_map=None
         if cur_shares <= 0:
             continue
         code = item.get("code")
-        if is_mutual(code):
-            continue
         cache_entry = (cache.get(code) or {}) if cache else {}
+        if daily_excluded(cache_entry, code):
+            continue
         row = (row_map or {}).get(code) or {}
         act = actual_of(cache_entry, code)
         est_rate, has_est_rate = _resolve_today_est_rate(
@@ -1960,7 +1961,7 @@ def _compute_preview_partial_sell_pnl(positions, fund_list, cache, today_ymd, ro
                 continue
         except (TypeError, ValueError, decimal.InvalidOperation):
             continue
-        if is_mutual(item.get("code")):
+        if daily_excluded((cache or {}).get(item.get("code")), item.get("code")):
             continue
         position = by_code.get(item.get("code"))
         if not position:
@@ -2431,8 +2432,7 @@ def compute_booked_daily_pnl(fund_list, log, today_iso):
     held_codes = set()
     candidate_items = {}
     for item in fund_list or []:
-        if is_mutual(item.get("code")):
-            continue
+        # 不参与今日汇总的互认份额由调用方先行剔除（不算「应入账未入账」）。
         try:
             shares = D(item.get("shares") or 0)
         except (TypeError, decimal.InvalidOperation, ValueError):

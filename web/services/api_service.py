@@ -10,7 +10,7 @@
 import logging
 import time
 
-from core import cache_schema, config, cost_order, funds_schema, hk_mutual
+from core import cache_schema, config, cost_order, funds_schema, hk_mutual, mutual_identity
 from core.funds_schema import FundViews
 from core.config import load_cache_readonly
 from core.user_store import require_store
@@ -293,8 +293,13 @@ def project_valuation(data, cache, fund_rows):
         identity_inputs[code] = (row.get("display_identity"), bool(override))
 
 
+        price_only = mutual_identity.entry_price_only(cache.get(code), code)
         if hk_mutual.is_mutual(code):
-            # 互认基金只展示单价，不是涨幅异常，也不形成模型证据。
+            # 前端据此分流：只有单价时不展示涨跌与估值；参与今日汇总的与普通基金同样处理。
+            projected["nav_only"] = price_only
+            projected["daily_ready"] = not hk_mutual.daily_excluded(cache.get(code), code)
+        if price_only:
+            # 只展示单价，不是涨幅异常，也不形成模型证据。
             projected.update(est_rate=None, est_rate_raw=None, est_nav=None, official_rate_unusable=False)
         elif row.get("official_rate_unusable"):
             projected["official_rate_unusable"] = True
@@ -356,7 +361,7 @@ def project_valuation(data, cache, fund_rows):
     capture_rows = []
     for row in funds:
         code = row.get("code")
-        if hk_mutual.is_mutual(code):
+        if hk_mutual.daily_excluded(cache.get(code) if code else None, code):
             continue
         target = cache_schema.normalized_date(row.get("effective_date"))
         entry = cache.get(code) if code else None

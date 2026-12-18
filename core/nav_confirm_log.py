@@ -12,11 +12,11 @@ from pathlib import Path
 from threading import Lock
 
 from core import config
-from core.mutual_identity import is_mutual
+from core.mutual_identity import is_mutual, price_only
 from core.config import DATA_DIR, load_json_file, save_json_file
 from core.timeutil import today_bjt
 from core.valuation.official_sanity import official_per_share_delta, pnl_rate_basis
-from core.valuation.official_window import PREV_EVENT_KEY
+from core.valuation.official_window import PREV_EVENT_KEY, compact_ymd, window_from_actual
 
 logger = logging.getLogger(__name__)
 
@@ -281,14 +281,16 @@ def plan_events(funds: dict, acts: dict, today: str) -> PlanResult:
         return result
     appended = 0
     for code, act in acts.items():
-        if is_mutual(code) or not isinstance(act, dict):
-            continue
+        if not isinstance(act, dict) or price_only(code, act):
+            continue        # 互认份额只有单价时没有可入账的日收益
         date = act.get("date")
         if not _valid_date(date):
             continue
         if date > today:
             continue  # round-4 P2 补闸:净值日不可能晚于观测日,未来日期=上游脏值
         original = funds.get(code)
+        if is_mutual(code) and isinstance(original, dict):
+            original = _mutual_rebased(original, act)
         basis = pnl_rate_basis(act)
         if (basis == "unknown" and isinstance(original, dict) and original.get("last_seen_date") == date
                 and not _nav_changed(original.get("last_seen_nav"), act.get("nav"))):
@@ -316,6 +318,28 @@ def plan_events(funds: dict, acts: dict, today: str) -> PlanResult:
         if isinstance(new_events, list) and len(new_events) > before:
             result.events_by_code[code] = list(new_events[before:])
     return PlanResult(result.events_by_code, result.baseline, appended)
+
+
+def _mutual_rebased(original: dict, act: dict) -> dict:
+    """互认份额：上次入账日与本次前值日之间夹着分红判据没核实的净值日时，把基线挪到前值日。
+
+    普通基金跨多个净值日时用净值差桥接中间段。互认份额的中间段若有哪天分不清有没有分红，
+    净值差就可能漏掉分红，所以这一段不补记金额、只留缺口，从前值日重新接上。
+    官方窗口够不到上次入账日时同样无法证明中间没有分红，按缺口处理。
+    """
+    last, base_date, base_nav = original.get("last_seen_date"), act.get("base_date"), act.get("base_nav")
+    if not (_valid_date(last) and _valid_date(base_date) and base_nav is not None and last < base_date):
+        return original
+    window = window_from_actual(act)
+    start, end = compact_ymd(last), compact_ymd(base_date)
+    span = [day for day in window if start < day <= end]
+    covered = bool(window) and min(window) <= start
+    if covered and span and all(window[day] is not None for day in span):
+        return original
+    rebased = dict(original)
+    rebased.update(last_seen_date=base_date, last_seen_nav=base_nav, last_seen_rate=None)
+    rebased.pop("last_seen_basis", None)
+    return rebased
 
 
 def _plan_existing(ent: dict, act: dict, today: str) -> tuple[int, bool]:
@@ -485,7 +509,7 @@ def observe_batch(acts: dict, today_iso: str | None = None) -> int:
 def _observe_batch_inner(acts: dict, today_iso: str | None) -> int:
     if not isinstance(acts, dict) or not acts:
         return 0
-    acts = {code: act for code, act in acts.items() if not is_mutual(code)}
+    acts = {code: act for code, act in acts.items() if not price_only(code, act)}
     if not acts:
         return 0
     # 快路径:全部 code 的 date 与进程内镜像一致 → 零磁盘 IO 直接返回。

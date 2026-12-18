@@ -360,16 +360,27 @@ CANDIDATE_HOLIDAY = "holiday"
 CANDIDATE_UNCOVERED = "uncovered"
 
 
-def _strict_china_workday(ymd, *, same=False):
-    """严格按中国日历顺延;覆盖未知时返回空串,不使用仅跳周末的降级映射。"""
+def _same_day_mode(mode) -> bool:
+    return mode in (nav_alignment.NAV_DAY_MODE_US_SAME, nav_alignment.NAV_DAY_MODE_MUTUAL_SAME)
+
+
+def _strict_china_workday(ymd, *, same=False, mode=None):
+    """严格按中国日历顺延;覆盖未知时返回空串,不使用仅跳周末的降级映射。
+
+    ``mode`` 为互认份额模式时改按互认交易日(沪深与香港都开市)顺延,香港休市表未覆盖同样返回空串。
+    """
     day = parse_ymd(ymd)
     if day is None:
         return ""
     if not same:
         day += timedelta(days=1)
+    mutual = mode == nav_alignment.NAV_DAY_MODE_MUTUAL_SAME
     try:
         for _ in range(_EXPECTED_LOOKBACK_DAYS + 1):
-            if is_trading_day(day):
+            dealing = regions.is_mutual_dealing_day(day) if mutual else is_trading_day(day)
+            if dealing is None:
+                return ""
+            if dealing:
                 return day.strftime("%Y%m%d")
             day += timedelta(days=1)
     except NotImplementedError:
@@ -390,13 +401,13 @@ def session_candidates(target_nav_date, mode):
         return None
     found = []
     # next_day 的当天不可能计入本目标,不探测它的下一年日历,避免无关覆盖缺口误拦年末。
-    first_delta = 0 if mode == nav_alignment.NAV_DAY_MODE_US_SAME else 1
+    first_delta = 0 if _same_day_mode(mode) else 1
     for delta in range(first_delta, _EXPECTED_LOOKBACK_DAYS + 1):
         day = t - timedelta(days=delta)
         if day.weekday() >= 5:
             continue
         ymd = day.strftime("%Y%m%d")
-        mapped = _strict_china_workday(ymd, same=mode == nav_alignment.NAV_DAY_MODE_US_SAME)
+        mapped = _strict_china_workday(ymd, same=_same_day_mode(mode), mode=mode)
         if not mapped:
             return None
         if mapped != target:
@@ -871,7 +882,7 @@ def derive_base_chain(entry, *, target, mode, act_ymd, act_nav, session_aware=Tr
     nav = D(act_nav)
     if not target or not act or nav <= _D_ZERO:
         return BaseChain(BASE_UNAVAILABLE, None, None, act or None, reason="missing_official")
-    start = _strict_china_workday(act)
+    start = _strict_china_workday(act, mode=mode)
     if not start:
         return BaseChain(BASE_UNAVAILABLE, None, None, act, reason="chain_calendar_unknown")
     if start == target:
@@ -903,7 +914,7 @@ def derive_base_chain(entry, *, target, mode, act_ymd, act_nav, session_aware=Tr
                              reason=f"chain_calendar_unknown:{day}")
         if not acc.expected_total:
             chain.append({"nav_date": day, "growth": _D_ONE, "kind": "flat"})
-            day = _strict_china_workday(day)
+            day = _strict_china_workday(day, mode=mode)
             if not day:
                 return BaseChain(BASE_UNAVAILABLE, None, None, act, chain, reason="chain_calendar_unknown")
             continue
@@ -937,7 +948,7 @@ def derive_base_chain(entry, *, target, mode, act_ymd, act_nav, session_aware=Tr
                                  reason=f"chain_missing:{day}")
             chain.append({"nav_date": day, "growth": g, "kind": VALUE_LEGACY})
             growth *= g
-        day = _strict_china_workday(day)
+        day = _strict_china_workday(day, mode=mode)
         if not day:
             return BaseChain(BASE_UNAVAILABLE, None, None, act, chain, reason="chain_calendar_unknown")
     else:

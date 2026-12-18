@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 
 from core import trading_calendar
 from core.tags import is_index_fund_name
+from core.valuation import session_schedule
 from core.valuation.constants import _ANCHOR_CURRENCY
 
 # 海外名称关键字(detect_overseas / classify_region 共用)。
@@ -220,6 +221,42 @@ def same_or_next_china_workday_yyyymmdd(date_str):
         if d.weekday() < 5:  # 降级:日历未覆盖该年份,只跳周末
             return date_str
     return next_china_workday_yyyymmdd(date_str)
+
+
+def is_mutual_dealing_day(day):
+    """香港互认基金在内地的交易日：沪深交易日，且香港当天照常营业。
+
+    这类基金只在两地都开市的日子对内地投资者公布净值（实测：内地开市、香港放假的
+    复活节、佛诞、七一、重阳、圣诞等日子没有净值）。返回 True / False；任一日历没有
+    覆盖该年份时返回 None，调用方不得当作交易日或非交易日使用。
+    """
+    try:
+        if not trading_calendar.is_trading_day(day):
+            return False
+    except NotImplementedError:
+        return None
+    return session_schedule.is_hk_session_day(day.strftime("%Y%m%d"))
+
+
+def same_or_next_mutual_dealing_day_yyyymmdd(date_str):
+    """date_str (yyyymmdd) 本身是互认交易日则原样返回，否则顺延到下一个互认交易日。
+
+    降级语义与 same_or_next_china_workday_yyyymmdd 一致：香港休市表没有覆盖的年份只按
+    沪深日历，中国日历也没覆盖时只跳周末；非法输入原样返回。热路径绝不抛异常。
+    """
+    try:
+        day = datetime.strptime(date_str, "%Y%m%d").date()
+    except (TypeError, ValueError):
+        return date_str
+    for _ in range(60):
+        dealing = is_mutual_dealing_day(day)
+        if dealing is None:
+            # 香港表未覆盖：退回沪深日历（same_or_next 自带周末降级）。
+            return same_or_next_china_workday_yyyymmdd(day.strftime("%Y%m%d"))
+        if dealing:
+            break
+        day += timedelta(days=1)
+    return day.strftime("%Y%m%d")
 
 
 def next_china_workday_yyyymmdd(date_str):

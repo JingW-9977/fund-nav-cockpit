@@ -33,7 +33,7 @@ from core.config import (
     load_cache,
     save_cache,
 )
-from core import anchor_catalog, hk_mutual
+from core import anchor_catalog, hk_mutual, mutual_identity
 from core import anchor_overrides
 from core import cache_schema
 from core import fund_sanitizer
@@ -250,6 +250,15 @@ def _cache_actual(cache, code):
         return None
     actual = hk_mutual.verified_actual(code, entry.get("actual"))
     return actual if isinstance(actual, Mapping) else None
+
+
+def _same_mutual_nav(previous, pending) -> bool:
+    """`previous` 是否为同一笔互认净值的已核实版本（同净值日、同单价、同基准，且带涨幅）。"""
+    if not isinstance(previous, Mapping) or official_window._rate(previous.get("rate")) is None:
+        return False
+    if previous.get(mutual_identity.OFFICIAL_SOURCE_KEY) != mutual_identity.OFFICIAL_SOURCE:
+        return False
+    return all(previous.get(key) == pending.get(key) for key in ("date", "nav"))
 
 
 @contextmanager
@@ -1085,7 +1094,8 @@ class LiveMonitorEngine:
         return self._NAV_CACHE_TTL_STALE
 
     def _rate_pending_deadline(self, code, act, now_m):
-        if not official_fetch.is_rate_pending(act):
+        # 互认份额缺涨幅是分红判据还没核实，不是上游稍后补发：净值照常展示，不进等待期。
+        if hk_mutual.is_mutual(code) or not official_fetch.is_rate_pending(act):
             return None
         # 以基金和净值日记首见，重抓失败、偶尔返回前一日或已超时都不重置它。
         key = (code, act["date"])
@@ -1120,7 +1130,10 @@ class LiveMonitorEngine:
         cached_ts = self._nav_cache_ts.get(code, 0) or 0
         if cached and poll.retry_m is None and official_guard.basic_valid(cached, today_bjt()):
             age = now - cached_ts
-            if age < self._nav_cache_ttl(cached.get("date")):
+            ttl = self._nav_cache_ttl(cached.get("date"))
+            if hk_mutual.is_mutual(code) and official_window._rate(cached.get("rate")) is None:
+                ttl = min(ttl, self._NAV_CACHE_TTL_STALE)   # 只有单价或涨幅待核实：按短周期重取
+            if age < ttl:
                 disk = _cache_actual(cache, code)
                 if not (official_fetch.is_rate_pending(cached) and official_fetch.same_nav_with_rate(disk, cached)):
                     _NAV_SOURCE.set(official_guard.SOURCE_PROCESS_CACHE)
@@ -1137,7 +1150,7 @@ class LiveMonitorEngine:
             # v1.13.9 C1:records → actual 的整理逐字搬到 core.engine.official_fetch(周期与官净流共用);
             # 不足 2 条返回 None,与旧 `if len(records) >= 2` 一样落到下面的磁盘回退。
             result, win_diag = official_fetch.parse_official_records(
-                records, today=today_bjt(), nav_only=hk_mutual.is_mutual(code),
+                records, today=today_bjt(), mutual=hk_mutual.is_mutual(code),
             )
             if result is None and win_diag.get("invalid_dates"):
                 # 与原短周期一致，只缓存重试时刻，不复用错误的价格与日期。
@@ -1149,6 +1162,17 @@ class LiveMonitorEngine:
                 if self._nav_window_unusable_logged.get(code) != unusable:
                     self._nav_window_unusable_logged[code] = unusable
                     logger.warning("官净窗口存在不可配对日期(%s): %s", code, list(unusable))
+            if (result is not None and hk_mutual.is_mutual(code)
+                    and official_window._rate(result.get("rate")) is None):
+                # 同一笔净值此前已核实过涨幅：副源暂时缺席不能把它退回「待核」。
+                verified = _cache_actual(cache, code)
+                if not _same_mutual_nav(verified, result):
+                    verified = cached if _same_mutual_nav(cached, result) else None
+                if verified is not None:
+                    self._nav_cache[code] = verified
+                    self._nav_cache_ts[code] = now
+                    _NAV_SOURCE.set(official_guard.SOURCE_DISK_FALLBACK)
+                    return verified
             if result is not None:
                 now_m = monotonic()
                 poll.deadline_m = self._rate_pending_deadline(code, result, now_m)
@@ -2154,7 +2178,9 @@ class LiveMonitorEngine:
         for item in fund_list:
             code = item["code"]
             if hk_mutual.is_mutual(code):
-                continue  # 互认身份不能推断投资市场；不按名称设置指数
+                # 互认身份不能推断投资市场：不按名称、注册地或 F10 设置指数，只认登记过的参照指数。
+                self._init_mutual_strategy(code, item, cache, overrides)
+                continue
             # R10-P2#2:overrides 表的 key 现恒为规范身份(load_overrides 归一),
             # 磁盘行 code 带空白时原样 get 必 miss → 按规范身份补一次。cache 的
             # key(下一行 setdefault)故意保持原样值,两个身份域各归各(R9-P1#4)。
@@ -2468,6 +2494,81 @@ class LiveMonitorEngine:
                 # (codex round-1 P3:初版注释称「未登记锚即 noop」不成立 —— 那样会把
                 #  f"{anchor} 拟合" churn 成 f"{anchor}跟踪",两个都在显 qt_code。已连同守门修正。)
                 self._heal_anchor_desc(existing, code, resolved.get("desc"))
+
+    def _mutual_strategy(self, code, override, existing):
+        """互认份额的目标策略 → (strategy | None, decided)。
+
+        ``decided=False`` 表示这一轮信息不全、下不了结论（目录还没加载，或名称没写明对冲方式而登记里
+        也没写）：调用方保持现状，不能据此摘掉已有策略和它攒下的样本。
+        参照指数是外币口径的真外盘指数时，对冲份额不叠加汇率、非对冲份额照常叠加，两者估值相差一整段
+        汇率变动，所以对冲方式必须来自登记（``fx_hedge``）或目录名称里的明确字样。
+        """
+        if anchor_overrides.is_restore_auto(override):
+            return None, True                     # 管理员撤掉了登记：互认份额没有自动来源可恢复
+        if not self._has_explicit_anchor(override):
+            return None, False                    # 没有登记（或登记表读不出）：保持现状
+        anchor = override["anchor"]
+        if not self._is_valid_anchor(anchor):
+            logger.warning("互认基金 %s 登记的参照指数 %s 不在行情池,保持现状", code, anchor)
+            return None, False
+        strategy = {"algo_id": "INDEX", "anchor": anchor,
+                    "desc": self._pick_desc(override.get("desc"), anchor), "anchor_source": "manual"}
+        if anchor not in _ANCHOR_CURRENCY:
+            return strategy, True
+        hedge = override.get("fx_hedge")
+        if hedge not in (mutual_identity.HEDGE_HEDGED, mutual_identity.HEDGE_UNHEDGED):
+            hedge = (hk_mutual.local_profile(code) or {}).get("hedge")
+        if hedge not in (mutual_identity.HEDGE_HEDGED, mutual_identity.HEDGE_UNHEDGED):
+            if isinstance(existing, dict) and existing.get("anchor") == anchor and "fx_hedged" in existing:
+                return dict(existing), True       # 同一参照指数此前已核实过对冲方式
+            return None, False
+        strategy["fx_hedged"] = hedge == mutual_identity.HEDGE_HEDGED
+        return strategy, True
+
+    def _init_mutual_strategy(self, code, item, cache, overrides):
+        """互认份额的策略只来自全局登记表。换参照指数或改对冲方式都是非等价变更，旧样本一并清掉。"""
+        override = overrides.get(code)
+        if override is None:
+            ident = fund_sanitizer.canonical_code(item)
+            if ident is not None and ident != code:
+                override = overrides.get(ident)
+        entry = cache.get(code)
+        if not isinstance(entry, dict):
+            entry = {}
+            cache[code] = entry
+        existing = entry.get("strategy")
+        target, decided = self._mutual_strategy(code, override, existing)
+        if not decided:
+            return
+        if target is None:
+            if existing is not None:
+                # 官方净值与参照指数无关：清旧累积后原样放回，本轮照常出行。
+                official, official_ts = entry.get("actual"), entry.get("actual_ts")
+                entry.pop("strategy", None)
+                entry.pop("strategy_ts", None)
+                self._clear_anchor_derived(entry)
+                if isinstance(official, dict):
+                    entry["actual"] = official
+                    if official_ts is not None:
+                        entry["actual_ts"] = official_ts
+                logger.info("互认基金 %s 的参照指数登记已撤销,已摘除策略并清旧误差累积", code)
+            return
+        if (isinstance(existing, dict) and existing.get("anchor") == target["anchor"]
+                and existing.get("algo_id") == "INDEX"
+                and existing.get("fx_hedged") == target.get("fx_hedged")):
+            if existing.get("anchor_source") != "manual":
+                existing["anchor_source"] = "manual"
+            self._heal_anchor_desc(existing, code, (override or {}).get("desc"))
+            return
+        if existing is None:
+            if any(k in entry for k in _ANCHOR_DERIVED_ESTIMATE_KEYS):
+                self._clear_anchor_derived(entry)
+            entry["strategy"] = target
+            entry["strategy_ts"] = time.time()
+            return
+        old_anchor = existing.get("anchor") if isinstance(existing, dict) else None
+        self._override_anchor(entry, code, old_anchor, target["anchor"], target["desc"],
+                              "互认参照", "manual", full_strategy=target)
 
     def _override_anchor(self, entry, code, old_anchor, new_anchor, desc, kind, anchor_source, tracking=None,
                          full_strategy=None):
@@ -2963,9 +3064,9 @@ class LiveMonitorEngine:
             funds_schema.view_codes(fund_list), cache)
         needed.update(display_qt)
         for item in fund_list:
-            if hk_mutual.is_mutual(item["code"]):
-                continue
             strat = cache_schema.strategy_of(cache, item["code"])
+            if hk_mutual.is_mutual(item["code"]) and not strat.get("anchor"):
+                continue        # 没有登记参照指数的互认份额不订阅行情，也不落到默认宽基
             if strat.get("algo_id") != "BOND":
                 anchor = strat.get("anchor", "sh000300")
                 if _core_config.is_valid_anchor(anchor):
@@ -3719,6 +3820,10 @@ class LiveMonitorEngine:
         fit_rate = self._calc_fit_rate(strat, nav_date, prices)
         if fit_rate is not None:
             fit_rate = safe_finite(fit_rate)
+        if strat.get("fx_hedged") is True:
+            # 人民币对冲份额：指数涨跌就是人民币口径的近似，不叠加汇率，也不因缺汇率拒发。
+            # 对冲成本等残差留给误差校正去学，不在这里假设完全没有汇率影响。
+            return fit_rate, 0.0, None, None
         fx_adj_raw, fx_pair = self._calc_fx_adjustment(strat, nav_date, prices, fx_rates)
         fx_mode = None
         _anchor = strat.get("anchor")
@@ -4577,7 +4682,7 @@ class LiveMonitorEngine:
         )
         base_phase = self._replay_capture_phase(code, compact_target, {base_quote_family})
         target_alignment_mode = evidence_ledger.alignment_mode_for(code, target_family)
-        anchor_needs_fx = anchor in _ANCHOR_CURRENCY
+        anchor_needs_fx = anchor in _ANCHOR_CURRENCY and strat.get("fx_hedged") is not True
         # 海外分场累计(方案 §6):多场 / 场次未知的目标净值日不作单场训练样本 —— 观测保留
         # 供诊断,但 eligible=False 并写明原因(与 evaluation 配对侧同一判据)。
         session_gate_reasons = tuple(
@@ -5256,7 +5361,9 @@ class LiveMonitorEngine:
         v0.5.64 P0-1:fx_rates 由 run_monitor 一次性抓取后透传(60s TTL);None 时退化到无 FX 调整。
         """
         entry = cache.setdefault(code, {})
-        if hk_mutual.is_mutual(code):
+        mutual = hk_mutual.is_mutual(code)
+        if mutual and mutual_identity.price_only(code, entry.get("actual")):
+            # 只有单价（新份额只有一个净值日，或完整记录暂时取不到）：只展示官方净值。
             act = _cache_actual(cache, code)
             if act is None:
                 return None
@@ -5278,6 +5385,10 @@ class LiveMonitorEngine:
             # 绝不 return None:那会把它从 results 里丢掉 = 悄悄少算钱(R5 已被
             # tests/test_earnings_actual_shares.py 打回过一次的坑)。
             strat = _no_strategy_fallback()
+        # 互认份额没有登记并核实过的参照指数时不出模型估值，只回显最近一次官方涨跌幅。
+        mutual_unanchored = mutual and not self._is_valid_anchor(strat.get("anchor"))
+        if mutual_unanchored:
+            strat = {**_no_strategy_fallback(), "desc": "香港互认基金 · 参照指数待核实"}
         # 两个运行时开关任一关闭，都让当前用户 overlay 进来的旧 holding 主输出即时失效；
         # 影子样本是否继续积累仍分别由 FC_MODEL_SHADOW / FC_HOLDING_CANDIDATE 的原语义控制。
         if not _holding_main_selection_enabled(code):
@@ -5292,7 +5403,7 @@ class LiveMonitorEngine:
                     and not _holding_runtime_state_allowed(entry, state, code)
                 ):
                     entry.pop(field, None)
-        act = entry.get("actual")
+        act = _cache_actual(cache, code) if mutual else entry.get("actual")
         if not official_guard.basic_valid(act, today_bjt()):
             return None
         fx_rates = candidates.bind_session_fx(
@@ -5615,7 +5726,7 @@ class LiveMonitorEngine:
         ledger_display_source = None
         # v1.15.2「不估」:展示开关设成 none 的基金,官方净值没公布时页面只回显最近一次官方净值。
         _switch_entry = self._display_switch_entry(code)
-        display_no_estimate = bool(_switch_entry is not None and _switch_entry.no_estimate)
+        display_no_estimate = bool(_switch_entry is not None and _switch_entry.no_estimate) or mutual_unanchored
         no_estimate_applied = False
         # 必须在此初始化(而非只在模型分支内):官方 / 均值 / 休市归零路径都会读到它。
         fit_amp_dated_diffs = ()
@@ -6279,7 +6390,8 @@ class LiveMonitorEngine:
             est_nav = act_nav
         else:
             est_nav = act_nav * (_D_ONE + est_rate_d / _D_HUNDRED)
-        region = self._classify_region(name)
+        # 互认份额的名称说明不了投资市场，统一归互认桶；市场分组另由登记或用户设置决定。
+        region = "MRF" if mutual else self._classify_region(name)
         # anomaly:空仓(has_position=False)不参与判定 —— 用 _D_ONE/_D_ZERO 当 shares 占位,
         # _anomaly_flag 只看其零/非零,与传真实份额等价。
         anomaly = self._anomaly_flag(
@@ -6394,7 +6506,9 @@ class LiveMonitorEngine:
             ),
         )
         if no_estimate_applied:
-            confidence, confidence_reason = "low", "已设为不估值,只显示最近一次官方净值"
+            confidence, confidence_reason = "low", (
+                "尚未核实参照指数,只显示最近一次官方净值" if mutual_unanchored
+                else "已设为不估值,只显示最近一次官方净值")
         if (
             driven_method == holding_basket.MODEL_NAME
             and driven_sample_n < _HOLDING_CANDIDATE_FULL_CONFIDENCE_SAMPLES
@@ -7447,7 +7561,8 @@ class LiveMonitorEngine:
             "cost": cost_total, "market_val": market_val,
             "daily_est_pnl": _D_ZERO, "daily_actual_pnl": daily_actual_pnl,
             "est_source": _EST_SOURCE_ISOLATED, "pending": False, "pending_detail": [],
-            "region": regions.classify_region(name), "anomaly": None, "is_today_real": False,
+            "region": "MRF" if hk_mutual.is_mutual(code) else regions.classify_region(name),
+            "anomaly": None, "is_today_real": False,
             "market_closed_today": False, "est_time": None,
             "confidence": "low", "confidence_reason": f"估值异常已隔离:{type(exc).__name__}",
             "effective_date": None, "candidates": [],

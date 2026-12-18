@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 
 from core import dividend_events
+from core.mutual_identity import OFFICIAL_SOURCE, OFFICIAL_SOURCE_KEY
 from core.timeutil import today_bjt
 from core.money import D, usable_decimal
 from core.valuation import official_sanity, official_window
@@ -89,18 +90,24 @@ def _event_evidence(record) -> bool | None:
     return dividend_events.record_has_event(record)
 
 
-def parse_official_records(records, *, today=None, nav_only=False) -> tuple[dict | None, dict]:
-    """原始净值记录 → `(result, win_diag)`；仅单价模式只需 1 条，普通基金至少 2 条。
+def parse_official_records(records, *, today=None, mutual=False) -> tuple[dict | None, dict]:
+    """原始净值记录 → `(result, win_diag)`；普通基金至少 2 条。
+
+    ``mutual`` 为香港互认份额：记录带涨幅字段（`core.hk_mutual.official_rows` 已核身份、单价与分红判据）
+    时走与普通基金相同的整理，结果另带来源标记、累计净值留空；只有单价的记录（新份额只有一个净值日，
+    或旧取数路径）退回仅单价模式，1 条即可。
 
     分红字段缺失时不写无事件标志；内部前日判据与最新行同源。其余字段沿用原缓存格式
     (v1.15.3 起单位 / 累计净值非法的记录整份拒绝,见模块说明);
     `win_diag` 是 `official_window.build_official_window` 的诊断(含 `unusable` 日期列表),
     供调用方决定要不要打「不可配对日期」日志。
     """
-    if nav_only:
+    full_mutual = (mutual and isinstance(records, (list, tuple)) and len(records) >= 2
+                   and all(isinstance(row, Mapping) and "JZZZL" in row for row in records))
+    if mutual and not full_mutual:
         if not records or not isinstance(records[0], Mapping):
             return None, {}
-        # 互认份额没有可靠的含息涨幅或累计净值。缺前值时也能展示单价；
+        # 只有单价时没有可靠的含息涨幅。缺前值时也能展示单价；
         # 不给出 base_nav，以免入账链把除息日价差当作日收益。
         latest = records[0]
         day = official_window.compact_ymd(latest.get("FSRQ"))
@@ -187,4 +194,14 @@ def parse_official_records(records, *, today=None, nav_only=False) -> tuple[dict
     # 内部键下随 NAV 缓存 / 全局 cache 回退 / TTL 一起走;不为 pending 另发请求。
     # 公开 payload 在 result row 处经 official_window.public_actual 剥离。
     result[official_window.OFFICIAL_WINDOW_KEY] = window
+    if full_mutual:
+        # 上游没有可靠的累计净值：留空，不让单位净值冒充（分派份额两者不同）。
+        result["ljjz"] = None
+        result.pop("prev_ljjz", None)
+        result[OFFICIAL_SOURCE_KEY] = OFFICIAL_SOURCE
+        if result["rate"] is None:
+            # 最新一天有没有分红还没核实：净值照常给，但不给前值。
+            # 入账账本和官方当日收益因此都等核实后再算，不拿可能漏了分红的净值差充数。
+            for key in ("base_nav", "base_date", "prev_rate", official_window.PREV_EVENT_KEY):
+                result.pop(key, None)
     return result, win_diag

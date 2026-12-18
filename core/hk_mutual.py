@@ -1,7 +1,9 @@
-"""天天基金香港互认基金。仅接人民币份额的单位净值，不提供复权收益或结算证据。
+"""天天基金香港互认基金的人民币份额：目录、单位净值、分红判据和官方记录整理。
 
-目录按内地份额代码绑定香港编号和币种。最新官净随 monitor 的 actual 事务续接，
-走势图按份额保存完整分页结果，保留上游滚动窗口以前的历史，窗口内撤日需二次确认。
+目录按内地份额代码绑定香港编号和币种。最新官方记录随 monitor 的 actual 事务续接：
+单位净值由主源分页核验身份、副源核同日价格；相邻净值日的含息涨幅只在主源分红表与
+副源累计净值两边都说得通时才给出，判据不足的日子只给单价。走势图按份额保存完整分页结果，
+保留上游滚动窗口以前的历史，窗口内撤日需二次确认。
 """
 from __future__ import annotations
 
@@ -10,29 +12,48 @@ import json
 import logging
 import re
 import time
+from bisect import bisect_left
 from collections import Counter
-from decimal import Decimal
+from datetime import date
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from threading import Lock
 
 import requests
 
 from core import config
-from core.mutual_identity import _day, _nav, is_mutual, verified_actual as verified_actual
+from core.mutual_identity import (
+    _day, _nav, entry_price_only, is_mutual, share_class, verified_actual as verified_actual,
+)
 from core.timeutil import today_bjt
 
 logger = logging.getLogger(__name__)
 _URL = "https://overseas.1234567.com.cn/overseasapi/OpenApiHander.ashx"
+_SECONDARY_URL = "https://stock.finance.sina.com.cn/fundInfo/api/openapi.php/CaihuiFundInfoService.getNav"
 _HEADERS = {**config.HEADERS, "Referer": "https://overseas.1234567.com.cn/"}
 _PAGE = 500
 _CATALOG_TTL = 900
 _HISTORY_TTL = 300
 _RETRY_SECONDS = 60
+# 分红表变化很慢。六小时内复用；取数失败时最多沿用三天，超期就不再据此判断有无分红。
+_DIVIDEND_TTL = 6 * 3600
+_DIVIDEND_MAX_AGE = 3 * 86400
+# 主轮每次取到的副源窗口落盘，官净流影子在这段时间内直接复用，不另发请求。
+_SECONDARY_SHARED = 1800
+# 副源的累计净值只有四位小数，主源每份分红有五位。两者相差在这个范围内视为同一笔。
+_DIVIDEND_MATCH = Decimal("0.0001")
+# 副源记账日可能是权益登记日（比除息净值日早一个净值日），也可能晚几天才补上。
+_DIVIDEND_MATCH_BEFORE = 3
+_DIVIDEND_MATCH_AFTER = 6
+_RATE_PLACES = Decimal("0.0001")
+# 官方记录窗口：多取一个净值日作基准，整理后正好给出 20 个带涨幅的日子。
+_LATEST_ROWS = 21
 _catalog_lock = Lock()
 _catalog_memory = None
 _catalog_retry = None
 _history_locks = tuple(Lock() for _ in range(32))
 _history_retry: dict[str, tuple[Path, float]] = {}
+_dividend_retry: dict[str, tuple[Path, float]] = {}
 _ERRORS = (requests.RequestException, ValueError, OSError, RuntimeError, ArithmeticError)
 
 
@@ -187,12 +208,45 @@ def search_page(session, keyword, limit, offset=0):
     return [search_item(rows[c]) for c in codes[offset:offset + limit]], len(codes)
 
 
+def profile(row) -> dict:
+    """目录行里能核实的份额身份。名称没有写明的对冲方式和分派方式保持 unknown。"""
+    full = row.get("FULLNAME") if isinstance(row.get("FULLNAME"), str) else ""
+    return {"hk_code": row["HKFCODE"], "currency": "CNY", **share_class(row["SHORTNAME"], full)}
+
+
+def local_profile(code) -> dict | None:
+    """只读落盘目录，不联网。目录缺失、过期或没有这只份额时返回 None。"""
+    if not is_mutual(code) or code != code.strip():
+        return None
+    path = config.DATA_DIR / "hk_mutual" / "catalog.json"
+    memory = _catalog_memory
+    if memory is not None and memory[0] == path:
+        rows = memory[2]        # 估值每轮都会读：优先用进程内已核验的目录，不反复解析文件
+    else:
+        rows, _ = _local_catalog(path, time.time())
+    row = rows.get(code)
+    return profile(row) if row else None
+
+
+def daily_excluded(entry, code) -> bool:
+    """互认份额此刻是否不参与今日预估与入账汇总。普通基金恒为 False。
+
+    参与要同时满足两条：有完整的官方记录（不是只有单价），并且登记了核实过的参照指数。
+    缺任一条时金额和成本分母都不计入，页面单列未纳入只数并说明原因，不稀释其它基金的比例。
+    """
+    if not is_mutual(code):
+        return False
+    if entry_price_only(entry, code):
+        return True
+    strategy = entry.get("strategy") if isinstance(entry, dict) else None
+    return not (isinstance(strategy, dict) and config.is_valid_anchor(strategy.get("anchor")))
 
 
 def search_item(row):
     if not row or row.get("CURRENCY") != "人民币":
         return None
-    item = {"code": row["FCODE"], "name": row["SHORTNAME"].strip(), "category": "香港互认基金 · 人民币"}
+    item = {"code": row["FCODE"], "name": row["SHORTNAME"].strip(), "category": "香港互认基金 · 人民币",
+            "share_class": profile(row)}
     try:
         item.update(nav_date=_day(row.get("JZRQ")), nav=_nav(row.get("NAV")))
     except ValueError:
@@ -201,14 +255,23 @@ def search_item(row):
     return item
 
 
-def _secondary_nav(session, code, day, on_request):
-    """新浪只核同一份额同一净值日。缺数据不替换主源，冲突时上层保留上次可信快照。"""
+def _same_price(price, other):
+    # 副源有些高单价份额只保留三位小数。仅允许三位舍入误差，始终保留主源精度。
+    return price == other or (other == other.quantize(Decimal("0.001")) and abs(price - other) <= Decimal("0.0005"))
+
+
+def _secondary_window(session, code, first, last, on_request):
+    """副源同一份额在 [first, last] 内每个净值日的 (单位净值, 累计净值)。
+
+    取不到、分页不全或内容自相矛盾时返回 None，由上层按「副源没有覆盖」处理，不替换主源。
+    累计净值缺失或无效的日子只留单价。
+    """
     if on_request is not None and not on_request():
         return None
     try:
         response = session.get(
-            "https://stock.finance.sina.com.cn/fundInfo/api/openapi.php/CaihuiFundInfoService.getNav",
-            params={"symbol": code, "datefrom": day, "dateto": day, "page": 1},
+            # 一页最多 40 行，足够覆盖主源一次返回的 20 个净值日；超出就按没有覆盖处理。
+            _SECONDARY_URL, params={"symbol": code, "datefrom": first, "dateto": last, "page": 1, "num": 40},
             headers={**config.HEADERS, "Referer": "https://stock.finance.sina.com.cn/"},
             timeout=2, allow_redirects=False,
         )
@@ -219,31 +282,68 @@ def _secondary_nav(session, code, day, on_request):
         if isinstance(status, bool) or status not in (0, "0"):
             return None
         data = result["data"]
-        if str(data["total_num"]) != "1" or len(data["data"]) != 1:
+        rows = data["data"]
+        if not isinstance(rows, list) or str(data["total_num"]) != str(len(rows)):
             return None
-        item = data["data"][0]
-        if item["fbrq"] not in (day, day + " 00:00:00"):
-            return None
-        return Decimal(_nav(item["jjjz"]))
-    except (requests.RequestException, ValueError, KeyError, TypeError, IndexError):
+        window = {}
+        for item in rows:
+            stamp = item["fbrq"]
+            day = stamp[:10] if isinstance(stamp, str) else ""
+            if stamp not in (day, day + " 00:00:00") or day in window or not first <= _day(day) <= last:
+                return None
+            total = None
+            try:
+                total = Decimal(_nav(item.get("ljjz")))
+            except ValueError:
+                pass
+            window[day] = (Decimal(_nav(item["jjjz"])), total)
+        return window
+    except (requests.RequestException, ValueError, KeyError, TypeError, IndexError, AttributeError):
         return None
+
+
+def _store_secondary(row, started, window):
+    path = config.DATA_DIR / "hk_mutual" / f"{row['FCODE']}.secondary.json"
+    rows = {day: [format(nav, "f"), None if total is None else format(total, "f")]
+            for day, (nav, total) in sorted(window.items())}
+    with config.state_file_lock(path):
+        if _snapshot(path)["ts"] > started:
+            return          # 较晚发出的响应已经落盘
+        config.save_json_file(path, {"ts": started, "code": row["FCODE"], "key": row["HKFCODE"], "rows": rows},
+                              mode=0o600)
+
+
+def _stored_secondary(row, now):
+    """主轮最近落盘的副源窗口。身份不符、过期或内容损坏都按没有覆盖处理。"""
+    snap = _snapshot(config.DATA_DIR / "hk_mutual" / f"{row['FCODE']}.secondary.json")
+    rows = snap.get("rows")
+    if (snap.get("code") != row["FCODE"] or snap.get("key") != row["HKFCODE"]
+            or not isinstance(rows, dict) or not 0 <= now - snap["ts"] < _SECONDARY_SHARED):
+        return None
+    try:
+        return {_day(day): (Decimal(_nav(item[0])), None if item[1] is None else Decimal(_nav(item[1])))
+                for day, item in rows.items()}
+    except (ValueError, TypeError, IndexError, KeyError):
+        return None
+
+
+def _secondary_nav(session, code, day, on_request):
+    """副源只核同一份额同一净值日。缺数据不替换主源，冲突时上层保留上次可信快照。"""
+    window = _secondary_window(session, code, day, day, on_request)
+    return window[day][0] if window and len(window) == 1 and day in window else None
 
 
 def _check_latest(session, code, prices, on_request):
     day = max(prices)
-    price = Decimal(prices[day])
     other = _secondary_nav(session, code, day, on_request)
-    if other is None:
-        return
-    # 对方有些高单价份额只保留三位小数。仅允许三位舍入误差，始终保留主源精度。
-    if price == other or (other == other.quantize(Decimal("0.001")) and abs(price - other) <= Decimal("0.0005")):
+    if other is None or _same_price(Decimal(prices[day]), other):
         return
     logger.warning("香港基金同日单位净值不一致 %s %s", code, day)
     raise ValueError("同日单位净值冲突")
 
 
 def _prices(session, row, *, history=False, on_request=None, secondary=True):
-    size = _PAGE if history else 20
+    size = _PAGE if history else _LATEST_ROWS
     prices = {}
     count = None
     previous = None
@@ -272,27 +372,264 @@ def _prices(session, row, *, history=False, on_request=None, secondary=True):
     raise ValueError("净值超出分页限制")
 
 
+# ── 分红判据 ─────────────────────────────────────────────────────────────────
+
+def _event_day(value, *, required):
+    """登记日、发放日可能缺失，除息日和发放日还可能晚于今天（已公告未到）。只核格式。"""
+    if value in (None, ""):
+        if required:
+            raise ValueError("分红日期缺失")
+        return ""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        raise ValueError("分红日期格式错误")
+    date.fromisoformat(value)
+    return value
+
+
+def _amount(value):
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise ValueError("每份分红无效") from None
+    if isinstance(value, bool) or not amount.is_finite() or not 0 <= amount < 1000000:
+        raise ValueError("每份分红无效")
+    return format(amount, "f")
+
+
+def _dividend_rows(rows, row):
+    """主源分红表逐行核身份和币种 → [[登记日, 除息日, 发放日, 每份金额], ...]，按除息日升序。"""
+    merged = {}
+    seen = set()
+    for raw in rows:
+        if (not isinstance(raw, dict) or raw.get("FCODE") != row["FCODE"] or raw.get("HKFCODE") != row["HKFCODE"]
+                or raw.get("CURRENCY") not in ("元", "人民币")):
+            raise ValueError("分红身份或币种不符")
+        ident = raw.get("EID") or raw.get("_id")
+        if ident is not None:
+            if ident in seen:
+                continue    # 同一条记录重复返回
+            seen.add(ident)
+        ex = _event_day(raw.get("EXDDATE"), required=True)
+        amount = Decimal(_amount(raw.get("BONUS")))
+        if amount <= 0:
+            continue
+        reg = _event_day(raw.get("REGDATE"), required=False)
+        pay = _event_day(raw.get("ISSDATE"), required=False)
+        if ex in merged:
+            # 同一除息日的两条不同记录按两笔分派合计，登记日与发放日取先出现的一条。
+            merged[ex][3] += amount
+        else:
+            merged[ex] = [reg, ex, pay, amount]
+    return [[reg, ex, pay, format(amount, "f")] for reg, ex, pay, amount in (merged[k] for k in sorted(merged))]
+
+
+def _checked_dividends(snap, row):
+    """读盘判据与写入前相同。身份不符或内容损坏按没有缓存处理。"""
+    events = snap.get("events")
+    if snap.get("code") != row["FCODE"] or snap.get("key") != row["HKFCODE"] or not isinstance(events, list):
+        return None
+    checked = []
+    try:
+        for item in events:
+            if not isinstance(item, list) or len(item) != 4 or not all(isinstance(v, str) for v in item):
+                return None
+            reg, ex, pay, amount = item
+            if Decimal(_amount(amount)) <= 0:
+                return None
+            checked.append([_event_day(reg, required=False), _event_day(ex, required=True),
+                            _event_day(pay, required=False), amount])
+    except ValueError:
+        return None
+    days = [item[1] for item in checked]
+    return checked if days == sorted(set(days)) else None
+
+
+def _save_dividends(path, started, events, row):
+    """较晚发出的响应优先。已核实的分红事件消失时等第二次独立取数一致才撤回。"""
+    with config.state_file_lock(path):
+        previous = _snapshot(path)
+        if previous["ts"] > started:
+            return _checked_dividends(previous, row)
+        old = _checked_dividends(previous, row)
+        result = {"ts": started, "code": row["FCODE"], "key": row["HKFCODE"], "events": events}
+        removed = {item[1] for item in old or ()} - {item[1] for item in events}
+        if removed:
+            digest = hashlib.sha256(json.dumps(events, sort_keys=True).encode()).hexdigest()
+            pending = previous.get("pending")
+            observed = pending.get("ts") if isinstance(pending, dict) else None
+            if not isinstance(observed, (int, float)) or not 0 < observed <= time.time():
+                observed = 0
+            if not observed or pending.get("digest") != digest or started - observed < _RETRY_SECONDS:
+                if not observed or pending.get("digest") != digest:
+                    previous["pending"] = {"ts": started, "digest": digest}
+                    config.save_json_file(path, previous, mode=0o600)
+                return old
+            logger.warning("互认基金 %s 两次分红表一致，确认撤回 %s", row["FCODE"], sorted(removed))
+        config.save_json_file(path, result, mode=0o600)
+        return events
+
+
+def dividends(session, row, on_request=None, *, refresh=True):
+    """主源分红表，按份额落盘、跨进程共用。
+
+    返回 [[登记日, 除息日, 发放日, 每份金额], ...]；从未取到或缓存超过保质期时返回 None，
+    表示「无法判断有无分红」，与确实没有分红的空列表不同。``refresh=False`` 只读落盘结果。
+    """
+    code = row["FCODE"]
+    path = config.DATA_DIR / "hk_mutual" / f"{code}.dividends.json"
+    now = time.time()
+    snap = _snapshot(path)
+    cached = _checked_dividends(snap, row)
+    age = now - snap["ts"]
+    if cached is not None and not snap.get("pending") and age < _DIVIDEND_TTL:
+        return cached
+    usable = cached if cached is not None and age < _DIVIDEND_MAX_AGE else None
+    retry = _dividend_retry.get(code)
+    if not refresh or (retry and retry[0] == path and time.monotonic() < retry[1]):
+        return usable
+    try:
+        rows, total = _fetch(session, dict(m="MethodJZ", action=3, hkfcode=row["HKFCODE"],
+                                          pageindex=0, pagesize=_PAGE), on_request)
+        if total != len(rows):
+            raise ValueError("分红记录不完整")
+        saved = _save_dividends(path, now, _dividend_rows(rows, row), row)
+        if _snapshot(path).get("pending"):
+            _dividend_retry[code] = (path, time.monotonic() + _RETRY_SECONDS)
+        return saved
+    except _ERRORS as exc:
+        _dividend_retry[code] = (path, time.monotonic() + _RETRY_SECONDS)
+        logger.warning("香港基金分红记录暂不可用 %s (%s)", code, type(exc).__name__)
+        return usable
+
+
+def _unexplained_steps(days, gap, bonus):
+    """副源累计分红的台阶里，主源分红表解释不了的那些 → 受影响的净值日集合。
+
+    副源把分红记在登记日还是除息日因管理人而异，所以一个解释不了的台阶同时让当天
+    和下一个净值日存疑。来回抖动的一对正负台阶是副源四位小数的舍入噪声，互相抵消。
+    """
+    steps = []
+    for index in range(1, len(days)):
+        before, after = gap.get(days[index - 1]), gap.get(days[index])
+        if before is not None and after is not None and after != before:
+            steps.append([index, after - before])
+    open_steps, dips = [], []
+    for index, size in steps:
+        # 累计分红不会减少：负台阶都是舍入噪声，并抵消三个净值日内等幅的正台阶（先后顺序不限）。
+        paired = dips if size > 0 else open_steps
+        for candidate in reversed(paired):
+            if candidate[1] == -size and index - candidate[0] <= 3:
+                paired.remove(candidate)
+                break
+        else:
+            (open_steps if size > 0 else dips).append([index, size])
+    for day, amount in sorted(bonus.items()):
+        target = days.index(day)
+        for candidate in open_steps:
+            if (target - _DIVIDEND_MATCH_BEFORE <= candidate[0] <= target + _DIVIDEND_MATCH_AFTER
+                    and abs(candidate[1] - amount) <= _DIVIDEND_MATCH):
+                open_steps.remove(candidate)
+                break
+    doubtful = set()
+    for index, _size in open_steps:
+        doubtful.add(days[index])
+        if index + 1 < len(days):
+            doubtful.add(days[index + 1])
+    return doubtful
+
+
+def official_rows(prices, events, secondary):
+    """把核过身份的单位净值整理成与普通基金净值接口同形的记录（新 → 旧）。
+
+    ``prices`` 为 {净值日: 单位净值}；``events`` 为主源分红 [(除息日, 每份金额)]，无法判断时传
+    None；``secondary`` 为副源 {净值日: (单位净值, 累计净值)}，没有覆盖时传 None。
+
+    - ``DWJZ`` 始终来自主源。``LJJZ`` 留空：上游没有可靠的累计净值，不拿推算值冒充。
+    - ``JZZZL`` 是含息涨幅 = (当日单价 + 当日除息的每份分红) ÷ 前一净值日单价 − 1。
+      只有主源分红表可用、副源两天的累计净值都在、且没有解释不了的台阶时才给出；
+      主源明确记了除息的日子直接按其金额计算。其余日子留空，表示「净值已出、涨幅待核」。
+      窗口里第二早的那天例外：副源若把分红记在窗口最早一天（登记日），台阶落在窗口之外看不见，
+      所以这一天除非主源明确记了除息，否则不给涨幅。
+    - ``FHFCZ`` / ``FHFCBZ`` 与普通基金同义：有值是当日每份现金分红，空串是核实过没有分红，
+      缺键是没有证据。
+    只有一个净值日时退回只含单价的记录，由调用方按仅单价处理。
+    """
+    days = sorted(prices)
+    if len(days) < 2:
+        return [{"FSRQ": day, "DWJZ": prices[day]} for day in reversed(days)]
+    bonus = {}
+    for ex, amount in events or ():
+        if days[0] < ex <= days[-1]:
+            target = days[bisect_left(days, ex)]
+            bonus[target] = bonus.get(target, Decimal(0)) + Decimal(amount)
+    gap, conflict = {}, set()
+    for day in days:
+        item = (secondary or {}).get(day)
+        if item is None:
+            continue
+        other, total = item
+        if not _same_price(Decimal(prices[day]), other):
+            conflict.add(day)
+        elif total is not None:
+            gap[day] = total - other
+    doubtful = _unexplained_steps(days, gap, bonus)
+    rows = []
+    for index in range(len(days) - 1, 0, -1):
+        day, previous = days[index], days[index - 1]
+        record = {"FSRQ": day, "DWJZ": prices[day], "LJJZ": "", "JZZZL": ""}
+        clean = day not in conflict and previous not in conflict
+        paid = bonus.get(day)
+        verified = (events is not None and clean and day not in doubtful
+                    and (paid is not None or (index > 1 and day in gap and previous in gap)))
+        if verified:
+            base = Decimal(prices[previous])
+            growth = ((Decimal(prices[day]) + (paid or 0)) / base - 1) * 100
+            record["JZZZL"] = format(growth.quantize(_RATE_PLACES), "f")
+            record["FHFCZ"] = format(paid, "f") if paid is not None else ""
+            record["FHFCBZ"] = ""
+        rows.append(record)
+    if len(days) < _LATEST_ROWS:
+        # 历史不足一个窗口：最早一天没有前值，只给单价，供第二天作基准。
+        rows.append({"FSRQ": days[0], "DWJZ": prices[days[0]], "LJJZ": "", "JZZZL": ""})
+    return rows
+
+
+def _official(session, row, on_request, *, shadow=False):
+    prices = _prices(session, row, on_request=on_request, secondary=False)
+    days = sorted(prices)
+    if shadow:
+        window = _stored_secondary(row, time.time())
+    else:
+        started = time.time()
+        window = _secondary_window(session, row["FCODE"], days[0], days[-1], on_request)
+        if window is not None:
+            _store_secondary(row, started, window)
+    latest_other = (window or {}).get(days[-1])
+    if latest_other is not None and not _same_price(Decimal(prices[days[-1]]), latest_other[0]):
+        logger.warning("香港基金同日单位净值不一致 %s %s", row["FCODE"], days[-1])
+        raise ValueError("同日单位净值冲突")
+    events = dividends(session, row, on_request, refresh=not shadow)
+    return official_rows(prices, None if events is None else [(item[1], item[3]) for item in events], window)
+
+
 def latest(session, code, on_request=None):
     row = catalog(session, on_request).get(code)
     if not row:
         return []
     try:
-        prices = _prices(session, row, on_request=on_request)
-        # NAVCHGRT 在不同份额上有时含息、有时除息。只把已验证的单价交给官净流。
-        return [{"FSRQ": day, "DWJZ": nav} for day, nav in prices.items()]
+        return _official(session, row, on_request)
     except _ERRORS as exc:
         logger.warning("香港基金单位净值暂不可用 %s (%s)", code, type(exc).__name__)
         return []
 
 
 def shadow_latest(session, code, on_request):
-    """影子每枚令牌最多访问一次主源，目录未预热或过期就跳过。"""
+    """影子每枚令牌只访问主源一次。目录、副源窗口和分红表都读主轮落盘的结果，缺了或过期就只给单价。"""
     try:
         rows, _ = _local_catalog(config.DATA_DIR / "hk_mutual" / "catalog.json", time.time())
         if code not in rows:
             return []
-        prices = _prices(session, rows[code], on_request=on_request, secondary=False)
-        return [{"FSRQ": day, "DWJZ": nav} for day, nav in prices.items()]
+        return _official(session, rows[code], on_request, shadow=True)
     except _ERRORS:
         return []
 
