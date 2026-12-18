@@ -39,7 +39,8 @@ _RETRY_SECONDS = 60
 _DIVIDEND_TTL = 6 * 3600
 _DIVIDEND_MAX_AGE = 3 * 86400
 # 主轮每次取到的副源窗口落盘，官净流影子在这段时间内直接复用，不另发请求。
-_SECONDARY_SHARED = 1800
+# 窗口按净值日记账，旧一点只会缺最新一天（那天按未核实处理），不会给出错的涨幅，所以放到一天。
+_SECONDARY_SHARED = 86400
 # 副源的累计净值只有四位小数，主源每份分红有五位。两者相差在这个范围内视为同一笔。
 _DIVIDEND_MATCH = Decimal("0.0001")
 # 副源记账日可能是权益登记日（比除息净值日早一个净值日），也可能晚几天才补上。
@@ -401,8 +402,10 @@ def _dividend_rows(rows, row):
     merged = {}
     seen = set()
     for raw in rows:
+        # 份额身份必须逐行相符。上游个别分红行的币种留空：同一份额的分红只会是人民币，留空可接受；
+        # 明确写了别的币种才整表拒收。
         if (not isinstance(raw, dict) or raw.get("FCODE") != row["FCODE"] or raw.get("HKFCODE") != row["HKFCODE"]
-                or raw.get("CURRENCY") not in ("元", "人民币")):
+                or raw.get("CURRENCY") not in ("元", "人民币", "", None)):
             raise ValueError("分红身份或币种不符")
         ident = raw.get("EID") or raw.get("_id")
         if ident is not None:

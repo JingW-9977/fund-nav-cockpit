@@ -197,7 +197,8 @@ def test_latest_records_survive_restart_and_shadow_reuses_evidence_with_one_requ
     assert FETCHER.get_nav_raw(CNY) == rows
     assert not any(call.kwargs["params"].get("action") == 3 for call in session.get.call_args_list)
     # 副源证据过期后影子不再给涨幅，只剩单价可用。
-    now = hk_mutual.time.time() + hk_mutual._SECONDARY_SHARED + 1
+    monkeypatch.setattr(hk_mutual, "_SECONDARY_SHARED", 60)
+    now = hk_mutual.time.time() + 61
     monkeypatch.setattr(hk_mutual.time, "time", lambda: now)
     stale = hk_mutual.shadow_latest(session, CNY, lambda: True)
     assert stale[0]["DWJZ"] == "1.2060" and rates(stale)["2025-01-08"] == ""
@@ -227,10 +228,14 @@ def test_dividend_table_failure_expiry_and_withdrawal(feed, monkeypatch):
     assert hk_mutual.dividends(session, row) == [["", "2025-01-06", "", "0.0100"]]
     now += 61
     assert hk_mutual.dividends(session, row) == []
-    # 别的份额的分红不能记到这只份额上。
+    # 别的份额的分红不能记到这只份额上，明确标了外币的也不收；币种留空的同份额分红可以收。
+    for bad in ({"FCODE": SIBLING}, {"CURRENCY": "美元"}):
+        now += hk_mutual._DIVIDEND_TTL + 1
+        feed["dividends"] = reply([{**event("2025-01-06", "0.0200"), **bad}])
+        assert hk_mutual.dividends(session, row) == []
     now += hk_mutual._DIVIDEND_TTL + 1
-    feed["dividends"] = reply([{**event("2025-01-06", "0.0200"), "FCODE": SIBLING}])
-    assert hk_mutual.dividends(session, row) == []
+    feed["dividends"] = reply([{**event("2025-01-06", "0.0200"), "CURRENCY": ""}])
+    assert hk_mutual.dividends(session, row) == [["", "2025-01-06", "", "0.0200"]]
 
 
 def test_same_nav_verified_rate_is_not_downgraded_when_secondary_disappears(feed):
