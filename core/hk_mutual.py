@@ -39,12 +39,12 @@ _RETRY_SECONDS = 60
 _DIVIDEND_TTL = 6 * 3600
 _DIVIDEND_MAX_AGE = 3 * 86400
 # 主轮每次取到的副源窗口落盘，官净流影子在这段时间内直接复用，不另发请求。
-# 窗口按净值日记账，旧一点只会缺最新一天（那天按未核实处理），不会给出错的涨幅，所以放到一天。
-_SECONDARY_SHARED = 86400
+# 窗口按净值日记账，旧一点只会缺最新几天（按未核实处理），不会给出错的涨幅。主流程在周末和长假
+# 可能好几天不取数，放到两周，避免影子对同一个已核实净值日读出不同结果。
+_SECONDARY_SHARED = 14 * 86400
 # 副源的累计净值只有四位小数，主源每份分红有五位。两者相差在这个范围内视为同一笔。
 _DIVIDEND_MATCH = Decimal("0.0001")
 # 副源记账日可能是权益登记日（比除息净值日早一个净值日），也可能晚几天才补上。
-_DIVIDEND_MATCH_BEFORE = 3
 _DIVIDEND_MATCH_AFTER = 6
 _RATE_PLACES = Decimal("0.0001")
 # 官方记录窗口：多取一个净值日作基准，整理后正好给出 20 个带涨幅的日子。
@@ -412,6 +412,8 @@ def _dividend_rows(rows, row):
             if ident in seen:
                 continue    # 同一条记录重复返回
             seen.add(ident)
+        if raw.get("EXDDATE") in (None, ""):
+            continue        # 没有除息日的行放不到任何一天：跳过，副源若有对应台阶会让那几天存疑
         ex = _event_day(raw.get("EXDDATE"), required=True)
         amount = Decimal(_amount(raw.get("BONUS")))
         if amount <= 0:
@@ -505,40 +507,48 @@ def dividends(session, row, on_request=None, *, refresh=True):
         return usable
 
 
-def _unexplained_steps(days, gap, bonus):
-    """副源累计分红的台阶里，主源分红表解释不了的那些 → 受影响的净值日集合。
+def _dividend_judgement(days, gap, bonus):
+    """对照两处来源 → (两边对得上的除息净值日集合, 存疑的净值日集合)。
 
-    副源把分红记在登记日还是除息日因管理人而异，所以一个解释不了的台阶同时让当天
-    和下一个净值日存疑。来回抖动的一对正负台阶是副源四位小数的舍入噪声，互相抵消。
+    台阶 = 副源累计分红在相邻两个**有读数**的净值日之间的变化；中间副源缺数的日子并进同一段，
+    不让台阶藏在缺口里。来回抖动的一对正负台阶是副源四位小数的舍入噪声，互相抵消。
+    主源的一笔分红只有找到金额相符、位置合理的台阶才算核实：副源记账日可能是登记日
+    （比除息净值日早一个净值日）、除息日当天，或晚几天才补上。
+    解释不了的台阶说明有一笔主源没有的分红：除息日可能在台阶之前（副源晚记）到台阶次日
+    （副源记在登记日）之间，这一整段都存疑。
     """
-    steps = []
-    for index in range(1, len(days)):
-        before, after = gap.get(days[index - 1]), gap.get(days[index])
-        if before is not None and after is not None and after != before:
-            steps.append([index, after - before])
+    known = [index for index, day in enumerate(days) if day in gap]
+    steps = []      # [台阶落定的净值日序号, 台阶大小, 上一个有读数的净值日序号]
+    for earlier, later in zip(known, known[1:]):
+        size = gap[days[later]] - gap[days[earlier]]
+        if size:
+            steps.append([later, size, earlier])
     open_steps, dips = [], []
-    for index, size in steps:
+    for step in steps:
         # 累计分红不会减少：负台阶都是舍入噪声，并抵消三个净值日内等幅的正台阶（先后顺序不限）。
-        paired = dips if size > 0 else open_steps
+        paired = dips if step[1] > 0 else open_steps
         for candidate in reversed(paired):
-            if candidate[1] == -size and index - candidate[0] <= 3:
+            if candidate[1] == -step[1] and step[0] - candidate[0] <= 3:
                 paired.remove(candidate)
                 break
         else:
-            (open_steps if size > 0 else dips).append([index, size])
+            (open_steps if step[1] > 0 else dips).append(step)
+    matched = set()
     for day, amount in sorted(bonus.items()):
         target = days.index(day)
         for candidate in open_steps:
-            if (target - _DIVIDEND_MATCH_BEFORE <= candidate[0] <= target + _DIVIDEND_MATCH_AFTER
-                    and abs(candidate[1] - amount) <= _DIVIDEND_MATCH):
+            later, size, earlier = candidate
+            # 台阶落在 (earlier, later] 这一段里的某一天；它不早于除息日前一个净值日、不晚于其后若干日。
+            if (later >= target - 1 and earlier < target + _DIVIDEND_MATCH_AFTER
+                    and abs(size - amount) <= _DIVIDEND_MATCH):
                 open_steps.remove(candidate)
+                matched.add(day)
                 break
     doubtful = set()
-    for index, _size in open_steps:
-        doubtful.add(days[index])
-        if index + 1 < len(days):
-            doubtful.add(days[index + 1])
-    return doubtful
+    for later, _size, earlier in open_steps:
+        first = max(0, earlier + 1 - _DIVIDEND_MATCH_AFTER)
+        doubtful.update(days[first:later + 2])
+    return matched, doubtful
 
 
 def official_rows(prices, events, secondary):
@@ -549,12 +559,14 @@ def official_rows(prices, events, secondary):
 
     - ``DWJZ`` 始终来自主源。``LJJZ`` 留空：上游没有可靠的累计净值，不拿推算值冒充。
     - ``JZZZL`` 是含息涨幅 = (当日单价 + 当日除息的每份分红) ÷ 前一净值日单价 − 1。
-      只有主源分红表可用、副源两天的累计净值都在、且没有解释不了的台阶时才给出；
-      主源明确记了除息的日子直接按其金额计算。其余日子留空，表示「净值已出、涨幅待核」。
-      窗口里第二早的那天例外：副源若把分红记在窗口最早一天（登记日），台阶落在窗口之外看不见，
-      所以这一天除非主源明确记了除息，否则不给涨幅。
+      两处来源都说得通才给出：没有分红的日子要主源分红表可用、副源两天的累计净值都在、
+      且不在任何解释不了的台阶的存疑范围内；有分红的日子要主源那一笔在副源找得到金额相符的台阶。
+      其余日子留空，表示「净值已出、涨幅待核」。窗口里第二早的那天副源若把分红记在窗口最早一天
+      （登记日），台阶落在窗口之外看不见，所以这一天一律不给。
     - ``FHFCZ`` / ``FHFCBZ`` 与普通基金同义：有值是当日每份现金分红，空串是核实过没有分红，
       缺键是没有证据。
+    - 涨幅留空的记录带 ``PENDING``：``dividend`` 表示两处来源对不上（有解释不了的台阶，或主源那笔
+      分红副源不认），``coverage`` 表示只是证据还没取全。
     只有一个净值日时退回只含单价的记录，由调用方按仅单价处理。
     """
     days = sorted(prices)
@@ -575,15 +587,18 @@ def official_rows(prices, events, secondary):
             conflict.add(day)
         elif total is not None:
             gap[day] = total - other
-    doubtful = _unexplained_steps(days, gap, bonus)
+    matched, doubtful = _dividend_judgement(days, gap, bonus)
     rows = []
     for index in range(len(days) - 1, 0, -1):
         day, previous = days[index], days[index - 1]
         record = {"FSRQ": day, "DWJZ": prices[day], "LJJZ": "", "JZZZL": ""}
         clean = day not in conflict and previous not in conflict
         paid = bonus.get(day)
-        verified = (events is not None and clean and day not in doubtful
-                    and (paid is not None or (index > 1 and day in gap and previous in gap)))
+        disputed = day in doubtful or (paid is not None and day not in matched)
+        verified = (events is not None and clean and not disputed
+                    and index > 1 and day in gap and previous in gap)
+        if not verified:
+            record["PENDING"] = "dividend" if disputed else "coverage"
         if verified:
             base = Decimal(prices[previous])
             growth = ((Decimal(prices[day]) + (paid or 0)) / base - 1) * 100

@@ -289,8 +289,10 @@ def plan_events(funds: dict, acts: dict, today: str) -> PlanResult:
         if date > today:
             continue  # round-4 P2 补闸:净值日不可能晚于观测日,未来日期=上游脏值
         original = funds.get(code)
+        stored_events = original.get("events") if isinstance(original, dict) else None
+        corrections = 0
         if is_mutual(code) and isinstance(original, dict):
-            original = _mutual_rebased(original, act)
+            original, corrections = _mutual_corrected(_mutual_rebased(original, act), act, today)
         basis = pnl_rate_basis(act)
         if (basis == "unknown" and isinstance(original, dict) and original.get("last_seen_date") == date
                 and not _nav_changed(original.get("last_seen_nav"), act.get("nav"))):
@@ -306,12 +308,13 @@ def plan_events(funds: dict, acts: dict, today: str) -> PlanResult:
             continue
         ent = dict(original)
         events = original.get("events")
-        before = len(events) if isinstance(events, list) else 0
+        # 新增事件从盘上原有条数之后算起：互认份额的冲销 / 更正也在其中。
+        before = len(stored_events) if isinstance(stored_events, list) else 0
         if isinstance(events, list):
             ent["events"] = list(events)
         added, dirty = _plan_existing(ent, act, today)
-        appended += added
-        if not dirty:
+        appended += added + corrections
+        if not dirty and not corrections:
             continue
         result.baseline[code] = ent
         new_events = ent.get("events")
@@ -324,7 +327,9 @@ def _mutual_rebased(original: dict, act: dict) -> dict:
     """互认份额：上次入账日与本次前值日之间夹着分红判据没核实的净值日时，把基线挪到前值日。
 
     普通基金跨多个净值日时用净值差桥接中间段。互认份额的中间段若有哪天分不清有没有分红，
-    净值差就可能漏掉分红，所以这一段不补记金额、只留缺口，从前值日重新接上。
+    净值差就可能漏掉分红；即使每天都核实过，中间某天有分红时净值差同样会把它丢掉。
+    所以只在中间恰好隔着前值日这一个净值日、且它已核实时才桥接（这一步带着它自己的含息涨幅）；
+    隔着多个净值日时不补记金额、只留缺口，从前值日重新接上。
     官方窗口够不到上次入账日时同样无法证明中间没有分红，按缺口处理。
     """
     last, base_date, base_nav = original.get("last_seen_date"), act.get("base_date"), act.get("base_nav")
@@ -334,12 +339,47 @@ def _mutual_rebased(original: dict, act: dict) -> dict:
     start, end = compact_ymd(last), compact_ymd(base_date)
     span = [day for day in window if start < day <= end]
     covered = bool(window) and min(window) <= start
-    if covered and span and all(window[day] is not None for day in span):
+    if covered and span == [end] and window[end] is not None:
         return original
     rebased = dict(original)
     rebased.update(last_seen_date=base_date, last_seen_nav=base_nav, last_seen_rate=None)
     rebased.pop("last_seen_basis", None)
     return rebased
+
+
+def _mutual_corrected(original: dict, act: dict, today: str) -> tuple[dict, int]:
+    """互认份额：官方窗口里某个**已入账**的净值日后来证据变了 → 冲销或更正那一笔，返回 (账本项, 新增事件数)。
+
+    分红证据可能迟到：副源晚几天才记台阶，主源分红表晚十来天才更新。除息日当天两处都还没有记录时，
+    那天会先按没有分红入账。之后窗口里这一天变成存疑（两处对不上）就把它冲销、留缺口等核实；
+    变成带分红的含息涨幅就按新涨幅更正。最新一天不在这里处理（走原有的同日修订），
+    窗口够不到的更早日子也不动。入账时的净值和前值没有变，只是那天的涨幅判据变了。
+    """
+    window = window_from_actual(act)
+    latest = compact_ymd(act.get("date"))
+    events = original.get("events")
+    extra = []
+    for (day, _gap_from), state in sorted(_booked_states(events).items(), key=lambda item: item[0][0]):
+        key = compact_ymd(day)
+        if key not in window or key >= latest:
+            continue
+        rate = window[key]
+        if rate is None:
+            extra.append(_revision_event(day, today, None, state))
+            continue
+        nav, base = _finite_decimal(state.get("nav")), _finite_decimal(state.get("base_nav"))
+        if nav is None or base is None or base <= 0:
+            continue
+        implied = (nav / base - 1) * 100
+        revised = {"nav": state["nav"], "base_nav": state["base_nav"], "rate": rate, "gap_from": state.get("gap_from"),
+                   "rate_basis": "event" if abs(implied - Decimal(str(rate))) > Decimal("0.005") else "nav"}
+        if _state_changed(state, revised):
+            extra.append(_revision_event(day, today, revised, state))
+    if not extra:
+        return original, 0
+    corrected = dict(original)
+    corrected["events"] = [*(events if isinstance(events, list) else ()), *extra]
+    return corrected, len(extra)
 
 
 def _plan_existing(ent: dict, act: dict, today: str) -> tuple[int, bool]:

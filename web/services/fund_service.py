@@ -431,8 +431,10 @@ def _mutual_anchor_fields(code, anchor, fx_hedge) -> dict:
     """
     from core.valuation.constants import _ANCHOR_CURRENCY
 
-    if not hk_mutual.is_mutual(code) or anchor not in _ANCHOR_CURRENCY:
+    if not hk_mutual.is_mutual(code):
         return {}
+    if anchor not in _ANCHOR_CURRENCY:
+        raise HTTPException(status_code=400, detail="香港互认基金暂只支持登记美股或港股指数作参照")
     if fx_hedge is not None:
         return {"fx_hedge": fx_hedge}
     if (hk_mutual.local_profile(code) or {}).get("hedge") not in ("hedged", "unhedged"):

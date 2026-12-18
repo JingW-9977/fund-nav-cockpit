@@ -1093,6 +1093,15 @@ class LiveMonitorEngine:
             return self._NAV_CACHE_TTL_FRESH
         return self._NAV_CACHE_TTL_STALE
 
+    def _official_ttl(self, act):
+        """手里这份官净多久后重取。互认份额只有单价或涨幅待核实时按短周期，周期取数与官净流影子共用。"""
+        ttl = self._nav_cache_ttl(act.get("date"))
+        mutual = act.get("nav_only") is True or (
+            act.get(mutual_identity.OFFICIAL_SOURCE_KEY) == mutual_identity.OFFICIAL_SOURCE)
+        if mutual and official_window._rate(act.get("rate")) is None:
+            ttl = min(ttl, self._NAV_CACHE_TTL_STALE)
+        return ttl
+
     def _rate_pending_deadline(self, code, act, now_m):
         # 互认份额缺涨幅是分红判据还没核实，不是上游稍后补发：净值照常展示，不进等待期。
         if hk_mutual.is_mutual(code) or not official_fetch.is_rate_pending(act):
@@ -1130,10 +1139,7 @@ class LiveMonitorEngine:
         cached_ts = self._nav_cache_ts.get(code, 0) or 0
         if cached and poll.retry_m is None and official_guard.basic_valid(cached, today_bjt()):
             age = now - cached_ts
-            ttl = self._nav_cache_ttl(cached.get("date"))
-            if hk_mutual.is_mutual(code) and official_window._rate(cached.get("rate")) is None:
-                ttl = min(ttl, self._NAV_CACHE_TTL_STALE)   # 只有单价或涨幅待核实：按短周期重取
-            if age < ttl:
+            if age < self._official_ttl(cached):
                 disk = _cache_actual(cache, code)
                 if not (official_fetch.is_rate_pending(cached) and official_fetch.same_nav_with_rate(disk, cached)):
                     _NAV_SOURCE.set(official_guard.SOURCE_PROCESS_CACHE)
@@ -1163,8 +1169,10 @@ class LiveMonitorEngine:
                     self._nav_window_unusable_logged[code] = unusable
                     logger.warning("官净窗口存在不可配对日期(%s): %s", code, list(unusable))
             if (result is not None and hk_mutual.is_mutual(code)
-                    and official_window._rate(result.get("rate")) is None):
+                    and official_window._rate(result.get("rate")) is None
+                    and result.get("rate_pending") != "dividend"):
                 # 同一笔净值此前已核实过涨幅：副源暂时缺席不能把它退回「待核」。
+                # 两处来源出现了对不上的新证据（rate_pending=dividend）时不沿用，照实退回待核。
                 verified = _cache_actual(cache, code)
                 if not _same_mutual_nav(verified, result):
                     verified = cached if _same_mutual_nav(cached, result) else None
@@ -2511,16 +2519,21 @@ class LiveMonitorEngine:
         if not self._is_valid_anchor(anchor):
             logger.warning("互认基金 %s 登记的参照指数 %s 不在行情池,保持现状", code, anchor)
             return None, False
+        if anchor not in _ANCHOR_CURRENCY:
+            # 境内指数在香港放假、内地开市那天照常有行情，会估到一个不会有净值的日子，暂不支持。
+            logger.warning("互认基金 %s 登记的参照指数 %s 不是美股或港股指数,暂不支持,保持现状", code, anchor)
+            return None, False
         strategy = {"algo_id": "INDEX", "anchor": anchor,
                     "desc": self._pick_desc(override.get("desc"), anchor), "anchor_source": "manual"}
-        if anchor not in _ANCHOR_CURRENCY:
-            return strategy, True
         hedge = override.get("fx_hedge")
         if hedge not in (mutual_identity.HEDGE_HEDGED, mutual_identity.HEDGE_UNHEDGED):
             hedge = (hk_mutual.local_profile(code) or {}).get("hedge")
         if hedge not in (mutual_identity.HEDGE_HEDGED, mutual_identity.HEDGE_UNHEDGED):
             if isinstance(existing, dict) and existing.get("anchor") == anchor and "fx_hedged" in existing:
                 return dict(existing), True       # 同一参照指数此前已核实过对冲方式
+            if isinstance(existing, dict) and existing.get("anchor") not in (None, "", anchor):
+                logger.warning("互认基金 %s 登记改为 %s 但对冲方式未说明,仍按原参照指数 %s 估值",
+                               code, anchor, existing.get("anchor"))
             return None, False
         strategy["fx_hedged"] = hedge == mutual_identity.HEDGE_HEDGED
         return strategy, True
@@ -5083,6 +5096,13 @@ class LiveMonitorEngine:
         - pop entry['pending_estimates'][nav_date];清空后整 key 一并 pop;
         - 返回 True 让调用方触发 offset 重算。
         """
+        if (official_window._rate(official_rate) is None and (hk_mutual.is_mutual(code) or (
+                isinstance(act, Mapping)
+                and act.get(mutual_identity.OFFICIAL_SOURCE_KEY) == mutual_identity.OFFICIAL_SOURCE))):
+            # 互认份额这一天的净值已出、涨幅还在核实：只是暂时不能配，不是「结果已知且不可用」。
+            # 不弹估值槽、不记拒收，等核实后的那次观测再配，样本不丢；周期与官净流影子共用这条。
+            return False
+
         # codex round-3 P2:FC_MODEL_SHADOW=0 时,关停前写入的存量 pending 槽仍带着
         # model_shadow —— 配对入口(三分支唯一汇聚点)先剥掉该键再委托,存量样本不再落
         # model_shadow_errors;主配对(error_history / candidates)不受影响。

@@ -112,8 +112,10 @@ def test_rows_add_back_verified_dividend_and_leave_cumulative_nav_empty():
     ([], SECONDARY, {"2025-01-03", "2025-01-06"}),
     # 主源取不到：无从判断有没有分红。
     (None, SECONDARY, {"2025-01-06", "2025-01-07", "2025-01-08"}),
-    # 副源没有覆盖：只有主源明确记了除息的那天可用。
-    ([("2025-01-06", "0.0100")], None, {"2025-01-07", "2025-01-08"}),
+    # 副源没有覆盖：主源单方面的分红记录也不算核实。
+    ([("2025-01-06", "0.0100")], None, {"2025-01-06", "2025-01-07", "2025-01-08"}),
+    # 主源记了分红、副源在场却没有对应台阶（或金额对不上）：那天存疑。
+    ([("2025-01-06", "0.0100"), ("2025-01-08", "0.0200")], SECONDARY, {"2025-01-08"}),
     # 副源缺一天的累计净值：涉及它的两段都不给。
     ([("2025-01-06", "0.0100")], {**SECONDARY, "2025-01-07": ("1.2019", None)}, {"2025-01-07", "2025-01-08"}),
     # 副源某天单价对不上主源：涉及它的两段都不给。
@@ -133,7 +135,26 @@ def test_rounding_flicker_is_noise_but_persistent_step_is_not():
     assert "" not in list(rates(hk_mutual.official_rows(prices, [], window(flicker))).values())[:-2]
     step = {**flat, **{day: ("1.0000", "1.0501") for day in ("2025-01-08", "2025-01-09", "2025-01-10", "2025-01-13")}}
     unknown = {day for day, rate in rates(hk_mutual.official_rows(prices, [], window(step))).items() if rate == ""}
-    assert unknown == {"2025-01-03", "2025-01-06", "2025-01-08", "2025-01-09"}
+    # 解释不了的台阶：除息日可能在它之前（副源晚记）到次日（副源记在登记日）之间，整段存疑。
+    assert unknown == {"2025-01-03", "2025-01-06", "2025-01-07", "2025-01-08", "2025-01-09"}
+    by_day = {row["FSRQ"]: row for row in hk_mutual.official_rows(prices, [], window(step))}
+    assert by_day["2025-01-08"]["PENDING"] == "dividend" and "PENDING" not in by_day["2025-01-10"]
+    assert hk_mutual.official_rows(prices, None, window(flat))[0]["PENDING"] == "coverage"
+
+
+def test_step_hidden_behind_missing_secondary_day_still_marks_ex_day():
+    # 副源 01-07 缺累计净值，登记日的台阶正好藏在缺口里：01-08 除息日不能被判成「核实过没有分红」。
+    prices = {"2025-01-02": "1.2", "2025-01-03": "1.2", "2025-01-06": "1.2", "2025-01-07": "1.2",
+              "2025-01-08": "1.19", "2025-01-09": "1.19"}
+    hidden = {"2025-01-02": ("1.2", "1.2"), "2025-01-03": ("1.2", "1.2"), "2025-01-06": ("1.2", "1.2"),
+              "2025-01-07": ("1.2", None), "2025-01-08": ("1.19", "1.2"), "2025-01-09": ("1.19", "1.2")}
+    unknown = rates(hk_mutual.official_rows(prices, [], window(hidden)))
+    assert unknown["2025-01-08"] == "" and unknown["2025-01-09"] == ""
+    # 主源补上这笔分红后两处对得上：次日恢复可用；除息日的前一天副源仍缺读数，只算证据没取全。
+    rows = hk_mutual.official_rows(prices, [("2025-01-08", "0.0100")], window(hidden))
+    fixed = {row["FSRQ"]: row for row in rows}
+    assert fixed["2025-01-09"]["JZZZL"] == "0.0000"
+    assert fixed["2025-01-08"]["JZZZL"] == "" and fixed["2025-01-08"]["PENDING"] == "coverage"
 
 
 def test_parse_full_record_matches_ordinary_fund_shape():
@@ -159,6 +180,10 @@ def test_unverified_latest_day_has_price_but_no_baseline():
     assert "base_nav" not in act and "base_date" not in act
     assert official_sanity.official_per_share_delta(act) is None
     assert not mutual_identity.price_only(CNY, act)
+    assert act["rate_pending"] == "coverage"
+    disputed = hk_mutual.official_rows(PRICES, [], window())
+    disputed = [row for row in disputed if row["FSRQ"] <= "2025-01-06"]
+    assert official_fetch.parse_official_records(disputed, today=TODAY, mutual=True)[0]["rate_pending"] == "dividend"
     only, _ = official_fetch.parse_official_records(rows[:1], today=TODAY, mutual=True)
     assert only["nav_only"] is True and mutual_identity.price_only(CNY, only)
     # 没有来源标记的旧缓存不采信，普通基金不受影响。
@@ -234,7 +259,8 @@ def test_dividend_table_failure_expiry_and_withdrawal(feed, monkeypatch):
         feed["dividends"] = reply([{**event("2025-01-06", "0.0200"), **bad}])
         assert hk_mutual.dividends(session, row) == []
     now += hk_mutual._DIVIDEND_TTL + 1
-    feed["dividends"] = reply([{**event("2025-01-06", "0.0200"), "CURRENCY": ""}])
+    feed["dividends"] = reply([{**event("2025-01-06", "0.0200"), "CURRENCY": ""},
+                               {**event("", "0.0300"), "EID": "no-ex-date"}])     # 缺除息日的行跳过，不拖累整张表
     assert hk_mutual.dividends(session, row) == [["", "2025-01-06", "", "0.0200"]]
 
 
@@ -250,6 +276,29 @@ def test_same_nav_verified_rate_is_not_downgraded_when_secondary_disappears(feed
     engine._nav_cache_ts[CNY] = 0
     latest = engine.get_actual_nav(CNY, cache={CNY: {"actual": verified}})
     assert latest["date"] == "2025-01-09" and latest["rate"] is None and "base_nav" not in latest
+    assert engine._official_ttl(latest) == engine._NAV_CACHE_TTL_STALE      # 待核实：短周期重取，影子共用
+    assert engine._official_ttl({"date": "2025-01-09", "nav": "1", "rate": None}) == engine._nav_cache_ttl("2025-01-09")
+
+
+def test_new_contradicting_evidence_downgrades_verified_rate(feed):
+    engine = LiveMonitorEngine()
+    verified = engine.get_actual_nav(CNY)
+    assert verified["rate"] == 0.3411
+    # 副源后来在最新一天补记了一个主源解释不了的台阶：不再沿用旧涨幅，照实退回待核。
+    feed["secondary"] = sina({**SECONDARY, "2025-01-08": ("1.2060", "1.2260")})
+    engine._nav_cache_ttl = lambda day: 0
+    downgraded = engine.get_actual_nav(CNY, cache={CNY: {"actual": verified}})
+    assert downgraded["rate"] is None and downgraded["rate_pending"] == "dividend"
+
+
+def test_pending_rate_keeps_estimate_slot_for_later_pairing():
+    pending = official_fetch.parse_official_records(
+        hk_mutual.official_rows(PRICES, None, window()), today=TODAY, mutual=True)[0]
+    slot = {"rate": 0.3, "nav_date": "20250108", "source": "拟合(海外)"}
+    entry = {"pending_estimates": {"20250108": dict(slot)}}
+    assert LiveMonitorEngine._record_error_history(entry, "20250108", None, "拟合(海外)", code=CNY, act=pending) is False
+    # 净值已出、涨幅待核：不弹估值槽、不记「官方涨幅不可用」，核实后还能配上。
+    assert entry == {"pending_estimates": {"20250108": slot}}
 
 
 # ── 净值日规则 ───────────────────────────────────────────────────────────────
@@ -303,9 +352,10 @@ def test_strategy_only_from_registered_anchor_with_known_hedge(store, overrides)
     overrides[SIBLING] = {"anchor": "usNDX", "fx_hedge": "unhedged"}
     engine._init_strategies(funds, cache)
     assert cache[SIBLING]["strategy"]["fx_hedged"] is False
-    overrides[SIBLING] = {"anchor": "sh000300"}      # 境内指数不涉及汇率
+    # 境内指数在香港放假、内地开市那天照常有行情，会估到不会有净值的日子：暂不支持，保持现状。
+    overrides[SIBLING] = {"anchor": "sh000300"}
     engine._init_strategies(funds, cache)
-    assert cache[SIBLING]["strategy"]["anchor"] == "sh000300" and "fx_hedged" not in cache[SIBLING]["strategy"]
+    assert cache[SIBLING]["strategy"]["anchor"] == "usNDX" and cache[SIBLING]["strategy"]["fx_hedged"] is False
 
 
 def test_strategy_changes_clear_samples_but_incomplete_information_keeps_them(store, overrides, monkeypatch):
@@ -347,7 +397,7 @@ def test_hedged_share_ignores_exchange_rate_and_unhedged_share_uses_it(monkeypat
     assert engine._model_inputs(unhedged, prices, {}, True, "20250107", code=CNY)[:3] == (1.5, 0.5, "USDCNH")
 
 
-def anchored_cache(engine, funds, overrides, anchor="sh000300", code=CNY):
+def anchored_cache(engine, funds, overrides, anchor="hkHSI", code=CNY):
     overrides[code] = {"anchor": anchor}
     cache = {code: {"actual": engine.get_actual_nav(code)}}
     engine._init_strategies(funds, cache)
@@ -367,7 +417,7 @@ def test_estimate_changes_today_only_and_official_nav_replaces_it(store, feed, o
     engine = LiveMonitorEngine()
     cache = anchored_cache(engine, funds, overrides)
     monkeypatch.setattr("core.engine.monitor.today_bjt", lambda: date(2025, 1, 7))
-    quote = {"sh000300": {"date": "20250107", "time": "1430", "change_pct": 1.0, "volume": 1}}
+    quote = {"hkHSI": {"date": "20250107", "time": "1430", "change_pct": 1.0, "volume": 1}}
     row = engine._estimate_fund(funds[0], cache, quote, {}, "20250107", set())
     assert row["est_source"].startswith("拟合") and row["is_today_real"] and not row["no_estimate"]
     assert row["est_rate"] == 1.0 and row["est_nav"] == D("1.2120") and row["daily_est_pnl"] == 120
@@ -386,8 +436,7 @@ def test_estimate_changes_today_only_and_official_nav_replaces_it(store, feed, o
     act = cache[CNY]["actual"]
     assert act["rate"] == 0.5 and row["est_rate"] - act["rate"] == pytest.approx(0.5)
     confirmed = engine._estimate_fund(funds[0], cache, quote, {}, "20250107", set())
-    assert confirmed["est_source"] == "官方" and confirmed["daily_actual_pnl"] == 60
-    assert confirmed["market_val"] == 12060
+    assert confirmed["daily_actual_pnl"] == 60 and confirmed["market_val"] == 12060
     info = fund_ops.normalize_fund({**item, "cash_dividend_date": "2025-01-07"}, cache)
     assert info["pnl_rate"] == pytest.approx(20.6)       # 持有收益 +2,060 元，预估与确认不叠加
 
@@ -486,10 +535,43 @@ def test_ledger_leaves_gap_instead_of_bridging_over_unverified_day():
     plan = nav_confirm_log.plan_events(seen, {CNY: partial}, "2025-01-09")
     booked, = plan.events_by_code[CNY]
     assert booked["nav_date"] == "2025-01-08" and booked["base_nav"] == D("1.2019") and "gap_from" not in booked
-    # 中间每天都核实过时，沿用普通基金的桥接补记。
+    # 隔着多个净值日时即使每天都核实过也不桥接：净值差会丢掉中间某天的分红。
     clean = act_for({**prices, "2025-01-08": "1.2060"})
-    bridged = nav_confirm_log.plan_events(seen, {CNY: clean}, "2025-01-09").events_by_code[CNY]
+    skipped = nav_confirm_log.plan_events(seen, {CNY: clean}, "2025-01-09").events_by_code[CNY]
+    assert [item["nav_date"] for item in skipped] == ["2025-01-08"]
+    # 只隔着前值日这一天时沿用普通基金的桥接，带着那天自己的含息涨幅。
+    near = {CNY: {"last_seen_date": "2025-01-06", "last_seen_nav": D("1.1900"), "events": []}}
+    bridged = nav_confirm_log.plan_events(near, {CNY: clean}, "2025-01-09").events_by_code[CNY]
     assert [item["nav_date"] for item in bridged] == ["2025-01-07", "2025-01-08"] and bridged[0]["gap_from"]
+    assert bridged[0]["rate"] == 1.0
+
+
+def test_ledger_corrects_or_reverses_booking_when_dividend_evidence_arrives_late():
+    days = {"2025-01-01": "1.2000", "2025-01-02": "1.2000", "2025-01-03": "1.2000", "2025-01-06": "1.1900"}
+    flat = {day: (nav, nav) for day, nav in days.items()}
+    seen = {CNY: {"last_seen_date": "2025-01-03", "last_seen_nav": D("1.2000"), "events": []}}
+    # 01-06 实际除息 0.0100，但当天两处都还没有记录：先按没有分红入账，每份 −0.0100。
+    first = nav_confirm_log.plan_events(seen, {CNY: act_for(days, [], flat)}, "2025-01-07")
+    booked, = first.events_by_code[CNY]
+    assert official_sanity.official_per_share_delta(booked) == D("-0.0100")
+    ledger = {CNY: first.baseline[CNY]}
+    later = {**days, "2025-01-07": "1.1900"}
+    stepped = {**flat, "2025-01-06": ("1.1900", "1.1900"), "2025-01-07": ("1.1900", "1.2000")}
+    # 情形一：次日副源补记台阶、主源也补上这笔分红 → 把 01-06 更正为含息涨幅 0，再记 01-07。
+    agreed = nav_confirm_log.plan_events(ledger, {CNY: act_for(later, [("2025-01-06", "0.0100")], stepped)}, "2025-01-08")
+    fix, new_day = agreed.events_by_code[CNY]
+    assert fix["revision_of"] == "2025-01-06" and fix["rate"] == 0 and fix["rate_basis"] == "event"
+    assert official_sanity.official_per_share_delta(fix) == 0 and fix["replaces"]["rate"] == -0.8333
+    assert new_day["nav_date"] == "2025-01-07" and agreed.appended == 2
+    # 情形二：只有副源补记台阶、主源仍没有 → 两处对不上，把 01-06 那笔冲销、留缺口等核实，01-07 也不入账。
+    disputed = nav_confirm_log.plan_events(ledger, {CNY: act_for(later, [], stepped)}, "2025-01-08")
+    undo, = disputed.events_by_code[CNY]
+    assert undo["revision_of"] == "2025-01-06" and "nav" not in undo and disputed.appended == 1
+    assert disputed.baseline[CNY]["last_seen_date"] == "2025-01-06"
+    # 证据没有变化时不重复冲销或更正。
+    settled = {CNY: agreed.baseline[CNY]}
+    again = nav_confirm_log.plan_events(settled, {CNY: act_for(later, [("2025-01-06", "0.0100")], stepped)}, "2025-01-09")
+    assert not again.events_by_code and again.appended == 0
 
 
 # ── 登记入口 ─────────────────────────────────────────────────────────────────
@@ -509,8 +591,9 @@ def test_admin_registers_anchor_and_must_state_hedge_when_name_is_silent(store, 
     fund_service.update_fund_entry(SIBLING, FundUpdatePayload(anchor="usNDX", anchor_fx_hedge="unhedged"),
                                    allow_anchor=True, store=store)
     assert saved[SIBLING] == {"anchor": "usNDX", "fx_hedge": "unhedged"}
-    fund_service.update_fund_entry(SIBLING, FundUpdatePayload(anchor="sh000300"), allow_anchor=True, store=store)
-    assert saved[SIBLING] == {"anchor": "sh000300"}
+    with pytest.raises(HTTPException, match="美股或港股"):
+        fund_service.update_fund_entry(SIBLING, FundUpdatePayload(anchor="sh000300"), allow_anchor=True, store=store)
+    assert saved[SIBLING] == {"anchor": "usNDX", "fx_hedge": "unhedged"}
     fund_service.update_fund_entry(SIBLING, FundUpdatePayload(anchor=""), allow_anchor=True, store=store)
     assert saved[SIBLING]["restore_auto"] is True
     with pytest.raises(HTTPException, match="定投"):

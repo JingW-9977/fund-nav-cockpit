@@ -204,4 +204,6 @@ def parse_official_records(records, *, today=None, mutual=False) -> tuple[dict |
             # 入账账本和官方当日收益因此都等核实后再算，不拿可能漏了分红的净值差充数。
             for key in ("base_nav", "base_date", "prev_rate", official_window.PREV_EVENT_KEY):
                 result.pop(key, None)
+            # dividend = 两处来源对不上；coverage = 只是证据还没取全（此前核实过的版本仍可沿用）。
+            result["rate_pending"] = "dividend" if records[0].get("PENDING") == "dividend" else "coverage"
     return result, win_diag

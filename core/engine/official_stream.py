@@ -814,7 +814,7 @@ class OfficialStream:
             return st.retry_m
         if st.act is None or st.fetched_m is None:
             return float("-inf")
-        return st.fetched_m + self._engine()._nav_cache_ttl(st.act.get("date"))
+        return st.fetched_m + self._engine()._official_ttl(st.act)
 
     def _tick(self, gen: _Generation) -> float:
         """一拍:旁路维护 → 派发到期抓取 → 返回睡多久(1~60 s)。全程无文件 / 网络 IO。"""
