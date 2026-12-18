@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import timedelta
+from core.mutual_identity import MUTUAL_ASOF_KEY, MUTUAL_DAYS_KEY
 from core.safe_num import safe_finite
 from core.timeutil import parse_ymd
 from core.valuation import nav_alignment, session_schedule
@@ -220,8 +221,11 @@ def known_dates(act) -> frozenset[str]:
     return frozenset(dates)
 
 
+_INTERNAL_KEYS = (OFFICIAL_WINDOW_KEY, PREV_EVENT_KEY, MUTUAL_DAYS_KEY, MUTUAL_ASOF_KEY)
+
+
 def public_actual(act):
-    """公开 payload 用的 actual:剥离内部窗口和前日事件判据;无内部字段时原对象返回(形状逐字不变)。"""
-    if not isinstance(act, Mapping) or (OFFICIAL_WINDOW_KEY not in act and PREV_EVENT_KEY not in act):
+    """公开 payload 用的 actual:剥离内部窗口、前日事件判据和互认份额逐日证据;无内部字段时原对象返回(形状逐字不变)。"""
+    if not isinstance(act, Mapping) or not any(key in act for key in _INTERNAL_KEYS):
         return act
-    return {key: value for key, value in act.items() if key not in (OFFICIAL_WINDOW_KEY, PREV_EVENT_KEY)}
+    return {key: value for key, value in act.items() if key not in _INTERNAL_KEYS}

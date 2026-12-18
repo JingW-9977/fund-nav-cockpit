@@ -2,7 +2,8 @@
 
 目录按内地份额代码绑定香港编号和币种。最新官方记录随 monitor 的 actual 事务续接：
 单位净值由主源分页核验身份、副源核同日价格；相邻净值日的含息涨幅只在主源分红表与
-副源累计净值两边都说得通时才给出，判据不足的日子只给单价。走势图按份额保存完整分页结果，
+副源累计净值两边都说得通时才给出，判据不足的日子只给单价。已核实的逐日事实按份额落盘，
+副源暂缺或滚到窗口边界时，事实没变的日子沿用落盘结论，重启后照样续接。走势图按份额保存完整分页结果，
 保留上游滚动窗口以前的历史，窗口内撤日需二次确认。
 """
 from __future__ import annotations
@@ -15,6 +16,7 @@ import time
 from bisect import bisect_left
 from collections import Counter
 from datetime import date
+from itertools import permutations
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from threading import Lock
@@ -26,6 +28,7 @@ from core.mutual_identity import (
     _day, _nav, entry_price_only, is_mutual, share_class, verified_actual as verified_actual,
 )
 from core.timeutil import today_bjt
+from core.valuation.constants import _ANCHOR_CURRENCY
 
 logger = logging.getLogger(__name__)
 _URL = "https://overseas.1234567.com.cn/overseasapi/OpenApiHander.ashx"
@@ -49,6 +52,10 @@ _DIVIDEND_MATCH_AFTER = 6
 _RATE_PLACES = Decimal("0.0001")
 # 官方记录窗口：多取一个净值日作基准，整理后正好给出 20 个带涨幅的日子。
 _LATEST_ROWS = 21
+# 连通块里的分红超过这么多笔就不再枚举，整块按对不上处理。
+_MATCH_BLOCK_MAX = 6
+# 已核实结论落盘保留的净值日数：覆盖主源窗口及其滚出后的一段，足够跨长假续接。
+_EVIDENCE_DAYS = 60
 _catalog_lock = Lock()
 _catalog_memory = None
 _catalog_retry = None
@@ -239,8 +246,19 @@ def daily_excluded(entry, code) -> bool:
         return False
     if entry_price_only(entry, code):
         return True
-    strategy = entry.get("strategy") if isinstance(entry, dict) else None
-    return not (isinstance(strategy, dict) and config.is_valid_anchor(strategy.get("anchor")))
+    return not strategy_ready(entry.get("strategy") if isinstance(entry, dict) else None)
+
+
+def strategy_ready(strategy) -> bool:
+    """互认份额的参照指数登记是否可用：读取和登记同一判据。
+
+    只认手动登记的海外指数且写明了对冲方式：境内指数、对冲方式缺失的旧缓存都不能参与估值与汇总，
+    否则汇率叠加与否会猜错，每天的预估系统性偏移。
+    """
+    return (isinstance(strategy, dict) and strategy.get("algo_id") == "INDEX"
+            and strategy.get("anchor_source") == "manual" and isinstance(strategy.get("fx_hedged"), bool)
+            and isinstance(strategy.get("anchor"), str) and strategy["anchor"] in _ANCHOR_CURRENCY
+            and config.is_valid_anchor(strategy["anchor"]))
 
 
 def search_item(row):
@@ -305,6 +323,8 @@ def _secondary_window(session, code, first, last, on_request):
 
 def _store_secondary(row, started, window):
     path = config.DATA_DIR / "hk_mutual" / f"{row['FCODE']}.secondary.json"
+    if not window:
+        return          # 空窗口不是证据，不覆盖此前的有效快照
     rows = {day: [format(nav, "f"), None if total is None else format(total, "f")]
             for day, (nav, total) in sorted(window.items())}
     with config.state_file_lock(path):
@@ -507,71 +527,90 @@ def dividends(session, row, on_request=None, *, refresh=True):
         return usable
 
 
-def _dividend_judgement(days, gap, bonus):
+def _reading_unit(total):
+    # 读数末尾的零可能被上游省掉：最粗按四位小数算，宁可多存疑也不放宽抵消。
+    return Decimal(1).scaleb(min(total.as_tuple().exponent, -4))
+
+
+def _dividend_judgement(days, gap, bonus, *, table=True):
     """对照两处来源 → (两边对得上的除息净值日集合, 存疑的净值日集合)。
 
+    ``gap`` 为 {净值日: (副源累计净值 − 单价, 读数最小单位)}。
     台阶 = 副源累计分红在相邻两个**有读数**的净值日之间的变化；中间副源缺数的日子并进同一段，
-    不让台阶藏在缺口里。来回抖动的一对正负台阶是副源四位小数的舍入噪声，互相抵消。
-    主源的一笔分红只有找到金额相符、位置合理的台阶才算核实：副源记账日可能是登记日
-    （比除息净值日早一个净值日）、除息日当天，或晚几天才补上。
+    不让台阶藏在缺口里。累计分红不会减少：负台阶只有在舍入噪声幅度内（不超过读数最小单位的
+    两倍）才是噪声，并抵消三个净值日内等幅的正台阶；超过这个幅度是异常，它和成对的正台阶都解释不了。
+    主源分红与副源台阶按「可行配对」（金额相符；台阶不早于除息日前一个净值日、不晚于其后若干日）
+    分成连通块：块内分红数与台阶数相等且能一一配上才算核实，否则块内分红都不认、台阶都解释不了，
+    不在证据不足时替上游挑一个日期。
     解释不了的台阶说明有一笔主源没有的分红：除息日可能在台阶之前（副源晚记）到台阶次日
-    （副源记在登记日）之间，这一整段都存疑。
+    （副源记在登记日）之间，这一整段都存疑。主源分红表不可用（``table=False``）时无从判断
+    正台阶是否有对应分红，只把异常的负台阶计入存疑。
     """
     known = [index for index, day in enumerate(days) if day in gap]
-    steps = []      # [台阶落定的净值日序号, 台阶大小, 上一个有读数的净值日序号]
+    steps = []      # (台阶落定的净值日序号, 台阶大小, 上一个有读数的净值日序号, 噪声上限)
     for earlier, later in zip(known, known[1:]):
-        size = gap[days[later]] - gap[days[earlier]]
-        if size:
-            steps.append([later, size, earlier])
-    open_steps, dips = [], []
-    for step in steps:
-        # 累计分红不会减少：负台阶都是舍入噪声，并抵消三个净值日内等幅的正台阶（先后顺序不限）。
-        paired = dips if step[1] > 0 else open_steps
-        for candidate in reversed(paired):
-            if candidate[1] == -step[1] and step[0] - candidate[0] <= 3:
-                paired.remove(candidate)
-                break
-        else:
-            (open_steps if step[1] > 0 else dips).append(step)
+        (before, unit_a), (after, unit_b) = gap[days[earlier]], gap[days[later]]
+        if after != before:
+            steps.append((later, after - before, earlier, 2 * max(unit_a, unit_b)))
+    taken, unexplained = set(), []
+    for index, (later, size, _earlier, limit) in enumerate(steps):
+        if size > 0 or index in taken:
+            continue
+        taken.add(index)
+        partners = [other for other, step in enumerate(steps)
+                    if other not in taken and step[1] == -size and abs(step[0] - later) <= 3]
+        partner = min(partners, key=lambda other: abs(steps[other][0] - later), default=None)
+        if partner is not None:
+            taken.add(partner)
+        if -size > limit:
+            unexplained += [steps[i] for i in (index, partner) if i is not None]
+    rises = [step for index, step in enumerate(steps) if index not in taken]
     matched = set()
-    for day, amount in sorted(bonus.items()):
-        target = days.index(day)
-        for candidate in open_steps:
-            later, size, earlier = candidate
-            # 台阶落在 (earlier, later] 这一段里的某一天；它不早于除息日前一个净值日、不晚于其后若干日。
-            if (later >= target - 1 and earlier < target + _DIVIDEND_MATCH_AFTER
-                    and abs(size - amount) <= _DIVIDEND_MATCH):
-                open_steps.remove(candidate)
-                matched.add(day)
-                break
+    if table:
+        def fits(day, step):
+            target = days.index(day)
+            later, size, earlier, _limit = step
+            return (later >= target - 1 and earlier < target + _DIVIDEND_MATCH_AFTER
+                    and abs(size - bonus[day]) <= _DIVIDEND_MATCH)
+
+        free_days, free_steps = set(bonus), set(range(len(rises)))
+        while free_days or free_steps:
+            # 逐个连通块：从一笔分红或一个台阶出发，把能互相配上的都收进来。
+            frontier = [("day", free_days.pop())] if free_days else [("step", free_steps.pop())]
+            block_days, block_steps = [], []
+            while frontier:
+                kind, item = frontier.pop()
+                if kind == "day":
+                    block_days.append(item)
+                    found = [s for s in free_steps if fits(item, rises[s])]
+                    free_steps.difference_update(found)
+                    frontier += [("step", s) for s in found]
+                else:
+                    block_steps.append(item)
+                    found = [d for d in free_days if fits(d, rises[item])]
+                    free_days.difference_update(found)
+                    frontier += [("day", d) for d in found]
+            if len(block_days) == len(block_steps) <= _MATCH_BLOCK_MAX and any(
+                    all(fits(day, rises[s]) for day, s in zip(block_days, order))
+                    for order in permutations(block_steps)):
+                matched.update(block_days)
+            else:
+                unexplained += [rises[s] for s in block_steps]
     doubtful = set()
-    for later, _size, earlier in open_steps:
+    for later, _size, earlier, _limit in unexplained:
         first = max(0, earlier + 1 - _DIVIDEND_MATCH_AFTER)
         doubtful.update(days[first:later + 2])
     return matched, doubtful
 
 
-def official_rows(prices, events, secondary):
-    """把核过身份的单位净值整理成与普通基金净值接口同形的记录（新 → 旧）。
+def _judge(prices, events, secondary):
+    """本次取到的证据逐日给出的新鲜结论 → (净值日升序, 主源每日分红, {净值日: 状态})。纯函数。
 
-    ``prices`` 为 {净值日: 单位净值}；``events`` 为主源分红 [(除息日, 每份金额)]，无法判断时传
-    None；``secondary`` 为副源 {净值日: (单位净值, 累计净值)}，没有覆盖时传 None。
-
-    - ``DWJZ`` 始终来自主源。``LJJZ`` 留空：上游没有可靠的累计净值，不拿推算值冒充。
-    - ``JZZZL`` 是含息涨幅 = (当日单价 + 当日除息的每份分红) ÷ 前一净值日单价 − 1。
-      两处来源都说得通才给出：没有分红的日子要主源分红表可用、副源两天的累计净值都在、
-      且不在任何解释不了的台阶的存疑范围内；有分红的日子要主源那一笔在副源找得到金额相符的台阶。
-      其余日子留空，表示「净值已出、涨幅待核」。窗口里第二早的那天副源若把分红记在窗口最早一天
-      （登记日），台阶落在窗口之外看不见，所以这一天一律不给。
-    - ``FHFCZ`` / ``FHFCBZ`` 与普通基金同义：有值是当日每份现金分红，空串是核实过没有分红，
-      缺键是没有证据。
-    - 涨幅留空的记录带 ``PENDING``：``dividend`` 表示两处来源对不上（有解释不了的台阶，或主源那笔
-      分红副源不认），``coverage`` 表示只是证据还没取全。
-    只有一个净值日时退回只含单价的记录，由调用方按仅单价处理。
+    状态按优先级：同日单价两处不一致（当天或前一天）或落在存疑范围 → dividend；主源分红表不可用或
+    副源这天、前一天没有读数 → coverage；主源有分红却没配上 → 窗口最早两天（对应台阶可能落在窗口外）
+    记 boundary，否则 dividend；只因是窗口最早两天 → boundary；其余 verified。最早一天恒为 boundary。
     """
     days = sorted(prices)
-    if len(days) < 2:
-        return [{"FSRQ": day, "DWJZ": prices[day]} for day in reversed(days)]
     bonus = {}
     for ex, amount in events or ():
         if days[0] < ex <= days[-1]:
@@ -586,30 +625,128 @@ def official_rows(prices, events, secondary):
         if not _same_price(Decimal(prices[day]), other):
             conflict.add(day)
         elif total is not None:
-            gap[day] = total - other
-    matched, doubtful = _dividend_judgement(days, gap, bonus)
-    rows = []
-    for index in range(len(days) - 1, 0, -1):
+            gap[day] = (total - other, _reading_unit(total))
+    matched, doubtful = _dividend_judgement(days, gap, bonus, table=events is not None)
+    states = {days[0]: "boundary"}
+    for index in range(1, len(days)):
         day, previous = days[index], days[index - 1]
+        if day in conflict or previous in conflict or day in doubtful:
+            states[day] = "dividend"
+        elif events is None or day not in gap or previous not in gap:
+            # 副源这天或前一天没有读数时，主源分红配不上台阶也不算矛盾：台阶可能就藏在缺数里。
+            states[day] = "coverage"
+        elif day in bonus and day not in matched:
+            states[day] = "boundary" if index <= 1 else "dividend"
+        else:
+            states[day] = "boundary" if index <= 1 else "verified"
+    return days, bonus, states
+
+
+def _fact(days, prices, bonus, index):
+    """某个净值日的可核对事实 [净值, 前值日, 前值, 每份分红]，全部是规范化字符串。"""
+    day, previous = days[index], days[index - 1]
+    paid = bonus.get(day)
+    return [prices[day], previous, prices[previous], "0" if paid is None else format(paid, "f")]
+
+
+def official_rows(prices, events, secondary, known=None):
+    """把核过身份的单位净值整理成与普通基金净值接口同形的记录（新 → 旧）。纯函数。
+
+    ``prices`` 为 {净值日: 单位净值}；``events`` 为主源分红 [(除息日, 每份金额)]，无法判断时传
+    None；``secondary`` 为副源 {净值日: (单位净值, 累计净值)}，没有覆盖时传 None；``known`` 为
+    落盘的已核实结论 {净值日: [净值, 前值日, 前值, 每份分红]}。
+
+    - ``DWJZ`` 始终来自主源。``LJJZ`` 留空：上游没有可靠的累计净值，不拿推算值冒充。
+    - ``JZZZL`` 是含息涨幅 = (当日单价 + 当日除息的每份分红) ÷ 前一净值日单价 − 1，只在两处来源都
+      说得通时给出（判据见 ``_judge``）。``FHFCZ`` / ``FHFCBZ`` 与普通基金同义：有值是当日每份现金分红，
+      空串是核实过没有分红，缺键是没有证据。
+    - 涨幅留空的记录带 ``PENDING``：``dividend`` 两处来源对不上，``coverage`` 证据没取全，
+      ``boundary`` 只是被窗口边界挡住。后两种若落盘里同一天的净值、前值日、前值都没变，
+      本次主源分红金额也与落盘一致（分红表不可用时不比），就按落盘结论给出已核实的行；
+      ``dividend`` 的日子不沿用。窗口最早一天没有前值，始终作为最后一行只给单价。
+    只有一个净值日时退回只含单价的记录，由调用方按仅单价处理。
+    """
+    days = sorted(prices)
+    if len(days) < 2:
+        return [{"FSRQ": day, "DWJZ": prices[day]} for day in reversed(days)]
+    days, bonus, states = _judge(prices, events, secondary)
+    rows = []
+    for index in range(len(days) - 1, -1, -1):
+        day, state = days[index], states[days[index]]
         record = {"FSRQ": day, "DWJZ": prices[day], "LJJZ": "", "JZZZL": ""}
-        clean = day not in conflict and previous not in conflict
-        paid = bonus.get(day)
-        disputed = day in doubtful or (paid is not None and day not in matched)
-        verified = (events is not None and clean and not disputed
-                    and index > 1 and day in gap and previous in gap)
-        if not verified:
-            record["PENDING"] = "dividend" if disputed else "coverage"
-        if verified:
-            base = Decimal(prices[previous])
-            growth = ((Decimal(prices[day]) + (paid or 0)) / base - 1) * 100
+        fact = _fact(days, prices, bonus, index) if index else None
+        saved = (known or {}).get(day)
+        if (fact and state in ("coverage", "boundary") and saved is not None and saved[:3] == fact[:3]
+                and (events is None or Decimal(saved[3]) == Decimal(fact[3]))):
+            state, fact = "verified", saved
+        if state == "verified":
+            nav, _base_day, base, paid = fact
+            growth = ((Decimal(nav) + Decimal(paid)) / Decimal(base) - 1) * 100
             record["JZZZL"] = format(growth.quantize(_RATE_PLACES), "f")
-            record["FHFCZ"] = format(paid, "f") if paid is not None else ""
+            record["FHFCZ"] = "" if Decimal(paid) == 0 else paid
             record["FHFCBZ"] = ""
+        else:
+            record["PENDING"] = state
         rows.append(record)
-    if len(days) < _LATEST_ROWS:
-        # 历史不足一个窗口：最早一天没有前值，只给单价，供第二天作基准。
-        rows.append({"FSRQ": days[0], "DWJZ": prices[days[0]], "LJJZ": "", "JZZZL": ""})
     return rows
+
+
+def evidence_after(known, prices, events, secondary):
+    """本次新鲜判断更新后的已核实结论。纯函数，供主流程落盘。
+
+    verified 的日子写入或覆盖，dividend 的日子作废，其余（证据不足、窗口边界）不动；只留最近若干个净值日。
+    """
+    result = dict(known or {})
+    if len(prices) >= 2:
+        days, bonus, states = _judge(prices, events, secondary)
+        for index, day in enumerate(days):
+            if states[day] == "verified":
+                result[day] = _fact(days, prices, bonus, index)
+            elif states[day] == "dividend":
+                result.pop(day, None)
+    return dict(sorted(result.items())[-_EVIDENCE_DAYS:])
+
+
+def _evidence_path(row):
+    return config.DATA_DIR / "hk_mutual" / f"{row['FCODE']}.evidence.json"
+
+
+def _checked_evidence(snap, row):
+    """读盘判据与写入前相同。身份不符或任何一项损坏都按没有落盘处理。"""
+    days = snap.get("days")
+    if snap.get("code") != row["FCODE"] or snap.get("key") != row["HKFCODE"] or not isinstance(days, dict):
+        return {}
+    try:
+        for day, fact in days.items():
+            if not isinstance(fact, list) or len(fact) != 4 or not all(isinstance(v, str) for v in fact):
+                return {}
+            nav, base_day, base, paid = fact
+            if (_nav(nav) != nav or _nav(base) != base or _amount(paid) != paid
+                    or not _day(base_day) < _day(day)):
+                return {}
+    except ValueError:
+        return {}
+    return dict(sorted(days.items()))
+
+
+def _stored_evidence(row):
+    return _checked_evidence(_snapshot(_evidence_path(row)), row)
+
+
+def _update_evidence(row, prices, events, secondary):
+    """主流程在文件锁下读改写，内容没变不写盘。返回更新前的落盘结论供本次沿用。"""
+    path = _evidence_path(row)
+    with config.state_file_lock(path):
+        known = _checked_evidence(_snapshot(path), row)
+        days = evidence_after(known, prices, events, secondary)
+        if days != known:
+            try:
+                config.save_json_file(path, {"ts": time.time(), "code": row["FCODE"], "key": row["HKFCODE"],
+                                             "days": days}, mode=0o600)
+            except OSError as exc:
+                # 写不进去只影响以后的沿用，本次记录照常给出；下次主流程会重新写。
+                logger.warning("互认基金 %s 的已核实结论暂未落盘 (%s)", row["FCODE"], type(exc).__name__)
+    return known
 
 
 def _official(session, row, on_request, *, shadow=False):
@@ -627,7 +764,10 @@ def _official(session, row, on_request, *, shadow=False):
         logger.warning("香港基金同日单位净值不一致 %s %s", row["FCODE"], days[-1])
         raise ValueError("同日单位净值冲突")
     events = dividends(session, row, on_request, refresh=not shadow)
-    return official_rows(prices, None if events is None else [(item[1], item[3]) for item in events], window)
+    events = None if events is None else [(item[1], item[3]) for item in events]
+    # 只有主流程写已核实结论；影子只读，与主流程按同一规则沿用。
+    known = _stored_evidence(row) if shadow else _update_evidence(row, prices, events, window)
+    return official_rows(prices, events, window, known)
 
 
 def latest(session, code, on_request=None):

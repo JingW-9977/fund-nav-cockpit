@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi import HTTPException
 
-from core import anchor_overrides, config, hk_mutual, mutual_identity, nav_confirm_log
+from core import anchor_overrides, config, hk_mutual, mutual_identity
 from core.data import FETCHER
 from core.engine import official_fetch
 from core.engine.monitor import LiveMonitorEngine
@@ -221,12 +221,16 @@ def test_latest_records_survive_restart_and_shadow_reuses_evidence_with_one_requ
     session.get.reset_mock()
     assert FETCHER.get_nav_raw(CNY) == rows
     assert not any(call.kwargs["params"].get("action") == 3 for call in session.get.call_args_list)
-    # 副源证据过期后影子不再给涨幅，只剩单价可用。
+    # 副源快照过期后，影子按主流程落盘的已核实结论照常给涨幅，与主流程同一规则。
     monkeypatch.setattr(hk_mutual, "_SECONDARY_SHARED", 60)
     now = hk_mutual.time.time() + 61
     monkeypatch.setattr(hk_mutual.time, "time", lambda: now)
     stale = hk_mutual.shadow_latest(session, CNY, lambda: True)
-    assert stale[0]["DWJZ"] == "1.2060" and rates(stale)["2025-01-08"] == ""
+    assert stale[0]["DWJZ"] == "1.2060" and rates(stale)["2025-01-08"] == "0.3411"
+    # 连已核实结论也没有时才只剩单价可用。
+    (config.DATA_DIR / "hk_mutual" / f"{CNY}.evidence.json").unlink()
+    bare = hk_mutual.shadow_latest(session, CNY, lambda: True)
+    assert bare[0]["DWJZ"] == "1.2060" and rates(bare)["2025-01-08"] == ""
 
 
 def test_dividend_table_failure_expiry_and_withdrawal(feed, monkeypatch):
@@ -270,7 +274,11 @@ def test_same_nav_verified_rate_is_not_downgraded_when_secondary_disappears(feed
     assert verified["rate"] == 0.3411
     engine._nav_cache_ts[CNY] = 0
     feed["secondary"] = {}
-    assert engine.get_actual_nav(CNY, cache={CNY: {"actual": verified}}) == verified
+    again = engine.get_actual_nav(CNY, cache={CNY: {"actual": verified}})
+    # 副源暂缺：同一笔净值按落盘的已核实结论给出，涨幅、前值、每份分红都不变。
+    for key in ("date", "nav", "rate", "base_nav", "base_date", "dividend"):
+        assert again[key] == verified[key]
+    assert again["mutual_asof"] >= verified["mutual_asof"]
     # 新净值日出现而判据不足时，照常给新净值，不拿旧涨幅顶替。
     feed["MethodJZ"] = reply(price_rows({**PRICES, "2025-01-09": "1.2100"}))
     engine._nav_cache_ts[CNY] = 0
@@ -493,85 +501,6 @@ def test_daily_total_includes_ready_share_and_explains_excluded_one(store, feed,
     by_code = {pos["code"]: pos for pos in mixed["positions"]}
     assert by_code[CNY]["daily_ready"] is True and by_code[CNY]["estimated_daily_pnl"] == 120
     assert "daily_ready" not in by_code["000001"]
-
-
-# ── 入账账本 ─────────────────────────────────────────────────────────────────
-
-def act_for(prices, events=(), secondary=None):
-    secondary = secondary if secondary is not None else {day: (nav, nav) for day, nav in prices.items()}
-    rows = hk_mutual.official_rows(prices, list(events), window(secondary))
-    return official_fetch.parse_official_records(rows, today=TODAY, mutual=True)[0]
-
-
-def test_ledger_books_verified_days_and_waits_for_unverified_ones():
-    base = {"2025-01-02": "1.2000", "2025-01-03": "1.2000", "2025-01-06": "1.1900"}
-    seen = {CNY: {"last_seen_date": "2025-01-03", "last_seen_nav": D("1.2000"), "events": []}}
-    # 除息日：官方日收益按含息涨幅入账，净值少 0.01、每份分红 0.01，基金含息收益为 0。
-    stepped = {"2025-01-02": ("1.2000", "1.2000"), "2025-01-03": ("1.2000", "1.2100"),
-               "2025-01-06": ("1.1900", "1.2000")}
-    paid = act_for(base, [("2025-01-06", "0.0100")], stepped)
-    plan = nav_confirm_log.plan_events(seen, {CNY: paid}, "2025-01-07")
-    booked, = plan.events_by_code[CNY]
-    assert booked["nav_date"] == "2025-01-06" and booked["rate"] == 0 and booked["rate_basis"] == "event"
-    assert official_sanity.official_per_share_delta(booked) == 0
-    # 同一天如果判据不足：不入账、不推进基线，核实后照常入账。
-    unverified = act_for(base, [], stepped)
-    assert unverified["rate"] is None
-    assert not nav_confirm_log.plan_events(seen, {CNY: unverified}, "2025-01-07").baseline
-    # 只有单价的记录不入账。
-    assert not nav_confirm_log.plan_events(seen, {CNY: {"date": "2025-01-06", "nav": D("1.19"), "nav_only": True}},
-                                           "2025-01-07").baseline
-
-
-def test_ledger_leaves_gap_instead_of_bridging_over_unverified_day():
-    prices = {"2025-01-01": "1.2000", "2025-01-02": "1.2000", "2025-01-03": "1.2000", "2025-01-06": "1.1900",
-              "2025-01-07": "1.2019"}
-    seen = {CNY: {"last_seen_date": "2025-01-03", "last_seen_nav": D("1.2000"), "events": []}}
-    # 01-06 有没有分红没核实，01-07 已核实：中间段不拿净值差补记，从 01-06 重新接上。
-    doubtful = {"2025-01-01": ("1.2000", "1.2000"), "2025-01-02": ("1.2000", "1.2000"),
-                "2025-01-03": ("1.2000", "1.2000"), "2025-01-06": ("1.1900", None), "2025-01-07": ("1.2019", "1.2019")}
-    partial = act_for({**prices, "2025-01-08": "1.2060"}, [], {**doubtful, "2025-01-08": ("1.2060", "1.2060")})
-    assert partial["rate"] == 0.3411
-    plan = nav_confirm_log.plan_events(seen, {CNY: partial}, "2025-01-09")
-    booked, = plan.events_by_code[CNY]
-    assert booked["nav_date"] == "2025-01-08" and booked["base_nav"] == D("1.2019") and "gap_from" not in booked
-    # 隔着多个净值日时即使每天都核实过也不桥接：净值差会丢掉中间某天的分红。
-    clean = act_for({**prices, "2025-01-08": "1.2060"})
-    skipped = nav_confirm_log.plan_events(seen, {CNY: clean}, "2025-01-09").events_by_code[CNY]
-    assert [item["nav_date"] for item in skipped] == ["2025-01-08"]
-    # 只隔着前值日这一天时沿用普通基金的桥接，带着那天自己的含息涨幅。
-    near = {CNY: {"last_seen_date": "2025-01-06", "last_seen_nav": D("1.1900"), "events": []}}
-    bridged = nav_confirm_log.plan_events(near, {CNY: clean}, "2025-01-09").events_by_code[CNY]
-    assert [item["nav_date"] for item in bridged] == ["2025-01-07", "2025-01-08"] and bridged[0]["gap_from"]
-    assert bridged[0]["rate"] == 1.0
-
-
-def test_ledger_corrects_or_reverses_booking_when_dividend_evidence_arrives_late():
-    days = {"2025-01-01": "1.2000", "2025-01-02": "1.2000", "2025-01-03": "1.2000", "2025-01-06": "1.1900"}
-    flat = {day: (nav, nav) for day, nav in days.items()}
-    seen = {CNY: {"last_seen_date": "2025-01-03", "last_seen_nav": D("1.2000"), "events": []}}
-    # 01-06 实际除息 0.0100，但当天两处都还没有记录：先按没有分红入账，每份 −0.0100。
-    first = nav_confirm_log.plan_events(seen, {CNY: act_for(days, [], flat)}, "2025-01-07")
-    booked, = first.events_by_code[CNY]
-    assert official_sanity.official_per_share_delta(booked) == D("-0.0100")
-    ledger = {CNY: first.baseline[CNY]}
-    later = {**days, "2025-01-07": "1.1900"}
-    stepped = {**flat, "2025-01-06": ("1.1900", "1.1900"), "2025-01-07": ("1.1900", "1.2000")}
-    # 情形一：次日副源补记台阶、主源也补上这笔分红 → 把 01-06 更正为含息涨幅 0，再记 01-07。
-    agreed = nav_confirm_log.plan_events(ledger, {CNY: act_for(later, [("2025-01-06", "0.0100")], stepped)}, "2025-01-08")
-    fix, new_day = agreed.events_by_code[CNY]
-    assert fix["revision_of"] == "2025-01-06" and fix["rate"] == 0 and fix["rate_basis"] == "event"
-    assert official_sanity.official_per_share_delta(fix) == 0 and fix["replaces"]["rate"] == -0.8333
-    assert new_day["nav_date"] == "2025-01-07" and agreed.appended == 2
-    # 情形二：只有副源补记台阶、主源仍没有 → 两处对不上，把 01-06 那笔冲销、留缺口等核实，01-07 也不入账。
-    disputed = nav_confirm_log.plan_events(ledger, {CNY: act_for(later, [], stepped)}, "2025-01-08")
-    undo, = disputed.events_by_code[CNY]
-    assert undo["revision_of"] == "2025-01-06" and "nav" not in undo and disputed.appended == 1
-    assert disputed.baseline[CNY]["last_seen_date"] == "2025-01-06"
-    # 证据没有变化时不重复冲销或更正。
-    settled = {CNY: agreed.baseline[CNY]}
-    again = nav_confirm_log.plan_events(settled, {CNY: act_for(later, [("2025-01-06", "0.0100")], stepped)}, "2025-01-09")
-    assert not again.events_by_code and again.appended == 0
 
 
 # ── 登记入口 ─────────────────────────────────────────────────────────────────

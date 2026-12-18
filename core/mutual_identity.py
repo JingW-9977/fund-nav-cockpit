@@ -12,6 +12,12 @@ from core.timeutil import today_bjt
 # 只有单价的记录仍用 nav_only；两者都没有的旧缓存一律不采信。
 OFFICIAL_SOURCE_KEY = "official_source"
 OFFICIAL_SOURCE = "hk_mutual"
+# 完整官方记录整理出的内部键：逐日证据（窗口里每个净值日的事实与核实状态）与整理时间。
+# 两者只供入账账本内部核对，公开 payload 剥离。
+MUTUAL_DAYS_KEY = "mutual_days"
+MUTUAL_ASOF_KEY = "mutual_asof"
+# 最新一天已核实时的每份现金分红字符串（没有分红为 "0"），供单份日收益直接加回。
+OFFICIAL_DIVIDEND_KEY = "dividend"
 
 HEDGE_HEDGED = "hedged"
 HEDGE_UNHEDGED = "unhedged"
