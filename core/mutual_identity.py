@@ -93,10 +93,21 @@ def _day(value):
     return value
 
 
+_NAV_NOISE = Decimal("0.000000001")
+
+
 def _nav(value):
     raw = str(value)
-    if not re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,10})?", raw) or Decimal(raw) <= 0:
+    if not re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,20})?", raw) or Decimal(raw) <= 0:
         raise ValueError("单位净值无效")
+    if len(raw.partition(".")[2]) > 10:
+        # 上游偶尔把 0.9501 给成 0.95009999999999994 这类二进制浮点尾巴。只在它离六位小数的
+        # 整值不到十亿分之一时还原，其余超长小数仍判无效，不替上游猜价格。
+        exact = Decimal(raw)
+        rounded = exact.quantize(Decimal("0.000001"))
+        if rounded <= 0 or abs(exact - rounded) > _NAV_NOISE:
+            raise ValueError("单位净值无效")
+        return format(rounded.normalize(), "f")
     return raw
 
 

@@ -166,6 +166,20 @@ def test_unverified_latest_day_has_price_but_no_baseline():
     assert mutual_identity.price_only(CNY, legacy) and not mutual_identity.price_only("990001", legacy)
 
 
+def test_float_tail_in_upstream_price_is_restored_but_other_long_decimals_rejected(feed):
+    assert mutual_identity._nav("0.95009999999999994") == "0.9501"
+    assert mutual_identity._nav("1.5876999999999999") == "1.5877"
+    assert mutual_identity._nav("12.300000000000001") == "12.3"
+    assert mutual_identity._nav("1.2345") == "1.2345"
+    for bad in ("0.95012345678912345", "0.00000000000000001", "1e-5", "-1.2", "0", "NaN"):
+        with pytest.raises(ValueError):
+            mutual_identity._nav(bad)
+    # 历史里夹着一行浮点尾巴：整段历史照常可用，不因一行而全部拒收。
+    feed["MethodJZ"] = reply(price_rows({**PRICES, "2025-01-02": "1.2000000000000002"}))
+    prices, stale = hk_mutual.history(FETCHER.mutual_session, CNY)
+    assert not stale and prices["2025-01-02"] == "1.2" and len(prices) == len(PRICES)
+
+
 # ── 取数、落盘与重启 ─────────────────────────────────────────────────────────
 
 def test_latest_records_survive_restart_and_shadow_reuses_evidence_with_one_request(feed, monkeypatch):
