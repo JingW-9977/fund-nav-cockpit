@@ -1,5 +1,5 @@
 import type { Position } from '../../../api/types'
-import { dirClass, estStampShort, fmtDate, fmtMoney, fmtPct, quotePresentation, srcShort, toNum } from '../../../format'
+import { dirClass, estStampShort, fmtDate, fmtMoney, fmtNav, fmtPct, quotePresentation, srcShort, toNum } from '../../../format'
 import { abnormalRowBadge, deriveRowStatus } from '../rowStatus'
 import { clearedPreviewNote, clearedPreviewText, clearedPreviewTitle, dailyPnlTagClass, dailyPnlTooltip, displayDailyPnl, formatDateSpan, holdingPnlRate, isNotableDailyPnlError, pnlAmount, signed } from '../utils'
 import type { FundsRow } from '../types'
@@ -99,7 +99,11 @@ export default function FundsMobileList({ sorted, posMap, mask, onSelect, onOpen
             <Estimate className={`mrow-estimate${canOpenPnl ? ' tag-btn' : ''}`} type={canOpenPnl ? 'button' : undefined}
               title={`${pos ? dailyPnlTooltip(pos) : `${quote.rateLabel} ${fmtPct(rate)} · 来源 ${src || '未知'}`}；数据时间 ${stamp || '未知'}`}
               onClick={canOpenPnl ? (e) => { e.stopPropagation(); onOpenDailyPnl?.(f) } : undefined}>
-              {pos ? <>
+              {f.actual?.nav_only ? <>
+                <span className="mrow-caption">单位净值</span>
+                <strong className="mrow-rate">{fmtNav(f.actual.nav)}</strong>
+                <small className="mrow-time">{watchStampLabel(stamp, f.effective_date)}</small>
+              </> : pos ? <>
                 {/* 最近确认 / 待披露的金额不属于今日，所属净值日紧跟在标题后(标题过长时先省略标题、日期不丢)。 */}
                 <span className={`mrow-caption${td.kind ? ` ${dailyPnlTagClass(td)}` : ''}`}>
                   <span className="mrow-caption-label">{td.echo ? td.label : td.kind === 'estimated' ? (td.label === '锁定' ? '锁定预估' : '当日预估') : td.kind === 'official' ? '今日确认' : td.kind ? td.label : '当日收益'}</span>

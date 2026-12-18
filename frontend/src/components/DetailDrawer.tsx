@@ -8,7 +8,7 @@ import DrawerActions from './detail-drawer/DrawerActions'
 import HistoryList from './detail-drawer/HistoryList'
 import ErrorBoundary from './ErrorBoundary'
 import { useDialogA11y, useEscapeStack, useBodyScrollLock } from './useDialog'
-import { dirClass, fmtNav, fmtPct, quotePresentation, toNum } from '../format'
+import { dirClass, fmtNav, fmtPct, isMutualFund, quotePresentation, toNum } from '../format'
 import { displayDailyPnl, officialNavOf } from '../pages/funds/utils'
 
 type DrawerTab = 'chart' | 'hold' | 'mine'
@@ -49,7 +49,9 @@ interface Props {
 export default function DetailDrawer({ fund, position, holdingUnavailable, onRetry, costReview, pendingDeleteNote = null, onClose, onChanged, onDeleted, refreshVersion = 0, fundsRevision = null, initialTab = 'auto', groups, bookedDate }: Props) {
   // v1.6.14 P0 #5 / codex P0 #1:默认 tab 持仓→「我的收益」、自选→「业绩走势」= 'auto'(详情入口缺省)。
   //   卡片「走势」显式传 'chart' → 即便持仓也直达业绩走势(不被 auto 改写);「重仓」传 'hold' 同理。
-  const [dtab, setDtab] = useState<DrawerTab>(() => (initialTab === 'auto' ? (position ? 'mine' : 'chart') : initialTab))
+  const mutual = !!fund && isMutualFund(fund.code)
+  const preferredTab = mutual && initialTab === 'hold' ? 'chart' : initialTab
+  const [dtab, setDtab] = useState<DrawerTab>(() => (preferredTab === 'auto' ? (position ? 'mine' : 'chart') : preferredTab))
   // v1.6.37-C4:lazy mount + 保留 —— 已点过的 tab 不 unmount,只 display 切换,
   // 切回 instant 不闪。原方案每次切 tab 都 unmount/remount,NavChart useEffect 入口
   // setPayload(null) 把图清掉再发请求,用户体感「业绩走势」每次点都闪一下。
@@ -72,9 +74,9 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
   useEffect(() => {
     if (prevInitial.current !== initialTab) {
       prevInitial.current = initialTab
-      setDtab(initialTab === 'auto' ? (position ? 'mine' : 'chart') : initialTab)
+      setDtab(preferredTab === 'auto' ? (position ? 'mine' : 'chart') : preferredTab)
     }
-  }, [initialTab, position])
+  }, [initialTab, position, preferredTab])
   // v1.6.17:与 Modal 对齐 —— Esc 关闭 + focus trap + 关闭后 restore 焦点。
   // 此前最高频浮层(详情抽屉)独缺这套(只有点 scrim / × 能关),与 Modal /
   // MarketIndexSettingsDrawer 不一致。useDialog 基建已就绪。
@@ -119,6 +121,14 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
             <p role="alert">持仓数据暂时无法获取，当前持仓状态未知。</p>
             <button type="button" className="btn" onClick={onRetry}>重新加载持仓</button>
           </div>
+        ) : mutual ? (
+          <div className="drawer-hero">
+            <div>
+              <div className="hero-label">人民币单位净值 · {fund.actual?.date ?? '待公布'}</div>
+              <div className="hero-rate">{fmtNav(fund.actual?.nav)}</div>
+            </div>
+            <div className="hero-meta">香港互认基金 · 无盘中估值</div>
+          </div>
         ) : (
         <div className="drawer-hero">
           <div>
@@ -144,8 +154,8 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
             不再首屏压一大段候选源/误差(移动端尤其压迫)。 */}
         <div className="dt-tabs">
           <button className={dtab === 'mine' ? 'dt-tab on' : 'dt-tab'} aria-pressed={dtab === 'mine'} onClick={() => setDtab('mine')}>我的收益</button>
-          <button className={dtab === 'chart' ? 'dt-tab on' : 'dt-tab'} aria-pressed={dtab === 'chart'} onClick={() => setDtab('chart')}>业绩走势</button>
-          <button className={dtab === 'hold' ? 'dt-tab on' : 'dt-tab'} aria-pressed={dtab === 'hold'} onClick={() => setDtab('hold')}>前十重仓</button>
+          <button className={dtab === 'chart' ? 'dt-tab on' : 'dt-tab'} aria-pressed={dtab === 'chart'} onClick={() => setDtab('chart')}>{mutual ? '净值走势' : '业绩走势'}</button>
+          {!mutual && <button className={dtab === 'hold' ? 'dt-tab on' : 'dt-tab'} aria-pressed={dtab === 'hold'} onClick={() => setDtab('hold')}>前十重仓</button>}
         </div>
         {/* v1.6.18:tab 面板包 ErrorBoundary —— NavChart / 重仓 / 收益任一渲染崩了只换
             该面板的降级 UI,不拖垮整页。ErrorBoundary 自带「重试」按钮(用户主动 reset)。
@@ -177,12 +187,12 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
         </div>
 
         {/* "估值误差"(误差概况 / 最近记录 / 风险提示)默认折叠 */}
-        <details className="dt-explain" open={openSection === 'estimate'} onToggle={toggleSection('estimate')}>
+        {!mutual && <details className="dt-explain" open={openSection === 'estimate'} onToggle={toggleSection('estimate')}>
           <summary className="dt-explain-sum">估值误差</summary>
           <ErrorBoundary label="估值误差">
             {openSection === 'estimate' ? <EstimateDecisionSection key={fund.code} fund={fund} refreshVersion={refreshVersion} visiblePnlTime={visiblePnlTime} /> : null}
           </ErrorBoundary>
-        </details>
+        </details>}
 
         {/* v1.6.37:本基金交易流水(buy / sell / ⏳ 待结算赎回),默认折叠;
             首次展开才挂载，之后保留缓存；仅本基金交易变动触发重拉。 */}

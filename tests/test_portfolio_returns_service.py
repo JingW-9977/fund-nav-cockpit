@@ -1095,3 +1095,30 @@ def test_bootstrap_route_maps_unreadable_identity_to_503(monkeypatch):
     with pytest.raises(HTTPException) as exc_info:
         api_routes.api_portfolio_returns_bootstrap(user="tester", store=STORE)
     assert exc_info.value.status_code == 503
+
+
+def test_nav_only_count_by_scope_preserves_returns_including_bootstrap(monkeypatch):
+    nav = _nav((DAY_1, 1, {}), (DAY_2, D("1.10"), {}))
+    funds = [_fund(market_group="海外")]
+    positions = {"positions": [_position()], "total_rate": 10.0}
+    _patch_inputs(monkeypatch, funds, {"000001": nav}, positions)
+    expected = service.get_portfolio_returns_payloads(days=7, store=STORE)
+    funds.append(_fund("968998", shares="10000", market_group="海外"))
+    positions["positions"].append(_position("968998", total_cost="10000"))
+    service._returns_cache_clear()
+    batch = service.get_portfolio_returns_payloads(days=7, store=STORE)
+    records = [{"FSRQ": point.day.isoformat(), "DWJZ": str(point.nav)} for point in nav.points]
+
+    def fetch_records(selected, *args, **kwargs):
+        assert [f["code"] for f in selected] == ["000001"]
+        return {"000001": records}, []
+
+    monkeypatch.setattr(service, "_fetch_nav_records", fetch_records)
+    boot = service.get_portfolio_returns_bootstrap(store=STORE, positions_data=positions)
+    for scope in (SCOPE_ALL, SCOPE_A_SHARE, SCOPE_OVERSEAS):
+        count = int(scope != SCOPE_A_SHARE)
+        assert batch[scope]["nav_only_excluded_count"] == count
+        assert batch[scope]["points"] == expected[scope]["points"]
+        assert batch[scope]["preview"] == expected[scope]["preview"]
+        assert batch[scope]["summary"]["period_return"] == expected[scope]["summary"]["period_return"]
+        assert all(scoped[scope]["nav_only_excluded_count"] == count for scoped in boot["ranges"].values())

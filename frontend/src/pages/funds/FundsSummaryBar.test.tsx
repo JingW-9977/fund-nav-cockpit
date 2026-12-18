@@ -590,3 +590,10 @@ describe('v1.15.3 待处理(结算失败)在途单列', () => {
     expect(screen.queryByTestId('asset-failed-pending')).toBeNull()
   })
 })
+
+it('即使没有可合计的持有收益，也在首页和明细标出分红待核对', () => {
+  renderBar({ summary: baseSummary({ total_rate: null, holding_pnl_count: 0 }),
+    posMap: { '968998': { code: '968998', pnl_method: 'unavailable', official_nav_date: '2026-07-21' } as Position } })
+  expect(screen.getByText('1 只分红待核对，未计入')).toBeTruthy()
+  expect(within(openSummaryDetails()).getByText('1 只分红待核对，未计入')).toBeTruthy()
+})

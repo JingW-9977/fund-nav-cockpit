@@ -14,7 +14,7 @@ from pathlib import Path
 # 先把它插进 sys.path[0] 才能 from core/web import(其余 scripts/*.py 同模式)。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from core import anchor_overrides, config, cost_order, dca_plan, dca_records, purchase_fee, quant_cache_store  # noqa: E402
+from core import anchor_overrides, config, cost_order, dca_plan, dca_records, hk_mutual, purchase_fee, quant_cache_store  # noqa: E402
 from core.config import DEFAULT_BUY_FEE_RATE  # noqa: E402
 from core.migrate_multi_user import ensure_multi_user_layout  # noqa: E402
 from core.user_store import iter_user_stores  # noqa: E402
@@ -468,6 +468,8 @@ def compute_planned(item, nav_records, fee_rate=_FEE, today_str=None, anchor=Non
         return {"anchor_only": False, "planned": [], "pending": [], "new_last": last, "need_opening": False,
                 "gap": False, "invalid": why}
 
+    if hk_mutual.is_mutual(item.get("code")):
+        return _invalid("香港互认基金暂未接入定投记账，保留原计划和进度")
     if cost_order.review_invalid(item):
         return _invalid("成本核对记录异常，保留原记录和定投进度")
     prev, prev_bad = _prev_segments(item)
@@ -667,6 +669,8 @@ def _process_user(store, args) -> int:
     # v1.14.3:计划已清除但还有旧计划段(dca_prev)没补完的行也要处理
     dca_items = [item for item in addressable_rows(fund_list)
                  if (item.get("dca") or item.get("dca_prev")) and (not args.code or canonical_code(item) == args.code)]
+    unsupported = [canonical_code(item) for item in dca_items if hk_mutual.is_mutual(canonical_code(item))]
+    dca_items = [item for item in dca_items if not hk_mutual.is_mutual(canonical_code(item))]
     anchors = _effective_anchors(dca_items) if dca_items else {}
     plans = {}   # code -> (item_snapshot_for_report, nav_records, report_result)
 
@@ -730,12 +734,16 @@ def _process_user(store, args) -> int:
     print(f"定投对账 {'EXECUTE' if args.execute else 'DRY-RUN'} · 截至 {today_str}")
     print("=" * 70)
     # 脏数据跳过必须**可见**:静默跳过 = 用户某天发现定投没记上却查不到原因。
+    for code in unsupported:
+        print(f"[{code}] 香港互认基金暂未接入定投记账，已跳过，保留计划与进度。")
     for bad_code, why in skipped_dirty:
         print(f"[{bad_code}] ⚠ {why} —— 跳过本轮(不生成 / 不推进游标;修好该行后下次自动补上)")
     for code, why in failed.items():
         if why == "取净值失败":
             print(f"[{code}] ⚠ 取净值失败 —— 跳过本轮(不生成 / 不推进游标;下次自动补上)")
     if not plans:
+        if unsupported and not failed:
+            return 0
         print("没有设了定投的基金(或 --code 未命中)。" if not failed else "本轮没有可处理的定投基金。")
         return 1 if failed else 0
     total_buys = 0

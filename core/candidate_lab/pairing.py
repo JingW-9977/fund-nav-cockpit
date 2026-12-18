@@ -16,6 +16,7 @@ from __future__ import annotations
 from datetime import date
 
 from core.candidate_lab import contract, models
+from core.mutual_identity import actual_of, is_mutual
 from core.valuation import champion_model, official_sanity, official_window
 
 LABEL_PAIRED = "error_history"
@@ -41,7 +42,7 @@ def iso_day(value) -> str:
 
 def _entries(cache):
     for code, entry in (cache or {}).items():
-        if not str(code).startswith("_") and isinstance(entry, dict):
+        if not is_mutual(code) and not str(code).startswith("_") and isinstance(entry, dict):
             yield str(code), entry
 
 
@@ -75,7 +76,7 @@ def latest_official(cache: dict) -> dict:
     out = {}
     for code, entry in _entries(cache):
         per = {}
-        actual = entry.get("actual")
+        actual = actual_of(entry, code)
         latest = official_window.compact_ymd(actual.get("date")) if isinstance(actual, dict) else ""
         # 最新日核对净值差。滚入历史后，仅隔离同日同值的拒绝记录，允许上游更正。
         rejected = entry.get("official_rate_rejected")

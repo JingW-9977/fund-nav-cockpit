@@ -120,12 +120,13 @@ export default function SummaryView({ rows, posMap, watchMeta, groups, marketGro
               >持有收益<span className="official-suffix">（官方）</span></div>
               {/* v1.12.16 #12:持仓全部缺可用持有收益显示「—」(不按 0、不走脱敏占位);部分缺失标「部分确认」。 */}
               {s.pnlAmt === null ? (
-                <div className="muted" title={pnlCoverageTitle(s)}>—</div>
+                <div className="muted" title={pnlCoverageTitle(s)}>—{s.mutualPendingCount > 0 ? <> <span className="tag tag-pending sum-pnl-partial">{s.mutualPendingCount} 只分红待核对，未计入</span></> : null}</div>
               ) : (
                 <div className={dirClass(s.pnlAmt)}>
                   {mm(signed(s.pnlAmt))}
                   {s.pnlPct != null ? <span className="sum-pct">{fmtPct(s.pnlPct)}</span> : null}
-                  {s.pnlMissingCount > 0 ? <span className="tag tag-pending sum-pnl-partial" title={pnlCoverageTitle(s)}>部分确认</span> : null}
+                  {s.mutualPendingCount > 0 ? <span className="tag tag-pending sum-pnl-partial">{s.mutualPendingCount} 只分红待核对，未计入</span> : null}
+                  {s.pnlMissingCount > s.mutualPendingCount ? <span className="tag tag-pending sum-pnl-partial" title={pnlCoverageTitle(s)}>部分确认</span> : null}
                 </div>
               )}
             </div>
@@ -133,14 +134,14 @@ export default function SummaryView({ rows, posMap, watchMeta, groups, marketGro
               <div className="sum-cell">
                 <div
                   className="sum-k"
-                  title={`${s.todayTitle ?? ''}；该分组收益占组合总成本${s.todayDate ? `；估值目标日 ${s.todayDate}` : ''}`}
+                  title={`${s.todayTitle ?? ''}；该分组收益占参与今日收益的持仓成本${s.todayDate ? `；估值目标日 ${s.todayDate}` : ''}`}
                 >{s.todayLabel}</div>
                 {s.todayAmt == null ? (
-                  <div className="muted" title={s.todayKind === 'preview' ? '当前分组今日预估缺失' : s.todayKind === 'booked' ? '暂无入账(账本冷启动 / 等净值披露)' : '暂无今日估值(休市 / 盘前 / 等净值公布)'}>--</div>
+                  <div className="muted" title={s.navOnlyCount && !s.todayMissingCount ? '互认基金暂不计算今日收益' : s.todayKind === 'preview' ? '当前分组今日预估缺失' : s.todayKind === 'booked' ? '暂无入账(账本冷启动 / 等净值披露)' : '暂无今日估值(休市 / 盘前 / 等净值公布)'}>--</div>
                 ) : (
                   <div className={dirClass(s.todayAmt)}>
                     {mm(signed(s.todayAmt))}
-                    {s.todayPct != null ? <span className="sum-pct" title="对组合贡献：该分组今日收益 ÷ 组合总成本">{fmtPct(s.todayPct)}</span> : null}
+                    {s.todayPct != null ? <span className="sum-pct" title="对组合贡献：该分组今日收益 ÷ 参与今日收益的持仓成本">{fmtPct(s.todayPct)}</span> : null}
                     {todayCoverageTitle(s) ? <span className="tag tag-pending sum-pnl-partial" title={todayCoverageTitle(s)}>部分</span> : null}
                   </div>
                 )}

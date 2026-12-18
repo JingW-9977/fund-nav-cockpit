@@ -912,3 +912,19 @@ class TestBondMeanEstimate:
         baseline = outcome(self._row(est_source="官方"))  # 同一行不是均值来源 = 慢披露原规则
         assert with_mean[:2] == ("echo_official", "2026-10-14")
         assert with_mean == baseline
+
+
+@pytest.mark.parametrize("bad_actual", ["junk", ["x"], 5])
+def test_cleared_ordinary_fund_ignores_malformed_actual(monkeypatch, bad_actual):
+    from web import fund_ops
+
+    monkeypatch.setattr(fund_ops, "now_bjt", lambda: datetime(2026, 7, 22, 14, tzinfo=BJT))
+    code = "990001"
+    item = {"code": code, "name": "示例普通", "shares": "0", "total_cost": "0",
+            "history": [{"type": "sell", "date": "2026-07-22", "shares": "100", "nav": "1.25"}]}
+    result = fund_ops._build_positions_from_cache(
+        {code: {"actual": bad_actual}}, [item], {"results": [], "_nav_log_view": {}},
+    )
+    position, = result["positions"]
+    assert position["cleared_today"] and position["code"] == code
+    assert position["official_daily_pnl"] is None and position["preview_daily_pnl"] is None

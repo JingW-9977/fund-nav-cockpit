@@ -1,4 +1,4 @@
-import { isQdiiAlphaRisk } from '../../format'
+import { isMutualFund, isQdiiAlphaRisk } from '../../format'
 import { isDataMissing } from './rowStatus'
 import type { Position } from '../../api/types'
 import { groupFromMarketTab, isMarketTab, marketGroupOf } from './market'
@@ -58,7 +58,7 @@ export function filterFundsRows(rows: FundsRow[], o: FilterOptions): FundsRow[] 
       if (o.riskFilter === 'qdii' && !isQdiiAlphaRisk(f)) return false
     }
     if (o.pnlQualityFilter) {
-      if (!isHeldReal) return false  // 非持仓基金 / 虚拟清仓行不属于任何档
+      if (!isHeldReal || isMutualFund(f.code)) return false  // 非持仓基金 / 虚拟清仓行不属于任何档
       const est = pos!.estimated_daily_pnl_status
       const off = pos!.official_daily_pnl_status
       // v1.6.58:'locked' 严格指 locked_intraday(今日盘中冻结)。echo_official(昨日同源)

@@ -18,6 +18,7 @@ for _path in (ROOT, ROOT / "scripts"):
 
 import candidate_lab as base  # noqa: E402  (同目录的记账台入口:取数与读缓存的公共函数)
 from core import config as core_config  # noqa: E402
+from core.mutual_identity import is_mutual  # noqa: E402
 from core.candidate_lab import overseas, universe  # noqa: E402
 from core.candidate_lab.chainlog import format_ts, parse_ts  # noqa: E402
 from core.candidate_lab.store import LabStore  # noqa: E402
@@ -469,6 +470,8 @@ def _refresh(args, *, clock, session, sleep) -> int:
         _emit({**summary, "result": "dry_run", "would_fetch": picked[:20]})
         return EXIT_OK
     try:
+        # 仅单价份额不参与刷新或统计，已累积的资料保留原样。
+        funds.update({k: v for k, v in payload["funds"].items() if is_mutual(k)})
         profile_store.write_payload({"schema": profile_store.SCHEMA, "updated_at": format_ts(now),
                                      "rules": profile.RULES_VERSION, "funds": funds}, path)
     except OSError as exc:

@@ -1,5 +1,5 @@
 import type { Position, ValuationFund } from '../../../api/types'
-import { toNum } from '../../../format'
+import { isMutualFund, toNum } from '../../../format'
 import type { WatchMeta } from '../types'
 import { displayPreviewPnl, formatDateSpan, summableHoldingPnl } from '../utils'
 
@@ -26,6 +26,8 @@ export interface GroupStat {
   pnlPct: number | null
   /** 缺可用持有收益的当前持仓只数：持仓行算不出(缺值 / 后端标 unavailable)，或份额 > 0 却没有持仓行
    *  (从未取到官方净值时后端持仓与估值都跳过它，见 heldCodes)。>0 且 pnlAmt 非 null 即「部分确认」。 */
+  navOnlyCount: number
+  mutualPendingCount: number
   pnlMissingCount: number
   todayAmt: number | null
   todayPct: number | null
@@ -79,7 +81,10 @@ export function holdingCoverage(posMap: Record<string, Position>, watchMeta: Rec
 }
 
 /** v1.12.16 #12:持有收益缺失 / 部分确认的悬停说明(汇总页卡片与市场上下文条共用)。 */
-export function pnlCoverageTitle(s: Pick<GroupStat, 'pnlAmt' | 'pnlMissingCount'>): string | undefined {
+export function pnlCoverageTitle(s: Pick<GroupStat, 'pnlAmt' | 'pnlMissingCount'> & { mutualPendingCount?: number }): string | undefined {
+  if (s.mutualPendingCount && s.mutualPendingCount === s.pnlMissingCount) {
+    return `${s.mutualPendingCount} 只互认基金实收分红待核对，市值已计入，持有收益暂未计入`
+  }
   if (s.pnlAmt === null) return '持仓暂无可用持有收益(缺官方净值或持仓成本资料)'
   if (s.pnlMissingCount > 0) {
     return `${s.pnlMissingCount} 只持仓暂无可用持有收益(缺官方净值或持仓成本资料)，金额与收益率只含其余已确认持仓`
@@ -146,15 +151,17 @@ export function computeStat(
   // useBooked 在求和分支与 todayKind 保持同源。booked 字段只在账本有入账日时才挂(冷启动不挂)。
   const hasBookedField = funds.some((f) => {
     const p = posMap[f.code]
-    return !!p && !p.cleared_today && p.booked_daily_pnl !== undefined
+    return !isMutualFund(f.code) && !!p && !p.cleared_today && p.booked_daily_pnl !== undefined
   })
   const useBooked = bookedIsToday && hasBookedField
   const hasBookingPreview = funds.some((f) => {
     const p = posMap[f.code]
-    return !!p?.booking_preview && !p.cleared_today
+    return !isMutualFund(f.code) && !!p?.booking_preview && !p.cleared_today
   })
-  // 百分比分母统一用当前组合总成本；卡片金额仍只含该卡已有值，因此该比率表达
-  // “该市场/分组收益对组合总成本的贡献”，可跨卡相加，不是卡内收益率。
+  // 百分比分母统一用参与今日收益的组合成本；卡片金额仍只含该卡已有值，因此该比率表达
+  // “该市场/分组收益对参与组合成本的贡献”，可跨卡相加，不是卡内收益率。
+  let navOnlyCount = [...heldWithoutRow].filter((code) => isMutualFund(code)).length
+  let mutualPendingCount = 0
   let todayAmt = 0, todayBase = 0, hasToday = false, todayMissingCount = 0
   let todayGain = 0, todayLoss = 0, todayGainCount = 0, todayLossCount = 0
   const addToday = (value: number, positionCost: number) => {
@@ -164,7 +171,7 @@ export function computeStat(
     if (value > 0) { todayGain += value; todayGainCount++ } else if (value < 0) { todayLoss += value; todayLossCount++ }
   }
   for (const f of funds) {
-    const er = toNum(f.est_rate)
+    const er = isMutualFund(f.code) ? null : toNum(f.est_rate)
     if (er !== null && er > 0) up++
     else if (er !== null && er < 0) down++
     const p = posMap[f.code]
@@ -181,12 +188,17 @@ export function computeStat(
       const holdingPnl = summableHoldingPnl(p)
       if (holdingPnl === null) {
         pnlMissingCount++
+        if (isMutualFund(f.code)) mutualPendingCount++
       } else {
         confirmedPnl += holdingPnl
         pnlCost += positionCost
         pnlCount++
       }
-      officialDates.push(p.official_nav_date)
+      if (holdingPnl !== null || !isMutualFund(f.code)) officialDates.push(p.official_nav_date)
+      if (isMutualFund(f.code)) {
+        navOnlyCount++
+        continue
+      }
       if (useBooked) {
         const b = p.booked_daily_pnl
         todayDates.push(...(p.booked_nav_dates ?? []))
@@ -203,7 +215,7 @@ export function computeStat(
     }
   }
   pnlMissingCount += heldWithoutRow.size
-  todayMissingCount += heldWithoutRow.size
+  todayMissingCount += [...heldWithoutRow].filter((code) => !isMutualFund(code)).length
   const pnlAmt = pnlCount > 0 || pnlMissingCount === 0 ? confirmedPnl : null
   const todayKind = useBooked ? 'booked' : 'preview'
   const copy = useBooked
@@ -220,7 +232,7 @@ export function computeStat(
     unpricedCount: heldWithoutRow.size,
     pnlAmt,
     pnlPct: pnlAmt !== null && pnlCost > 0 ? (pnlAmt / pnlCost) * 100 : null,
-    pnlMissingCount,
+    pnlMissingCount, mutualPendingCount, navOnlyCount,
     todayAmt: todayValue,
     todayMissingCount,
     todayPct: hasToday && todayDenominator !== null && todayDenominator > 0
@@ -228,7 +240,7 @@ export function computeStat(
     todayGain, todayLoss, todayGainCount, todayLossCount,
     todayKind,
     todayLabel: copy.label,
-    todayTitle: copy.title,
+    todayTitle: navOnlyCount ? `${copy.title}，未纳入 ${navOnlyCount} 只互认基金` : copy.title,
     officialDate: formatDateSpan(officialDates),
     todayDate: formatDateSpan(todayDates),
   }

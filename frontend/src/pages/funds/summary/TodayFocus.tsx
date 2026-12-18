@@ -1,6 +1,6 @@
 import type { PortfolioSummary, Position } from '../../../api/types'
 import { bjtDateDaysAgo } from '../../../businessDate'
-import { dirClass, fmtPct, toNum } from '../../../format'
+import { isMutualFund, dirClass, fmtPct, toNum } from '../../../format'
 import { maskMoney } from '../../../components/MaskContext'
 import InfoTip from '../../../components/InfoTip'
 import { PREVIEW_FILTER_KEYS, previewCounts, previewStatusFor } from '../../../previewStatus'
@@ -37,10 +37,10 @@ export default function TodayFocus({ summary, rows, posMap, watchMeta, mask, onP
   const rate = toNum(view.kind === 'preview' ? (summary.booking_preview ? summary.booking_preview.pct : summary.preview_daily_pnl_pct) : summary.booked_daily_pnl_pct)
   // 市场是否出现只由真持仓行决定(与市场卡同口径)；只数另含份额 > 0 却还没有持仓行的持仓。
   const markets = MARKET_ORDER.flatMap((market) => {
-    const held = rows.filter((row) => posMap[row.code] && !posMap[row.code].cleared_today && marketGroupOf(row, watchMeta) === market)
+    const held = rows.filter((row) => !isMutualFund(row.code) && posMap[row.code] && !posMap[row.code].cleared_today && marketGroupOf(row, watchMeta) === market)
     if (held.length === 0) return []
-    return [computeStat(market, market, held, posMap, isBookedToday(summary), toNum(summary.total_cost),
-      heldCodesOf(watchMeta, (meta) => meta.market_group === market))]
+    return [computeStat(market, market, held, posMap, isBookedToday(summary), toNum(summary.daily_cost ?? summary.total_cost),
+      heldCodesOf(watchMeta, (meta) => meta.market_group === market).filter((code) => !isMutualFund(code)))]
   })
   // 盈亏金额条(v1.12.39，参考同花顺涨跌条)：下方各市场行同一批持仓、同一口径的逐只今日金额按正负分两边，
   // 左绿 = 亏的合计、右红 = 赚的合计，条长按金额；0 与缺值两边都不计。没有任何今日金额时不画。
@@ -56,10 +56,13 @@ export default function TodayFocus({ summary, rows, posMap, watchMeta, mask, onP
   // 与资产条「持仓数据状态」的计数区分开。
   const counts = previewCounts(summary)
   const statusInfo = previewStatusFor(summary)
+  const excluded = heldCodesOf(watchMeta, () => true).filter((code) => isMutualFund(code)).length
+  const costLabel = excluded ? '参与今日收益的持仓成本' : '组合总成本'
   const focusInfo = `${view.mainTitle}；${MARKET_ROWS_SCOPE}`
   const statuses = PREVIEW_FILTER_KEYS.filter((key) => counts[key] > 0)
   return (
     <section className="today-focus" aria-label="今日收益概览" data-testid="today-focus">
+      {excluded > 0 ? <div className="form-note">今日收益及其成本基数未纳入 {excluded} 只互认基金</div> : null}
       {/* v1.13.3 按改版稿：标题 + ⓘ 在左，来源胶囊在右，截至时间在胶囊下方右对齐。 */}
       <div className="today-focus-head">
         <span className="today-focus-title">
@@ -80,7 +83,7 @@ export default function TodayFocus({ summary, rows, posMap, watchMeta, mask, onP
       </div>
       <div className="today-focus-value" title={view.mainValueTitle}>
         <strong className={dirClass(view.mainValue)}>{view.mainValue === null ? '—' : mm(signed(view.mainValue))}</strong>
-        {rate !== null ? <span className={dirClass(rate)} title="占组合总成本">{fmtPct(rate)}</span> : null}
+        {rate !== null ? <span className={dirClass(rate)} title={`占${costLabel}`}>{fmtPct(rate)}</span> : null}
       </div>
 
       {view.kind !== 'preview' && preview !== null ? (
@@ -109,7 +112,7 @@ export default function TodayFocus({ summary, rows, posMap, watchMeta, mask, onP
               已清仓基金延迟入账的收益，且各行分别四舍五入，所以各行相加不一定等于头条(Review R1 P2)。 */}
           {markets.map((market) => {
             const partial = todayCoverageTitle(market)
-            const title = `${market.todayTitle ?? ''}；只含当前持仓${market.todayPct !== null ? '；百分比为对组合贡献(该市场今日收益 ÷ 组合总成本)' : ''}`
+            const title = `${market.todayTitle ?? ''}；只含当前持仓${market.todayPct !== null ? `；百分比为对组合贡献(该市场今日收益 ÷ ${costLabel})` : ''}`
               + `${partial ? `；${partial}` : ''}`
               + `${market.todayDate ? `；净值日期 ${market.todayDate}` : ''}${onPick ? `；点击查看${market.name}持仓` : ''}`
             const cells = (

@@ -89,14 +89,25 @@ def _event_evidence(record) -> bool | None:
     return dividend_events.record_has_event(record)
 
 
-def parse_official_records(records, *, today=None) -> tuple[dict | None, dict]:
-    """原始 lsjz records → `(result, win_diag)`;records 不足 2 条返回 `(None, {})`。
+def parse_official_records(records, *, today=None, nav_only=False) -> tuple[dict | None, dict]:
+    """原始净值记录 → `(result, win_diag)`；仅单价模式只需 1 条，普通基金至少 2 条。
 
     分红字段缺失时不写无事件标志；内部前日判据与最新行同源。其余字段沿用原缓存格式
     (v1.15.3 起单位 / 累计净值非法的记录整份拒绝,见模块说明);
     `win_diag` 是 `official_window.build_official_window` 的诊断(含 `unusable` 日期列表),
     供调用方决定要不要打「不可配对日期」日志。
     """
+    if nav_only:
+        if not records or not isinstance(records[0], Mapping):
+            return None, {}
+        # 互认份额没有可靠的含息涨幅或累计净值。缺前值时也能展示单价；
+        # 不给出 base_nav，以免入账链把除息日价差当作日收益。
+        latest = records[0]
+        day = official_window.compact_ymd(latest.get("FSRQ"))
+        if not day or day > (today or today_bjt()).strftime("%Y%m%d"):
+            return None, {"invalid_dates": True}
+        return {"date": latest["FSRQ"], "nav": _strict_nav(latest.get("DWJZ"), "DWJZ"),
+                "rate": None, "ljjz": None, "nav_only": True}, {"unusable": []}
     if len(records) < 2:
         return None, {}
     # 日期缺失不能当作跳过该净值日的证据，否则会错误清理待配槽。

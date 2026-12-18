@@ -68,14 +68,14 @@ export default function MarketSummaryBar({ rows, posMap, watchMeta, market, mask
         <div className="asset-kv">
           <span
             className="asset-k"
-            title={`${stat.todayTitle ?? ''}；该市场收益占组合总成本${stat.todayDate ? `；估值目标日 ${stat.todayDate}` : ''}`}
+            title={`${stat.todayTitle ?? ''}；该市场收益占参与今日收益的持仓成本${stat.todayDate ? `；估值目标日 ${stat.todayDate}` : ''}`}
           >{stat.todayLabel}</span>
           {stat.todayAmt == null ? (
-            <span className="muted" title={stat.todayKind === 'preview' ? '当前市场今日预估缺失' : stat.todayKind === 'booked' ? '暂无入账(账本冷启动 / 等净值披露)' : '暂无今日估值(休市 / 盘前 / 等净值公布)'}>--</span>
+            <span className="muted" title={stat.navOnlyCount && !stat.todayMissingCount ? '互认基金暂不计算今日收益' : stat.todayKind === 'preview' ? '当前市场今日预估缺失' : stat.todayKind === 'booked' ? '暂无入账(账本冷启动 / 等净值披露)' : '暂无今日估值(休市 / 盘前 / 等净值公布)'}>--</span>
           ) : (
             <span className={dirClass(stat.todayAmt)}>
               {mm(signed(stat.todayAmt))}
-              {stat.todayPct != null ? <span className="asset-sub asset-sub-inline" title="对组合贡献：该市场今日收益 ÷ 组合总成本">{fmtPct(stat.todayPct)}</span> : null}
+              {stat.todayPct != null ? <span className="asset-sub asset-sub-inline" title="对组合贡献：该市场今日收益 ÷ 参与今日收益的持仓成本">{fmtPct(stat.todayPct)}</span> : null}
               {todayCoverageTitle(stat) ? <span className="tag tag-pending sum-pnl-partial" title={todayCoverageTitle(stat)}>部分</span> : null}
             </span>
           )}
@@ -86,12 +86,13 @@ export default function MarketSummaryBar({ rows, posMap, watchMeta, market, mask
             title={`按最新官方净值计算；估值不计入持有收益${stat.officialDate ? `；官方净值日 ${stat.officialDate}` : ''}`}
           >持有收益</span>
           {stat.pnlAmt === null ? (
-            <span className="muted" title={pnlCoverageTitle(stat)}>—</span>
+            <span className="muted" title={pnlCoverageTitle(stat)}>—{stat.mutualPendingCount > 0 ? <> <span className="tag tag-pending sum-pnl-partial">{stat.mutualPendingCount} 只分红待核对，未计入</span></> : null}</span>
           ) : (
             <span className={dirClass(stat.pnlAmt)}>
               {mm(signed(stat.pnlAmt))}
               {stat.pnlPct != null ? <span className="asset-sub asset-sub-inline">{fmtPct(stat.pnlPct)}</span> : null}
-              {stat.pnlMissingCount > 0 ? <span className="tag tag-pending sum-pnl-partial" title={pnlCoverageTitle(stat)}>部分确认</span> : null}
+              {stat.mutualPendingCount > 0 ? <span className="tag tag-pending sum-pnl-partial">{stat.mutualPendingCount} 只分红待核对，未计入</span> : null}
+              {stat.pnlMissingCount > stat.mutualPendingCount ? <span className="tag tag-pending sum-pnl-partial" title={pnlCoverageTitle(stat)}>部分确认</span> : null}
             </span>
           )}
         </div>

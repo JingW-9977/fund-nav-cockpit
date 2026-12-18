@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import requests
 from requests.adapters import HTTPAdapter
 
+from core import hk_mutual
 from core.benchmark_catalog import (
     csi_price_code_from_qt,
     is_valid_csi_index_code,
@@ -793,6 +794,7 @@ class DataFetcher:
 
     def __init__(self):
         self.session = SESSION
+        self.mutual_session = NAV_HISTORY_SESSION
         self._holdings_cache = LRUCache(maxsize=FUND_CODE_CACHE_SIZE)  # {"holdings:<code>": {"data": dict, "ts": float}}
         self._index_kline_cache = LRUCache(maxsize=100)
         self._csi_derivative_cache = LRUCache(maxsize=100)
@@ -1014,6 +1016,8 @@ class DataFetcher:
         HTTP 之前先调它,返回 False 则不发请求、直接返回 [];传了 `on_request` 时**不跟随重定向**(`allow_redirects=False`),
         收到 3xx 按「无数据」返回 []。两参数都不传时走 `self.session`,与原实现相同。
         """
+        if hk_mutual.is_mutual(fund_code):
+            return hk_mutual.latest(self.mutual_session if session is None else session, fund_code.strip(), on_request)
         # 更新档位的旁路：这只基金还没有定档依据时在稳定时段看一眼；不改变请求、返回值或官净流影子的配对。
         from core import disclosure_timing
         request_started = time.time()
@@ -1050,6 +1054,8 @@ class DataFetcher:
         传了 `on_request` 时**不跟随重定向**(`allow_redirects=False`,否则跳转后的请求绕过逐请求回调);
         收到 3xx 一律按「无数据」处理:不跟随、不再发请求,直接返回 None。`on_request` 为 None 的缺省路径不变。
         """
+        if hk_mutual.is_mutual(fund_code):
+            return None  # 互认基金没有可靠累计净值和交易日证据
         url = "https://api.fund.eastmoney.com/f10/lsjz"
         http = self.session if session is None else session
 
@@ -1122,6 +1128,8 @@ class DataFetcher:
         `session` / `on_request` 与 `get_ljjz_at_date` 同一套(官净流影子逐请求限速;带 `on_request` 时不跟随重定向)。
         """
         from datetime import datetime, timedelta
+        if hk_mutual.is_mutual(fund_code):
+            return None  # 互认基金没有可靠累计净值和交易日证据
         url = "https://api.fund.eastmoney.com/f10/lsjz"
         http = self.session if session is None else session
 
@@ -1200,6 +1208,8 @@ class DataFetcher:
         由上层 compute_planned 的连续性守门决定是否安全推进游标。
         """
         url = "https://api.fund.eastmoney.com/f10/lsjz"
+        if hk_mutual.is_mutual(fund_code):
+            return [], False
         # 注意:lsjz 对带 startDate 的请求**服务端把每页封顶 20 条**(忽略我们传的 pageSize),
         # 故不能用 `len(page)<pageSize` 判末页(会在第 1 页就误停);改用响应里的 TotalCount 翻页。
         max_pages = 60   # 60×20=1200 条兜底(够多年);纯防服务端异常下的死循环
@@ -1286,6 +1296,9 @@ class DataFetcher:
         """
         # Check cache first —— v1.6.16:单元组 (records, ts, max_pages) 一次原子读,不再三次独立读
         now = time.time()
+        # 这里的消费者按复权、分红、训练或收益日历解释历史。互认基金只开放原始单位净值图。
+        if hk_mutual.is_mutual(fund_code):
+            return []
         cached = None if skip_cache_read else self._nav_full_cache.get(fund_code)
         if cached is not None:
             cached_records, cached_ts, cached_pages = cached
@@ -1727,6 +1740,21 @@ class DataFetcher:
         expected_ljjz: str | None = None,
     ) -> dict:
         """获取复权业绩走势；官净修订与旧历史缓存不一致时先重抓。"""
+        if hk_mutual.is_mutual(fund_code):
+            revision = self._normalize_nav_revision(expected_date, expected_nav, None)
+            day, nav = revision[:2] if revision else (None, None)
+            prices, stale = hk_mutual.history(self.mutual_session, fund_code.strip(), day, nav)
+            points = [{"date": d, "nav": Decimal(p)} for d, p in prices.items()]
+            target = self._chart_target_date(date.fromisoformat(points[-1]["date"]), days) if points else None
+            if target:
+                idx = max((i for i, p in enumerate(points) if p["date"] <= target.isoformat()), default=0)
+                points = points[idx:]
+            return {
+                "nav_only": True, "nav_list": points, "count": len(points),
+                "date_range": f"{points[0]['date']} ~ {points[-1]['date']}" if points else "",
+                "history_refresh_failed": stale,
+                "official_revision_matched": hk_mutual.matches(prices, day, nav),
+            }
         # 普通窗口最多只需覆盖近 3 年，沿用 5,000 点上限；成立来单独放宽到 10,000 点
         # （约 40 个交易年），又不让默认近月请求平白多抓旧页。
         history_pages = max_pages if max_pages is not None else (500 if days == 0 else 250)
@@ -2083,11 +2111,13 @@ class DataFetcher:
         官方单位净值与净值日,缺失时不带)。失败返回 []。
         - 关键字会 strip,空字符串直接 []
         - 上游响应大小硬上限 256KB,挡劫持/降级返回超大 body
-        - 不进缓存:用户输入关键字变化大,缓存命中率低且占内存
+        - 不缓存查询词；人民币互认份额按香港目录核实身份，目录快照跨请求共用。
         """
         kw = (keyword or "").strip()
         if not kw:
             return []
+        if hk_mutual.catalog_query(kw):
+            return hk_mutual.search_page(self.mutual_session, kw, max(1, limit))[0]
         url = "https://fundsuggest.eastmoney.com/FundSearch/api/FundSearchAPI.ashx"
         try:
             r = self.session.get(
@@ -2109,6 +2139,7 @@ class DataFetcher:
         if not isinstance(items, list):
             return []
         out = []
+        mutual = None
         for it in items:
             if len(out) >= max(1, limit):
                 break
@@ -2116,6 +2147,14 @@ class DataFetcher:
                 continue
             code = str(it.get("CODE") or "").strip()
             name = str(it.get("NAME") or "").strip()
+            if hk_mutual.is_mutual(code):
+                if str(it.get("CATEGORY")) == "780":
+                    if mutual is None:
+                        mutual = hk_mutual.catalog(self.mutual_session)
+                    match = hk_mutual.search_item(mutual.get(code))
+                    if match and not any(r["code"] == code for r in out):
+                        out.append(match)
+                continue
             info = it.get("FundBaseInfo")
             # 只收场外可申购的基金：股票 / 债券 / 期权等非基金结果没有 FundBaseInfo;场内 ETF
             # 与封闭式(代码 15/5 开头)没有场外最低申购额 MINSG。LOF 可场外申购(MINSG 有值),保留。

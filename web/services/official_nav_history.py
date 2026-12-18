@@ -28,7 +28,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Mapping, Sequence
 
-from core import config as core_config
+from core import config as core_config, hk_mutual
 from core.data import FETCHER, NavHistoryPolicy
 from core.funds_schema import FundViews
 from core.portfolio_returns import (
@@ -446,6 +446,8 @@ def fetch_official_nav_records(
     with stage("returns_nav_fetch"):
         def fetch_one(fund):
             code = fund["code"]
+            if hk_mutual.is_mutual(code):
+                return code, [], None, False  # 旧缓存也不能作为互认份额的复权收益
             cached = disk_cache.get(code)
             cache_covers = cached is not None and cached["max_pages"] >= max_pages
             cache_age = now - cached["refreshed_at"] if cached is not None else None

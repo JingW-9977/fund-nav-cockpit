@@ -20,6 +20,18 @@ beforeEach(() => {
 })
 afterEach(cleanup)
 
+it('互认基金只可关闭旧计划，不允许修改定投金额和频率', async () => {
+  const dca = { amount: '12', freq: 'daily' }
+  apiGet.mockResolvedValueOnce({ fund: { dca } })
+  render(<FundMetaModal code="968998" name="示例分派" onClose={() => {}} onSaved={() => {}} />)
+  const checkbox = await screen.findByRole('checkbox', { name: /保留原定投计划/ })
+  expect(screen.queryByLabelText(/频率/)).toBeNull()
+  expect(screen.queryByLabelText(/金额/)).toBeNull()
+  fireEvent.click(checkbox)
+  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  expect(apiPut).toHaveBeenCalledWith('/api/funds/968998', { dca: {}, expected_dca: dca })
+})
+
 describe('FundMetaModal 读取失败保护', () => {
   it('GET 失败时不渲染空表单、禁用保存并可重试', async () => {
     apiGet.mockRejectedValueOnce(new Error('network down'))

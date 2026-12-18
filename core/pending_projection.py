@@ -182,7 +182,8 @@ def official_nav_of(cache, code):
         return None
     if not isinstance(entry, dict):
         return None
-    act = entry.get("actual")
+    from core.hk_mutual import verified_actual
+    act = verified_actual(code, entry.get("actual"))
     if not isinstance(act, dict):
         return None
     return usable_decimal(act.get("nav"), positive=True, hi=MAX_NAV)

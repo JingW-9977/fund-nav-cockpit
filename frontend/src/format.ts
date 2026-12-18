@@ -2,6 +2,11 @@
 import type { EstAccumulation, ValuationFund } from './api/types'
 import { bjtDateDaysAgo } from './businessDate'
 
+/** 互认份额操作入口分流。币种与是否可添加由后端核验。 */
+export function isMutualFund(code?: string | null) {
+  return typeof code === 'string' && /^968[0-9]{3}$/.test(code.trim())
+}
+
 /** 名称和日期跟随展示来源；不重新计算或替换收益数值。 */
 export function quotePresentation(fund: Pick<ValuationFund, 'est_source' | 'effective_date'>) {
   const source = fund.est_source?.replace('·海外', '') ?? ''

@@ -1,4 +1,4 @@
-import { fmtDate, fmtMoney, srcShort, toNum } from '../../format'
+import { isMutualFund, fmtDate, fmtMoney, srcShort, toNum } from '../../format'
 import type { DisclosurePolicy, FundActual, PortfolioSummary, Position, ValuationFund } from '../../api/types'
 import type { MergedFields } from './types'
 import { PREVIEW_STATUS } from '../../previewStatus'
@@ -65,6 +65,7 @@ export function holdingPnlMethodHint(p: Position | undefined, maskAmount: (text:
     }
   }
   if (method === 'unavailable') {
+    if (reason === 'dividend_records_missing') return '实收分红待核对，暂不计算持有收益'
     if (reason === 'nav_missing') return '暂无官方净值,持有收益待计算'
     if (reason === 'cash_dividend_invalid') return '已收现金分红资料异常,持有收益待计算(可在「调整」里重新填写)'
     // cost_invalid:零份额(自选 / 已清仓)行没有持有收益可言,静默;有份额却成本非正是账本
@@ -127,7 +128,7 @@ const EMPTY_DAILY_PNL: DailyPnlDisplay = {
 }
 
 export function displayDailyPnl(p: Position | undefined): DailyPnlDisplay {
-  if (!p) return EMPTY_DAILY_PNL
+  if (!p || isMutualFund(p.code)) return EMPTY_DAILY_PNL
   const booking = p.booking_preview
   if (booking) {
     const official = booking.kind === 'official'
@@ -231,6 +232,7 @@ export function displayPreviewPnl(p: Position | undefined): {
   kind: NonNullable<Position['preview_kind']>
   navDate: string | null
 } | null {
+  if (isMutualFund(p?.code)) return null
   if (p?.booking_preview) {
     const b = p.booking_preview
     return { value: b.amount, kind: b.kind, navDate: b.nav_dates.length === 1 ? b.nav_dates[0] : null }
@@ -337,6 +339,7 @@ export function disclosureBasisText(policy: DisclosurePolicy): string {
 }
 
 export function dailyPnlTooltip(p: Position | undefined): string {
+  if (isMutualFund(p?.code)) return '互认基金暂不计算今日收益'
   if (p?.booking_preview) {
     const b = p.booking_preview
     const label = b.policy.status === 'identified'

@@ -112,7 +112,9 @@ function renderCellInner(k: DataColumn, f: FundsRow, pos: Position | undefined, 
   // 分组里持仓与自选混排时，未持仓行的持仓类列是「不适用」而不是缺数：弱化占位，不与真实空值同色。
   if (!pos && HOLDING_ONLY_COL_KEYS.has(k)) return <td key={k} className="num cell-na" title="未持仓，不适用">—</td>
   switch (k) {
-    case 'est_rate': return <td key={k} className={`num cell-rate ${dirClass(f.est_rate)}`}>{fmtPct(f.est_rate)}<small className="cell-valuation-date">净值日 {quotePresentation(f).date}</small></td>
+    case 'est_rate': return f.actual?.nav_only
+      ? <td key={k} className="num cell-rate">{fmtNav(f.actual.nav)} 元<small className="cell-valuation-date">净值日 {f.actual.date}</small></td>
+      : <td key={k} className={`num cell-rate ${dirClass(f.est_rate)}`}>{fmtPct(f.est_rate)}<small className="cell-valuation-date">净值日 {quotePresentation(f).date}</small></td>
     case 'est_source': return <td key={k} className="col-src" title={f.est_source ?? ''}><span className="cell-src">{srcShort(f.est_source) || '—'}</span></td>
     case 'confidence': {
       // v1.9.40 UI-SEMANTICS:只显示**模型质量**。model_confidence 为 null = 不适用

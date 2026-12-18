@@ -12,6 +12,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from core import trading_calendar
+from core.mutual_identity import is_mutual
 from core.candidate_lab import contract, factors
 from core.funds_schema import addressable_rows, display_name_or_code
 from core.valuation import evidence_ledger
@@ -37,7 +38,8 @@ def fund_names(data_dir) -> dict:
             continue
         rows = payload.get("funds") if isinstance(payload, dict) else payload
         for item in addressable_rows(rows if isinstance(rows, list) else []):
-            names.setdefault(item["code"].strip(), display_name_or_code(item))
+            if not is_mutual(item.get("code")):
+                names.setdefault(item["code"].strip(), display_name_or_code(item))
     return names
 
 

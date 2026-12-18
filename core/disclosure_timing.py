@@ -34,6 +34,7 @@ from pathlib import Path
 from threading import RLock
 
 from core import config, trading_calendar
+from core.mutual_identity import is_mutual
 
 logger = logging.getLogger(__name__)
 CN = timezone(timedelta(hours=8))
@@ -659,7 +660,7 @@ _UNAVAILABLE = {"lag": None, "status": "unavailable", "source": None, "sample_co
 
 def read_profiles(codes, day: date) -> dict:
     """各基金当天的档位;读取失败保守为不可用,不影响原有持仓和入账计算。"""
-    codes = tuple(codes)
+    codes = tuple(code for code in codes if not is_mutual(code))
     try:
         found = _profiles_for(codes, day)
         return {code: copy.deepcopy(found[code]) for code in codes}
@@ -674,7 +675,7 @@ def file_identities(codes) -> tuple:
     身份只在档位结论变化时变化:入账账本当天新增事件、别的基金被看一眼,都不让它变。
     """
     from core.timeutil import today_bjt
-    ordered = tuple(sorted(set(codes)))
+    ordered = tuple(sorted(code for code in set(codes) if not is_mutual(code)))
     profiles = read_profiles(ordered, today_bjt())
     return tuple((code, (profiles[code].get("lag"), profiles[code].get("status"), profiles[code].get("source")))
                  for code in ordered)

@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, api } from '../api/client'
-import type { BenchmarkPoint, NavHistoryPayload, NavPoint } from '../api/types'
+import type { BenchmarkPoint, NavHistoryPayload } from '../api/types'
 import { dirClass, fmtNav, fmtPct, fmtSignedNum } from '../format'
 import { Skeleton } from './Skeleton'
 
@@ -128,13 +128,15 @@ export default function NavChart({ code, showTable = false, active = true, offic
   }, [err, active, visible])
 
   const navList = payload?.nav_list ?? []
+  const navOnly = payload?.nav_only === true
   const benchPts = payload?.benchmark?.points ?? []
 
   const geom = useMemo(() => {
     if (navList.length < 2) return null
-    const fundPct = navList.map((p) => p.return_pct)
+    const fundPct = navList.map((p) => navOnly ? p.nav : p.return_pct ?? NaN)
+    if (!fundPct.every(Number.isFinite)) return null
     const benchPct = benchPts.map((p) => p.return_pct)
-    const all = [...fundPct, ...benchPct, 0]
+    const all = navOnly ? fundPct : [...fundPct, ...benchPct, 0]
     const min = Math.min(...all)
     const max = Math.max(...all)
     const span = max - min || 1
@@ -148,11 +150,11 @@ export default function NavChart({ code, showTable = false, active = true, offic
     const xOfDate = (value: string) => xOfMs(dateMs(value) ?? startMs)
     const fundX = fundTimes.map(xOfMs)
     const yOf = (v: number) => PAD + (1 - (v - min) / span) * (VB_H - 2 * PAD)
-    const poly = (points: (NavPoint | BenchmarkPoint)[]) => points.length < 2
+    const poly = (points: BenchmarkPoint[]) => points.length < 2
       ? ''
       : points.map((point) => `${xOfDate(point.date).toFixed(1)},${yOf(point.return_pct).toFixed(1)}`).join(' ')
-    const fundLine = navList.map((point, index) => (
-      `${fundX[index].toFixed(1)},${yOf(point.return_pct).toFixed(1)}`
+    const fundLine = fundPct.map((value, index) => (
+      `${fundX[index].toFixed(1)},${yOf(value).toFixed(1)}`
     )).join(' ')
     return {
       fundPct, fundTimes, fundX, startMs, timeSpan,
@@ -160,18 +162,18 @@ export default function NavChart({ code, showTable = false, active = true, offic
       fundArea: `${fundX[0]},${VB_H} ${fundLine} ${fundX[fundX.length - 1]},${VB_H}`,
       benchLine: poly(benchPts),
       fundLast: fundPct[fundPct.length - 1],
-      cls: dirClass(fundPct[fundPct.length - 1]),
+      cls: dirClass(navOnly ? null : fundPct[fundPct.length - 1]),
       zeroY: yOf(0),
       yOf,
       range: payload?.date_range ?? '',
     }
-  }, [payload?.nav_list, payload?.benchmark?.points, payload?.date_range])
+  }, [payload?.nav_list, payload?.benchmark?.points, payload?.date_range, navOnly])
 
   // 历史净值表:date/nav/复权日收益(倒序,最近在前)
   const navRows = useMemo(() => {
     const out: { date: string; nav: number; chg: number | null }[] = []
     for (let i = navList.length - 1; i >= 0; i--) {
-      out.push({ date: navList[i].date, nav: navList[i].nav, chg: navList[i].daily_return_pct })
+      out.push({ date: navList[i].date, nav: navList[i].nav, chg: navList[i].daily_return_pct ?? null })
     }
     return out
   }, [payload?.nav_list])
@@ -265,7 +267,8 @@ export default function NavChart({ code, showTable = false, active = true, offic
       ) : (
         <>
           <div className="navchart-legend">
-            <span className="lg-item"><i className={`lg-line ${dirClass(hv)}`} />本基金 <b className={dirClass(hv)}>{fmtPct(hv)}</b></span>
+            {navOnly ? <span className="lg-item">单位净值 <b>{fmtNav(hv)} 元</b>（未复权）</span> :
+              <span className="lg-item"><i className={`lg-line ${dirClass(hv)}`} />本基金 <b className={dirClass(hv)}>{fmtPct(hv)}</b></span>}
             {benchPts.length > 0 && (
               <span className="lg-item">
                 <i className="lg-line lg-bench" />{payload.benchmark?.name} <b className={dirClass(hvBench)}>{fmtPct(hvBench)}</b>
@@ -274,8 +277,8 @@ export default function NavChart({ code, showTable = false, active = true, offic
             )}
           </div>
           <div className="navchart-plot" role="slider" tabIndex={0}
-            aria-label="逐日比较基金和基准收益" aria-valuemin={0} aria-valuemax={lastIndex} aria-valuenow={index}
-            aria-valuetext={`${navList[index]?.date}，本基金 ${fmtPct(hv)}` + (payload.benchmark
+            aria-label={navOnly ? '逐日查看单位净值' : '逐日比较基金和基准收益'} aria-valuemin={0} aria-valuemax={lastIndex} aria-valuenow={index}
+            aria-valuetext={navOnly ? `${navList[index]?.date}，单位净值 ${fmtNav(hv)} 元` : `${navList[index]?.date}，本基金 ${fmtPct(hv)}` + (payload.benchmark
               ? `，${payload.benchmark.name} ${fmtPct(hvBench)}${benchPoint ? '，截至 ' + benchPoint.date : ''}` : '')}
             onKeyDown={onChartKey} onBlur={() => { cancelPointer(); setHover(null) }}>
             <svg
@@ -284,14 +287,14 @@ export default function NavChart({ code, showTable = false, active = true, offic
               className={geom.cls}
               preserveAspectRatio="none"
               role="img"
-              aria-label="复权收益走势"
+              aria-label={navOnly ? '单位净值走势' : '复权收益走势'}
               onPointerMove={onPointerMove}
               onPointerDown={onPointerDown}
               onPointerUp={() => { touchActive.current = false }}
               onPointerCancel={() => { touchActive.current = false }}
               onPointerLeave={onPointerLeave}
             >
-              <line x1={PAD} y1={geom.zeroY} x2={VB_W - PAD} y2={geom.zeroY} stroke="var(--border)" strokeWidth="1" strokeDasharray="4 4" />
+              {!navOnly && <line x1={PAD} y1={geom.zeroY} x2={VB_W - PAD} y2={geom.zeroY} stroke="var(--border)" strokeWidth="1" strokeDasharray="4 4" />}
               <polygon points={geom.fundArea} fill="currentColor" opacity="0.1" />
               {geom.benchLine ? <polyline points={geom.benchLine} fill="none" stroke="var(--text-faint)" strokeWidth="1.5" strokeDasharray="5 4" /> : null}
               <polyline points={geom.fundLine} fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
@@ -321,7 +324,7 @@ export default function NavChart({ code, showTable = false, active = true, offic
             </p>
           ) : null}
 
-          {showTable ? <NavTable navRows={navRows} rows={rows} onMore={handleMore} /> : null}
+          {showTable ? <NavTable navOnly={navOnly} navRows={navRows} rows={rows} onMore={handleMore} /> : null}
         </>
       )}
     </div>
@@ -331,7 +334,8 @@ export default function NavChart({ code, showTable = false, active = true, offic
 // 历史净值表抽成 memo 子组件:只依赖 navRows/rows,与 hover 无关。父组件每次 hover
 // 重渲染时,这里 props 引用不变(navRows memo 化、onMore 用 useCallback)→ memo 跳过,
 // 表格不重算不重排(#5)。
-const NavTable = memo(function NavTable({ navRows, rows, onMore }: {
+const NavTable = memo(function NavTable({ navOnly, navRows, rows, onMore }: {
+  navOnly: boolean
   navRows: { date: string; nav: number; chg: number | null }[]
   rows: number
   onMore: () => void
@@ -339,13 +343,13 @@ const NavTable = memo(function NavTable({ navRows, rows, onMore }: {
   return (
     <>
       <table className="cand-table navtable">
-        <thead><tr><th>日期</th><th>净值</th><th>日收益</th></tr></thead>
+        <thead><tr><th>日期</th><th>净值</th>{!navOnly && <th>日收益</th>}</tr></thead>
         <tbody>
           {navRows.slice(0, rows).map((r) => (
             <tr key={r.date}>
               <td>{r.date}</td>
               <td>{fmtNav(r.nav)}</td>
-              <td className={dirClass(r.chg)}>{r.chg == null ? '—' : fmtPct(r.chg)}</td>
+              {!navOnly && <td className={dirClass(r.chg)}>{r.chg == null ? '—' : fmtPct(r.chg)}</td>}
             </tr>
           ))}
         </tbody>

@@ -38,7 +38,7 @@ export default function AddFundModal({
   const initParsed = parseInitialKeyword(initialKeyword ?? '')
   const [keyword, setKeyword] = useState(initialKeyword ?? '')
   const searchRef = useRef<HTMLInputElement>(null)
-  const { results, searching, error, retry } = useFundSearch(keyword, true, 10)
+  const { results, searching, error, retry, total, loadMore } = useFundSearch(keyword, true, 10)
   // 带入的是 6 位代码时直接展开兜底区:多数是搜索接口查不到、需要按代码加的场景。
   const [manualOpen, setManualOpen] = useState(!!initParsed.code)
   const [code, setCode] = useState(initParsed.code)
@@ -93,6 +93,14 @@ export default function AddFundModal({
                 busy={busyCodes?.has(fund.code)} onAddWatch={onAddWatch} onAddHold={onAddHold} />
             )
           })}
+          {results.length < total ? (
+            <li className="searchadd-dd-more">
+              <button type="button" className="btn btn-sm" disabled={searching}
+                onClick={loadMore}>
+                {error ? '重试加载' : '加载更多互认基金'}（{results.length} / {total}）
+              </button>
+            </li>
+          ) : null}
           {!searching && !error && results.length === 0 ? (
             <li className="searchadd-dd-hint">没有找到可场外申购的基金</li>
           ) : null}

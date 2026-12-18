@@ -363,7 +363,7 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
           market={groupFromMarketTab(tab)} mask={prefs.mask}
           onClose={() => setTab('summary')}
           bookedIsToday={isBookedToday(summary)}
-          portfolioTotalCost={toNum(summary.total_cost)}
+          portfolioTotalCost={toNum(summary.daily_cost ?? summary.total_cost)}
         />
       ) : (
         <div className="cockpit-page-head">
@@ -439,7 +439,7 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
         />
       ) : tab === 'summary' && summary ? (
         <>
-          <SummaryView rows={rows} posMap={valuedPositions} watchMeta={watchMeta} groups={groups} marketGroups={marketGroups} mask={prefs.mask} onPick={setTab} bookedIsToday={summary ? isBookedToday(summary) : false} portfolioTotalCost={toNum(summary.total_cost)} />
+          <SummaryView rows={rows} posMap={valuedPositions} watchMeta={watchMeta} groups={groups} marketGroups={marketGroups} mask={prefs.mask} onPick={setTab} bookedIsToday={summary ? isBookedToday(summary) : false} portfolioTotalCost={toNum(summary.daily_cost ?? summary.total_cost)} />
           {/* v1.6.21:今日动向(持仓今日涨跌榜)—— 点行进详情抽屉「我的收益」tab */}
           {/* v1.6.57 codex round-2 P3:cleared_today 虚拟行已清仓,不该出现在"持仓涨跌榜",
               在传给 TodayMovers 前过滤掉(组件语义就是 current holdings) */}

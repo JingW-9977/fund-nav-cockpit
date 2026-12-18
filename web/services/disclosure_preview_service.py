@@ -7,6 +7,7 @@ from decimal import Decimal
 
 from core import disclosure_timing as timing
 from core.money import strict_decimal
+from core.mutual_identity import actual_of, is_mutual
 from core.fund_sanitizer import addressable_rows
 from core.valuation import champion_model, nav_alignment, overseas_sessions as osx
 from core.valuation.constants import _DISPLAY_POLICY_VERSION, _DISPLAY_STATUS_RECORDED
@@ -65,7 +66,7 @@ def _estimate(item, position, entry, row, target, now, closed_session):
         if estimate is None or estimate.target_dash != target:
             return None
         return estimate.amount(shares)
-    act = entry.get("actual") or {}
+    act = actual_of(entry, code) or {}
     act_day = date.fromisoformat(act["date"])
     target_date = date.fromisoformat(target)
     if act_day >= target_date:
@@ -101,6 +102,8 @@ def build_preview(fund_list, positions, cache, row_map, booked, nav_log, profile
     counts = dict.fromkeys(("official", "live", "locked", "estimate", "pending", "closed", "missing"), 0)
     for item in addressable_rows(fund_list):
         code = item["code"]
+        if is_mutual(code):
+            continue
         position = pos_map.get(code)
         fact = booked_today.get(code)
         official_amount = fact["amount"] if fact else ZERO
@@ -121,7 +124,7 @@ def build_preview(fund_list, positions, cache, row_map, booked, nav_log, profile
                     events = (logs.get(code) or {}).get("events") or []
                     known = any(e.get("nav_date") == target and e.get("booked_date", "") <= today
                                 and "replaces" not in e and not e.get("gap_from") for e in events)
-                    act = (cache.get(code) or {}).get("actual") or {}
+                    act = actual_of(cache.get(code), code) or {}
                     known = known or act.get("date") == target
                     if known:
                         # 事实已确认：本日入账取上面的真实事件，过去已入账不重复计一次。

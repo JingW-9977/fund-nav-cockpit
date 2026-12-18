@@ -385,3 +385,22 @@ def test_change_then_clear_end_to_end(execute):
     # 之后再跑:这一行已经不在定投名单里
     assert execute(store, date(2026, 8, 3), ["2026-07-30", "2026-07-31", "2026-08-03"]) == 0
     assert len(_dca_buys(store)) == 3
+
+
+@pytest.mark.parametrize("name", ["示例分派", "示例纳斯达克"])
+def test_mutual_skipped_before_fetch_without_failing_other_plans(execute, monkeypatch, capsys, name):
+    row = {"code": "000001", "name": "示例指数", "shares": D("100"), "cost": D("3"), "total_cost": D("300"),
+           "created": "2024-01-01", "dca": {"amount": D("500.00"), "freq": "daily"}, "dca_last": "2026-07-27"}
+    store = MemoryStore(row)
+    old = {**row, "code": "968998", "name": name}
+    store.rows.append(deepcopy(old))
+    fetch = dca._fetch_nav_records
+
+    def checked(code, *args, **kwargs):
+        assert code == "000001"
+        return fetch(code, *args, **kwargs)
+
+    monkeypatch.setattr(dca, "_fetch_nav_records", checked)
+    assert execute(store, date(2026, 7, 29), ["2026-07-27", "2026-07-28"]) == 0
+    assert _dca_buys(store)[0][0] == "2026-07-28"
+    assert store.rows[1] == old and "保留计划" in capsys.readouterr().out
