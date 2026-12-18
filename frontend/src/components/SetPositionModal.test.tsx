@@ -415,14 +415,14 @@ const RECORDED = { ...DIVIDEND_POSITION, total_cost: 3284, cash_dividend: 82.50,
   pnl_rate: (640.30 / 3284) * 100, pnl_method: 'recorded_dividend' }
 
 describe('SetPositionModal 已收现金分红(v1.12.59)', () => {
-  it('互认基金按明示的净值日保存已核对分红，金额未变也能续接', async () => {
-    const position = { ...RECORDED, cash_dividend_date: '2025-01-03', pnl_method: 'unavailable', pnl_rate: 0 }
+  it.each([82.5, 0])('互认基金按明示的净值日续接未变的分红 %s', async (amount) => {
+    const position = { ...RECORDED, cash_dividend: amount, cash_dividend_date: '2025-01-03', pnl_method: 'unavailable', pnl_rate: 0 }
     render(<SetPositionModal code="968998" name="示例分派" position={position as never}
       officialNav={{ date: '2025-01-06', nav: '2.4' }} onClose={() => {}} onDone={() => {}} />)
     fireEvent.click(screen.getByRole('checkbox', { name: /已核对至 2025-01-06/ }))
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
     await waitFor(() => expect(apiPut).toHaveBeenCalledWith('/api/funds/968998', expect.objectContaining({
-      cash_dividend: { amount: '82.5', date: '2025-01-06' },
+      cash_dividend: { amount: String(amount), date: '2025-01-06' },
     })))
   })
 

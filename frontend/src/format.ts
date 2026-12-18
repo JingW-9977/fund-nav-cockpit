@@ -3,8 +3,8 @@ import type { EstAccumulation, ValuationFund } from './api/types'
 import { bjtDateDaysAgo } from './businessDate'
 
 /** 互认份额操作入口分流。币种与是否可添加由后端核验。 */
-export function isMutualFund(code: string) {
-  return /^968[0-9]{3}$/.test(code.trim())
+export function isMutualFund(code?: string | null) {
+  return typeof code === 'string' && /^968[0-9]{3}$/.test(code.trim())
 }
 
 /** 名称和日期跟随展示来源；不重新计算或替换收益数值。 */

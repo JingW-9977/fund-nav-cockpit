@@ -114,3 +114,22 @@ describe('AddFundModal 按代码添加兜底', () => {
     expect(onAddWatch).not.toHaveBeenCalled()
   })
 })
+
+it('互认目录加载下一页，切换搜索词丢弃迟到的分页响应', async () => {
+  apiGet.mockResolvedValueOnce({ results: [{ code: '968998', name: '示例一' }], total: 3 })
+  apiGet.mockResolvedValueOnce({ results: [{ code: '968997', name: '示例二' }], total: 3 })
+  const { onAddHold } = renderModal()
+  await search('香港互认')
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /加载更多互认基金/ })) })
+  expect(apiGet).toHaveBeenLastCalledWith(expect.stringContaining('offset=1'))
+  fireEvent.click(screen.getByRole('button', { name: '加持仓 示例二' }))
+  expect(onAddHold).toHaveBeenCalledWith(expect.objectContaining({ code: '968997' }))
+  let resolvePage!: (value: unknown) => void
+  apiGet.mockReturnValueOnce(new Promise((resolve) => { resolvePage = resolve }))
+  fireEvent.click(screen.getByRole('button', { name: /加载更多互认基金/ }))
+  apiGet.mockResolvedValueOnce({ results: [{ code: '000001', name: '示例普通' }] })
+  await search('普通')
+  await act(async () => resolvePage({ results: [{ code: '968996', name: '示例三' }], total: 3 }))
+  expect(screen.queryByText('示例三')).toBeNull()
+  expect(screen.getByText('示例普通')).toBeTruthy()
+})

@@ -94,3 +94,11 @@ describe('deriveSummaryDataStatus', () => {
     })
   })
 })
+
+it('互认基金的旧等待与缺失字段不影响头条状态', () => {
+  const code = '968998'
+  const status = deriveSummaryDataStatus([row(code)], { [code]: pos(code, {
+    data_status: 'missing', official_daily_pnl_status: 'stale',
+  }) })
+  expect(status).toMatchObject({ missing: 0, waitingUpdate: 0, total: 0 })
+})

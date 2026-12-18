@@ -705,9 +705,9 @@ export default function SetPositionModal({ code, name, position: livePosition, c
       {showDividend ? (
         <div className="form-row">
           <label className="form-label" htmlFor={`${uid}-dividend`}>已收现金分红(元)</label>
-          <input id={`${uid}-dividend`} className="input" value={dividendText} onChange={(e) => setDividendInput(e.target.value)} placeholder="没有可留空" inputMode="decimal" />
+          <input id={`${uid}-dividend`} className="input" value={dividendText} onChange={(e) => setDividendInput(e.target.value)} placeholder={mutual ? "没有填 0，待核对留空" : "没有可留空"} inputMode="decimal" />
           {mutual ? <>
-            <div className="form-note">填写截至{official?.date ?? '官方净值日'}的实收现金分红合计，确认没有填 0，待核对留空。成本价填渠道摊薄成本价。</div>
+            <div className="form-note">填写截至{official?.date ?? '官方净值日'}的实收现金分红合计，确认没有分红时填 0。已除息但尚未到账时，先不要确认，等到账后再核对。成本价填渠道摊薄成本价。</div>
             {official?.date && current?.dividend != null && current.storedAsOf !== official.date &&
               sameEntry(dividendText, current.dividendText) ? (
                 <label className="form-label form-label-check">

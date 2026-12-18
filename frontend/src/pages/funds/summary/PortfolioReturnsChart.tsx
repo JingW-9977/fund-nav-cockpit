@@ -1346,6 +1346,9 @@ export default function PortfolioReturnsChart({
           ) : null}
         </div>
         {overviewNote}
+        {!!overviewPayload?.nav_only_excluded_count && (
+          <p className="form-note">收益曲线未纳入 {overviewPayload.nav_only_excluded_count} 只互认基金</p>
+        )}
         <div className="returns-overview-panel">
           <div className="returns-overview-head">
             <div className="returns-overview-metrics">
@@ -1488,6 +1491,9 @@ export default function PortfolioReturnsChart({
                 </> : null}
               </span>
             ) : null}
+            {!!visiblePayload?.nav_only_excluded_count && (
+              <p className="form-note">当前范围的收益曲线未纳入 {visiblePayload.nav_only_excluded_count} 只互认基金</p>
+            )}
             <div className="returns-controls">
               <div className="returns-control-row returns-control-primary">
                 <div className="returns-toggle" aria-label="收益图指标">

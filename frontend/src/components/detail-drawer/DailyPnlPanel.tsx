@@ -1,5 +1,5 @@
 import type { Position } from '../../api/types'
-import { dirClass, estimateDateTime, fmtMD, fmtMoney, fmtNav, fmtNum, fmtPct } from '../../format'
+import { isMutualFund, dirClass, estimateDateTime, fmtMD, fmtMoney, fmtNav, fmtNum, fmtPct } from '../../format'
 import { maskMoney, useMask } from '../MaskContext'
 import {
   dailyPnlBigLabel, dailyPnlTagClass, dailyPnlTooltip, disclosureBasisText, displayDailyPnl, explainDailyPnl,
@@ -59,6 +59,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
   const hasDividend = position.pnl_method === 'recorded_dividend'
   const methodHint = hasDividend || position.pnl_fallback_reason ? holdingPnlMethodHint(position, mm) : null
   // 入账逐只:金额原样取后端行级值(零份额「今日已卖」行也按后端给的值),null/缺字段不显示。
+  const mutual = isMutualFund(position.code)
   const booked = typeof position.booked_daily_pnl === 'number' && Number.isFinite(position.booked_daily_pnl)
     ? position.booked_daily_pnl : null
   const bookedNavMDs = (position.booked_nav_dates ?? []).map((d) => fmtMD(d)).filter((d) => d !== '')
@@ -69,7 +70,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
           <div className="myret-k">持有收益</div>
           <div className={`myret-v ${dirClass(pnl)}`}>{mm(signed(pnl))} <span className="myret-pct">{fmtPct(holdingPnlRate(position))}</span></div>
         </div>
-        <div>
+        {mutual ? <div className="myret-k">暂不计算今日收益</div> : <div>
           <div className="myret-k">
             {position.booking_preview ? '入账日预览' : dailyPnlBigLabel(meta.kind, meta.echo)}
             {meta.kind ? (
@@ -84,9 +85,8 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
                 与回显金额(历史确认日/待确认日)并排是跨日组合(「回显 +5.00 · 今日 9.99%」)。 */}
             {!position.booking_preview && meta.kind !== 'closed' && !meta.echo ? <span className="myret-pct">{fmtPct(position.est_rate)}</span> : null}
           </div>
-        </div>
+        </div>}
       </div>
-
 
       {methodHint ? (
         <div className="myret-notice">
@@ -98,6 +98,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
           始终渲染(包括 missing 也展示原因)。explainDailyPnl helper 给出 4 字段:
           status chip + 缺失原因 + 官方净值日期 + 盘中估值时间。 */}
       {(() => {
+        if (mutual) return null
         if (position.booking_preview) {
           const b = position.booking_preview
           return <div className="myret-explain">
@@ -131,8 +132,8 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
         )
       })()}
 
-      {err !== null ? <Row label="收益误差（预估 − 官方）"><span className={dirClass(err)}>{mm(signed(err))} 元</span></Row> : null}
-      {booked !== null ? (
+      {!mutual && err !== null ? <Row label="收益误差（预估 − 官方）"><span className={dirClass(err)}>{mm(signed(err))} 元</span></Row> : null}
+      {!mutual && booked !== null ? (
         <Row label={bookedRowLabel(bookedDate)}>
           <span className={dirClass(booked)} data-testid="booked-daily-pnl">{mm(signed(booked))}</span>
           {bookedNavMDs.length > 0 ? `（${bookedNavMDs.join('、')} 官净）` : null}

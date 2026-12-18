@@ -1,10 +1,10 @@
 import { useId } from 'react'
 import type { PortfolioSummary, Position } from '../../api/types'
-import { dirClass, fmtMoney, fmtPct, toNum } from '../../format'
+import { isMutualFund, dirClass, fmtMoney, fmtPct, toNum } from '../../format'
 import PortfolioReturnsChart from './summary/PortfolioReturnsChart'
 import TodayFocus from './summary/TodayFocus'
 import { holdingCoverage, pnlCoverageTitle, unpricedTitle } from './summary/computeGroupStat'
-import { formatDateSpan, signed, summaryPnlAmount } from './utils'
+import { formatDateSpan, signed, summableHoldingPnl, summaryPnlAmount } from './utils'
 import { deriveSummaryDailyPnl } from './summary/deriveSummaryDailyPnl'
 import { deriveSummaryDataStatus } from './summary/summarySignals'
 import type { FundsRow, WatchMeta } from './types'
@@ -50,7 +50,9 @@ export default function FundsSummaryBar(p: Props) {
   // 持有收益金额只从官方口径 total_rate × 可算收益的持仓成本 派生；首页固定双显，明细按 profitAmt 切换。
   const totalPnl = summaryPnlAmount(p.summary)
   const heldPositions = Object.values(p.posMap).filter((pos) => !pos.cleared_today)
-  const officialDateSpan = formatDateSpan(heldPositions.map((pos) => pos.official_nav_date))
+  const assetDates = formatDateSpan(heldPositions.map((pos) => pos.official_nav_date))
+  const mutualPending = new Set(heldPositions.filter((pos) => isMutualFund(pos.code) && summableHoldingPnl(pos) === null))
+  const officialDateSpan = formatDateSpan(heldPositions.filter((pos) => !mutualPending.has(pos)).map((pos) => pos.official_nav_date))
   const officialDateHint = officialDateSpan ? `；官方净值日 ${officialDateSpan}` : ''
   // v1.12.16:后端汇总只合计持仓行。份额 > 0 却尚无官方净值的持仓(没有持仓行)不在总资产与持有收益里，
   // 持仓行算不出持有收益的也不计入；与汇总卡同一判据标「部分确认」，全部没有持仓行时总资产显示「—」。
@@ -63,9 +65,14 @@ export default function FundsSummaryBar(p: Props) {
     <span className="tag tag-pending asset-partial" title={unpricedTitle(coverage.unpriced, '总资产', false)}>部分确认</span>
   ) : null
   const assetsUnknownTitle = assetsUnknown && coverage ? unpricedTitle(coverage.unpriced, '总资产', true) : null
-  const pnlNote = coverage && coverage.pnlMissing > 0 && totalPnl !== null ? (
-    <span className="tag tag-pending asset-partial" title={pnlCoverageTitle({ pnlAmt: totalPnl, pnlMissingCount: coverage.pnlMissing })}>部分确认</span>
-  ) : null
+  const pnlNote = coverage && coverage.pnlMissing > 0 ? <>
+    {mutualPending.size > 0 ? (
+      <span className="tag tag-pending asset-partial" title="互认基金实收现金分红待核对，市值仍计入总资产">{mutualPending.size} 只分红待核对，未计入</span>
+    ) : null}
+    {coverage.pnlMissing > mutualPending.size && totalPnl !== null ? (
+      <span className="tag tag-pending asset-partial" title={pnlCoverageTitle({ pnlAmt: totalPnl, pnlMissingCount: coverage.pnlMissing - mutualPending.size })}>部分确认</span>
+    ) : null}
+  </> : null
 
   // 「待更新」与工具栏同口径。留意项中的重叠部分明说，不能当作额外的基金相加。
   const dataStatus = deriveSummaryDataStatus(p.rows, p.posMap)
@@ -180,7 +187,7 @@ export default function FundsSummaryBar(p: Props) {
           invalidated={p.pending}
           mask={p.mask}
           totalMarket={totalMarketText}
-          totalMarketTitle={assetsUnknownTitle ?? `按各基金最近官方净值计算${officialDateHint}`}
+          totalMarketTitle={assetsUnknownTitle ?? `按各基金最近官方净值计算${assetDates ? `；官方净值日 ${assetDates}` : ''}`}
           totalMarketNote={assetsNote}
           overviewSummary={(
             <div className="official-holding-summary" title={`仅按最新官方净值计算${officialDateHint}`}>

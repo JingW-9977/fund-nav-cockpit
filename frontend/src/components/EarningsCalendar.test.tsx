@@ -67,6 +67,12 @@ describe('EarningsCalendar 月度收益', () => {
     vi.restoreAllMocks()
   })
 
+  it('无可计算月份仍提示互认基金未纳入', async () => {
+    getMock.mockResolvedValue(payload('ready', result({ nav_only_excluded_count: 1, months: [], years: [] })))
+    render(<EarningsCalendar onClose={() => {}} />)
+    expect(await screen.findByText('收益日历未纳入 1 只互认基金')).toBeTruthy()
+  })
+
   it('UTC 仍是上一年但北京时间已跨年时，默认展示北京时间年份', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2025, 11, 31, 16, 30))
     getMock.mockResolvedValue(payload('ready', result()))

@@ -168,6 +168,14 @@ afterEach(() => {
 })
 
 describe('PortfolioReturnsChart', () => {
+  it('概览和范围明细均披露未参与的互认基金只数', async () => {
+    mockPayloads((scope) => ({ ...payload(scope), nav_only_excluded_count: scope === 'a_share' ? 0 : 1 }))
+    render(<PortfolioReturnsChart />)
+    expect(await screen.findByText('收益曲线未纳入 1 只互认基金')).toBeTruthy()
+    const detail = openDetails()
+    expect(await within(detail).findByText('当前范围的收益曲线未纳入 1 只互认基金')).toBeTruthy()
+  })
+
   it('首次进入明细单次取全全部期间，范围和分组切换不再请求', async () => {
     cacheMocks.has.mockReturnValue(false)
     cacheMocks.writeMany.mockImplementation(async () => { cacheMocks.has.mockReturnValue(true) })

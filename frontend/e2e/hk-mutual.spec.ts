@@ -77,6 +77,7 @@ test('人民币互认基金显示官方单价、持仓与未复权走势', async
   const drawer = page.getByRole('dialog', { name: '基金估值详情' })
   await expect(drawer.getByText('人民币单位净值 · 2025-01-06')).toBeVisible()
   await expect(drawer.getByText(/实收分红待核对/)).toBeVisible()
+  await expect(drawer.getByText('暂不计算今日收益')).toBeVisible()
   await expect(drawer.getByRole('button', { name: '调整', exact: true })).toBeVisible()
   await expect(drawer.getByRole('button', { name: '买入' })).toHaveCount(0)
   await drawer.getByRole('button', { name: '净值走势' }).click()
@@ -88,4 +89,21 @@ test('人民币互认基金显示官方单价、持仓与未复权走势', async
   await expect(drawer.locator('.navtable').getByText('日收益')).toHaveCount(0)
   await expect(drawer.locator('.navtable').getByText('1.2345')).toBeVisible()
   expect(await drawer.locator('.navchart').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+})
+
+test('互认目录可继续加载并选择下一页份额', async ({ page }) => {
+  await mockApi(page)
+  await page.route('**/api/fund-search*', (route) => {
+    const offset = new URL(route.request().url()).searchParams.get('offset')
+    const results = offset === '1' ? [{ code: '968997', name: '示例第二页' }] : [{ code: '968998', name: '示例第一页' }]
+    return route.fulfill({ json: { keyword: '香港互认', results, total: 2 } })
+  })
+  await page.goto('/')
+  const search = page.getByRole('combobox')
+  await search.fill('香港互认')
+  const dd = page.locator('.searchadd-dd')
+  await dd.getByRole('button', { name: /加载更多互认基金/ }).click()
+  await expect(dd.getByRole('button', { name: '加自选 示例第二页' })).toBeVisible()
+  await expect(dd.getByText('示例第一页')).toBeVisible()
+  await expect(dd.getByRole('button', { name: /加载更多互认基金/ })).toHaveCount(0)
 })

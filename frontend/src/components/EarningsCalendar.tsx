@@ -323,6 +323,9 @@ export default function EarningsCalendar({ onClose, embedded = false }: {
           )
         })}
       </div>
+      {!!result?.nav_only_excluded_count && (
+        <p className="form-note">收益日历未纳入 {result.nav_only_excluded_count} 只互认基金</p>
+      )}
       {partialMonths.length > 0 ? (
         <p className="form-note" data-testid="earnings-partial-note">
           部分确认：

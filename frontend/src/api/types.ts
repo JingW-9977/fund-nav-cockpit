@@ -278,13 +278,13 @@ export interface DailyPnlFields {
   //   cleared_today   → v1.6.57 虚拟行,fund 今日已清仓但仍要显示 sell drift;cell 挂「今日已卖」chip
   // _locked_at: locked_intraday=snapshot.est_time;echo_official=act.date;echo_estimate=next_confirm 日。
   //   mean_estimate   → v1.12.36:债基「均值」今日估算(无实时行情,交易日官净未出前)
-  estimated_daily_pnl_status?: 'locked_intraday' | 'live_row' | 'mean_estimate' | 'echo_official' | 'echo_estimate' | 'missing' | 'cleared_today'
+  estimated_daily_pnl_status?: 'locked_intraday' | 'live_row' | 'mean_estimate' | 'echo_official' | 'echo_estimate' | 'missing' | 'cleared_today' | 'not_applicable'
   estimated_daily_pnl_locked_at?: string | null
   official_daily_pnl: number | null
   official_daily_pnl_pct: number | null
   official_daily_pnl_date: string | null    // 仅 confirmed_today 时有值
   // v1.6.0:三态 status — 'confirmed_today'/'stale'/'missing';UI 据此切换"确认"/"暂无"/"—"。
-  official_daily_pnl_status: 'confirmed_today' | 'stale' | 'missing'
+  official_daily_pnl_status: 'confirmed_today' | 'stale' | 'missing' | 'not_applicable'
   // v1.6.0:最近一次官方净值日期(即使 stale 也给值),DetailDrawer 用它显示"最近官方净值"。
   official_nav_date: string | null
   daily_pnl_error: number | null            // estimated - official(两者都在时才算)
@@ -317,6 +317,7 @@ export interface DailyPnlFields {
 
 /** 与后端 valuation_semantics.DATA_STATUS_* 一一对应。 */
 export type DataStatus =
+  | 'not_applicable'
   | 'cleared_today'
   | 'confirmed'
   | 'echo_official'
@@ -440,6 +441,7 @@ export interface Position extends Partial<DailyPnlFields> {
  *  v1.6.39:加 pending_market / pending_count(已卖待结算份额估算总额 + 笔数,
  *           FundsSummaryBar 副标签「+ 赎回中市值 ¥XXX(N 笔)」用)。 */
 export interface PortfolioSummary {
+  daily_cost?: Num
   booking_preview?: BookingPreviewSummary | null
   total_market: Num
   total_cost: Num
@@ -535,6 +537,7 @@ export interface FundSearchResult {
 }
 
 export interface FundSearchPayload {
+  total?: number
   keyword: string
   results: FundSearchResult[]
 }
@@ -727,6 +730,7 @@ export interface MonthlyEarningsApproxFund {
 }
 
 export interface MonthlyEarningsResult {
+  nav_only_excluded_count?: number
   algorithm_version: string
   computed_at: string
   business_day: string
@@ -804,6 +808,7 @@ export interface PageRefresh {
 }
 
 export interface PortfolioReturnsPayload {
+  nav_only_excluded_count?: number
   refresh?: PageRefresh
   formula_version: 'portfolio_twr_official_v1'
   as_of: string | null

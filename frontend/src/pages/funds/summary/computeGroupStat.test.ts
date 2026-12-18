@@ -487,3 +487,15 @@ describe('v1.15.3 今日金额缺数标「部分」', () => {
     expect(todayCoverageTitle(s)).toBeUndefined()
   })
 })
+
+it('互认持仓保留市值和核对后的收益，不进入今日金额、缺数或已入账判定', () => {
+  const code = '968998'
+  const funds = [fund(), fund({ code })]
+  const positions = {
+    A: pos({ total_cost: 90000, preview_kind: 'live', preview_daily_pnl: 900 }),
+    [code]: pos({ code, market_val: 11000, total_cost: 10000, booked_daily_pnl: 500 }),
+  }
+  const result = computeStat('g', 'g', funds, positions, true, 90000, ['A', code, '968997'])
+  expect(result).toMatchObject({ assets: 11110, todayKind: 'preview', todayAmt: 900, todayPct: 1,
+    todayMissingCount: 0, unpricedCount: 1, pnlMissingCount: 1, pnlAmt: 10000 })
+})

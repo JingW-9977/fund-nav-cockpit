@@ -1,5 +1,5 @@
 import type { Position } from '../../../api/types'
-import { dirClass } from '../../../format'
+import { dirClass, isMutualFund } from '../../../format'
 import { displayDailyPnl, signed } from '../utils'
 import { maskMoney } from '../../../components/MaskContext'
 import { bjtDateDaysAgo } from '../../../businessDate'
@@ -23,7 +23,7 @@ interface Mover { p: Position; v: number }
 export default function TodayMovers({ positions, onSelect, mask, topN = 3 }: Props) {
   const mm = maskMoney(mask)
   const today = bjtDateDaysAgo(0)
-  const movers: Mover[] = positions
+  const movers: Mover[] = positions.filter((p) => !isMutualFund(p.code))
     // locked 也可能是历史快照；只接纳日期明确属于北京时间今天的真实持仓。
     .map((p) => {
       // 行情动向仍按市场当日涨跌排名，入账日预览不改行情日期。

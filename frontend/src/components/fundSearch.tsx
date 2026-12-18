@@ -9,12 +9,14 @@ export type AddKind = 'watch' | 'hold'
  *  晚到的旧响应直接丢弃,防止快速输入时把上一个关键字的结果加错基金。 */
 export function useFundSearch(keyword: string, enabled: boolean, limit = 8) {
   const [results, setResults] = useState<FundSearchResult[]>([])
+  const [total, setTotal] = useState(0)
   const [searching, setSearching] = useState(false)
   const [error, setError] = useState(false)
   const seqRef = useRef(0)
   const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
+    setTotal(0)
     const kw = keyword.trim()
     const seq = ++seqRef.current
     if (!enabled || !kw) {
@@ -25,7 +27,10 @@ export function useFundSearch(keyword: string, enabled: boolean, limit = 8) {
     const timer = window.setTimeout(async () => {
       try {
         const r = await api.get<FundSearchPayload>(`/api/fund-search?q=${encodeURIComponent(kw)}&limit=${limit}`)
-        if (seq === seqRef.current) setResults(r.results)
+        if (seq === seqRef.current) {
+          setResults(r.results)
+          setTotal(r.total ?? r.results.length)
+        }
       } catch {
         if (seq === seqRef.current) { setResults([]); setError(true) }
       } finally {
@@ -35,7 +40,26 @@ export function useFundSearch(keyword: string, enabled: boolean, limit = 8) {
     return () => window.clearTimeout(timer)
   }, [keyword, enabled, limit, attempt])
 
-  return { results, searching, error, retry: () => setAttempt((n) => n + 1) }
+  const loadMore = async () => {
+    if (searching || results.length >= total) return
+    const seq = ++seqRef.current
+    setSearching(true)
+    setError(false)
+    try {
+      const page = await api.get<FundSearchPayload>(`/api/fund-search?q=${encodeURIComponent(keyword.trim())}&limit=${limit}&offset=${results.length}`)
+      if (seq !== seqRef.current) return
+      const seen = new Set(results.map((r) => r.code))
+      const extra = page.results.filter((r) => !seen.has(r.code))
+      setResults([...results, ...extra])
+      setTotal(extra.length ? (page.total ?? 0) : results.length)
+    } catch {
+      if (seq === seqRef.current) setError(true)
+    } finally {
+      if (seq === seqRef.current) setSearching(false)
+    }
+  }
+
+  return { results, searching, error, total, loadMore, retry: () => setAttempt((n) => n + 1) }
 }
 
 /** combobox = 搜索框下拉:焦点始终留在输入框(方向键 + 回车),行内按钮只供指针点按;

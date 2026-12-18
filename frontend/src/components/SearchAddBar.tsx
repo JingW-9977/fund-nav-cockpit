@@ -43,7 +43,7 @@ export default function SearchAddBar({
   // codex R1-P2(v1.9.4):read_only 也不发 /api/fund-search(无缓存的外部东财请求)。
   const { canWrite } = useAuth()
   const kw = query.trim()
-  const { results, searching, error, retry } = useFundSearch(kw, canWrite)
+  const { results, searching, error, retry, total, loadMore } = useFundSearch(kw, canWrite)
   const [focused, setFocused] = useState(false)
   // 由「＋ 添加」打开:关键字为空时也展开一行引导,说明在哪里加。
   // 高亮项按基金代码记:加入后该结果从「可添加」移到「已在列表」,高亮跟着它走,
@@ -224,6 +224,14 @@ export default function SearchAddBar({
               busy={busyCodes?.has(fund.code)} onHover={() => setActiveCode(fund.code)}
               onAddWatch={addWatch} onAddHold={addHold} />
           ))}
+          {results.length < total ? (
+            <li className="searchadd-dd-more" role="presentation">
+              <button type="button" className="btn btn-sm" disabled={searching}
+                onMouseDown={(e) => e.preventDefault()} onClick={loadMore}>
+                {error ? '重试加载' : '加载更多互认基金'}（{results.length} / {total}）
+              </button>
+            </li>
+          ) : null}
           {!searching && addable.length === 0 ? (
             <li className="searchadd-dd-empty" role="presentation">
               {error ? (
