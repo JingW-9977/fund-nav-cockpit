@@ -552,3 +552,64 @@ def test_invalid_upstream_values_do_not_bridge_price_or_fx(monkeypatch):
     fx = probe._fetch_fx(rates, "133.USDCNH", WEEK[0], WEEK[-1])
     assert closes[WEEK[1]] is fx[WEEK[1]] is None
     assert set(probe.session_changes(closes)[0]) == set(probe.fx_changes(fx)) == {WEEK[-1]}
+
+
+@pytest.mark.parametrize("cause", ["nonfinite", "bad_type", "calculation", "serializer", "first_write"])
+def test_unexpected_probe_failure_replaces_old_report(offline_main, tmp_path, monkeypatch, capsys, cause):
+    from core import config, hk_mutual
+
+    offline_main["events"] = []
+    assert run_main(tmp_path)[1]["status"] == "ok"
+    capsys.readouterr()
+
+    def fail(*args, **kwargs):
+        raise ValueError("private response")
+
+    if cause in {"nonfinite", "bad_type"}:
+        value = float("nan") if cause == "nonfinite" else object()
+        monkeypatch.setattr(hk_mutual, "profile", lambda row: {"unexpected": value})
+    elif cause == "calculation":
+        monkeypatch.setattr(probe, "evaluate", fail)
+    elif cause == "serializer":
+        monkeypatch.setattr(probe.json, "dumps", fail)
+    else:
+        save = config.save_json_file
+        attempts = []
+
+        def fail_first(path, data, **kwargs):
+            attempts.append(data["status"])
+            if len(attempts) == 1:
+                raise OSError("private response")
+            save(path, data, **kwargs)
+
+        monkeypatch.setattr(config, "save_json_file", fail_first)
+
+    rc, report = run_main(tmp_path, "--since", "2026-08-07")
+    err = capsys.readouterr().err
+    assert rc == 3 and report["status"] == "probe_failed"
+    assert report["code"] == "968998" and report["since"] == "2026-08-07"
+    assert report["candidates"] == {} and report["nav_days"] == report["common_days"] == 0
+    assert report["reason"] in err and "private response" not in err
+    if cause == "first_write":
+        assert attempts == ["ok", "probe_failed"]
+
+
+def test_failure_report_cannot_be_written_warns_about_existing_output(offline_main, tmp_path, monkeypatch, capsys):
+    from core import config
+
+    offline_main["events"] = []
+    assert run_main(tmp_path)[1]["status"] == "ok"
+    capsys.readouterr()
+    saved = (tmp_path / "report.json").read_bytes()
+    attempts = []
+
+    def deny(path, data, **kwargs):
+        attempts.append(data["status"])
+        raise PermissionError("private response")
+
+    monkeypatch.setattr(config, "save_json_file", deny)
+    rc, _ = run_main(tmp_path)
+    err = capsys.readouterr().err
+    assert rc == 3 and attempts == ["ok", "probe_failed"]
+    assert "旧报告" in err and "PermissionError" in err and "private response" not in err
+    assert (tmp_path / "report.json").read_bytes() == saved

@@ -15,7 +15,8 @@
 - 行情、汇率接口返回错误或空数据都算取不到：不重试、不拿空表顶替，相关候选写明没有读数；
   分段取行情时某一段空着，写明是哪一段。
 - 退出码：0 有可用读数（结果里的 status 为 ok，或明确要求下的 screening）；2 参数或份额不对；
-  3 没有可用读数（缺数据、统计区间没有净值日、没有候选出得了数），原因写在标准错误和结果的 status 里。
+  3 没有可用读数或运行失败。参数解析后遇到意外错误时，尝试将 --json 指定的报告替换为 probe_failed。
+  若失败报告也写不进去，标准错误会提示旧报告可能仍在。读取结果前要核对本次退出码。
 - 各候选与两个简单基准另给一组「共同净值日」上的读数，候选之间只在这组读数上比较。
 - 港股指数作参照时页面估值只带最新一场，多场日的读数与页面不可比，看「单场日」那一组。
 
@@ -61,6 +62,7 @@ FX_UNAVAILABLE = "fx_unavailable"        # 这个候选要叠的汇率整段没�
 
 # 结果的 status：这次回测算不算数。
 STATUS_OK = "ok"                              # 分红逐日核对过，有候选出数
+STATUS_FAILED = "probe_failed"                # 意外计算、序列化或写入错误
 STATUS_SCREENING = "screening"                # 没做分红核对（明确要求下才继续），只能初筛
 STATUS_NO_NAV_DAYS = "no_nav_days"            # 统计区间里没有净值日
 STATUS_NO_SECONDARY = "no_secondary_in_range"  # 统计区间里副源一天读数都没有，无从核对
@@ -578,11 +580,13 @@ def print_report(report) -> None:
 
 
 def _write_report(args, report):
-    """成功与失败共用同一原子写入口，报告不得包含非标准 JSON 数值。"""
+    """完整报告和最小失败报告共用原子写入口。"""
     if args.json:
         from core import config
 
-        json.dumps(report, allow_nan=False)
+        # 最小兜底报告只含基础字段，不能再次走可能正是故障源的完整报告预检。
+        if report.get("status") != STATUS_FAILED:
+            json.dumps(report, allow_nan=False)
         config.save_json_file(Path(args.json), report, mode=0o600)
 
 
@@ -594,14 +598,6 @@ def _failure(args, status, reason, rc=3):
 
 
 def main(argv=None) -> int:
-    try:
-        return _run(argv)
-    except (ValueError, OSError, OverflowError) as exc:
-        print(f"无法完成回测或写出报告（{type(exc).__name__}）", file=sys.stderr)
-        return 3
-
-
-def _run(argv) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("code")
     parser.add_argument("--candidates", default=",".join(DEFAULT_CANDIDATES))
@@ -612,7 +608,19 @@ def _run(argv) -> int:
                         help="分红表或副源累计净值取不到、统计区间内没有可核对的读数时仍然继续："
                              "不核对分红，除息日读数会偏，结果只能初筛")
     args = parser.parse_args(argv)
+    try:
+        return _run(args)
+    except Exception as exc:  # noqa: BLE001 — CLI 边界，不能让旧成功报告被误当作本次结果
+        reason = f"无法完成回测或写出报告（{type(exc).__name__}）"
+        try:
+            return _failure(args, STATUS_FAILED, reason)
+        except Exception as write_exc:  # noqa: BLE001 — 只尝试写一次失败报告，不递归
+            print(f"{reason}，失败报告也未写入（{type(write_exc).__name__}），旧报告可能仍在，不能使用",
+                  file=sys.stderr)
+            return 3
 
+
+def _run(args) -> int:
     from core import config, hk_mutual
 
     if args.data_dir:
