@@ -282,8 +282,8 @@ def project_valuation(data, cache, fund_rows):
     mg_overrides = {i.get("code"): i.get("market_group") for i in fund_rows}
     funds = []
     # v1.15.2:每一行展示值的身份跟着值的来源走——引擎本轮的值用引擎给的身份;被海外回显改写成槽里那一笔的,
-    # 用那个槽的章(且要与这一行的值、标签对得上)。{代码: (引擎身份, 是否被回显改写)}
-    identity_inputs = {}
+    # 用那个槽的章(且要与这一行的值、标签对得上)。休市占位也只跟随引擎原值。
+    capture_inputs = []
     unusable_labels = set()
     for row in (data.get("results") or []):
         projected = {k: row.get(k) for k in _VALUATION_FIELDS}
@@ -307,7 +307,7 @@ def project_valuation(data, cache, fund_rows):
                                            inflight_session=inflight_us_session)
         if override:
             projected.update(override)
-        identity_inputs[code] = (row.get("display_identity"), bool(override))
+        capture_inputs.append((row.get("display_identity"), bool(override), row.get("market_closed_today")))
         # 回显接管成另一个净值日的估值后，页面上的数已不是引擎那笔官方涨跌幅：
         # 那笔涨跌幅缺失或不可用，不能把接管后的估值也抹掉。
         estimate_shown = bool(override) and override.get("est_source") != "官方"
@@ -387,7 +387,7 @@ def project_valuation(data, cache, fund_rows):
         and published_wall is not None else ""
     )
     capture_rows = []
-    for row in funds:
+    for row, (engine_identity, overridden, closed) in zip(funds, capture_inputs, strict=True):
         code = row.get("code")
         if hk_mutual.daily_excluded(cache.get(code) if code else None, code):
             continue
@@ -402,6 +402,9 @@ def project_valuation(data, cache, fund_rows):
             "_display_pending": bool(target and target in pending_days),
             "_display_revision": display_revision,
         }
+        # 只给证据行传递休市标记。回显接管时展示的是独立的历史值，零涨幅也可能有效。
+        if closed and not overridden:
+            capture["market_closed_today"] = closed
         if hk_mutual.is_mutual(code):
             # 互认份额的涨跌幅逐日核实、可能迟到几天：把官方记录里每个净值日的结论带给展示账本，
             # 待核的日子留着等核实，核实后按那一天的涨跌幅补配。普通基金不带，账本行为不变。
@@ -411,7 +414,6 @@ def project_valuation(data, cache, fund_rows):
         # v1.15.2:这只基金这一行的展示是候选记账台的候选给的 → 把那一段展示身份带给展示账本(逐代码的
         # 展示身份);其余行不带,账本按全局版本记。标签是候选的却定不出身份的行,账本不记(身份不明)。
         if champion_model.is_champion_source(row.get("est_source")):
-            engine_identity, overridden = identity_inputs.get(code, (None, False))
             identity = (
                 _slot_display_identity(pending, target, row) if overridden
                 else engine_identity if champion_model.is_champion_identity(engine_identity) else None
