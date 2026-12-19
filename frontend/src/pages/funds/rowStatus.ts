@@ -36,6 +36,7 @@ export type RowStatusKind =
   | 'pending_disclosure'
   | 'locked'
   | 'closed'
+  | 'mutual_unchecked'
   | 'pending_buy'
   | 'qdii_alpha'
   | 'qdii'
@@ -70,6 +71,8 @@ export interface RowStatus {
 /** 参与判定的行字段子集 —— 只依赖这些,便于单测直接构造。 */
 export interface RowStatusInput {
   code?: string
+  daily_ready?: boolean
+  nav_only?: boolean
   region?: string | null
   /** v1.12.17 #13:后端判定的主动管理型跨境基金(QDII ⚠ 只对它判)。 */
   active_qdii?: boolean | null
@@ -88,6 +91,7 @@ export interface RowStatusInput {
   actual?: { rate?: unknown } | null
   /** v1.10.17(T52):申购在途笔数(watchlist / position 同源);>0 挂「申购在途」。 */
   pending_buy_count?: number | null
+  mutual_unchecked_count?: number | null
   est_accumulation?: {
     completeness?: 'complete' | 'partial' | 'unknown'
     complete?: boolean
@@ -101,7 +105,7 @@ export interface RowStatusInput {
 }
 
 const PRIORITY: RowStatusKind[] = [
-  'missing', 'incomplete', 'fx_reference', 'inflight', 'compound', 'low_confidence', 'verifying', 'pending_disclosure',
+  'mutual_unchecked', 'missing', 'incomplete', 'fx_reference', 'inflight', 'compound', 'low_confidence', 'verifying', 'pending_disclosure',
   'locked', 'closed', 'pending_buy', 'qdii_alpha', 'qdii', 'anomaly',
 ]
 
@@ -146,7 +150,7 @@ const WAIT_LABELS: Partial<Record<DataStatus, { label: string; title: string }>>
 }
 
 export function deriveRowStatus(f: RowStatusInput, pos: Position | undefined): RowStatus {
-  if (isDailyExcluded(pos ?? f, f.code ?? pos?.code)) return { primary: null, secondary: null, all: [] }
+  const excluded = isDailyExcluded(pos ?? f, f.code ?? pos?.code)
   const hits = new Map<RowStatusKind, RowStatusBadge>()
 
   if (isDataMissing(f, pos)) {
@@ -200,6 +204,12 @@ export function deriveRowStatus(f: RowStatusInput, pos: Position | undefined): R
   }
   // v1.10.17(T52):申购在途 —— 钱已扣、份额未确认。零份额自选行没有收益链,此前只在汇总条
   // 看到「申购在途 ¥X」却找不到是哪只;这里按 watchlist / position 的笔数挂等待态徽标。
+  if (f.mutual_unchecked_count) {
+    hits.set('mutual_unchecked', {
+      kind: 'mutual_unchecked', label: '定投待核', tone: 'wait', cls: 'tag-pending',
+      title: `${f.mutual_unchecked_count} 笔互认定投待核对扣款，暂未计入申购在途。可在交易记录核对或撤销`,
+    })
+  }
   const pendingBuyN = f.pending_buy_count ?? 0
   if (pendingBuyN > 0) {
     hits.set('pending_buy', {
@@ -234,6 +244,11 @@ export function deriveRowStatus(f: RowStatusInput, pos: Position | undefined): R
     })
   }
 
+  // 未登记指数只影响估值，不能隐藏仍需核对的定投和申购在途。
+  if (excluded) {
+    const pending = hits.get('mutual_unchecked') ?? hits.get('pending_buy') ?? null
+    return { primary: pending, secondary: null, all: pending ? [pending] : [] }
+  }
   const all = PRIORITY.map((k) => hits.get(k)).filter((b): b is RowStatusBadge => b != null)
   const primary = all[0] ?? null
   const qdiiBadge = hits.get('qdii_alpha') ?? hits.get('qdii') ?? null

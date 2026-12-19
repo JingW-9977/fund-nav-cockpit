@@ -24,6 +24,20 @@ const pos = (o: Partial<Position> = {}): Position => ({
 } as Position)
 
 describe('computeStat', () => {
+  it('除息日未核实不计入收益或持有本金，其它持仓仍可汇总', () => {
+    const code = '968998', day = '2026-07-22'
+    const funds = [fund(), fund({ code, est_rate: null, official_pending: 'dividend', daily_ready: true })]
+    const positions = {
+      A: pos({ total_cost: 90000, preview_kind: 'live', preview_daily_pnl: 900 }),
+      [code]: pos({ code, total_cost: 10000, market_val: 9900, pnl_method: 'unavailable', pnl_rate: 0,
+        preview_daily_pnl: null, preview_kind: 'missing', daily_ready: true, official_pending: 'dividend',
+        preview_nav_date: day, official_nav_date: day }),
+    }
+    const result = computeStat('g', 'g', funds, positions, false, 100000)
+    expect(result).toMatchObject({ todayAmt: 900, todayMissingCount: 1, pnlAmt: 9000, pnlMissingCount: 1 })
+    expect(result.todayPct).toBeCloseTo(0.9, 8)
+  })
+
   it.each([30, null])('预览不完整只记一次缺失，保留已入账金额 %s', amount => {
     const p = pos({ booking_preview: {
       amount, nav_dates: ['2026-03-10'], date: '2026-03-11', target_nav_date: '2026-03-11',

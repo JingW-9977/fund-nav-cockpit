@@ -182,11 +182,42 @@ def _publish(data_dir: Path, track: str, payload: dict) -> None:
     champion_state.reset_cache()
 
 
-def _load_samples(data_dir: Path, before_ts: str, stack: ExitStack | None):
+def _evaluation_cache(data_dir: Path, codes=None):
+    """只在两个路径都不存在时允许降级。已有文件读取失败、混放、读期间变化仍中止。"""
+    from core.quant_cache_store import read_cache_at
+
+    try:
+        for root in (data_dir / "quant_cache", data_dir / "quant_engine_cache.json"):
+            try:
+                root.lstat()
+            except FileNotFoundError:
+                continue
+            return read_cache_at(root, codes)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise InputError(f"估值缓存读不出: {exc}") from exc
+    return None
+
+
+def _load_samples(data_dir: Path, before_ts: str, stack: ExitStack | None, *, cache=None, notes=None):
     """各记账台实例的合格配对样本 → ``(samples_by_lab, labs_info)``。实例目录不存在就跳过。
 
     ``stack`` 不为空时逐个拿实例的任务锁再读(与采样、每晚任务互斥);试运行不拿锁、不建任何文件。
     """
+    from core.candidate_lab import universe
+    from core.mutual_identity import is_mutual
+
+    # 不在不同锚、对冲方式或上一次登记的误差上做晋升判断。
+    registrations = {}
+    codes = [code for code in universe.fund_names(data_dir) if is_mutual(code)]
+    if codes:
+        if cache is None:
+            cache = _evaluation_cache(data_dir, codes)
+        if cache is None:
+            if notes is not None:
+                notes.append(f"估值缓存缺失，{len(codes)} 只互认份额的登记无法核对，本批跳过互认样本。")
+        else:
+            registrations = {code: universe.registration(code, cache.get(code)).get("mutual_registration")
+                             for code in codes}
     samples_by_lab, info = {}, {}
     for lab in registry.LAB_NAMES:
         store = _lab_store(data_dir, lab)
@@ -197,7 +228,8 @@ def _load_samples(data_dir: Path, before_ts: str, stack: ExitStack | None):
         ledger = store.ledger()
         head = ledger.verify()
         samples = champion.samples_from_records(
-            ledger.iter_records(kinds=("fund_pair", "pair_revision")), before_ts=before_ts)
+            ledger.iter_records(kinds=("fund_pair", "pair_revision")), before_ts=before_ts,
+            mutual_registrations=registrations)
         samples_by_lab[lab] = samples
         info[lab] = {"funds": len(samples), "samples": sum(len(rows) for rows in samples.values()),
                      "head_seq": head["seq"], "head_hash": head["hash"]}
@@ -290,7 +322,10 @@ def cmd_run(args, *, clock=_utc_now) -> int:
         if any(body["as_of"] == today.isoformat() for body in batches):
             _emit({**summary, "result": "already_evaluated", "batches": len(batches)})
             return EXIT_OK
-        samples_by_lab, labs = _load_samples(data_dir, format_ts(midnight), stack if args.execute else None)
+        notes = []
+        samples_by_lab, labs = _load_samples(data_dir, format_ts(midnight), stack if args.execute else None, notes=notes)
+        if notes:
+            summary["input_notes"] = notes
         allowed, floors, profile_status = _allowed_families(data_dir)
         result = champion.evaluate_batch(
             as_of=today, samples_by_lab=samples_by_lab, funds=champion.replay(batches),
@@ -310,7 +345,7 @@ def cmd_run(args, *, clock=_utc_now) -> int:
             "schema": RECORD_SCHEMA, "as_of": today.isoformat(), "mode": mode, "track": track,
             "recorded_at": format_ts(now), "protocol_digest": contract.protocol_digest(),
             "families": sorted(families) if families is not None else None, "labs": labs,
-            "profile": profile_status,
+            "profile": profile_status, **({"input_notes": notes} if notes else {}),
             # 这一批里实际起作用的建仓期结束日(评价日往前一年以内的;更早的不会挡住任何样本)
             "sample_floors": {code: floor for code, floor in sorted(floors.items())
                               if floor > (today - timedelta(days=366)).isoformat()

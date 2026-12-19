@@ -487,7 +487,7 @@ def _plan_mutual(original, act: dict, today: str) -> tuple[dict | None, list]:
             continue            # 旧版本留下的桥接记录不逐日对账
         info = days.get(day)
         if info is None:
-            # 撤日。后一天是列表里第二早的那天时两天的旧账一起留着（见上），否则冲销，后一天随后按新前值处理。
+            # 撤日时，相邻日期仍需整体核实的旧账已由 held 保留。其余撤销后按新前值处理。
             if first < day < date and not day < listed[1]:
                 added.append(_revision_event(day, today, None, state))
             continue

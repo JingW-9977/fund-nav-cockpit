@@ -64,6 +64,63 @@ const workdayCalls = () => apiGet.mock.calls.filter(([url]) => String(url).inclu
 // 宏任务边界：让已排队的拒绝 / 回调与随之而来的状态更新全部落地。
 const flushAsync = () => act(async () => { await new Promise((r) => setTimeout(r, 0)) })
 
+describe('互认买卖记账', () => {
+  it('仅以本人确认的渠道费率提交，待结算使用两地交易日', async () => {
+    apiGet.mockResolvedValueOnce({ code: '968998', basis: 'previous_trade', fee_rate: '0.003' })
+    render(<BuyModal code="968998" name="示例" onClose={vi.fn()} onDone={vi.fn()} />)
+    fireEvent.click(screen.getByRole('radio', { name: /待结算/ }))
+    await flushAsync()
+    expect(workdayCalls()[0][0]).toContain('mutual=true')
+    expect(screen.getByRole('radio', { name: '渠道截止前' })).toBeTruthy()
+    fireEvent.change(screen.getByLabelText('申购金额'), { target: { value: '25' } })
+    fireEvent.click(screen.getByRole('button', { name: '确认买入' }))
+    expect(apiPost).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: /采用上次同份额费率/ }))
+    fireEvent.click(screen.getByRole('button', { name: '确认买入' }))
+    await flushAsync()
+    expect(apiPost).toHaveBeenCalledWith('/api/funds/968998/buy', expect.objectContaining({
+      amount: '25', date: '2026-06-08', fee_rate: '0.003',
+    }))
+  })
+
+  it('渠道费率表的天数递增，锁定申购确认周期和每档小数费率', async () => {
+    render(<SellModal code="968998" name="示例" shares="100" onClose={vi.fn()} onDone={vi.fn()} />)
+    await flushAsync()
+    fireEvent.click(screen.getByRole('button', { name: '全部' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: /渠道费率表/ }))
+    fireEvent.change(screen.getByLabelText('份额确认周期 T+N'), { target: { value: '1' } })
+    fireEvent.change(screen.getByLabelText('第 1 档费率'), { target: { value: '0.01' } })
+    fireEvent.click(screen.getByRole('button', { name: '添加一档' }))
+    fireEvent.change(screen.getByLabelText('第 2 档起始天数'), { target: { value: '0' } })
+    fireEvent.change(screen.getByLabelText('第 2 档费率'), { target: { value: '0' } })
+    fireEvent.click(screen.getByRole('button', { name: '确认卖出' }))
+    expect(apiPost).not.toHaveBeenCalled()
+    fireEvent.change(screen.getByLabelText('第 2 档起始天数'), { target: { value: '7' } })
+    fireEvent.click(screen.getByRole('button', { name: '确认卖出' }))
+    await flushAsync()
+    expect(apiPost).toHaveBeenCalledWith('/api/funds/968998/sell', expect.objectContaining({
+      all: true, mutual_fee_schedule: {
+        confirm_days: 1, tiers: [{ start_days: 0, rate: '0.01' }, { start_days: 7, rate: '0' }],
+      },
+    }))
+  })
+
+  it('部分赎回不套用境内阶梯费率，允许确认免手续费', async () => {
+    render(<SellModal code="968998" name="示例" shares="100" onClose={vi.fn()} onDone={vi.fn()} />)
+    await flushAsync()
+    expect(workdayCalls()[0][0]).toContain('mutual=true')
+    fireEvent.change(screen.getByLabelText('卖出份额'), { target: { value: '25' } })
+    fireEvent.click(screen.getByRole('button', { name: '确认卖出' }))
+    expect(apiPost).not.toHaveBeenCalled()
+    fireEvent.change(screen.getByLabelText('赎回费率'), { target: { value: '0' } })
+    fireEvent.click(screen.getByRole('button', { name: '确认卖出' }))
+    await flushAsync()
+    expect(apiPost).toHaveBeenCalledWith('/api/funds/968998/sell', expect.objectContaining({
+      shares: '25', redeem_fee_rate: '0', date: '2026-06-08',
+    }))
+  })
+})
+
 describe('BuyModal 校验', () => {
   function setup() {
     const onClose = vi.fn()

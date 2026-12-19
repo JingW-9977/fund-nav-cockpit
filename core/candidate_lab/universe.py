@@ -15,7 +15,7 @@ from core import trading_calendar
 from core.mutual_identity import is_mutual
 from core.candidate_lab import contract, factors
 from core.funds_schema import addressable_rows, display_name_or_code
-from core.valuation import evidence_ledger
+from core.valuation import evidence_ledger, mutual_sessions
 
 # 每日披露:目标日之前最近 20 个交易日里至少有这么多天有官方净值。
 DAILY_LOOKBACK_DAYS = 20
@@ -38,13 +38,50 @@ def fund_names(data_dir) -> dict:
             continue
         rows = payload.get("funds") if isinstance(payload, dict) else payload
         for item in addressable_rows(rows if isinstance(rows, list) else []):
-            if not is_mutual(item.get("code")):
-                names.setdefault(item["code"].strip(), display_name_or_code(item))
+            names.setdefault(item["code"].strip(), display_name_or_code(item))
     return names
+
+
+def mutual_ready(code, entry):
+    """只在证明身份且手工登记仍有效时收互认份额，不能凭前缀或旧策略加入。"""
+    if not is_mutual(code):
+        return True
+    from core.hk_mutual import daily_excluded
+    return not daily_excluded(entry, code)
+
+
+def registration(code, entry):
+    """同一份额的一次登记，用策略生效时间隔开撤回后又改回同一参照的样本。"""
+    if not is_mutual(code) or not mutual_ready(code, entry):
+        return {}
+    strat = entry["strategy"]
+    return {"mutual_registration": {
+        "anchor": strat["anchor"], "hedged": strat.get("fx_hedged"),
+        "started": str(entry.get("strategy_ts", "")),
+    }}
+
+
+def mean_profile(prof):
+    return (prof.get("mutual_registration") or {}).get("anchor") == mutual_sessions.MEAN
+
+
+def learning_gate(prof, day):
+    """均值按共同净值日，市场因子另核对参照市场的场次。"""
+    market = "mean" if mean_profile(prof) else (prof.get("lab") or prof.get("session_family"))
+    return mutual_sessions.learning_gate(day, market)
+
+
+def training_nav(prof, nav):
+    """跨市场多场收益不能和单场行情配对训练。"""
+    if not is_mutual(prof.get("code")):
+        return nav
+    return {day: value for day, value in nav.items() if not learning_gate(prof, day)}
 
 
 def profile(code: str, name: str, entry) -> dict:
     """一只基金的市场归属与锚(不含需要净值历史的事实)。"""
+    if not mutual_ready(code, entry):
+        return {"code": code, "name": name, "session_family": "unknown", "anchor": "", "bucket": "unknown"}
     strategy = entry.get("strategy") if isinstance(entry, dict) else None
     strategy = strategy if isinstance(strategy, dict) else {}
     market = evidence_ledger.target_market_contract_for(code, strategy=strategy, fund_labels=(name,) if name else ())
@@ -59,7 +96,8 @@ def profile(code: str, name: str, entry) -> dict:
         "session_family": market["session_family"],
         "session_family_source": market["session_family_source"],
         "bucket": market["bucket"],
-        "currency": "foreign" if any(token in name for token in _FOREIGN_TOKENS) else "CNY",
+        **registration(code, entry),
+        "currency": "foreign" if not is_mutual(code) and any(token in name for token in _FOREIGN_TOKENS) else "CNY",
     }
 
 
@@ -105,6 +143,11 @@ def admission(prof: dict, nav_rows, target: date) -> tuple[dict, list[str]]:
         "history_rows": len(rows),
     }
     reasons = []
+    if is_mutual(prof["code"]):
+        facts["mutual_registration"] = prof["mutual_registration"]
+        gate = learning_gate(prof, target.isoformat())
+        if gate:
+            reasons.append(gate)
     if facts["session_family"] != contract.SESSION_FAMILY:
         reasons.append("session_not_cn")
     if facts["currency"] != "CNY":

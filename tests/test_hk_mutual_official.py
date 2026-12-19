@@ -386,7 +386,7 @@ def test_strategy_only_from_registered_anchor_with_known_hedge(store, overrides)
     overrides[SIBLING] = {"anchor": "usNDX", "fx_hedge": "unhedged"}
     engine._init_strategies(funds, cache)
     assert cache[SIBLING]["strategy"]["fx_hedged"] is False
-    # 境内指数在香港放假、内地开市那天照常有行情，会估到不会有净值的日子：暂不支持，保持现状。
+    # 旧境内记录没有两地交易日约定，不接管已登记的有效参照。
     overrides[SIBLING] = {"anchor": "sh000300"}
     engine._init_strategies(funds, cache)
     assert cache[SIBLING]["strategy"]["anchor"] == "usNDX" and cache[SIBLING]["strategy"]["fx_hedged"] is False
@@ -438,40 +438,79 @@ def anchored_cache(engine, funds, overrides, anchor="hkHSI", code=CNY):
     return cache
 
 
+def test_cold_dashboard_retains_profile_cash_and_unchecked_debit(store, overrides, monkeypatch, tmp_path):
+    """首次首页从磁盘恢复份额设置，持仓和关注列表共用未核扣款口径。"""
+    from core import quant_cache_store
+
+    monkeypatch.setattr(config, "CACHE_FILE", tmp_path / "quant_engine_cache.json")
+    funds = held(store)
+    funds[0].update(cash_dividend="0", cash_dividend_date="2025-01-03")
+    funds[0]["pending_buys"] = [{"buy_date": "2025-01-07", "buy_amount": "50", "fee_rate": "0",
+                                 "src": "dca_prediction", "mutual_hk": KEY}]
+    store.save_funds(funds)
+    engine = LiveMonitorEngine()
+    cache = anchored_cache(engine, funds, overrides)
+    config.save_cache(cache)
+    quant_cache_store._memo.clear()
+    view = config.load_cache_view([CNY])
+    row = engine._estimate_fund(funds[0], view, {}, {}, "20250108", set())
+    from core.cache_view_capture import publish_cache_view
+    from web import cache_state
+    from web.services import monitor_service
+
+    def run(funds, store=None):
+        publish_cache_view(view)
+        return [row], {}, [], {}
+
+    monkeypatch.delitem(cache_state.MONITOR_RESULT_CACHE, store.username, raising=False)
+    monkeypatch.setattr(monitor_service.monitor_engine, "run_monitor", run)
+    page = api_service.get_dashboard_payload(store, _state_seed={})
+    valuation = page["valuation"]["funds"][0]
+    position = page["portfolio"]["positions"][0]
+    watch = page["watchlist"]["funds"][0]
+    assert valuation["mutual_profile"] == watch["mutual_profile"]
+    assert valuation["mutual_profile"]["anchor"] == "hkHSI"
+    assert position["mutual_cash"]["status"] == "receipt_pending"
+    for item in (watch, position):
+        assert item["mutual_unchecked_count"] == 1
+        assert item["pending_buy_count"] == item["pending_buy_amount"] == 0
+
+
 def test_estimate_changes_today_only_and_official_nav_replaces_it(store, feed, overrides, monkeypatch):
     from datetime import datetime
     from core.timeutil import BJT
 
     # 上一官净 1.2000；10,000 份、成本 10,000 元。
-    start = {"2025-01-02": "1.1900", "2025-01-03": "1.1900", "2025-01-06": "1.2000"}
+    start = {"2026-01-05": "1.1900", "2026-01-06": "1.1900", "2026-01-07": "1.2000"}
     feed["MethodJZ"] = reply(price_rows(start))
     feed["secondary"] = sina({day: (nav, nav) for day, nav in start.items()})
     feed["dividends"] = reply([])
     funds = held(store)
     engine = LiveMonitorEngine()
     cache = anchored_cache(engine, funds, overrides)
-    monkeypatch.setattr("core.engine.monitor.today_bjt", lambda: date(2025, 1, 7))
-    quote = {"hkHSI": {"date": "20250107", "time": "1430", "change_pct": 1.0, "volume": 1}}
-    row = engine._estimate_fund(funds[0], cache, quote, {}, "20250107", set())
+    monkeypatch.setattr("core.engine.monitor.today_bjt", lambda: date(2026, 1, 8))
+    monkeypatch.setattr("core.engine.monitor._now_bjt", lambda: datetime(2026, 1, 8, 14, 30, tzinfo=BJT))
+    quote = {"hkHSI": {"date": "20260108", "time": "1430", "change_pct": 1.0, "volume": 1}}
+    row = engine._estimate_fund(funds[0], cache, quote, {}, "20260108", set())
     assert row["est_source"].startswith("拟合") and row["is_today_real"] and not row["no_estimate"]
     assert row["est_rate"] == 1.0 and row["est_nav"] == D("1.2120") and row["daily_est_pnl"] == 120
     assert row["market_val"] == 12000 and row["region"] == "MRF"
-    monkeypatch.setattr(fund_ops, "now_bjt", lambda: datetime(2025, 1, 7, 14, 30, tzinfo=BJT))
-    item = {**funds[0], "cash_dividend": "0", "cash_dividend_date": "2025-01-06"}
+    monkeypatch.setattr(fund_ops, "now_bjt", lambda: datetime(2026, 1, 8, 14, 30, tzinfo=BJT))
+    item = {**funds[0], "cash_dividend": "0", "cash_dividend_date": "2026-01-07"}
     info = fund_ops.normalize_fund(item, cache)
     # 估值不入账：持有收益只按官方净值 1.2000，仍是 +2,000 元。
     assert info["market_val"] == 12000 and info["pnl_rate"] == pytest.approx(20.0)
     assert info["nav_only"] is False and info["daily_ready"] is True and info["est_rate"] == pytest.approx(0.8403)
     # 同一净值日官方公布 1.2060：官方当日收益 +60 元，估算与官方相差 0.50 个百分点。
-    feed["MethodJZ"] = reply(price_rows({**start, "2025-01-07": "1.2060"}))
-    feed["secondary"] = sina({day: (nav, nav) for day, nav in {**start, "2025-01-07": "1.2060"}.items()})
+    feed["MethodJZ"] = reply(price_rows({**start, "2026-01-08": "1.2060"}))
+    feed["secondary"] = sina({day: (nav, nav) for day, nav in {**start, "2026-01-08": "1.2060"}.items()})
     engine._nav_cache_ts[CNY] = 0
     cache[CNY]["actual"] = engine.get_actual_nav(CNY, cache=cache)
     act = cache[CNY]["actual"]
     assert act["rate"] == 0.5 and row["est_rate"] - act["rate"] == pytest.approx(0.5)
-    confirmed = engine._estimate_fund(funds[0], cache, quote, {}, "20250107", set())
+    confirmed = engine._estimate_fund(funds[0], cache, quote, {}, "20260108", set())
     assert confirmed["daily_actual_pnl"] == 60 and confirmed["market_val"] == 12060
-    info = fund_ops.normalize_fund({**item, "cash_dividend_date": "2025-01-07"}, cache)
+    info = fund_ops.normalize_fund({**item, "cash_dividend_date": "2026-01-08"}, cache)
     assert info["pnl_rate"] == pytest.approx(20.6)       # 持有收益 +2,060 元，预估与确认不叠加
 
 
@@ -493,6 +532,64 @@ def test_unregistered_share_shows_official_change_without_estimate(store, feed, 
     info = fund_ops.normalize_fund(funds[0], cache)
     assert info["est_rate"] == pytest.approx(0.3411) and info["nav"] == D("1.2060")
     assert info["nav_only"] is False and info["daily_ready"] is False
+
+
+@pytest.mark.parametrize("sale", [0, 4000, 10000])
+def test_latest_pending_dividend_with_old_snapshot_is_missing_in_rows_and_summaries(store, monkeypatch, sale):
+    from datetime import datetime
+    from core import disclosure_timing
+    from core.timeutil import BJT
+
+    day = "2026-07-22"
+    now = datetime(2026, 7, 22, 18, 30, tzinfo=BJT)
+    monkeypatch.setattr(fund_ops, "now_bjt", lambda: now)
+    monkeypatch.setattr(disclosure_timing, "mode", lambda: "auto")
+    monkeypatch.setattr(disclosure_timing, "read_profiles", lambda codes, d: {
+        code: {"lag": 0, "status": "identified", "sample_count": 12} for code in codes})
+    prices = {"2026-07-17": "1.00", "2026-07-20": "1.00", "2026-07-21": "1.00", day: "0.99"}
+    rows = hk_mutual.official_rows(prices, [(day, "0.01")], window({d: (v, v) for d, v in prices.items()}))
+    act = official_fetch.parse_official_records(rows, today=now.date(), mutual=True)[0]
+    assert act["rate_pending"] == "dividend" and act["rate"] is None
+    strategy = {"anchor": "hkHSI", "algo_id": "INDEX", "fx_hedged": True, "anchor_source": "manual"}
+    snapshot = {"date": "20260722", "est_nav": "1.012", "est_rate": 1.2, "daily_est_pnl": "120"}
+    cache = {CNY: {"actual": act, "strategy": strategy, "intraday_pnl_snapshot": snapshot}}
+    fund = {"code": CNY, "name": "示例人民币", "shares": 10000 - sale, "cost": 1, "total_cost": 10000 - sale,
+            "created": "2026-07-20", "cash_dividend": "0", "cash_dividend_date": "2026-07-21"}
+    if sale:
+        fund["pending_sells"] = [{"sell_date": day, "sell_shares": sale, "allocated_cost": sale}]
+    row = {"code": CNY, "name": fund["name"], "official_rate_unusable": True, "is_today_real": False,
+           "est_rate": 0, "est_source": "官方"}
+    monitor = {"results": [row], "_nav_log_view": {}}
+    page = api_service.portfolio_from_positions(fund_ops._build_positions_from_cache(cache, [fund], monitor))
+    pos, summary = page["positions"][0], page["summary"]
+    assert pos["booking_preview"]["reason"] == "official_pending"
+    assert pos["booking_preview"]["amount"] is summary["booking_preview"]["amount"] is None
+    assert pos["preview_daily_pnl"] is pos["estimated_daily_pnl"] is pos["official_daily_pnl"] is None
+    assert summary["preview_daily_pnl"] is summary["estimated_daily_pnl"] is None
+    assert summary["total_rate"] is None
+    assert pos["daily_ready"] is True and pos["official_pending"] == "dividend"
+    if sale < 10000:
+        assert pos["pnl_method"] == "unavailable" and pos["preview_kind"] == "missing"
+        assert summary["preview_missing_count"] == 1
+    if sale:
+        return
+
+    # 下一日有独立实时行情，按除息后已公布的 0.99 元估算，昨日待核不阻断今天；
+    # 入账日这边仍等昨日核实，持有收益也不将今日估算或公告分红计入。
+    monkeypatch.setattr(fund_ops, "now_bjt", lambda: datetime(2026, 7, 23, 14, 15, tzinfo=BJT))
+    monkeypatch.setattr(disclosure_timing, "read_profiles", lambda codes, d: {
+        CNY: {"lag": 1, "status": "identified", "sample_count": 12}})
+    live = {"code": CNY, "name": fund["name"], "is_today_real": True, "est_rate": 1, "est_source": "拟合"}
+    next_day = fund_ops._build_positions_from_cache(cache, [fund], {"results": [live], "_nav_log_view": {}})
+    position = next_day["positions"][0]
+    assert position["preview_nav_date"] == "2026-07-23"
+    assert position["preview_daily_pnl"] == next_day["preview_daily_pnl"] == 99
+    assert position["booking_preview"]["reason"] == "official_pending"
+    assert next_day["booking_preview"]["amount"] is next_day["total_rate"] is None
+    assert position["pnl_method"] == "unavailable"
+    live.pop("est_rate")
+    incomplete = fund_ops._build_positions_from_cache(cache, [fund], {"results": [live], "_nav_log_view": {}})
+    assert incomplete["preview_daily_pnl"] is None
 
 
 def test_daily_total_includes_ready_share_and_explains_excluded_one(store, feed, overrides, monkeypatch):
@@ -531,9 +628,30 @@ def test_daily_total_includes_ready_share_and_explains_excluded_one(store, feed,
 
 # ── 登记入口 ─────────────────────────────────────────────────────────────────
 
+def test_reregister_keeps_compatible_family_unless_explicitly_cleared(store):
+    funds = held(store)
+    engine = LiveMonitorEngine()
+    cache = {}
+
+    def register(anchor, **kwargs):
+        fund_service.update_fund_entry(CNY, FundUpdatePayload(anchor=anchor, **kwargs), allow_anchor=True, store=store)
+        overrides = anchor_overrides.load_overrides()
+        engine._init_mutual_strategy(CNY, funds[0], cache, overrides)
+        assert cache[CNY]["strategy"].get("mutual_family") == overrides[CNY].get("family")
+        return overrides[CNY].get("family")
+
+    assert register("usNDX", anchor_family="tracking") == "tracking"
+    assert register("usNDX") == "tracking"
+    assert register("sh000300") == "tracking"
+    assert register("sh000300", anchor_family=None) is None
+    assert register("mutual_mean", anchor_family="fixed_income") == "fixed_income"
+    assert register("mutual_mean") == "fixed_income"
+    assert register("sh000300") is None
+
+
 def test_admin_registers_anchor_and_must_state_hedge_when_name_is_silent(store, monkeypatch):
     saved = {}
-    monkeypatch.setattr(anchor_overrides, "set_override", lambda code, entry: saved.__setitem__(code, entry))
+    monkeypatch.setattr(anchor_overrides, "set_override", lambda code, entry, **kw: saved.__setitem__(code, entry))
     held(store)
     held(store, code=SIBLING)
     with pytest.raises(HTTPException) as denied:
@@ -546,9 +664,23 @@ def test_admin_registers_anchor_and_must_state_hedge_when_name_is_silent(store, 
     fund_service.update_fund_entry(SIBLING, FundUpdatePayload(anchor="usNDX", anchor_fx_hedge="unhedged"),
                                    allow_anchor=True, store=store)
     assert saved[SIBLING] == {"anchor": "usNDX", "fx_hedge": "unhedged"}
-    with pytest.raises(HTTPException, match="美股或港股"):
-        fund_service.update_fund_entry(SIBLING, FundUpdatePayload(anchor="sh000300"), allow_anchor=True, store=store)
+    with pytest.raises(HTTPException, match="汇率"):
+        fund_service.update_fund_entry(SIBLING, FundUpdatePayload(anchor="sh000300", anchor_fx_hedge="hedged"),
+                                       allow_anchor=True, store=store)
     assert saved[SIBLING] == {"anchor": "usNDX", "fx_hedge": "unhedged"}
+    fund_service.update_fund_entry(SIBLING, FundUpdatePayload(anchor="sh000300"), allow_anchor=True, store=store)
+    assert saved[SIBLING] == {"anchor": "sh000300", "mutual_alignment": "joint"}
+    fund_service.update_fund_entry(SIBLING, FundUpdatePayload(anchor="mutual_mean"), allow_anchor=True, store=store)
+    assert saved[SIBLING] == {"anchor": "mutual_mean", "mutual_alignment": "joint"}
+    with pytest.raises(HTTPException, match="固收"):
+        fund_service.update_fund_entry(SIBLING, FundUpdatePayload(anchor="mutual_mean", anchor_family="tracking"),
+                                       allow_anchor=True, store=store)
+    fund_service.update_fund_entry(SIBLING, FundUpdatePayload(anchor="mutual_mean", anchor_family="fixed_income"),
+                                   allow_anchor=True, store=store)
+    assert saved[SIBLING]["family"] == "fixed_income"
+    with pytest.raises(HTTPException) as denied:
+        fund_service.update_fund_entry(SIBLING, FundUpdatePayload(anchor_family="combination"), store=store)
+    assert denied.value.status_code == 403
     fund_service.update_fund_entry(SIBLING, FundUpdatePayload(anchor=""), allow_anchor=True, store=store)
     assert saved[SIBLING]["restore_auto"] is True
     with pytest.raises(HTTPException, match="定投"):

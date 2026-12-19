@@ -1,21 +1,21 @@
 """官方净值的观察、预测的配对与对照基准。纯函数,不做网络与文件 IO。
 
 两样东西分开:
-- **合格配对标签**:生产配对链随配对落盘的 ``error_history.official``。生产对已有日期不改写,
+- **合格配对标签**:生产配对链随配对落盘的 ``error_history.official``。普通基金已有日期不改写,
   所以它是「配对那一刻的官方值」;同一行的 ``est_display`` / ``diff_display`` 就是同期现行算法的
   冻结预测,直接复用、不重复建。
 - **最新官方观察**:``actual`` 的官方多日窗口(经 ``official_window.window_from_actual`` 规范化)。
   窗口里的 ``None`` 表示这一天的官方值已经出现但不可用(同日记录冲突等),不能拿别的字段填回去。
-  窗口没覆盖的日子就是「此刻没有观察」,不拿配对链的旧值冒充新观察。训练历史、首次见到的时间、
-  修订监测都只看最新官方观察。
+  窗口没覆盖的日子就是「此刻没有观察」，不拿配对链的旧值冒充新观察。互认停跑后才看到已出窗的配对，
+  单独标记观察来自配对链，保留真实首见时间。
 
-两者对不上,说明官方值在配对之后被修订过:样本不再合格。
+互认标签可由主链核实后重算。冲突时先等，恢复后仍用同一份冻结预测参与比较。
 """
 from __future__ import annotations
 
 from datetime import date
 
-from core.candidate_lab import contract, models
+from core.candidate_lab import contract, models, universe
 from core.mutual_identity import actual_of, is_mutual
 from core.valuation import champion_model, official_sanity, official_window
 
@@ -42,8 +42,12 @@ def iso_day(value) -> str:
 
 def _entries(cache):
     for code, entry in (cache or {}).items():
-        if not is_mutual(code) and not str(code).startswith("_") and isinstance(entry, dict):
-            yield str(code), entry
+        if str(code).startswith("_") or not isinstance(entry, dict):
+            continue
+        if is_mutual(code):
+            if not universe.mutual_ready(code, entry) or not official_window.daily_conclusions(actual_of(entry, code)):
+                continue
+        yield str(code), entry
 
 
 def paired_labels(cache: dict) -> dict:
@@ -51,6 +55,9 @@ def paired_labels(cache: dict) -> dict:
     out = {}
     for code, entry in _entries(cache):
         per, conflicts = {}, set()
+        actual = actual_of(entry, code)
+        facts = official_window.daily_conclusions(actual) if is_mutual(code) else None
+        first = min(official_window.window_from_actual(actual)) if facts else ""
         history = entry.get("error_history")
         for row in history if isinstance(history, list) else ():
             if not isinstance(row, dict):
@@ -58,6 +65,15 @@ def paired_labels(cache: dict) -> dict:
             day, rate = iso_day(row.get("date")), models.finite(row.get("official"))
             if not day or rate is None or day in conflicts:
                 continue
+            if facts is not None:
+                compact = day.replace("-", "")
+                detail = actual["mutual_days"].get(day)
+                boundary = compact == first and isinstance(detail, dict) and detail.get("state") == "boundary"
+                if compact >= first and not boundary:
+                    verified = (facts.get(compact) or {}).get("rate")
+                    if verified is None or abs(verified - rate) > _EQ_TOL:
+                        continue  # 窗口内撤日、存疑或改价尚未重配时，旧标签不得抢先封口
+                # 出窗后只认本份额已落盘的合格配对，不能把窗口滚动当作撤回。
             if day in per and abs(per[day] - rate) > _EQ_TOL:
                 per.pop(day)
                 conflicts.add(day)
@@ -86,7 +102,13 @@ def latest_official(cache: dict) -> dict:
             if isinstance(row, dict) and isinstance(row.get("date"), str)
             and row.get("rule") in (official_sanity.RULE_NAV_INCONSISTENT,)
         }
+        facts = official_window.daily_conclusions(actual) if is_mutual(code) else None
         for compact, rate in official_window.window_from_actual(actual).items():
+            if facts is not None:
+                detail = actual["mutual_days"].get(iso_day(compact))
+                if isinstance(detail, dict) and detail.get("state") == "boundary":
+                    continue  # 最早日因前值滚出窗口而不能重算，不代表已配过的标签被撤回
+                rate = (facts.get(compact) or {}).get("rate")
             if compact == latest:
                 if official_sanity.check_label(actual, compact, rate) in official_sanity.PROVABLY_INVALID:
                     rate = None
@@ -144,7 +166,7 @@ def baselines(cache: dict) -> dict:
                 per.pop(day)
                 dropped.add(day)
                 continue
-            per[day] = _baseline_row(row)
+            per[day] = {**_baseline_row(row), **universe.registration(code, entry)}
         if per:
             out[code] = per
     return out
@@ -172,6 +194,18 @@ def observe(latest: dict, nav_history: dict, codes, observed: dict) -> tuple[lis
     rows = []
     for code in sorted(set(codes) & set(latest)):
         series = updated.setdefault(code, {})
+        if is_mutual(code) and latest[code]:
+            # 账本里上次的观察只用于判重。出窗后历史可能因分红重核而更新，不能每晚盖回旧值。
+            days = latest[code]
+            first, last = min(days), max(days)
+            watched = {day for fund, day in observed if fund == code}
+            for missing in sorted((set(series) | watched).difference(days)):
+                if first < missing < last:
+                    previous = observed.get((code, missing))
+                    old = series.pop(missing, None)
+                    # 观察已追加、训练历史尚未保存时崩溃，重跑只修历史，不能重复追加撤回。
+                    if not _same_observation(previous, None):
+                        rows.append([code, missing, None, LABEL_WINDOW, previous[0] if previous else old])
         for day in sorted(latest[code]):
             rate, source = latest[code][day]
             last = observed.get((code, day))
@@ -227,6 +261,10 @@ def build_pair(prediction: dict, *, official: float, label_source: str, current,
     base = None
     if isinstance(baseline, dict) and models.finite(baseline.get("diff_display")) is not None:
         base = dict(baseline)
+        if is_mutual(body["code"]):
+            registration = (body.get("facts") or {}).get("mutual_registration")
+            if not registration or registration != base.get("mutual_registration"):
+                reasons.append("mutual_registration_changed")
     else:
         reasons.append("no_baseline")
     if not first_seen:

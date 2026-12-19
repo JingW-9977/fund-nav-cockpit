@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { Num } from '../api/types'
-import { feeRateConversion, fmtNum, toNum } from '../format'
+import { feeRateConversion, fmtNum, isMutualFund, toNum } from '../format'
 import { formatDecimal, multiplyDecimal, parseDecimal, roundDecimal } from '../decimal'
 import Modal from './Modal'
 import { sellFeeClause, type SellFeeResp } from './sellFee'
@@ -32,6 +32,7 @@ const FRACTIONS = [
 export default function SellModal({ code, name, shares: held, onClose, onDone }: Props) {
   // a11y(v1.6.28 #10):label↔input 显式关联(htmlFor/id),读屏点 label 聚焦对应输入框。
   const uid = useId()
+  const mutual = isMutualFund(code)
   const curShares = toNum(held)
   const [shares, setShares] = useState('')
   const [all, setAll] = useState(false)
@@ -40,6 +41,12 @@ export default function SellModal({ code, name, shares: held, onClose, onDone }:
   const [nav, setNav] = useState('')
   const [date, setDate] = useState('')
   const [feeRate, setFeeRate] = useState('')
+  const [tiered, setTiered] = useState(false)
+  const [confirmDays, setConfirmDays] = useState('')
+  const [steps, setSteps] = useState([{ start: '0', rate: '' }])
+  const byChannel = mutual && tiered
+  const editStep = (i: number, key: 'start' | 'rate', value: string) =>
+    setSteps((all) => all.map((s, j) => i === j ? { ...s, [key]: value } : s))
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   // v1.14.3:这次打开弹窗的去重标识，重试沿用(超时 / 断网后服务端可能已记账，见 ./tradeSubmit)。
@@ -75,7 +82,7 @@ export default function SellModal({ code, name, shares: held, onClose, onDone }:
     setDate('')
     setCutoffFallback(false)
     setDateResolveState('resolving')
-    api.get<FindWorkdayResp>(`/api/calendar/find-workday?from=${bjtToday()}&delta=${delta}`, { signal: controller.signal })
+    api.get<FindWorkdayResp>(`/api/calendar/find-workday?from=${bjtToday()}&delta=${delta}${mutual ? '&mutual=true' : ''}`, { signal: controller.signal })
       .then(r => {
         if (cancelled || manualDateRef.current) return
         if (!/^\d{4}-\d{2}-\d{2}$/.test(r.date)) throw new Error('invalid workday response')
@@ -93,7 +100,7 @@ export default function SellModal({ code, name, shares: held, onClose, onDone }:
       controller.abort()
       if (resolveRef.current === controller) resolveRef.current = null
     }
-  }, [cutoffMode])
+  }, [cutoffMode, mutual])
 
   const pickFraction = (f: typeof FRACTIONS[number]) => {
     setAll(false)
@@ -125,7 +132,11 @@ export default function SellModal({ code, name, shares: held, onClose, onDone }:
         return
       }
     }
-    if (feeRate) {
+    if (mutual && !byChannel && !feeRate.trim()) {
+      setError('互认卖出按渠道回单填写赎回费率，免手续费填 0')
+      return
+    }
+    if (!byChannel && feeRate) {
       const fN = Number(feeRate)
       if (!Number.isFinite(fN) || fN < 0 || fN >= 1) {
         setError('赎回费率需为 0 ~ 1 之间(如 0.005 = 0.5%)')
@@ -145,7 +156,27 @@ export default function SellModal({ code, name, shares: held, onClose, onDone }:
     //   cost 误伤后续加仓)已在 core/engine/monitor.py _settle_pending_sells 治本(仅当结算时
     //   shares≈0 才抹 cost)。下方 isPending 分支已为全清 pending 备好 toast 文案。
     // v1.6.35:nav 留空时不发字段 → 后端 SellPayload.nav 为 None → 进入 pending_sells 队列
-    const body: Record<string, unknown> = { nav: nav.trim() ? nav : undefined, date, cutoff_mode: cutoffMode, redeem_fee_rate: feeRate || undefined }
+    const body: Record<string, unknown> = {
+      nav: nav.trim() ? nav : undefined, date,
+      cutoff_mode: mutual && dateResolveState !== 'auto_ready' ? undefined : cutoffMode,
+      redeem_fee_rate: byChannel ? undefined : feeRate || undefined,
+    }
+    if (byChannel) {
+      if (!/^([0-9]|10)$/.test(confirmDays)) {
+        setError('填写渠道确认周期 T+N，N 取 0 到 10 的整数')
+        return
+      }
+      if (steps.some((s, i) => !/^\d{1,5}$/.test(s.start) || Number(s.start) > 36500 ||
+        (i > 0 && Number(s.start) <= Number(steps[i - 1].start)) ||
+        !/^(?:0|0?\.\d{1,8})$/.test(s.rate))) {
+        setError('核对每档的起始天数和费率。天数从 0 递增，费率用小数，免手续费填 0')
+        return
+      }
+      body.mutual_fee_schedule = {
+        confirm_days: Number(confirmDays),
+        tiers: steps.map((s) => ({ start_days: Number(s.start), rate: s.rate })),
+      }
+    }
     if (all) {
       body.all = true
     } else if (picked) {
@@ -210,7 +241,7 @@ export default function SellModal({ code, name, shares: held, onClose, onDone }:
     } finally {
       setSubmitting(false)
     }
-  }, [code, name, all, picked, shares, nav, date, dateResolveState, feeRate, curShares, cutoffMode, futureDate, onDone, requestKey])
+  }, [code, name, all, picked, shares, nav, date, dateResolveState, feeRate, curShares, cutoffMode, futureDate, onDone, requestKey, mutual, byChannel, confirmDays, steps])
 
   return (
     <Modal
@@ -227,6 +258,7 @@ export default function SellModal({ code, name, shares: held, onClose, onDone }:
         </>
       }
     >
+      {mutual && <div className="form-note">按销售渠道回单记账。日期参考内地和香港共同交易日，核对渠道截止时间、实际成交日和费率后再记录。待结算卖出将先扣份额。</div>}
       <div className="form-row">
         <label className="form-label" htmlFor={`${uid}-shares`}>卖出份额</label>
         <div className="chip-row">
@@ -264,7 +296,7 @@ export default function SellModal({ code, name, shares: held, onClose, onDone }:
       </div>
       <div className="form-row">
         <label className="form-label" htmlFor={`${uid}-nav`}>卖出净值(留空则待结算)</label>
-        <input id={`${uid}-nav`} className="input" type="number" step="0.0001" min="0" value={nav} onChange={(e) => setNav(e.target.value)} placeholder="确认净值" inputMode="decimal" disabled={futureDate} />
+        <input id={`${uid}-nav`} className="input" type="number" step={mutual ? 'any' : '0.0001'} min="0" value={nav} onChange={(e) => setNav(e.target.value)} placeholder="确认净值" inputMode="decimal" disabled={futureDate} />
         {futureDate ? <div className="form-hint muted">未来成交日只能待结算</div> : null}
       </div>
       <div className="form-row">
@@ -276,14 +308,14 @@ export default function SellModal({ code, name, shares: held, onClose, onDone }:
             aria-checked={cutoffMode === 'before15'}
             className={cutoffMode === 'before15' ? 'frac-chip on' : 'frac-chip'}
             onClick={() => setCutoffMode('before15')}
-          >15:00 前</button>
+          >{mutual ? '渠道截止前' : '15:00 前'}</button>
           <button
             type="button"
             role="radio"
             aria-checked={cutoffMode === 'after15'}
             className={cutoffMode === 'after15' ? 'frac-chip on' : 'frac-chip'}
             onClick={() => setCutoffMode('after15')}
-          >15:00 后</button>
+          >{mutual ? '渠道截止后' : '15:00 后'}</button>
         </div>
         {cutoffFallback ? <div className="form-hint muted">⚠ 节假日数据未覆盖，请核对日期</div> : null}
       </div>
@@ -319,12 +351,45 @@ export default function SellModal({ code, name, shares: held, onClose, onDone }:
           </div>
         </div>
         <div className="form-row">
-          <label className="form-label" htmlFor={`${uid}-fee`}>赎回费率(可选)</label>
+          {mutual && <label className="form-label form-label-check">
+            <input type="checkbox" checked={tiered} onChange={(e) => setTiered(e.target.checked)} />
+            按渠道费率表先进先出
+          </label>}
+          {!byChannel && <>
+          <label className="form-label" htmlFor={`${uid}-fee`}>{mutual ? '赎回费率' : '赎回费率(可选)'}</label>
           <input id={`${uid}-fee`} className="input" type="number" step="0.0001" min="0" max="1" value={feeRate} onChange={(e) => setFeeRate(e.target.value)} placeholder="如 0.005" inputMode="decimal" aria-describedby={`${uid}-fee-conv ${uid}-fee-hint`} />
           <div id={`${uid}-fee-conv`} className="form-hint fee-convert" aria-live="polite">{feeRateConversion(feeRate, '0.005')}</div>
-          <div id={`${uid}-fee-hint`} className="form-hint muted">留空按费率表自动计算</div>
+          <div id={`${uid}-fee-hint`} className="form-hint muted">{mutual ? '填写本次实际综合费率，免手续费填 0' : '留空按费率表自动计算'}</div>
+          </>}
         </div>
       </div>
+      {byChannel && <>
+        <div className="form-row">
+          <label className="form-label" htmlFor={`${uid}-confirm`}>份额确认周期 T+N</label>
+          <input id={`${uid}-confirm`} type="number" min="0" max="10" className="input"
+            inputMode="numeric" value={confirmDays} onChange={e => setConfirmDays(e.target.value)} />
+          <div className="form-hint muted">按两地共同交易日推算确认日，持有天数从确认日算到赎回成交日。各档起始天数含当天，最后一档无上限。</div>
+        </div>
+        {steps.map((s, i) => <div className="form-grid" key={i}>
+          <div className="form-row">
+            <label htmlFor={`${uid}-from-${i}`} className="form-label">第 {i + 1} 档起始天数</label>
+            <input id={`${uid}-from-${i}`} className="input" type="number" min="0" max="36500" disabled={i === 0}
+              inputMode="numeric" value={s.start} onChange={e => editStep(i, 'start', e.target.value)} />
+          </div>
+          <div className="form-row">
+            <label htmlFor={`${uid}-rate-${i}`} className="form-label">第 {i + 1} 档费率</label>
+            <input id={`${uid}-rate-${i}`} className="input" type="number" min="0" max="1" step="any"
+              inputMode="decimal" value={s.rate} onChange={e => editStep(i, 'rate', e.target.value)} />
+            <div className="form-hint muted">{feeRateConversion(s.rate, '0.005')}</div>
+          </div>
+        </div>)}
+        <div className="chip-row">
+          <button type="button" className="frac-chip" disabled={steps.length >= 20}
+            onClick={() => setSteps(prev => [...prev, { start: '', rate: '' }])}>添加一档</button>
+          <button type="button" className="frac-chip" disabled={steps.length === 1}
+            onClick={() => setSteps(prev => prev.slice(0, -1))}>移除末档</button>
+        </div>
+      </>}
       {error ? <div className="form-error">{error}</div> : null}
     </Modal>
   )

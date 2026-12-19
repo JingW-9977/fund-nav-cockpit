@@ -338,8 +338,26 @@ export function disclosureBasisText(policy: DisclosurePolicy): string {
   return policy.sample_count > 0 ? '近 ' + policy.sample_count + ' 次入账记录' : ''
 }
 
+/** 待核只对应具体净值日，不能遮住后续日期的估值或已有的入账金额。 */
+export function pendingDailyPnlLabel(p: Position | undefined): string {
+  if (!p || isDailyExcluded(p)) return ''
+  const booking = p.booking_preview
+  if (booking) {
+    if (booking.amount != null || booking.reason !== 'official_pending') return ''
+    if (booking.target_nav_date !== p.official_nav_date) return '官方待核'
+  } else if (!p.official_nav_date || p.preview_nav_date !== p.official_nav_date || p.preview_kind !== 'missing') {
+    return ''
+  }
+  return p.official_pending === 'dividend' ? '分红待核' : p.official_pending === 'coverage' ? '官方待核' : ''
+}
+
 export function dailyPnlTooltip(p: Position | undefined): string {
   if (isDailyExcluded(p)) return '这只互认基金暂未纳入今日收益：只有单位净值，或参照指数尚未核实'
+  const pending = pendingDailyPnlLabel(p)
+  if (pending) {
+    const day = p?.booking_preview?.target_nav_date ?? p?.official_nav_date
+    return [day, pending, '官方净值已公布，含息涨跌待核实，当日收益留空'].filter(Boolean).join(' · ')
+  }
   if (p?.booking_preview) {
     const b = p.booking_preview
     const label = b.policy.status === 'identified'
@@ -469,6 +487,9 @@ export function explainDailyPnl(p: Position | undefined): DailyPnlExplain {
       officialNavDate, estTime,
     }
   }
+  if (pendingDailyPnlLabel(p)) {
+    return { status: 'missing', statusLabel: '待补齐', reason: dailyPnlTooltip(p), officialNavDate, estTime }
+  }
   // 海外分场累计:累计不完整 / 起点净值链缺失 → 金额留空,但原因要说清(后端 preview_note)
   if (p.preview_note) {
     return {
@@ -548,9 +569,9 @@ export function fallbackRow(p: Pick<Position, 'code' | 'name' | 'market_val' | '
 export const signed = (v: number | null): string => (v === null ? '—' : (v > 0 ? '+' : '') + fmtMoney(v))
 
 /** v1.15.3(11-10 审查 P2):删除基金会一并移除的在途 / 待处理。持仓行优先，没有持仓行(零份额)取 watchlist。 */
-export interface PendingDeleteInfo { buyCount: number; buyAmount: number | null; sellCount: number; failedCount: number }
+export interface PendingDeleteInfo { uncheckedCount?: number; buyCount: number; buyAmount: number | null; sellCount: number; failedCount: number }
 
-type PendingSource = { pending_buy_count?: number; pending_buy_amount?: unknown; pending_sell_count?: number; failed_pending_count?: number }
+type PendingSource = { mutual_unchecked_count?: number; pending_buy_count?: number; pending_buy_amount?: unknown; pending_sell_count?: number; failed_pending_count?: number }
 
 export function pendingDeleteInfo(pos: PendingSource | undefined | null, meta?: PendingSource | null): PendingDeleteInfo | null {
   const src = pos ?? meta ?? null
@@ -558,12 +579,14 @@ export function pendingDeleteInfo(pos: PendingSource | undefined | null, meta?: 
   const buyAmount = toNum(src?.pending_buy_amount ?? meta?.pending_buy_amount)
   const sellCount = src?.pending_sell_count ?? meta?.pending_sell_count ?? 0
   const failedCount = src?.failed_pending_count ?? meta?.failed_pending_count ?? 0
-  if (buyCount <= 0 && sellCount <= 0 && failedCount <= 0) return null
-  return { buyCount, buyAmount: buyAmount !== null && buyAmount > 0 ? buyAmount : null, sellCount, failedCount }
+  const uncheckedCount = src?.mutual_unchecked_count ?? meta?.mutual_unchecked_count ?? 0
+  if (buyCount <= 0 && sellCount <= 0 && failedCount <= 0 && uncheckedCount <= 0) return null
+  return { ...(uncheckedCount ? { uncheckedCount } : {}), buyCount, buyAmount: buyAmount !== null && buyAmount > 0 ? buyAmount : null, sellCount, failedCount }
 }
 
 function pendingParts(info: PendingDeleteInfo, mask: boolean): string {
   const parts: string[] = []
+  if (info.uncheckedCount) parts.push(`待核对扣款的互认定投 ${info.uncheckedCount} 笔`)
   if (info.buyCount > 0) parts.push(`在途申购 ${info.buyCount} 笔${!mask && info.buyAmount !== null ? `(约 ${fmtMoney(info.buyAmount)} 元)` : ''}`)
   if (info.sellCount > 0) parts.push(`在途赎回 ${info.sellCount} 笔`)
   if (info.failedCount > 0) parts.push(`结算失败待处理 ${info.failedCount} 笔`)
@@ -587,6 +610,7 @@ export function bulkPendingNote(entries: Array<[string, PendingDeleteInfo | null
   const hit = entries.filter((e): e is [string, PendingDeleteInfo] => e[1] !== null)
   if (hit.length === 0) return ''
   const total = hit.reduce<PendingDeleteInfo>((acc, [, info]) => ({
+    uncheckedCount: (acc.uncheckedCount ?? 0) + (info.uncheckedCount ?? 0),
     buyCount: acc.buyCount + info.buyCount,
     buyAmount: info.buyAmount === null ? acc.buyAmount : (acc.buyAmount ?? 0) + info.buyAmount,
     sellCount: acc.sellCount + info.sellCount,

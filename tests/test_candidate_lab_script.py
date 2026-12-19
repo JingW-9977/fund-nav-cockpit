@@ -220,6 +220,30 @@ def test_full_pipeline_backfill_capture_pair_and_retrain(lab, capsys):
     assert status["last_batch"] == "2026-11-18" and status["records"] == kinds and status["switch"] == "record"
 
 
+def test_domestic_nightly_upgrades_legacy_history_once_without_replaying_old_labels(lab):
+    store, clock = LabStore(lab.data_dir), lab.clock
+    old_day, mutual = "2026-11-09", "968996"
+    store.ledger().append([("nav_obs", {"rows": [[mutual, old_day, 0.4, cl.pairing.LABEL_WINDOW, None]]})],
+                          now=clock())
+    # 旧版训练文件已补过分红，记录层仍保留当时的旧值。
+    original = {mutual: {old_day: 0.8}, "100001": {old_day: 0.2}}
+    store.save_nav_history(original, clock())
+    assert store.load_nav_checkpoint() == (original, None)
+    args = _args(lab.data_dir, no_network=True)
+    assert cl.cmd_nightly(args, clock=clock) == 0
+    assert store.load_nav_checkpoint() == (original, None)
+    args.execute = True
+    assert cl.cmd_nightly(args, clock=clock) == 0
+    history, cursor = store.load_nav_checkpoint()
+    observations = [row for row in _records(lab.data_dir) if row["kind"] == "nav_obs"]
+    assert len(observations) == 2 and cursor == observations[-1]["seq"]
+    assert history[mutual] == original[mutual]
+    assert history["100001"] == {old_day: 0.2, "2026-11-17": _fund_rate("100001", "2026-11-17")}
+    assert cl.cmd_nightly(args, clock=clock) == 0
+    assert LabStore(lab.data_dir).load_nav_checkpoint() == (history, cursor)
+    assert _kinds(lab.data_dir)["nav_obs"] == 2
+
+
 def test_switch_off_and_dry_run_write_nothing(lab, monkeypatch, capsys):
     data_dir, clock = lab.data_dir, lab.clock
     monkeypatch.delenv(cl.SWITCH_ENV)

@@ -3,7 +3,7 @@ from datetime import date as _date
 from decimal import Decimal, InvalidOperation  # noqa: F401 (Decimal 供其余校验用)
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from core.money import (
     MAX_DECIMAL_INPUT_LEN, MAX_TOTAL_COST, contract_decimal, decimal_input_bounded, parse_dca_amount,
@@ -159,7 +159,29 @@ class FundCreatePayload(BaseModel):
         return _validate_name(v)
 
 
+class MutualBenchmarkPayload(BaseModel, extra="forbid"):
+    """管理员已按当前份额文件核对的人民币全收益业绩基准。三项留空表示撤销。"""
+    price_anchor: str = Field(pattern=r"^(?:|(?:sh|sz)[0-9]{6})$")
+    total_code: str = Field(pattern=r"^(?:|[A-Z0-9]{6,20})$")
+    effective_from: str = Field(max_length=10)
+    expected: str = Field(pattern=r"^(?:|[a-f0-9]{32})$")
+    confirmed: bool = Field(strict=True)
+
+    @model_validator(mode="after")
+    def check_binding(self):
+        if not self.confirmed:
+            raise ValueError("需要管理员确认业绩基准")
+        if self.price_anchor:
+            if not self.total_code or not self.effective_from:
+                raise ValueError("业绩基准代码和生效日缺失")
+            _validate_date_str(self.effective_from)
+        elif self.total_code or self.effective_from or not self.expected:
+            raise ValueError("撤销需要有效的旧版本且基准三项均留空")
+        return self
+
+
 class FundUpdatePayload(BaseModel):
+    mutual_benchmark: MutualBenchmarkPayload | None = None
     name: str | None = Field(None, max_length=100)
     # m14: 与 BuyPayload/SellPayload 同口径设上界,挡巨数畸形输入
     shares: BoundedDecimal | None = Field(None, ge=0, le=Decimal("1e15"))
@@ -174,6 +196,7 @@ class FundUpdatePayload(BaseModel):
     # 香港互认份额登记外币口径的参照指数时说明份额是否人民币对冲(对冲份额估值不叠加汇率);
     # 目录名称已写明的可不传。普通基金不使用。
     anchor_fx_hedge: Literal["hedged", "unhedged"] | None = None
+    anchor_family: Literal["tracking", "combination", "fixed_income"] | None = None
     # v1.8.12 #11:市场归属手动覆盖(A股/美股/海外其他);'' = 恢复按名自动派生。
     # 冷门海外基金名不含关键字会误落 A股(v1.8.3 押后项①),类比 anchor 手动锚给改口。
     market_group: str | None = Field(None, max_length=10)
@@ -297,7 +320,7 @@ class FundUpdatePayload(BaseModel):
     def check_expected_dca(cls, v):
         # 编辑前的旧计划可能正是要修复的对象（如周定投执行日越界）。
         # 只接收有限的原始字段作为比对依据，新计划仍须通过完整校验。
-        if v is not None and (set(v) - {'amount', 'freq', 'day'} or any(
+        if v is not None and (set(v) - {'amount', 'freq', 'day', 'fee_rate', 'mutual_hk'} or any(
             type(value) not in (str, int, float, type(None)) or len(str(value)) > 128 for value in v.values()
         )):
             raise ValueError('定投依据格式错误')
@@ -321,6 +344,11 @@ class FundUpdatePayload(BaseModel):
         if freq not in ('weekly', 'monthly', 'daily'):
             raise ValueError('定投频率须为 weekly、monthly 或 daily')
         out: dict = {'amount': amount, 'freq': freq}
+        if 'fee_rate' in v:
+            fee = strict_decimal(v['fee_rate'])
+            if fee is None or not decimal_input_bounded(fee) or not 0 <= fee <= 1:
+                raise ValueError('定投申购费率须在 0 与 1 之间')
+            out['fee_rate'] = format(fee, 'f')
         # 每天定投无"执行日"概念,忽略传入的 day;weekly/monthly **必填**并校验。
         # ★ v1.9.23 codex R20-P1#2:此前 day 可省略,但 cron(compute_planned)把缺
         # day 判永久 invalid、跳过补录 —— 写入侧允许创建一个执行侧永远拒绝的计划,
@@ -374,7 +402,30 @@ class BatchUpdatePayload(BaseModel):
         return _validate_group_name(v)
 
 
-class BuyPayload(BaseModel):
+class _TradePayload(BaseModel):
+    """普通请求仍按四位净值校验。互认按回单原始位数核对官净，防金额与持仓精度丢失。"""
+
+    _exact_nav: Decimal | None = PrivateAttr(default=None)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def remember_nav(cls, raw, handler):
+        data = handler(raw)
+        if isinstance(raw, dict) and data.nav is not None:
+            exact = strict_decimal(raw.get("nav"))
+            if exact is not None and decimal_input_bounded(exact) and exact != data.nav:
+                data._exact_nav = exact
+        return data
+
+    def for_fund(self, code):
+        from core.mutual_identity import is_mutual
+
+        if self._exact_nav is not None and is_mutual(code):
+            return self.model_copy(update={"nav": self._exact_nav})
+        return self
+
+
+class BuyPayload(_TradePayload):
     # v1.8.5:买入双模式 —— 即时(shares+nav 都给,当场加权落账)/ pending(只给 amount,留空
     #   份额净值,申购下单当天还没出净值时也能录,等官净公布由 monitor 自动算份额落账,对称 sell)。
     #   shares/nav 由必填(...)降为可选,互斥由 model_validator check_buy_mode 守门;
@@ -457,7 +508,27 @@ class BuyPayload(BaseModel):
         return self
 
 
-class SellPayload(BaseModel):
+class MutualRedeemTier(BaseModel):
+    """按销售渠道填写，起始自然日含本日，费率是小数。"""
+    model_config = {"extra": "forbid"}
+    start_days: int = Field(..., strict=True, ge=0, le=36500)
+    rate: BoundedDecimal = Field(..., ge=Decimal("0"), lt=Decimal("1"))
+
+
+class MutualRedeemSchedule(BaseModel):
+    model_config = {"extra": "forbid"}
+    confirm_days: int = Field(..., strict=True, ge=0, le=10)
+    tiers: list[MutualRedeemTier] = Field(..., min_length=1, max_length=20)
+
+    @model_validator(mode='after')
+    def check_bounds(self):
+        days = [tier.start_days for tier in self.tiers]
+        if days[0] != 0 or days != sorted(set(days)):
+            raise ValueError("赎回费阶梯须从 0 天开始，起始天数逐档递增")
+        return self
+
+
+class SellPayload(_TradePayload):
     # 同 BuyPayload:gt=0 与 services 层 require_positive 对齐做防御纵深
     shares: BoundedDecimal | None = Field(None, gt=0, le=Decimal("1e15"))
     percent: BoundedDecimal | None = Field(None, gt=0, le=Decimal("100"))
@@ -491,6 +562,7 @@ class SellPayload(BaseModel):
     # 批次加权计费（core.redeem_fee / web.fund_ops._resolve_redeem_fee）；取不到费率表逐批按通用档
     # default_redeem_fee_rate，批次对不上时整笔按首笔买入日 + 通用档兜底；场内交易份额按 0。
     redeem_fee_rate: BoundedDecimal | None = None
+    mutual_fee_schedule: MutualRedeemSchedule | None = None
 
     @field_validator('date')
     @classmethod
@@ -510,6 +582,8 @@ class SellPayload(BaseModel):
 
     @model_validator(mode='after')
     def check_amount_mode(self):
+        if self.mutual_fee_schedule is not None and self.redeem_fee_rate is not None:
+            raise ValueError("赎回综合费率与渠道阶梯二选一")
         # shares / percent / all 三种数量模式互斥:三选一,避免前端同时传两个时被服务端按隐式
         # 优先级吞掉无声成功(用户以为按 shares 卖,实际 all=True 走全卖)
         modes = [
@@ -536,6 +610,26 @@ class SellPayload(BaseModel):
     # v1.6.51:原 check_full_clear_requires_nav 守门已删除 —— 全清 + 留空净值现与部分卖出同路径,
     # 入 pending_sells(is_clear=true)等净值公布后由 monitor 自动结算。根因(结算抹 cost)已在
     # core/engine/monitor.py _settle_pending_sells 治本(仅当结算时 shares≈0 才抹 cost)。
+
+
+class MutualPendingVoidPayload(BaseModel):
+    """仅撤销渠道未成交的互认手工记录。需明确确认服务端展示的处理方式。"""
+    model_config = {"extra": "forbid"}
+    void_id: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    mode: Literal["remove", "restore", "confirm_holding"]
+
+
+class MutualPendingCorrectionPayload(BaseModel):
+    """成交日来自渠道回单；赎回实际费率随持有天数变化，另行确认。"""
+    model_config = {"extra": "forbid"}
+    correction_id: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    date: str
+    redeem_fee_rate: BoundedDecimal | None = Field(default=None, ge=0, lt=1)
+
+    @field_validator("date")
+    @classmethod
+    def check_date(cls, v):
+        return _validate_date_str(v)
 
 
 class RetryFailedBuyPayload(BaseModel):

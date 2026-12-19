@@ -438,6 +438,40 @@ describe('SetPositionModal 已收现金分红(v1.12.59)', () => {
     expect(apiPut).not.toHaveBeenCalled()
   })
 
+  it('互认份额单独核对实收，不改持仓原始投入或覆盖并发填写', async () => {
+    render(<SetPositionModal code="968998" name="示例分派" position={DIVIDEND_POSITION as never}
+      officialNav={{ date: '2025-01-06', nav: '2.4' }} onClose={() => {}} onDone={() => {}} />)
+    fireEvent.click(screen.getByRole('checkbox', { name: /只核对分红/ }))
+    fireEvent.change(screen.getByLabelText('已收现金分红(元)'), { target: { value: '10.20' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(apiPut).toHaveBeenCalledWith('/api/funds/968998', {
+      cash_dividend: { amount: '10.20', date: '2025-01-06' },
+    }))
+    expect(apiPutBasis).toHaveBeenCalledWith('/api/funds/968998',
+      expect.objectContaining({ cash_dividend: null, cash_dividend_date: null }))
+  })
+
+  it.each([0, 82.5])('只核对分红时，未确认实收 %s 不推进核对日', async (amount) => {
+    const position = { ...RECORDED, cash_dividend: amount, cash_dividend_date: '2025-01-03',
+      mutual_cash: { status: 'receipt_pending', last_ex_date: '2025-01-06' } }
+    render(<SetPositionModal code="968998" name="示例分派" position={position as never}
+      officialNav={{ date: '2025-01-07', nav: '2.4' }} onClose={() => {}} onDone={() => {}} />)
+    fireEvent.click(screen.getByRole('checkbox', { name: /只核对分红/ }))
+    expect(screen.getByText(/2025-01-06 已除息，实收待核对/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    expect(apiPut).not.toHaveBeenCalled()
+    const confirm = screen.getByRole('checkbox', { name: /已核对至 2025-01-07/ }) as HTMLInputElement
+    fireEvent.click(confirm)
+    fireEvent.change(screen.getByLabelText('已收现金分红(元)'), { target: { value: '13' } })
+    fireEvent.change(screen.getByLabelText('已收现金分红(元)'), { target: { value: String(amount) } })
+    expect((screen.getByRole('checkbox', { name: /已核对至 2025-01-07/ }) as HTMLInputElement).checked).toBe(false)
+    fireEvent.click(screen.getByRole('checkbox', { name: /已核对至 2025-01-07/ }))
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(apiPut).toHaveBeenCalledWith('/api/funds/968998', {
+      cash_dividend: { amount: String(amount), date: '2025-01-07' },
+    }))
+  })
+
   it('互认基金主动填写零分红也保留净值日', async () => {
     render(<SetPositionModal code="968998" name="示例分派" position={DIVIDEND_POSITION as never}
       officialNav={{ date: '2025-01-06', nav: '2.4' }} onClose={() => {}} onDone={() => {}} />)

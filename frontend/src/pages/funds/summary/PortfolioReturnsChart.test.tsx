@@ -1027,6 +1027,51 @@ describe('PortfolioReturnsChart', () => {
     expect(chart.querySelector('.returns-tooltip strong')?.textContent).toBe('2026-08-29')
   })
 
+  it('互认份额的含息依据中断时单独解释，不误称为交易流水需要推断', async () => {
+    mockPayloads((scope) => {
+      const next = payload(scope)
+      next.quality.degraded_codes = ['968998']
+      next.quality.degraded_reasons = { '968998': 'mutual_return_unverified' }
+      next.quality.mutual_gap_dates = ['2026-08-27']
+      next.range.period_complete = false
+      return next
+    })
+    render(<PortfolioReturnsChart />)
+    const overview = await screen.findByTestId('portfolio-returns-chart')
+    await waitFor(() => expect(within(overview).getByText('+2.31%')).toBeTruthy())
+    const chart = openDetails()
+    fireEvent.click(within(chart).getByRole('button', { name: /数据说明/ }))
+    expect(within(overview).getByText(/累计只计已核实部分/)).toBeTruthy()
+    expect(within(chart).getByText(/2026-08-27 覆盖 90.00%/)).toBeTruthy()
+    expect(within(chart).getByText(/恢复计算后，累计包含此前已核实的贡献/)).toBeTruthy()
+    expect(within(chart).getByText(/所选起点早于当前可用官方历史/)).toBeTruthy()
+    expect(within(chart).queryByText(/交易流水或公司行动需要推断/)).toBeNull()
+  })
+
+  it('互认缺口覆盖低于门槛时概览和详情均说明留空，同时保留交易日缺净值的独立原因', async () => {
+    mockPayloads((scope) => {
+      const next = payload(scope)
+      next.quality.degraded_codes = ['968998']
+      next.quality.degraded_reasons = { '968998': 'cash_flow_nav_missing' }
+      next.quality.mutual_gap_codes = ['968998']
+      next.quality.mutual_gap_dates = ['2026-08-27']
+      next.coverage_thresholds.partial_min_pct = 85
+      Object.assign(next.points[1], { quality: 'unavailable', coverage_pct: 81, daily_pnl: null,
+        cumulative_pnl: null, daily_return: null, cumulative_return: null })
+      return next
+    })
+    render(<PortfolioReturnsChart />)
+    const overview = await screen.findByTestId('portfolio-returns-chart')
+    await within(overview).findByText(/1 天覆盖低于 85%，当天累计收益留空/)
+    expect(within(overview).queryByText(/累计只计已核实部分/)).toBeNull()
+    const chart = openDetails()
+    fireEvent.click(within(chart).getByRole('button', { name: /数据说明/ }))
+    expect(within(chart).getByText(/2026-08-27 覆盖 81.00%，累计留空/)).toBeTruthy()
+    expect(within(chart).getByText(/从该日起累计收益留空/)).toBeTruthy()
+    expect(within(chart).getByText(/覆盖率低于 85% 的日期留空/)).toBeTruthy()
+    expect(within(chart).queryByText(/交易流水或公司行动需要推断/)).toBeNull()
+  })
+
   it('官净抓取失败与跨日预估都显式提示，不静默伪装精确', async () => {
     mockPayloads((scope) => {
       const next = payload(scope)

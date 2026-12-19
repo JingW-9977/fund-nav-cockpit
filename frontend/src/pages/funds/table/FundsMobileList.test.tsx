@@ -30,6 +30,20 @@ function renderList(funds: FundsRow[], posMap: Record<string, Position>) {
 }
 
 describe('移动列表降噪(v1.9.4 M4)', () => {
+  it('互认基金除息待核只展示官净和原因，不用旧估值或零金额解释当天收益', () => {
+    const code = '968998', day = '2026-07-22'
+    const f = row({ code, actual: { date: day, nav: 0.99 }, est_rate: null, official_pending: 'dividend',
+      nav_only: false, daily_ready: true })
+    const p = pos({ code, nav: 0.99, pnl_method: 'unavailable', preview_daily_pnl: null, preview_kind: 'missing',
+      nav_only: false, daily_ready: true, official_pending: 'dividend', preview_nav_date: day, official_nav_date: day })
+    const { container } = renderList([f], { [code]: p })
+    const estimate = container.querySelector('.mrow-estimate')!
+    expect(estimate.textContent).toContain('分红待核')
+    expect(estimate.textContent).toContain('0.9900')
+    expect(estimate.querySelector('.mrow-rate')?.textContent).toBe('—')
+    expect(container.querySelector('.mrow-holding')?.textContent).not.toContain('0.00')
+  })
+
   it('未持仓基金的说明使用估值来源，不因没有持仓收益而误报无估值', () => {
     const { container } = renderList([row({ est_rate: -3.78, est_source: '拟合(海外)' })], {})
     const estimate = container.querySelector('.mrow-estimate')!

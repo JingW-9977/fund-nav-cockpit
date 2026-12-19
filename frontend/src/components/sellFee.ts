@@ -9,6 +9,7 @@ export interface SellFeeResp {
 
 const FEE_BASIS_LABEL: Record<string, string> = {
   explicit: '手动填写',
+  channel_schedule_fifo: '渠道阶梯费率·先进先出',
   fund_schedule_fifo: '本基金费率表·先进先出',
   approx_large: '本基金费率表·先进先出，批次近似',
   generic_fifo: '通用费率档·先进先出',

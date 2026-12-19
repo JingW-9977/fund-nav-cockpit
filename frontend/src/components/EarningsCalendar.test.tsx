@@ -213,6 +213,17 @@ describe('EarningsCalendar 月度收益', () => {
     expect(screen.queryByRole('region', { name: '10月收益说明' })).toBeNull()
   })
 
+  it('互认缺证时说明净值或分红待核，不把除息日算作亏损', async () => {
+    getMock.mockResolvedValue(payload('ready', result({
+      months: [month({ month: '2026-03', pnl: null, status: 'partial', missing_dates: ['2026-03-02'], missing_codes: ['968998'] })],
+      years: [{ year: '2026', pnl: null, status: 'partial', approximate: false, partial_months: ['2026-03'] }],
+    })))
+    render(<EarningsCalendar onClose={() => {}} />)
+    fireEvent.click(await screen.findByRole('button', { name: /3月.*部分确认/ }))
+    expect(screen.getByRole('region', { name: '3月收益说明' }).textContent).toContain('968998）的净值或分红依据不足')
+    expect(screen.getByTestId('earnings-month-3').textContent).toContain('—')
+  })
+
   it('尚无结果时显示待校准、金额留空，并按服务端间隔轮询到结果', async () => {
     vi.useFakeTimers()
     getMock

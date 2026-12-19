@@ -697,13 +697,16 @@ def test_unready_legacy_strategy_does_not_estimate(strategy, monkeypatch):
 
 
 def test_ready_strategy_still_estimates(monkeypatch):
-    from datetime import date
-    monkeypatch.setattr("core.engine.monitor.today_bjt", lambda: date(2025, 1, 9))
+    from datetime import datetime
+    from core.timeutil import BJT
+    now = datetime(2026, 1, 9, 14, 30, tzinfo=BJT)
+    monkeypatch.setattr(monitor_mod, "_now_bjt", lambda: now)
+    monkeypatch.setattr(monitor_mod, "today_bjt", lambda: now.date())
     engine = LiveMonitorEngine()
-    cache = {CNY: {"actual": verified(), "strategy": dict(READY)}}
-    quote = {"hkHSI": {"date": "20250109", "time": "1430", "change_pct": 1.0, "volume": 1}}
+    cache = {CNY: {"actual": verified(day="2026-01-08", base_day="2026-01-07"), "strategy": dict(READY)}}
+    quote = {"hkHSI": {"date": "20260109", "time": "1430", "change_pct": 1.0, "volume": 1}}
     fund = {"code": CNY, "name": "示例环球人民币对冲", "shares": D("100"), "cost": D("1"), "total_cost": D("100")}
-    row = engine._estimate_fund(fund, cache, quote, {}, "20250109", set())
+    row = engine._estimate_fund(fund, cache, quote, {}, "20260109", set())
     assert not row["no_estimate"] and row["est_rate"] == 1.0
 
 

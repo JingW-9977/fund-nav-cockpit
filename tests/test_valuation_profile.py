@@ -949,6 +949,30 @@ class TestHoldings:
         assert with_holdings["dims"]["holdings_fingerprint"] == holdings["fingerprint"]
 
 
+def test_mutual_ready_profile_only_uses_admin_classification(tmp_path, capsys):
+    code = "968997"
+    _seed(tmp_path, [(code, "示例人民币", "usNDX", "INDEX")])
+    cache_path = tmp_path / "quant_engine_cache.json"
+    cache = json.loads(cache_path.read_text())
+    cache[code]["strategy"].update(anchor_source="manual", fx_hedged=True)
+    cache[code]["actual"] = {"date": "2026-11-11", "official_source": "hk_mutual", "nav": "1.12"}
+    path = tmp_path / "valuation_profile.json"
+    # 境内实例保留改登记前的完整历史。新登记的实例缺历史时，不能借用旧实例。
+    previous = LabStore(tmp_path).load_nav_history()
+    us = LabStore(tmp_path, vp.overseas.LABS["us"].store_name)
+    for family, history_ready in ((None, False), ("combination", False), ("combination", True)):
+        if history_ready:
+            us.save_nav_history(previous, NOW)
+        cache[code]["strategy"]["mutual_family"] = family
+        cache_path.write_text(json.dumps(cache))
+        vp.cmd_refresh(_args(tmp_path), clock=lambda: NOW, session=FakeSession({}, {}), sleep=lambda s: None)
+        summary = json.loads(capsys.readouterr().out)
+        assert summary["classified"] == 1 and not summary["picked"]
+        row = profile_store.read_payload(path)["funds"][code]
+        assert row["result"]["decision"] == (family if history_ready else profile.DECISION_PENDING)
+        assert row["result"]["dims"]["fx_hedged"] is True
+
+
 def test_nav_only_excluded_from_refresh_without_erasing_old_profile(tmp_path, capsys):
     code = "968998"
     _seed(tmp_path, [*FUNDS, (code, "示例分派", "", "")])

@@ -17,6 +17,8 @@ from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from core import trading_calendar
+from core.mutual_identity import is_mutual
+from core.valuation import mutual_sessions
 from core.candidate_lab import capture, contract, factors, fx_mid, models, nightly, training, universe
 from core.candidate_lab.chainlog import format_ts
 from core.valuation import evidence_ledger, nav_alignment, overnight_identity, overseas_sessions, product_names, session_schedule
@@ -205,6 +207,8 @@ def identity(lab: Lab, spec, fund_code: str, target_nav_date: str, *, anchor: st
 # ── 基金归属与准入 ───────────────────────────────────────────────────
 def profile(code: str, name: str, entry) -> dict:
     """一只基金归哪个截面、用哪只锚。市场归属与隔夜身份都用现行判定,不另造分类。"""
+    if not universe.mutual_ready(code, entry):
+        return {"code": code, "name": name, "lab": "", "anchor": "", "session_family": "unknown"}
     strategy = entry.get("strategy") if isinstance(entry, dict) else None
     strategy = strategy if isinstance(strategy, dict) else {}
     # v1.15.3(11-10 审查 P2):截面归属与隔夜身份按权威产品名判,不跟某个账户改过的展示名走。
@@ -234,7 +238,9 @@ def profile(code: str, name: str, entry) -> dict:
         "bucket": market["bucket"],
         "overnight_identity": ident,
         "nav_day_mode": nav_alignment.us_nav_day_mode(code),
-        "currency": "foreign" if any(token in name for token in universe._FOREIGN_TOKENS) else "CNY",
+        "currency": "foreign" if not is_mutual(code) and any(token in name for token in universe._FOREIGN_TOKENS) else "CNY",
+        **universe.registration(code, entry),
+        **({"fx_hedged": strategy.get("fx_hedged")} if is_mutual(code) else {}),
     }
 
 
@@ -268,7 +274,15 @@ def admission(prof: dict, nav_rows, target: date) -> tuple[dict, list[str]]:
         reasons.append("session_unverified")           # 名称判成海外、但没有美股隔夜证据:场次未知,只记诊断
     if prof["overnight_identity"] == overnight_identity.UNVERIFIED:
         reasons.append("overnight_identity_unverified")
-    if prof["lab"] == "us" and prof["nav_day_mode"] != nav_alignment.NAV_DAY_MODE_US_SAME:
+    if is_mutual(prof["code"]):
+        facts["mutual_registration"] = prof["mutual_registration"]
+        facts["fx_hedged"] = prof.get("fx_hedged")
+        if not isinstance(facts["fx_hedged"], bool):
+            reasons.append("fx_hedge_unknown")
+        gate = mutual_sessions.learning_gate(target.isoformat(), prof["lab"])
+        if gate:
+            reasons.append(gate)
+    elif prof["lab"] == "us" and prof["nav_day_mode"] != nav_alignment.NAV_DAY_MODE_US_SAME:
         reasons.append("nav_day_mode_unsupported")
     if facts["currency"] != "CNY":
         reasons.append("currency_not_cny")
@@ -868,7 +882,7 @@ def to_cny(local, fx_change):
     return round(((1.0 + a / 100.0) * (1.0 + b / 100.0) - 1.0) * 100.0, contract.RATE_DIGITS)
 
 
-def leg_rates(quotes: dict, fx_leg) -> dict:
+def leg_rates(quotes: dict, fx_leg, *, hedged=False) -> dict:
     """批次里的收盘事实 + 汇率腿 → ``{因子: 目标净值日上的人民币口径涨跌(%)}``;不可用的不出现。"""
     out = {}
     for code, fact in quotes.items():
@@ -878,7 +892,8 @@ def leg_rates(quotes: dict, fx_leg) -> dict:
         if market == "cn":
             rate = capture.quote_rate(fact)
         else:
-            rate = to_cny(local_rate(fact), fx_mid.change_pct(fx_leg, currency_of(market)))
+            rate = (local_rate(fact) if hedged else
+                    to_cny(local_rate(fact), fx_mid.change_pct(fx_leg, currency_of(market))))
         if rate is not None:
             out[code] = rate
     return out
@@ -945,14 +960,23 @@ def predict_fund(*, anchor: str, candidates, rates: dict, snap: dict, fund_param
     return rates.get(anchor), preds, skipped, legs
 
 
+def _matching_params(params, facts):
+    """防止同一份额的对冲约定变动后沿用旧参数。"""
+    if "fx_hedged" not in facts or not isinstance(params, dict):
+        return params
+    return {name: row for name, row in params.items()
+            if isinstance(row, dict) and row.get("fx_hedged") is facts["fx_hedged"]}
+
+
 def recompute(batch: dict, fund: dict, snapshot_funds) -> dict:
     """按记录重算一只基金的预测:批次里的收盘事实与汇率腿 + 所用代次的参数。"""
-    rates = leg_rates(batch["quotes"], batch["fx"])
+    facts = fund.get("facts") or {}
+    rates = leg_rates(batch["quotes"], batch["fx"], hedged=facts.get("fx_hedged") is True)
     candidates = [spec.name for spec in CANDIDATES if spec.name in fund["preds"] or spec.name in fund["skipped"]]
     funds = snapshot_funds if isinstance(snapshot_funds, dict) else {}
     anchor_rate, preds, skipped, legs = predict_fund(
         anchor=fund["anchor"], candidates=candidates, rates=rates, snap=batch["params"],
-        fund_params=funds.get(fund["code"]), target_iso=batch["target_date"],
+        fund_params=_matching_params(funds.get(fund["code"]), facts), target_iso=batch["target_date"],
     )
     return {"anchor_rate": anchor_rate, "preds": preds, "skipped": skipped, "legs": legs}
 
@@ -987,6 +1011,7 @@ def build_batch(*, lab: Lab, target: date, session: str, now: datetime, profiles
                                    candidates_digest=candidates_digest(lab), check_cutoff=False)
     snap_funds = snapshot["funds"] if snap["usable"] else {}
     rates = leg_rates(quotes, fx_leg)
+    local_rates = leg_rates(quotes, fx_leg, hedged=True)
     fund_rows, eligible = [], 0
     for code in sorted(profiles):
         prof = profiles[code]
@@ -995,8 +1020,9 @@ def build_batch(*, lab: Lab, target: date, session: str, now: datetime, profiles
             reasons.append("official_already_known")
         anchor = prof["anchor"]
         anchor_rate, preds, skipped, legs = predict_fund(
-            anchor=anchor, candidates=[spec.name for spec in applicable(prof, lab)], rates=rates, snap=snap,
-            fund_params=snap_funds.get(code), target_iso=target_iso,
+            anchor=anchor, candidates=[spec.name for spec in applicable(prof, lab)],
+            rates=local_rates if facts.get("fx_hedged") is True else rates, snap=snap,
+            fund_params=_matching_params(snap_funds.get(code), facts), target_iso=target_iso,
         )
         status = "eligible" if not reasons else "diagnostic"
         eligible += status == "eligible" and bool(preds)
@@ -1090,6 +1116,14 @@ def exclusions_for(prediction_body: dict, changed, unverified=()) -> dict:
     return out
 
 
+def factor_inputs(prof: dict, factors_by_code: dict) -> dict:
+    """训练与离线重放共用。对冲份额的外盘因子只取本币，境内因子始终取人民币。"""
+    if prof.get("fx_hedged") is not True:
+        return factors_by_code
+    return {key.removeprefix("local:"): values for key, values in factors_by_code.items()
+            if key.startswith("local:") or market_of(key) == "cn"}
+
+
 def train(lab: Lab, profiles: dict, nav_history: dict, factor_history: dict, previous) -> dict:
     """重学这个截面全部基金的参数 → 参数快照的正文。规则与境内实例相同(``training``)。"""
     prev_funds = previous["funds"] if isinstance(previous, dict) else {}
@@ -1098,7 +1132,8 @@ def train(lab: Lab, profiles: dict, nav_history: dict, factor_history: dict, pre
     funds, rejected, cutoff = {}, {}, ""
     for code in sorted(profiles):
         prof = profiles[code]
-        nav = nav_history.get(code) or {}
+        nav = universe.training_nav(prof, nav_history.get(code) or {})
+        series = factor_inputs(prof, factor_history)
         if nav:
             cutoff = max(cutoff, max(nav))
         prior = training.tracking_prior(prof["name"])
@@ -1108,16 +1143,19 @@ def train(lab: Lab, profiles: dict, nav_history: dict, factor_history: dict, pre
             if not spec.needs_params:
                 continue
             if spec.family == "tracking":
-                params = training.fit_tracking(nav, factor_history.get(anchor), prior=prior)
+                params = training.fit_tracking(nav, series.get(anchor), prior=prior)
                 if params is not None:
                     params["anchor"] = anchor
             else:
                 before = (prev_funds.get(code) or {}).get(spec.name) or (prev_rejected.get(code) or {}).get(spec.name) or {}
-                same = before.get("formula_version") == spec.formula_version and before.get("anchor") == anchor
+                same = (before.get("formula_version") == spec.formula_version and before.get("anchor") == anchor
+                        and before.get("fx_hedged") is prof.get("fx_hedged"))
                 params = training.fit_combination(
-                    nav, factor_history, pool_codes(lab, spec), anchor=anchor, prior=prior,
+                    nav, series, pool_codes(lab, spec), anchor=anchor, prior=prior,
                     previous=before if same else None,
                 )
+            if params is not None and "fx_hedged" in prof:
+                params["fx_hedged"] = prof["fx_hedged"]
             if params is not None and "rejected" in params:
                 params["formula_version"] = spec.formula_version
                 rejected.setdefault(code, {})[spec.name] = params
@@ -1139,7 +1177,8 @@ def train(lab: Lab, profiles: dict, nav_history: dict, factor_history: dict, pre
     }
 
 
-def backfill_factor_history(lab: Lab, local_by_code: dict, cn_by_code: dict, mid: dict, days) -> dict:
+def backfill_factor_history(lab: Lab, local_by_code: dict, cn_by_code: dict, mid: dict, days,
+                            *, include_local=False) -> dict:
     """回填与每晚重算:各因子的日线历史 + 中间价历史 → ``{因子: {净值日: 人民币口径涨跌 | None}}``。
 
     只填「恰好一场」的净值日(``day_status``),口径与采样完全一致:每个外盘因子取哪一场、当天能不能用,
@@ -1162,6 +1201,8 @@ def backfill_factor_history(lab: Lab, local_by_code: dict, cn_by_code: dict, mid
         for code, rows in local_by_code.items():
             market = market_of(code)
             leg_day, why = leg_session(lab, market, day, session)
+            if include_local and (why or leg_day in rows):
+                out.setdefault("local:" + code, {})[day] = None if why else models.finite(rows[leg_day])
             if why or (leg_day in rows and rows[leg_day] is None):
                 out.setdefault(code, {})[day] = None
                 continue

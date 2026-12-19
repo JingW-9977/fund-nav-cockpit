@@ -252,13 +252,20 @@ def daily_excluded(entry, code) -> bool:
 def strategy_ready(strategy) -> bool:
     """互认份额的参照指数登记是否可用：读取和登记同一判据。
 
-    只认手动登记的海外指数且写明了对冲方式：境内指数、对冲方式缺失的旧缓存都不能参与估值与汇总，
-    否则汇率叠加与否会猜错，每天的预估系统性偏移。
+    境内参照和均值须带新登记的共同开市日标记，不接受旧缓存里猜测的境内指数。
     """
-    return (isinstance(strategy, dict) and strategy.get("algo_id") == "INDEX"
-            and strategy.get("anchor_source") == "manual" and isinstance(strategy.get("fx_hedged"), bool)
-            and isinstance(strategy.get("anchor"), str) and strategy["anchor"] in _ANCHOR_CURRENCY
-            and config.is_valid_anchor(strategy["anchor"]))
+    from core.valuation.mutual_sessions import JOINT, MEAN
+
+    if not isinstance(strategy, dict) or strategy.get("anchor_source") != "manual":
+        return False
+    anchor = strategy.get("anchor")
+    if strategy.get("mutual_alignment") == JOINT and "fx_hedged" not in strategy:
+        if anchor == MEAN:
+            return strategy.get("algo_id") == "BOND"
+        return strategy.get("algo_id") == "INDEX" and config.is_domestic_qt(anchor)
+    return ("mutual_alignment" not in strategy and strategy.get("algo_id") == "INDEX"
+            and isinstance(strategy.get("fx_hedged"), bool)
+            and isinstance(anchor, str) and anchor in _ANCHOR_CURRENCY and config.is_valid_anchor(anchor))
 
 
 def search_item(row):
@@ -803,6 +810,11 @@ def _update_evidence(row, prices, events, window, generation):
         days = evidence_after(known, prices, events, window)
         record = {"ts": generation[0], "seq": generation[1], "code": row["FCODE"],
                   "key": row["HKFCODE"], "days": days}
+        # 随同一代证据保留滚出短窗口的逐日分红事实，不放回实时核验窗口。
+        from core.mutual_cash import archive_before
+        archive = archive_before(row, snap, secondary, known, days, prices, events)
+        if archive:
+            record["cash_archive"] = archive
         if window or days != known:
             # 空窗口不刷新副源有效期。没有新读数却作废了结论时，旧窗口也不能再替影子作证。
             rows = {day: [format(nav, "f"), None if total is None else format(total, "f")]
@@ -873,18 +885,39 @@ def shadow_latest(session, code, on_request):
         return []
 
 
-def history(session, code, expected_date=None, expected_nav=None):
+def shadow_settlement_price(session, code, day, on_request):
+    """影子不推进正式历史的撤日计数、不改重试退避。缺少新鲜快照时单独限速抓取。"""
+    try:
+        now = time.time()
+        directory = config.DATA_DIR / "hk_mutual"
+        rows, _ = _local_catalog(directory / "catalog.json", now)
+        if code not in rows:
+            return None
+        row = rows[code]
+        snap = _snapshot(directory / f"{code}.json")
+        if snap.get("pending"):
+            return None
+        if 0 <= now - snap["ts"] < _HISTORY_TTL:
+            prices = _checked_prices(snap, code, row["HKFCODE"])
+        else:
+            prices = _prices(session, row, history=True, on_request=on_request)
+        return Decimal(prices[day]) if day in prices else None
+    except _ERRORS:
+        return None
+
+
+def history(session, code, expected_date=None, expected_nav=None, *, on_request=None):
     """按份额合并查询。客户传入的校验值仅用于对照，不能连续触发全量请求。"""
     if not is_mutual(code) or code != code.strip():
         return {}, True
-    rows = catalog(session)
+    rows = catalog(session, on_request) if on_request else catalog(session)
     if rows and code not in rows:
         return {}, True
     with _history_locks[int(code) % len(_history_locks)]:
-        return _history(session, code, rows.get(code), expected_date, expected_nav)
+        return _history(session, code, rows.get(code), expected_date, expected_nav, on_request=on_request)
 
 
-def _history(session, code, row, expected_date, expected_nav):
+def _history(session, code, row, expected_date, expected_nav, *, on_request=None):
     path = config.DATA_DIR / "hk_mutual" / f"{code}.json"
     prices = {}
     started = time.time()
@@ -911,7 +944,7 @@ def _history(session, code, row, expected_date, expected_nav):
         retry = _history_retry.get(code)
         if retry and retry[0] == path and time.monotonic() < retry[1]:
             return prices, True
-        fresh = _prices(session, row, history=True)
+        fresh = _prices(session, row, history=True, on_request=on_request)
         # 来源、份额和币种已由 _prices 核实。客户端版本只决定本次是否匹配，
         # 不得拒存完整新历史，也不得让其他用户的正常请求进入失败退避。
         saved = _save(path, started, fresh, code=code, key=key)

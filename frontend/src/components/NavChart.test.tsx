@@ -385,3 +385,36 @@ it('切换区间后重置旧图索引，键盘可逐日对照基金和基准', a
   fireEvent.keyDown(plot, { key: 'Home' })
   expect(plot.getAttribute('aria-valuetext')).toContain('2026-05-15')
 })
+
+it('单独核实的正式业绩基准显示生效日及超额收益', async () => {
+  apiGet.mockResolvedValue({
+    ...comparedPayload, raw_nav_list: samplePayload.nav_list,
+    benchmark: { ...comparedPayload.benchmark, effective_from: '2026-04-29' },
+  })
+  render(<NavChart code="968998" showTable />)
+  expect(await screen.findByText(/人民币全收益业绩基准，自 2026-04-29 生效/)).toBeTruthy()
+  expect(screen.getByText(/超额/)).toBeTruthy()
+  expect(screen.queryByText(/原币价格走势/)).toBeNull()
+})
+
+it('互认业绩图按已核区间展示，切回单位净值保留缺证日且不冒充业绩基准', async () => {
+  apiGet.mockResolvedValue({
+    ...comparedPayload, code: '968998',
+    raw_nav_list: [...samplePayload.nav_list, { date: '2026-06-02', nav: 1.04, daily_return_pct: null }],
+    unverified_count: 1,
+    benchmark: { ...comparedPayload.benchmark, total_return: false, kind: 'price_reference', name: '示例指数' },
+    summary: { ...comparedPayload.summary, excess_return_pp: null, reference_difference_pp: 3 },
+  })
+  render(<NavChart code="968998" showTable />)
+  expect(await screen.findByText(/1 个净值日的收益待核/)).toBeTruthy()
+  expect(screen.getByText(/与参照相差/)).toBeTruthy()
+  expect(screen.queryByText(/超额/)).toBeNull()
+  expect(screen.getByText(/原币价格走势/)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: '单位净值' }))
+  expect(screen.getByText('2026-06-02').closest('tr')?.lastChild?.textContent).toBe('—')
+  expect(screen.queryByText(/与参照相差/)).toBeNull()
+  expect(screen.queryByText(/示例指数/)).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '含分红收益' }))
+  expect(screen.getByRole('slider').getAttribute('aria-label')).toContain('价格参照')
+  expect(apiGet).toHaveBeenCalledTimes(1)
+})

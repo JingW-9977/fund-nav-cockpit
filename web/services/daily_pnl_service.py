@@ -22,7 +22,7 @@ from decimal import Decimal
 
 from core.money import is_dirty_zero, strict_decimal
 from core.hk_mutual import daily_excluded
-from core.mutual_identity import actual_of
+from core.mutual_identity import actual_of, is_mutual
 from core.safe_num import safe_finite, strict_finite
 # v1.10.21 T42:本模块所有「金额 / 比率 Decimal → float」出口一律走 safe_finite ——
 # Decimal 算术不溢出(1e310 份额是合法有限值),但 float(Decimal) 会静默成 inf,再到
@@ -52,6 +52,17 @@ def _no_estimate(row) -> bool:
     """v1.15.2「不估」:引擎行带了这个标记(展示开关设成不估、官方净值还没公布),下游就不从盘中快照、
     待配对槽里取模型值——今日预估、海外估值列、卖出补差、披露预览都只回显官方。"""
     return isinstance(row, dict) and row.get("no_estimate") is True
+
+
+def _mutual_unverified_day(code, act, target):
+    """官净单价已到但含息涨跌仍待核。仅拦截对应净值日，后续日期仍可独立估值。"""
+    if not target or not is_mutual(code) or not isinstance(act, dict):
+        return False
+    facts = act.get("mutual_days")
+    fact = facts.get(target) if isinstance(facts, dict) else None
+    if isinstance(fact, dict) and fact.get("state") != "verified":
+        return True
+    return act.get("date") == target and bool(act.get("rate_pending") or strict_decimal(act.get("rate")) is None)
 
 
 def _usable_intraday_snapshot(cache_entry, code=None):
@@ -104,7 +115,7 @@ def _is_overnight(name, row=None, cache_entry=None, code=None):
     return overnight_identity.is_overnight_target(name, _overnight_anchor(row, cache_entry), code)
 
 
-def _official_lag_overdue(act, today_ymd) -> bool:
+def _official_lag_overdue(act, today_ymd, *, code=None) -> bool:
     """v1.9.19 慢披露闸(单一真源):act.date 的下一 A 股交易日仍早于今日 → 官净落后 ≥2 交易日(FOF T+2 类)。
 
     复用 next_china_workday_yyyymmdd(节假日感知,未覆盖年份降级 weekend-only);日期串非法时 helper
@@ -113,6 +124,10 @@ def _official_lag_overdue(act, today_ymd) -> bool:
     if not (isinstance(act, dict) and isinstance(act.get("date"), str) and isinstance(today_ymd, str)):
         return False
     act_ymd = act["date"].replace("-", "")
+    if is_mutual(code):
+        from core.valuation.mutual_sessions import preceding_joint
+        previous = preceding_joint(today_ymd)
+        return previous is None or act_ymd != previous.strftime("%Y%m%d")
     return bool(len(act_ymd) == 8 and regions.next_china_workday_yyyymmdd(act_ymd) < today_ymd)
 
 
@@ -124,7 +139,8 @@ def _day_mean_estimate_rate(row, today_ymd, act, *, name=None, cache_entry=None,
         return None
     if regions.same_or_next_china_workday_yyyymmdd(today_ymd) != today_ymd:
         return None
-    if _official_lag_overdue(act, today_ymd) or _is_overnight(name or row.get("name"), row, cache_entry, code=code):
+    if (_official_lag_overdue(act, today_ymd, code=code or row.get("code"))
+            or _is_overnight(name or row.get("name"), row, cache_entry, code=code)):
         return None
     rate = strict_finite(row.get("est_rate"))
     return D(rate) if rate is not None else None
@@ -146,7 +162,7 @@ def _should_echo_yesterday(act, row, snapshot_is_today, today_dash, name=None, a
         or _day_mean_estimate_rate(row, today_ymd, act, name=name, code=code) is not None
     )
     # v1.9.19 慢披露闸:act.date 下一 A 股交易日仍早于今日 → 官净慢 ≥2 交易日(FOF T+2 类)。
-    lag_overdue = _official_lag_overdue(act, today_ymd)
+    lag_overdue = _official_lag_overdue(act, today_ymd, code=code or row.get("code"))
     return is_overnight or lag_overdue or not has_today_live
 
 
@@ -655,6 +671,52 @@ def _overseas_display_estimate(cache_entry, row, today_ymd, *, name=None, code=N
     return est
 
 
+def _mutual_close_echo(entry, row, today_ymd, code):
+    """白天互认跨日只回看上一共同开市日的已展示值，不重算、不回填今日收益。"""
+    from core.valuation import mutual_sessions
+    from core.valuation.constants import _DISPLAY_STATUS_RECORDED
+
+    if (_no_estimate(row) or row.get("is_today_real") or row.get("est_source") != "官方"
+            or daily_excluded(entry, code)):
+        return None
+    previous = mutual_sessions.preceding_joint(today_ymd, require_open=False)
+    act = actual_of(entry, code)
+    if not previous or not act or previous.isoformat() <= act["date"]:
+        return None
+    day = previous.strftime("%Y%m%d")
+    pending = entry.get("pending_estimates")
+    slot = pending.get(day) if isinstance(pending, dict) else None
+    if (not isinstance(slot, dict) or slot.get("nav_date") != day
+            or slot.get("display_status") != _DISPLAY_STATUS_RECORDED):
+        return None
+    anchor = entry["strategy"]["anchor"]
+    if row.get("anchor_code") not in (None, "", anchor):
+        return None
+    if anchor == mutual_sessions.MEAN:
+        if slot.get("source") != "均值":
+            return None
+    else:
+        market = "hk" if regions.is_real_hk_anchor(anchor) else "cn"
+        if slot.get(f"{market}_close") != {"anchor": anchor, "session_date": day}:
+            return None
+    source = slot.get("display_source")
+    rate = strict_finite(slot.get("display_rate"))
+    raw = strict_finite(slot.get("rate"))
+    if not isinstance(source, str) or not source or source == "官方" or rate is None or raw is None or rate <= -100:
+        return None
+    # 中间还有未披露的净值日时，单日涨幅仍可展示，不能拿更早的单价推算估值净值。
+    base_day = mutual_sessions.preceding_joint(day)
+    nav = None
+    if base_day and base_day.isoformat() == act["date"]:
+        nav = D(act["nav"]) * (Decimal(1) + D(rate) / _D_HUNDRED)
+    return {
+        "est_rate": rate, "est_rate_raw": raw, "est_nav": nav, "est_source": source,
+        "est_time": previous.isoformat(), "effective_date": previous.isoformat(),
+        "confidence": "medium", "confidence_reason": "上一共同开市日估值，官方净值待披露",
+        "market_closed_today": None, "est_rate_raw_fallback": False,
+    }
+
+
 def echo_valuation_override(cache_entry, row, today_ymd, code=None, closed_session=None,
                             inflight_session=None):
     'v1.6.60:海外 echo 行的估值块覆盖,让「估值涨跌」列(valuation payload 的 est_rate)。'
@@ -664,15 +726,22 @@ def echo_valuation_override(cache_entry, row, today_ymd, code=None, closed_sessi
     # codex P2-1 + v1.6.61:估值列错位只发生在**隔夜市场**(美股/全球 今日盘前估值 vs 滞后官方)。
     # A 股 + 白天市场(港/日本)周末 echo(_should_echo_yesterday 无今日实时也返 True)不该被这里
     # 覆盖成「官方 echo + 清 band」—— 它们估值列本就该显示今日实时。显式隔夜闸。
+    daytime = None
     if not _is_overnight(name, row, cache_entry, code=code):
-        return None
-    act = actual_of(cache_entry, code or row.get("code"))
-    snapshot = None if _no_estimate(row) else _usable_intraday_snapshot(cache_entry, code or row.get("code"))
-    snapshot_is_today = isinstance(snapshot, dict) and snapshot.get("date") == today_ymd
-    today_dash = _today_dash(today_ymd)
-    if not _should_echo_yesterday(act, row, snapshot_is_today, today_dash, name=name,
-                                  anchor=_overnight_anchor(row, cache_entry), code=code):
-        return None
+        runtime_code = code or row.get("code")
+        if not is_mutual(runtime_code):
+            return None
+        daytime = _mutual_close_echo(cache_entry, row, today_ymd, runtime_code)
+        if not daytime:
+            return None
+    else:
+        act = actual_of(cache_entry, code or row.get("code"))
+        snapshot = None if _no_estimate(row) else _usable_intraday_snapshot(cache_entry, code or row.get("code"))
+        snapshot_is_today = isinstance(snapshot, dict) and snapshot.get("date") == today_ymd
+        today_dash = _today_dash(today_ymd)
+        if not _should_echo_yesterday(act, row, snapshot_is_today, today_dash, name=name,
+                                      anchor=_overnight_anchor(row, cache_entry), code=code):
+            return None
     # codex P2-2:覆盖 est_rate/source 后,原 monitor row 的「今日模型估值」衍生元数据(候选
     # 快照 / FX 调整)若残留,detail 抽屉会用今日 candidates/FX 解释一个昨日官方或 06-16 估值
     # 的数值 → 自相矛盾。一并清掉(band/offset 上面已清)。
@@ -687,6 +756,8 @@ def echo_valuation_override(cache_entry, row, today_ymd, code=None, closed_sessi
         "fit_amp_beta": None, "fit_amp_mae": None, "fit_amp_n": None,
         "candidates": None, "fx_adjustment_pp": 0.0, "fx_pair": None,
     }
+    if daytime:
+        return {**base, **daytime}
     # 未确认净值日的统一展示派生(方案 §5,estimate 为 None = 目标已确认 / 无可展示值):
     # - 常规单场:数值与 v1.10.14 逐字相同(在途取槽 raw、已收盘取 display 对 / raw);
     # - 多场(中国长假):Decimal 复利累计,标「拟合·累计(·盘中)(海外)」,不完整只给已记录部分;
@@ -781,7 +852,9 @@ def _classify_pnl_confidence(row, snapshot_is_today, est_pnl, name=None):
         else row.get("fit_mae")
     )
     # v1.12.17 #13:只对主动管理型跨境基金判(US 区域同属跨境;指数基金不套主动风险)。
-    if regions.is_active_qdii(row.get("region"), name or row.get("name")) and (
+    if regions.index_approximation_risk(
+        row.get("region"), name or row.get("name"), row.get("est_source"), row.get("anchor_code"),
+    ) and (
         (_mae_for_risk or 0) > 0.5
         or (row.get("est_rate_band") or 0) > 0.8
     ):
@@ -856,6 +929,11 @@ def _compute_position_daily_pnl(code, cache, row, today_ymd, shares, nav, market
         f"{today_ymd[:4]}-{today_ymd[4:6]}-{today_ymd[6:8]}"
         if isinstance(today_ymd, str) and len(today_ymd) == 8 else today_ymd
     )
+    pending_today = _mutual_unverified_day(code, act, today_dash)
+    if pending_today:
+        # 旧快照以除息前的净值为本金。单价已到后不重用，也不把缺口当休市零收益。
+        row = {**row, "market_closed_today": None}
+        snapshot_is_today = False
     echo_official_match = _should_echo_yesterday(
         act, row, snapshot_is_today, today_dash, name=name, anchor=_overnight_anchor(row, cache_entry), code=code,
     )
@@ -897,9 +975,9 @@ def _compute_position_daily_pnl(code, cache, row, today_ymd, shares, nav, market
     preview_accumulation = None
     estimate_confidence = ("medium", "")
     mean_rate = _day_mean_estimate_rate(row, today_ymd, act, name=name, cache_entry=cache_entry, code=code)
-    if echo_official_match:
-
-
+    if pending_today:
+        preview_note = "官方净值已公布，含息涨跌待核实，暂不计算当日收益"
+    elif echo_official_match:
         estimate = _overseas_display_estimate(
             cache.get(code), row, today_ymd, name=name, code=code,
             closed_session=closed_session, inflight_session=inflight_session,
@@ -1023,7 +1101,10 @@ def _compute_position_daily_pnl(code, cache, row, today_ymd, shares, nav, market
                 est_locked_at = est_pnl_time  # = snapshot["est_time"](原始估值数据时戳)
         except (TypeError, ValueError, decimal.InvalidOperation, ArithmeticError):
             est_pnl = None
-    elif row.get("is_today_real"):
+    elif row.get("is_today_real") and (
+        not is_mutual(code) or (strict_decimal(row.get("est_nav")) or _D_ZERO) > 0
+        or strict_decimal(row.get("est_rate")) is not None
+    ):
         # 兜底:snapshot 还没写时(本次 monitor cycle 还在跑)用 row 当前值
         try:
             est_nav_row = D(row.get("est_nav") or 0)
@@ -1071,7 +1152,7 @@ def _compute_position_daily_pnl(code, cache, row, today_ymd, shares, nav, market
         act_date = act.get("date") or None
         if act_date:
             official_nav_date = act_date  # 不管今日/昨日,都暴露给前端
-        if act_date == today_dash:
+        if act_date == today_dash and not pending_today:
             try:
                 official_delta = _official_per_share_delta(act)
                 if official_delta is not None and official_shares is not None:
@@ -1090,7 +1171,7 @@ def _compute_position_daily_pnl(code, cache, row, today_ymd, shares, nav, market
             except (TypeError, ValueError, decimal.InvalidOperation, ArithmeticError):
                 official_pnl = None
                 official_status = "missing"  # 算崩了,既不是 today 也不算 stale,回退 missing
-        elif act_date:
+        elif act_date and act_date != today_dash:
             # act 存在但日期早于今日 —— stale,常见于 QDII 海外基金天然滞后
             official_status = "stale"
 
@@ -1264,6 +1345,8 @@ def _derive_position_preview_fields(*, code, name, today_ymd, closed_session,
     """
     target = _preview_target_nav_date(code, name, today_ymd, closed_session,
                                       inflight_session=inflight_session, cache_entry=cache_entry)
+    if _mutual_unverified_day(code, actual_of(cache_entry, code), target):
+        return {"preview_daily_pnl": None, "preview_kind": "missing", "preview_nav_date": target}
     if target is None:
         return {
             "preview_daily_pnl": _D_ZERO,
@@ -1359,6 +1442,8 @@ def _resolve_today_est_rate(cache_entry, row, today_ymd, code=None, closed_sessi
     """
 
 
+    if _mutual_unverified_day(code, actual_of(cache_entry, code), _today_dash(today_ymd)):
+        return None, False
     if row.get("market_closed_today"):
         return _D_ZERO, True
     # codex P2-3(v1.6.60):海外 echo_estimate 行,主行 held shares 用未确认日 pending 估值;
@@ -1416,6 +1501,8 @@ def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_ses
     target = _preview_target_nav_date(code, name, today_ymd, closed_session,
                                       inflight_session=inflight_session, cache_entry=cache_entry)
     act = actual_of(cache_entry, code) or {}
+    if _mutual_unverified_day(code, act, target):
+        return _D_ZERO, False, "missing", target
 
     source_kind = "missing"
     source_date = target
@@ -1555,6 +1642,9 @@ def _build_cleared_today_virtual_position(item, cache, row_map, today_ymd, close
 
     row = (row_map or {}).get(code) or {}
     act = actual_of(cache_entry, code)
+    pending_today = _mutual_unverified_day(code, act, today_dash)
+    if pending_today:
+        row = {**row, "market_closed_today": None, "is_today_real": False}
     est_rate, has_est_rate = _resolve_today_est_rate(
         cache_entry, row, today_ymd, code=code, closed_session=closed_session,
         name=name, inflight_session=inflight_session,
@@ -1571,7 +1661,7 @@ def _build_cleared_today_virtual_position(item, cache, row_map, today_ymd, close
     except (TypeError, decimal.InvalidOperation):
         today_nav = _D_ZERO
     official_ready = (
-        isinstance(act, dict) and act.get("date") == today_dash
+        not pending_today and isinstance(act, dict) and act.get("date") == today_dash
         and _official_per_share_delta(act) is not None
     )
 
@@ -1708,6 +1798,8 @@ def _compute_today_realized_sell_drift(fund_list, cache, today_ymd, row_map=None
             continue
         row = (row_map or {}).get(code) or {}
         act = actual_of(cache_entry, code)
+        if _mutual_unverified_day(code, act, today_dash):
+            continue
         est_rate, has_est_rate = _resolve_today_est_rate(
             cache_entry, row, today_ymd, code=code, closed_session=closed_session,
             name=item.get("name"), inflight_session=inflight_session,

@@ -1016,11 +1016,14 @@ class DataFetcher:
         HTTP 之前先调它,返回 False 则不发请求、直接返回 [];传了 `on_request` 时**不跟随重定向**(`allow_redirects=False`),
         收到 3xx 按「无数据」返回 []。两参数都不传时走 `self.session`,与原实现相同。
         """
-        if hk_mutual.is_mutual(fund_code):
-            return hk_mutual.latest(self.mutual_session if session is None else session, fund_code.strip(), on_request)
-        # 更新档位的旁路：这只基金还没有定档依据时在稳定时段看一眼；不改变请求、返回值或官净流影子的配对。
         from core import disclosure_timing
         request_started = time.time()
+        if hk_mutual.is_mutual(fund_code):
+            code = fund_code.strip()
+            rows = hk_mutual.latest(self.mutual_session if session is None else session, code, on_request)
+            if on_request is None and rows:
+                disclosure_timing.observe(code, rows, request_started)
+            return rows
         url = "https://api.fund.eastmoney.com/f10/lsjz"
         params = {"fundCode": fund_code, "pageIndex": 1, "pageSize": max(page_size, 20)}
         http = self.session if session is None else session
@@ -1112,9 +1115,11 @@ class DataFetcher:
             logger.warning("获取历史LJJZ异常(%s %s): %s", fund_code, date_str, e)
         return None
 
-    def get_settle_nav(self, fund_code: str, date_str: str, *, session=None, on_request=None):
+    def get_settle_nav(self, fund_code: str, date_str: str, *, session=None, on_request=None, report_mutual_gap=False):
         """结算取价(v1.14.3):`date_str` 当天的官方单位净值,或「当天没有净值」的官方证据。→ (净值日, dwjz) 或 None。
 
+          - 互认只返回精确日净值。主流程可用 report_mutual_gap 请求完整历史的缺日证据 MissingNav，
+            它不携带可成交的价格。影子和即时交易缺价时仍返回 None。
           - 净值日 == date_str:当天的净值。
           - 净值日 >  date_str:官方数据确认当天没有净值(这只基金的非估值日),返回其后最早的净值日及其净值。
           - None:取不到 / 响应不合法 / 行数与 TotalCount 对不上 / 其后 `_SETTLE_NEXT_WINDOW_DAYS` 天内还没有净值。
@@ -1129,7 +1134,21 @@ class DataFetcher:
         """
         from datetime import datetime, timedelta
         if hk_mutual.is_mutual(fund_code):
-            return None  # 互认基金没有可靠累计净值和交易日证据
+            # 只用当日且无撤日疑点的同份额单价。没有记录不把其他净值日借作成交价。
+            source = self.mutual_session if session is None else session
+            if on_request is not None:
+                price = hk_mutual.shadow_settlement_price(source, fund_code.strip(), date_str, on_request)
+                return None if price is None else (date_str, price)
+            prices, stale = hk_mutual.history(source, fund_code.strip())
+            if stale or not prices:
+                return None
+            if date_str in prices:
+                return date_str, Decimal(prices[date_str])
+            # 首个可用净值之前可能是历史被截短，末日之后可能尚未披露，都不能据此判定缺日。
+            if report_mutual_gap and (first := min(prices)) < date_str < (latest := max(prices)):
+                from core.mutual_trades import MissingNav
+                return MissingNav(date_str, first, latest, Decimal(prices[latest]))
+            return None
         url = "https://api.fund.eastmoney.com/f10/lsjz"
         http = self.session if session is None else session
 
@@ -1744,11 +1763,20 @@ class DataFetcher:
             revision = self._normalize_nav_revision(expected_date, expected_nav, None)
             day, nav = revision[:2] if revision else (None, None)
             prices, stale = hk_mutual.history(self.mutual_session, fund_code.strip(), day, nav)
+            from core import mutual_history
             points = [{"date": d, "nav": Decimal(p)} for d, p in prices.items()]
             target = self._chart_target_date(date.fromisoformat(points[-1]["date"]), days) if points else None
             if target:
                 idx = max((i for i, p in enumerate(points) if p["date"] <= target.isoformat()), default=0)
                 points = points[idx:]
+            if not stale and len(prices) >= 3 and len(points) >= 2:
+                rows = mutual_history.records(
+                    self.mutual_session, fund_code.strip(), start=points[0]["date"],
+                    expected_date=day, expected_nav=nav,
+                )
+                view = mutual_history.chart_view(rows, fund_code.strip(), points, target)
+                if view:
+                    return view
             return {
                 "nav_only": True, "nav_list": points, "count": len(points),
                 "date_range": f"{points[0]['date']} ~ {points[-1]['date']}" if points else "",
@@ -2200,6 +2228,14 @@ class DataFetcher:
         now = time.time()
         if cached and now - cached["ts"] < 86400:
             return cached["data"]
+        if hk_mutual.is_mutual(code):
+            from core.mutual_holdings import monthly_holdings
+
+            result = monthly_holdings(self.mutual_session, code)
+            if result is None:
+                return _holdings_failure("unavailable")
+            self._holdings_cache[cache_key] = {"data": result, "ts": now}
+            return result
         url = "https://fundmobapi.eastmoney.com/FundMNewApi/FundMNInverstPosition"
         ua_iphone = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15"
         try:

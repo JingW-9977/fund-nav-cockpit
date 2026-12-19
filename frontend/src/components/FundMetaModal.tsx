@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from 'react'
-import { isMutualFund } from '../format'
+import { feeRateConversion, isMutualFund } from '../format'
 import { ApiError, api } from '../api/client'
 import { useMask } from './MaskContext'
 import Modal from './Modal'
@@ -10,7 +10,7 @@ import { Skeleton } from './Skeleton'
 interface FundDetail {
   user_tags?: string[]
   group?: string
-  dca?: { amount: number | string; freq: string; day?: number } | null
+  dca?: { amount: number | string; freq: string; day?: number; fee_rate?: string; mutual_hk?: string } | null
   // v1.6.21:对账脚本推进的游标(最近补录的净值日 YYYY-MM-DD)。GET 已透传,旧版被丢弃,只读展示。
   dca_last?: string | null
   // v1.8.12 #11:市场归属手动覆盖(缺失/空 = 自动)+ 按名派生的当前自动值(选项标签用)。
@@ -36,6 +36,8 @@ export default function FundMetaModal({
   const [marketGroup, setMarketGroup] = useState('')
   const [marketGroupAuto, setMarketGroupAuto] = useState<string | null>(null)
   const [dcaOn, setDcaOn] = useState(false)
+  const [dcaFee, setDcaFee] = useState('')
+  const legacy = mutual && original?.dca && (!original.dca.mutual_hk || original.dca.fee_rate == null)
   const [dcaAmount, setDcaAmount] = useState('')
   const [dcaFreq, setDcaFreq] = useState<'weekly' | 'monthly' | 'daily'>('monthly')
   const [dcaDay, setDcaDay] = useState('')
@@ -60,6 +62,7 @@ export default function FundMetaModal({
     setMarketGroupAuto(null)
     setDcaOn(false)
     setDcaAmount('')
+    setDcaFee('')
     setDcaFreq('monthly')
     setDcaDay('')
     setDcaLast(null)
@@ -74,6 +77,7 @@ export default function FundMetaModal({
         setMarketGroupAuto(fund.market_group_auto ?? null)
         if (fund.dca && Number(fund.dca.amount) > 0) {
           setDcaOn(true)
+          setDcaFee(fund.dca.fee_rate == null ? '' : String(fund.dca.fee_rate))
           setDcaAmount(String(fund.dca.amount))
           setDcaFreq(fund.dca.freq === 'weekly' || fund.dca.freq === 'daily' ? fund.dca.freq : 'monthly')
           setDcaDay(fund.dca.day != null ? String(fund.dca.day) : '')
@@ -100,7 +104,8 @@ export default function FundMetaModal({
     if (marketGroup !== (original.market_group ?? '')) patch.market_group = marketGroup
     const prior = original.dca
     const wasOn = !!prior && Number(prior.amount) > 0
-    const planChanged = dcaOn !== wasOn || (!mutual && dcaOn && (
+    const planChanged = dcaOn !== wasOn || (!legacy && dcaOn && (
+      (mutual && dcaFee.trim() !== String(prior?.fee_rate ?? '')) ||
       dcaAmount.trim() !== String(prior?.amount) || dcaFreq !== prior?.freq
       || (dcaFreq !== 'daily' && dcaDay !== String(prior?.day ?? ''))
     ))
@@ -133,7 +138,12 @@ export default function FundMetaModal({
         day = d
       }
       // 金额按输入文本交给后端 Decimal 权威校验/量化,不先用 JS number 改写小数。
-      patch.dca = { amount: amountText, freq: dcaFreq, ...(day != null ? { day } : {}) }
+      if (mutual && (!dcaFee.trim() || !Number.isFinite(Number(dcaFee)) || Number(dcaFee) < 0 || Number(dcaFee) >= 1)) {
+        setErr('互认定投按渠道填写申购费率，免手续费填 0')
+        return
+      }
+      patch.dca = { amount: amountText, freq: dcaFreq, ...(day != null ? { day } : {}),
+        ...(mutual ? { fee_rate: dcaFee.trim() } : {}) }
     }
     if (!Object.keys(patch).length) { onClose(); return }
     setSaving(true)
@@ -208,13 +218,12 @@ export default function FundMetaModal({
               {MARKET_GROUP_OPTIONS.map((g) => <option key={g} value={g}>{g}</option>)}
             </select>
           </div>
-          {mutual && !original?.dca ? <div className="form-hint muted">香港互认基金暂未接入定投记账</div> :
           <div className="form-row">
             <label className="form-label form-label-check">
-              <input type="checkbox" checked={dcaOn} onChange={(e) => setDcaOn(e.target.checked)} /> {mutual ? '保留原定投计划（暂不自动记账，取消勾选可关闭）' : '定投计划'}
+              <input type="checkbox" checked={dcaOn} onChange={(e) => setDcaOn(e.target.checked)} /> {legacy ? '保留原定投计划（缺少渠道依据，关闭后可重新设置）' : '定投计划'}
             </label>
-          </div>}
-          {mutual ? null : dcaOn && mask && !revealDca ? (
+          </div>
+          {legacy ? null : dcaOn && mask && !revealDca ? (
             <button type="button" className="btn" onClick={() => setRevealDca(true)}>仅在本次编辑显示定投金额</button>
           ) : dcaOn ? (
             <>
@@ -231,6 +240,12 @@ export default function FundMetaModal({
                   <option value="daily">每天</option>
                 </select>
               </div>
+              {mutual && <div className="form-row">
+                <label className="form-label" htmlFor={`${uid}-dca-fee`}>定投申购费率</label>
+                <input id={`${uid}-dca-fee`} className="input" type="number" min="0" max="1" step="any"
+                  value={dcaFee} onChange={(e) => setDcaFee(e.target.value)} placeholder="免手续费填 0" inputMode="decimal" />
+                <div className="form-hint muted">{feeRateConversion(dcaFee, '0.0015')}</div>
+              </div>}
               {dcaFreq !== 'daily' ? (
                 <div className="form-row">
                   <label className="form-label" htmlFor={`${uid}-dca-day`}>{dcaFreq === 'weekly' ? '周几(1-7,必填)' : '每月几号(1-28,必填)'}</label>
@@ -238,6 +253,7 @@ export default function FundMetaModal({
                 </div>
               ) : null}
             </div>
+            {mutual && <div className="form-note">计划次日生效，遇休市顺延到两地共同交易日。仅生成待核记录，核对实际扣款后按当日官净结算。未扣款、日期或费率不符可撤销后按回单补录。</div>}
             <div className="form-hint muted">
               {dcaLast
                 ? `最近补录 ${dcaLast}`

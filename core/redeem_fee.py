@@ -207,12 +207,13 @@ _ZERO = Decimal(0)
 FEE_RATE_PLACES = Decimal("0.00000001")
 
 BASIS_EXPLICIT = "explicit"                    # 请求体显式给出赎回费率
+BASIS_CHANNEL_SCHEDULE_FIFO = "channel_schedule_fifo"  # 按用户提供的渠道阶梯与确认周期
 BASIS_FUND_SCHEDULE_FIFO = "fund_schedule_fifo"  # 本基金费率表 + 先进先出批次
 BASIS_APPROX_LARGE = "approx_large"            # 同上，但流水比当前份额多出超过逐笔舍入，批次按比例缩放
 BASIS_GENERIC_FIFO = "generic_fifo"            # 取不到本基金费率表，批次逐批按通用档
 BASIS_GENERIC_FIRST_BUY = "generic_first_buy"  # 批次对不上(流水脏 / 有卖出或份额找不到对应批次),整笔按首笔买入日 + 通用档
 BASIS_EXCHANGE_TRADED = "exchange_traded"      # 场内交易份额，不收赎回费
-FEE_BASES = frozenset({BASIS_EXPLICIT, BASIS_FUND_SCHEDULE_FIFO, BASIS_APPROX_LARGE, BASIS_GENERIC_FIFO,
+FEE_BASES = frozenset({BASIS_EXPLICIT, BASIS_FUND_SCHEDULE_FIFO, BASIS_CHANNEL_SCHEDULE_FIFO, BASIS_APPROX_LARGE, BASIS_GENERIC_FIFO,
                        BASIS_GENERIC_FIRST_BUY, BASIS_EXCHANGE_TRADED})
 
 LOT_OPENING = "opening"    # 不被买入流水解释的期初份额，放在锚点日(min(建仓日, 首笔流水))

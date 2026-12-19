@@ -5,14 +5,16 @@ from core.user_store import UserStore
 from web.auth import ROLE_ADMIN, current_user_store, verify_csrf, verify_session, verify_session_role
 from web.schemas import (
     BatchDeletePayload, BatchUpdatePayload, BuyPayload, DcaRecordPayload, FundCreatePayload,
-    FundUpdatePayload, ReorderPayload, RetryFailedBuyPayload, SellPayload,
+    FundUpdatePayload, MutualPendingCorrectionPayload, MutualPendingVoidPayload,
+    ReorderPayload, RetryFailedBuyPayload, SellPayload,
 )
 from web.services import write_requests
 from web.services import (
     batch_delete_funds_entry, batch_update_funds_entry, buy_fund_entry, check_dca_record_entry,
-    create_fund_entry, delete_fund_entry, get_buy_fee_payload, get_fund_detail, get_fund_history_payload,
-    get_fund_holdings_payload, get_funds_payload, get_nav_chart_payload, reorder_funds,
-    retry_failed_buy_entry, search_funds_payload, sell_fund_entry, update_fund_entry, void_dca_record_entry,
+    correct_mutual_pending_entry, create_fund_entry, delete_fund_entry, get_buy_fee_payload, get_fund_detail,
+    get_fund_history_payload, get_fund_holdings_payload, get_funds_payload, get_nav_chart_payload, reorder_funds,
+    retry_failed_buy_entry, search_funds_payload, sell_fund_entry, update_fund_entry,
+    void_dca_record_entry, void_mutual_pending_entry,
 )
 
 
@@ -192,6 +194,7 @@ def get_buy_fee(code: str, user: str = Depends(verify_session), store: UserStore
 def buy_position(code: str, payload: BuyPayload, request: Request, user: str = Depends(verify_session),
                  store: UserStore = Depends(current_user_store), _: None = Depends(verify_csrf)):
     # v1.8.5:amount 进审计(pending 买入模式 shares/nav 为 None,金额是该笔唯一可追溯入参)。
+    payload = payload.for_fund(code)
     details = {"code": code, "shares": payload.shares, "nav": payload.nav, "amount": payload.amount}
     try:
         result = buy_fund_entry(code, payload, store=store, request_key=_request_key(request),
@@ -213,6 +216,7 @@ def buy_position(code: str, payload: BuyPayload, request: Request, user: str = D
 @router.post("/api/funds/{code}/sell")
 def sell_position(code: str, payload: SellPayload, request: Request, user: str = Depends(verify_session),
                   store: UserStore = Depends(current_user_store), _: None = Depends(verify_csrf)):
+    payload = payload.for_fund(code)
     details = {"code": code, "shares": payload.shares, "percent": payload.percent, "all": payload.all, "nav": payload.nav}
     try:
         result = sell_fund_entry(code, payload, store=store, request_key=_request_key(request),
@@ -259,6 +263,40 @@ def void_dca_record(code: str, payload: DcaRecordPayload, request: Request, user
         raise
     audit(user, "dca_void", {"code": code, "date": payload.date, "kind": result["kind"],
                              "shares": result["shares"], "cost": result["cost"]}, request=request)
+    return result
+
+
+@router.post("/api/funds/{code}/mutual-pending/void")
+def void_mutual_pending(code: str, payload: MutualPendingVoidPayload, request: Request,
+                        user: str = Depends(verify_session), store: UserStore = Depends(current_user_store),
+                        _: None = Depends(verify_csrf)):
+    details = {"code": code, "void_id": payload.void_id, "mode": payload.mode}
+    try:
+        result = void_mutual_pending_entry(code, payload, store)
+    except HTTPException as exc:
+        audit(user, "void_mutual_pending", {**details, "error": exc.detail}, request=request, ok=False)
+        raise
+    except Exception as exc:
+        audit(user, "void_mutual_pending", {**details, "error": type(exc).__name__}, request=request, ok=False)
+        raise
+    audit(user, "void_mutual_pending", {**details, "date": result["date"], "type": result["type"]}, request=request)
+    return result
+
+
+@router.post("/api/funds/{code}/mutual-pending/correct")
+def correct_mutual_pending(code: str, payload: MutualPendingCorrectionPayload, request: Request,
+                           user: str = Depends(verify_session), store: UserStore = Depends(current_user_store),
+                           _: None = Depends(verify_csrf)):
+    details = {"code": code, **payload.model_dump(mode="json", exclude_none=True)}
+    try:
+        result = correct_mutual_pending_entry(code, payload, store)
+    except HTTPException as exc:
+        audit(user, "correct_mutual_pending", {**details, "error": exc.detail}, request=request, ok=False)
+        raise
+    except Exception as exc:
+        audit(user, "correct_mutual_pending", {**details, "error": type(exc).__name__}, request=request, ok=False)
+        raise
+    audit(user, "correct_mutual_pending", {**details, "original_date": result["original_date"]}, request=request)
     return result
 
 

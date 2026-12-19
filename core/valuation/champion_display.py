@@ -578,7 +578,7 @@ def held_display(slot, choice: Choice, policy_version: str, *, anchor):
     return rate, REASON_HELD, dict(model)
 
 
-def frozen_rate(code, choice: Choice, *, target_compact: str, anchor=None, batches=None):
+def frozen_rate(code, choice: Choice, *, target_compact: str, anchor=None, batches=None, mutual_strategy=None):
     """取记账台收盘后冻结的那条预测 → ``(涨跌幅 | None, 原因, display_model | None)``。港股、美股截面的候选只有
     这一条路;境内实例的候选在收盘采样窗口结束之后取的是同一条预测(``display_value``)。
 
@@ -601,16 +601,24 @@ def frozen_rate(code, choice: Choice, *, target_compact: str, anchor=None, batch
         return None, f"no_frozen_batch:{note}", None
     if batch["target_date"] != target_iso:
         return None, "frozen_batch_other_day", None
-    return _frozen_prediction(code, choice, batch, anchor)
+    return _frozen_prediction(code, choice, batch, anchor, mutual_strategy=mutual_strategy)
 
 
-def _frozen_prediction(code, choice: Choice, batch: dict, anchor):
+def _frozen_prediction(code, choice: Choice, batch: dict, anchor, *, mutual_strategy=None):
     """一批采样里这只基金这个候选的预测 → ``(涨跌幅 | None, 原因, display_model | None)``。"""
     row = batch["funds"].get(code)
     if not isinstance(row, dict):
         return None, "no_frozen_prediction", None
     if row.get("status") != "eligible":
         return None, "frozen_prediction_diagnostic", None
+    if mutual_strategy is not None:
+        facts = row.get("facts")
+        expected = {"anchor": anchor, "hedged": mutual_strategy.get("fx_hedged"),
+                    "started": mutual_strategy.get("started", "")}
+        if not isinstance(facts, dict) or facts.get("mutual_registration") != expected:
+            return None, "frozen_registration_mismatch", None
+        if choice.lab in FROZEN_LABS and facts.get("fx_hedged") is not expected["hedged"]:
+            return None, "frozen_hedge_mismatch", None
     needs_params = True
     if choice.lab in LIVE_LABS:
         from core.candidate_lab import contract
@@ -638,7 +646,7 @@ def _frozen_prediction(code, choice: Choice, batch: dict, anchor):
 
 
 def display_value(code, choice: Choice, *, anchor, prices, target_compact: str, now: datetime, quote_is_live,
-                  overseas_source: bool, slot=None, policy_version: str = "", batches=None):
+                  overseas_source: bool, slot=None, policy_version: str = "", batches=None, mutual_strategy=None):
     """所选候选本轮的展示值 → ``(涨跌幅 | None, 原因, display_model | None)``,主估值函数只调这一个入口。
 
     涨跌幅不是 None 而原因以 ``degraded:`` 开头 = 缺腿降级到了跟踪型候选(``display_model`` 是实际展示的那个);
@@ -654,6 +662,17 @@ def display_value(code, choice: Choice, *, anchor, prices, target_compact: str, 
     港股、美股截面:取冻结的预测(``frozen_rate``);读不到记录、也无法核实最近一批时同样沿用槽里的章,
     没有就原样返回 ``frozen_rate`` 的原因。读不到记录的这几种结果见 ``ledger_unreadable``。
     """
+    from core.mutual_identity import is_mutual
+    if is_mutual(code):
+        from core.hk_mutual import strategy_ready
+        from core.valuation import mutual_sessions
+        if (not strategy_ready(mutual_strategy) or mutual_strategy.get("anchor") != anchor
+                or mutual_strategy.get("mutual_family") != choice.family):
+            return None, "mutual_policy_mismatch", None
+        market = anchor[:2] if anchor.startswith(("us", "hk")) else "cn"
+        gate_market = "mean" if anchor == mutual_sessions.MEAN else market
+        if market != choice.lab or mutual_sessions.learning_gate(target_compact, gate_market):
+            return None, "mutual_session_mismatch", None
     if choice.lab in LIVE_LABS:
         if overseas_source:
             return None, "overseas_source_not_supported", None
@@ -661,7 +680,7 @@ def display_value(code, choice: Choice, *, anchor, prices, target_compact: str, 
         if choice.family != "constant" and dated and live_closed(target_compact, now):
             state, batch = batch_state(choice.lab, target_compact, batches)
             if state == BATCH_CAPTURED:
-                return _frozen_prediction(code, choice, batch, anchor)
+                return _frozen_prediction(code, choice, batch, anchor, mutual_strategy=mutual_strategy)
             if state == BATCH_LATER:
                 return None, "frozen_batch_other_day", None
             if state == BATCH_UNKNOWN:
@@ -671,7 +690,8 @@ def display_value(code, choice: Choice, *, anchor, prices, target_compact: str, 
         return live_rate(code, choice, anchor=anchor, prices=prices, target_compact=target_compact,
                          now=now, quote_is_live=quote_is_live, batches=batches)
     if choice.lab in FROZEN_LABS:
-        shown = frozen_rate(code, choice, target_compact=target_compact, anchor=anchor, batches=batches)
+        shown = frozen_rate(code, choice, target_compact=target_compact, anchor=anchor, batches=batches,
+                            **({"mutual_strategy": mutual_strategy} if mutual_strategy is not None else {}))
         if shown[0] is None and shown[1].startswith(_UNREADABLE_BATCH):
             held = held_display(slot, choice, policy_version, anchor=anchor)
             if held is not None:

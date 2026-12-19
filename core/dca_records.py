@@ -25,6 +25,7 @@ from core import cost_order
 from core.fund_sanitizer import rows_of
 from core.funds_schema import container_entries
 from core.money import contract_decimal, holding_total_cost, stored_decimal
+from core.mutual_identity import is_mutual
 from core.pending_projection import BUY_ORIGIN_DCA_PREDICTION
 from core.timeutil import parse_ymd, today_bjt
 
@@ -69,13 +70,20 @@ def dca_status(row) -> str | None:
     return "checked" if isinstance(row.get(CHECKED_KEY), str) and row.get(CHECKED_KEY) else "unchecked"
 
 
+def scheduled_day(item, row, field):
+    """核对、撤销和防重认原定扣款日，缺日更正后的实际成交日可以与另一笔排期重合。"""
+    if is_mutual(item.get("code")) and "mutual_original_date" in row:
+        return _day(row["mutual_original_date"])
+    return _day(row.get(field))
+
+
 def _matches(item, day: str):
     """`[(容器字段, 条目)]`:这一天定投自动记下的全部记录(已结算流水 + 预判在途 / 失败归档)。"""
     out = [("history", row) for row in rows_of(item, "history")
-           if is_dca_history_row(row) and _day(row.get("date")) == day]
+           if is_dca_history_row(row) and scheduled_day(item, row, "date") == day]
     for field in _PENDING_FIELDS:
         out.extend((field, row) for row in rows_of(item, field)
-                   if is_dca_pending_row(row) and _day(row.get("buy_date")) == day)
+                   if is_dca_pending_row(row) and scheduled_day(item, row, "buy_date") == day)
     return out
 
 
@@ -118,7 +126,7 @@ def _earliest_prediction(item):
             if not isinstance(entry, dict):
                 return ""
             if is_dca_pending_row(entry):
-                day = _day(entry.get("buy_date"))
+                day = scheduled_day(item, entry, "buy_date")
                 if day is None:
                     return ""
                 earliest = min(earliest, day) if earliest else day
@@ -240,9 +248,11 @@ def void(item, day, today: str | None = None) -> dict:
     slack = Decimal("0")
     if settled:
         history = _require_readable(item)
+        # 成本顺序依据实际成交日，原排期只负责定位记录及防止重复扣款。
+        trade_day = min(_day(row["date"]) for row in settled)
         if (any(not isinstance(entry, dict) for field in ("pending_sells", "failed_pending")
                 for entry in container_entries(item, field)[0])
-                or not cost_order.may_reverse(item, history, settled, target)):
+                or not cost_order.may_reverse(item, history, settled, trade_day)):
             raise DcaRecordError("这笔之后或同一天还有别的交易、已有卖出或成本待核对，不能直接撤销；请用「调整持仓」更正")
         for row in settled:
             shares, added, row_slack = _cost_added(row)

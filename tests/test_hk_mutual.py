@@ -230,20 +230,23 @@ def test_legacy_pending_never_uses_new_quote():
     assert not result["planned"] and not result["pending"] and item == old
 
 
-def test_no_auto_settlement_and_no_reinvestment_series(store):
+def test_mutual_settlement_requires_exact_date_and_confirmed_terms(store):
+    from web.schemas import BuyPayload, SellPayload
     assert not FETCHER.get_nav_full(CNY)
     assert FETCHER.get_ljjz_at_date(CNY, DAY) is None
     assert FETCHER.get_nav_range_checked(CNY, DAY, DAY) == ([], False)
-    assert FETCHER.get_settle_nav(CNY, DAY) is None
+    assert FETCHER.get_settle_nav(CNY, DAY) == (DAY, Decimal(PRICE["NAV"]))
+    assert FETCHER.get_settle_nav(CNY, "2025-01-04") is None
     with pytest.raises(HTTPException, match="定投"):
         fund_service.update_fund_entry(CNY, FundUpdatePayload(dca={"freq": "daily", "amount": 1}), store=store)
-    with pytest.raises(HTTPException, match="在途"):
-        fund_service.buy_fund_entry(CNY, None, store)
-    with pytest.raises(HTTPException, match="在途"):
-        fund_service.sell_fund_entry(CNY, None, store)
+    with pytest.raises(HTTPException, match="费率"):
+        fund_service.buy_fund_entry(CNY, BuyPayload(amount=10, date=DAY), store)
+    with pytest.raises(HTTPException, match="费率"):
+        fund_service.sell_fund_entry(CNY, SellPayload(all=True, date=DAY), store)
     for write in (fund_service.check_dca_record_entry, fund_service.void_dca_record_entry):
-        with pytest.raises(HTTPException, match="在途"):
+        with pytest.raises(HTTPException) as exc:
             write(CNY, DcaRecordPayload(date=DAY), store)
+        assert exc.value.status_code == 404
     assert not store.load_funds()
 
 

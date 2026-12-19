@@ -195,6 +195,7 @@ export function useFundsFilters({ valuation, watchMeta, posMap, initialTab, load
         daily_pnl_error: p?.daily_pnl_error ?? null,
         // T52:零份额自选只有 watchlist 带在途笔数;持仓行两边都有,取 position 的(同一 helper)
         pending_buy_count: p?.pending_buy_count ?? watchMeta[f.code]?.pending_buy_count ?? 0,
+        mutual_unchecked_count: p?.mutual_unchecked_count ?? watchMeta[f.code]?.mutual_unchecked_count,
       }
       return p
         ? { ...f, market_val: p.market_val, pnl_rate: holdingPnlRate(p), weight_pct: p.weight_pct, ...flat }
@@ -211,6 +212,7 @@ export function useFundsFilters({ valuation, watchMeta, posMap, initialTab, load
           pnl_amount: pnlAmount(p),
           daily_pnl_error: p.daily_pnl_error ?? null,
           pending_buy_count: p.pending_buy_count ?? 0,
+          mutual_unchecked_count: p.mutual_unchecked_count,
         })
       }
     }

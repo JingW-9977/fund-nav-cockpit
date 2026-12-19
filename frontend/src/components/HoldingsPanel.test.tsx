@@ -34,6 +34,16 @@ beforeEach(() => { apiGet.mockReset() })
 afterEach(() => { cleanup(); vi.useRealTimers(); delete (document as { hidden?: boolean }).hidden })
 
 describe('HoldingsPanel', () => {
+  it('互认月报无证券代码时仍展示名称与权重，不猜测行情', async () => {
+    apiGet.mockResolvedValue({ code: '968998', report_date: '2026-09-30', fetch_status: 'ok', source_count: 2, parsed_count: 2,
+      stocks: [{ name: '示例一', code: '', position_pct: 4.22 }, { name: '示例二', code: '', position_pct: 3.75 }] })
+    render(<HoldingsPanel code="968998" active />)
+    expect(await screen.findByText(/月度重仓报告期 2026-09-30/)).toBeTruthy()
+    expect(screen.getAllByText(/代码未披露/)).toHaveLength(2)
+    expect(screen.getByText('4.22%')).toBeTruthy()
+    expect(screen.getByText(/无法核对行情/)).toBeTruthy()
+  })
+
   it('仅可见时请求，持续可见定时刷新，隐藏时停止，回来按过期补刷', async () => {
     vi.useFakeTimers()
     apiGet.mockResolvedValue({ ...samplePayload, stocks: [{ ...samplePayload.stocks[0], quote_date: '20261009' }] })

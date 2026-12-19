@@ -85,6 +85,8 @@ class OfficialNavPoint:
     event: str | None = None
     cash_dividend: Decimal = ZERO
     share_multiplier: Decimal | None = None
+    # 互认份额每遇一笔未核实的日收益就重置复权起点，不跨段计算比值。
+    segment: int = 0
 
 
 @dataclass(frozen=True)
@@ -191,6 +193,7 @@ def nav_series_from_total_return_rows(rows: Sequence[Mapping]) -> OfficialNavSer
             event,
             cash_dividend,
             share_multiplier,
+            row.get("_segment", 0),
         )
     points = tuple(by_day[d] for d in sorted(by_day))
     return OfficialNavSeries(points, tuple(p.day.toordinal() for p in points))
@@ -523,7 +526,8 @@ def build_share_timeline(
         reinvest_cash_dividends=True,
     )
     reinvest_candidate = None
-    if reinvest_multipliers != cash_multipliers:
+    # 互认账面没有红利转份额的确认记录，不能用份额残差猜成再投资。
+    if reinvest_multipliers != cash_multipliers and not is_mutual(fund.get("code")):
         reinvest_candidate = _reconstruct_timeline(
             current=current,
             anchor=anchor,
@@ -729,9 +733,7 @@ def build_portfolio_return_series(
         code = fund.get("code")
         if not isinstance(code, str) or not code:
             continue
-        if is_mutual(code):
-            continue  # 仅单价份额没有复权序列，不能以市值稀释收益率或降低覆盖率。
-        fund_scope = scope_by_code.get(code, SCOPE_A_SHARE)
+        fund_scope = scope_by_code.get(code, SCOPE_OVERSEAS if is_mutual(code) else SCOPE_A_SHARE)
         if not _scope_matches(fund_scope, requested_scope):
             continue
         nav = nav_by_code.get(code, OfficialNavSeries((), ()))
@@ -778,6 +780,8 @@ def build_portfolio_return_series(
             },
             "points": [],
             "preview_covered_through_by_code": {},
+            "mutual_gap_dates": [],
+            "mutual_gap_codes": [],
             "degraded_codes": [],
             "degraded_reasons": {},
         }
@@ -807,6 +811,8 @@ def build_portfolio_return_series(
             },
             "points": [],
             "preview_covered_through_by_code": {},
+            "mutual_gap_dates": [],
+            "mutual_gap_codes": [],
             "degraded_codes": sorted(degraded),
             "degraded_reasons": degraded,
         }
@@ -850,6 +856,8 @@ def build_portfolio_return_series(
         "events": _events_on(states, baseline_day),
     }]
 
+    mutual_gap_dates: list[str] = []
+    mutual_gap_days_by_code: dict[str, list[str]] = {}
     cumulative_factor = ONE
     cumulative_pnl = ZERO
     chain_valid = True
@@ -864,6 +872,7 @@ def build_portfolio_return_series(
         covered_codes: set[str] = set()
         precision_set: set[str] = set()
         unknown_exposure = False
+        mutual_gap = False
         shadow_daily_return = None
 
         for state in states:
@@ -906,6 +915,15 @@ def build_portfolio_return_series(
             # 必须有 current_day 的精确官方 NAV；内部缺日与尾部未披露一律不当成 0 收益。
             if current_nav is None or previous_nav is None:
                 continue
+            if current_nav.segment != previous_nav.segment:
+                # 先前已发现的流水缺口可能使后续所有日期无法计算，保留这个原因。
+                # 含息缺口单独列出，允许同一只基金同时有两种问题。
+                degraded.setdefault(state.code, "mutual_return_unverified")
+                mutual_gap_days_by_code.setdefault(state.code, []).append(current_day.isoformat())
+                # 期初市值已进入完整分母。跨段不计该只贡献，也不按单位净值涨跌代替含息收益。
+                # 后段只计段内可核实的区间，缺口留在覆盖率和累计收益提示里。
+                mutual_gap = True
+                continue
             factor = _safe_ratio(current_nav.wealth, previous_nav.wealth)
             if factor is None or factor <= 0:
                 continue
@@ -917,6 +935,8 @@ def build_portfolio_return_series(
             covered_pnl += pnl
             covered_codes.add(state.code)
 
+        if mutual_gap:
+            mutual_gap_dates.append(current_day.isoformat())
         if expected_exposure <= 0 and not unknown_exposure:
             coverage_pct = HUNDRED
             quality = QUALITY_NO_EXPOSURE
@@ -928,7 +948,7 @@ def build_portfolio_return_series(
             coverage_pct = coverage_ratio * HUNDRED if coverage_ratio is not None else ZERO
             if unknown_exposure:
                 quality = QUALITY_UNAVAILABLE
-            elif coverage_pct >= official_threshold_pct:
+            elif coverage_pct >= official_threshold_pct and not mutual_gap:
                 quality = QUALITY_OFFICIAL
             elif coverage_pct >= partial_threshold_pct:
                 quality = QUALITY_PARTIAL
@@ -1022,6 +1042,10 @@ def build_portfolio_return_series(
         "scope": requested_scope,
         "period_start": baseline_day.isoformat(),
         "period_complete": requested_start is None or baseline_day <= requested_start,
+        "mutual_gap_dates": mutual_gap_dates,
+        "mutual_gap_codes": sorted(mutual_gap_days_by_code),
+        # 仅用于按基金、净值日排除历史含息证据已经否定的旧估算，HTTP 不投影本字段。
+        "mutual_gap_days_by_code": mutual_gap_days_by_code,
         "official_as_of": official_as_of,
         "summary": {
             "period_return": official_period_return,

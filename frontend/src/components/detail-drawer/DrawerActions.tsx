@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { isMutualFund } from '../../format'
 import { ApiError, api } from '../../api/client'
-import type { CostReview, Position } from '../../api/types'
+import type { CostReview, MutualProfile, Position } from '../../api/types'
 import PositionBasis from '../PositionBasis'
 import { useAuth } from '../AuthContext'
 import BuyModal from '../BuyModal'
@@ -30,12 +29,13 @@ interface Props {
   groups?: string[]
   /** 管理员在更多操作中维护的当前系统级跟踪基准。 */
   currentAnchor?: string
+  mutualProfile?: MutualProfile
   /** 页面数据里的最新官方单位净值:持仓表单按持有金额折算份额直接用。 */
   officialNav?: { nav: string; date: string } | null
 }
 
 /** 基金详情底部记账操作与弹窗；系统级基准维护仅向已确认的管理员开放。 */
-export default function DrawerActions({ code, name, position, unavailable, onRetry, costReview, pendingNote = null, onChanged, onDeleted, groups, currentAnchor = '', officialNav }: Props) {
+export default function DrawerActions({ code, name, position, unavailable, onRetry, costReview, pendingNote = null, onChanged, onDeleted, groups, currentAnchor = '', mutualProfile, officialNav }: Props) {
   // v1.9.4 #3:read_only 隐藏全部写操作(后端 web/auth.py 一律 403,入口留着是死路)
   const { canWrite, ready, isAdmin } = useAuth()
   const [action, setAction] = useState<'buy' | 'sell' | 'adjust' | 'delete' | 'edit' | 'anchor' | null>(null)
@@ -95,7 +95,6 @@ export default function DrawerActions({ code, name, position, unavailable, onRet
 
   // v1.6.57 codex round-2 P2:cleared_today 虚拟行 shares=0,卖出/调整都无效。视作"非持仓"对待,
   // 这两个按钮禁用,买入/编辑/删除照常(用户仍可重开仓 / 改 fund 元数据 / 删除跟踪基金)。
-  const mutual = isMutualFund(code)
   const isCleared = !!position?.cleared_today
   const refreshPending = !!position?.refresh_pending
   const positionDisabled = isCleared || refreshPending
@@ -107,13 +106,13 @@ export default function DrawerActions({ code, name, position, unavailable, onRet
   return (
     <>
       {!unavailable && position?.unpriced && !refreshPending ? (
-        <div className="form-note">暂缺净值，{mutual ? '调整' : '卖出或调整'}时会先核对账面份额和成本。</div>
+        <div className="form-note">暂缺净值，卖出或调整时会先核对账面份额和成本。</div>
       ) : null}
       {!unavailable ? <div className="drawer-actions">
-        {!mutual && <button className="btn btn-primary" onClick={() => setAction('buy')}>买入</button>}
+        <button className="btn btn-primary" onClick={() => setAction('buy')}>买入</button>
         {/* 未持仓的自选没有可卖份额:不放灰掉的「卖出」,第二个主操作换成「录入持仓」
             (同一张持仓表单,按持有金额 / 份额录入已有持仓)。 */}
-        {!mutual && position ? (
+        {position ? (
           <button className="btn" disabled={positionDisabled} title={positionDisabledTitle} onClick={() => { if (!positionDisabled) setAction('sell') }}>卖出{refreshPending ? ' · 更新中' : ''}</button>
         ) : null}
         <button className="btn" disabled={positionDisabled} title={positionDisabledTitle} onClick={() => { if (!positionDisabled) setAction('adjust') }}>{position ? '调整' : '录入持仓'}{refreshPending ? ' · 更新中' : ''}</button>
@@ -165,7 +164,7 @@ export default function DrawerActions({ code, name, position, unavailable, onRet
       {action === 'anchor' && isAdmin ? (
         <Modal title="维护跟踪基准" onClose={() => setAction(null)} busy={anchorSaving}>
           <p>{name}（{code}） · 当前基准 {currentAnchor || '未设置'}</p>
-          <AnchorEditControl code={code} currentAnchor={currentAnchor} onChanged={() => handleDone('✓ 已更新系统级跟踪基准')} onSavingChange={setAnchorSaving} />
+          <AnchorEditControl code={code} currentAnchor={currentAnchor} mutualProfile={mutualProfile} onChanged={() => handleDone('✓ 已更新系统级跟踪基准')} onSavingChange={setAnchorSaving} />
         </Modal>
       ) : null}
       {action === 'delete' ? (

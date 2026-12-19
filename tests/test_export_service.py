@@ -52,7 +52,7 @@ class TestExportFunds:
         assert fname.startswith("funds-") and fname.endswith(".csv")
         rows = _decode(data)
         assert rows[0] == ["代码", "名称", "份额", "成本价", "建仓日期", "买入次数", "卖出次数", "待结算笔数",
-                           "申购在途笔数", "申购在途金额"]
+                           "申购在途笔数", "申购在途金额", "互认定投待核扣款笔数"]
         assert rows[1][0] == "100001"
         assert rows[1][1] == "基金A"
         assert rows[1][5] == "2"  # 2 笔买入
@@ -71,13 +71,31 @@ class TestExportFunds:
         assert len(rows) == 1
 
 
+def test_mutual_export_separates_pending_debit_and_preserves_trade_precision(monkeypatch):
+    item = {"code": "968997", "name": "示例", "shares": "10", "cost": "1",
+            "history": [{"date": "2026-01-06", "type": "buy", "nav": "1.1234567891", "amount": "101.10",
+                         "mutual_original_date": "2026-01-05"},
+                        {"date": "2026-01-07", "type": "sell", "nav": "1.123456",
+                         "mutual_original_date": "20260106"}],
+            "pending_buys": [{"src": "dca_prediction", "buy_date": "2026-01-08", "buy_amount": "500"}]}
+    monkeypatch.setattr(STORE, "load_funds", lambda: [item])
+    funds = _decode(export_service.export_funds_csv(store=STORE)[1])
+    assert funds[1][-4:] == ["0", "0", "0.00", "1"]
+    history = _decode(export_service.export_transactions_csv(store=STORE)[1])
+    assert len(history) == 3
+    assert history[1][5] == "1.1234567891" and history[1][-2:] == ["101.10", "2026-01-05"]
+    assert history[2][5] == "1.123456" and history[2][-2:] == ["", "2026-01-06"]
+    assert export_service._nav_cell("968997", "1e-999999999") == ""
+
+
 class TestExportTransactions:
     def test_buy_and_sell_sorted(self, monkeypatch):
         monkeypatch.setattr(STORE, "load_funds", lambda: [
             {
                 "code": "100001", "name": "A",
                 "history": [
-                    {"type": "sell", "date": "2024-03-01", "shares": "10", "nav": "1.5", "fee_rate": "0.005", "pnl": "5.50"},
+                    {"type": "sell", "date": "2024-03-01", "shares": "10", "nav": "1.5", "fee_rate": "0.005",
+                     "pnl": "5.50", "applied_date": "2024-02-29"},
                     {"type": "buy", "date": "2024-01-15", "shares": "100", "nav": "1.0", "fee_rate": "0.0008"},
                 ],
             },
@@ -90,7 +108,7 @@ class TestExportTransactions:
         ])
         _, data = export_service.export_transactions_csv(store=STORE)
         rows = _decode(data)
-        assert rows[0] == ["日期", "代码", "名称", "类型", "份额", "净值", "费率", "盈亏"]
+        assert rows[0] == ["日期", "代码", "名称", "类型", "份额", "净值", "费率", "盈亏", "申购金额", "原定日期"]
         # 排序应该是日期升序: 2024-01-15(A buy), 2024-02-01(B buy), 2024-03-01(A sell)
         assert rows[1][0] == "2024-01-15"
         assert rows[1][3] == "买入"
@@ -98,6 +116,7 @@ class TestExportTransactions:
         assert rows[3][0] == "2024-03-01"
         assert rows[3][3] == "卖出"
         assert rows[3][7] == "5.50"
+        assert rows[1][-1] == "" and rows[3][-1] == "2024-02-29"
 
     def test_fee_rate_column_keeps_eight_places(self, monkeypatch):
         # 先进先出锁定的加权赎回费率量化到 1e-8(core.redeem_fee.FEE_RATE_PLACES):导出 8 位,
@@ -260,7 +279,7 @@ class TestExportPositions:
         rows = _decode(data)
         assert rows[0] == [
             "代码", "名称", "份额", "成本价", "净值", "市值", "持仓成本",
-            "收益率(%)", "实时涨幅(%)", "占比(%)", "今日真实", "待结算",
+            "收益率(%)", "实时涨幅(%)", "占比(%)", "今日真实", "待结算", "互认定投待核扣款笔数",
         ]
         assert rows[1][0] == "100001"
         assert rows[1][10] == "是"  # is_today_real

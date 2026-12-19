@@ -251,6 +251,19 @@ def get_valuation_payload(store, *, _snapshot=None, _monitor_data=None, _evidenc
     }
 
 
+def _mutual_profile_fields(code, cache):
+    """只投影已核身份与实际生效的估值设置。缺目录、旧缓存时不猜对冲和分派方式。"""
+    if not hk_mutual.is_mutual(code):
+        return {}
+    info = dict(hk_mutual.local_profile(code) or {})
+    strategy = cache_schema.strategy_of(cache, code)
+    if hk_mutual.strategy_ready(strategy):
+        family = strategy.get("mutual_family")
+        info.update(anchor=strategy["anchor"], fx_hedged=strategy.get("fx_hedged"),
+                    family=family if family in ("tracking", "combination", "fixed_income") else None)
+    return {"mutual_profile": info}
+
+
 def project_valuation(data, cache, fund_rows):
     """纯投影(v1.13.0 阶段 A):monitor 结果 + 估值缓存快照 + 资金视图 → `(funds, capture_rows, incomparable_dates)`。
 
@@ -304,6 +317,7 @@ def project_valuation(data, cache, fund_rows):
         # 前端据此分流：只有单价时不展示涨跌与估值；参与今日汇总的与普通基金同样处理；
         # 涨幅待核时按 official_pending 说明原因。与持仓行、自选清单同一函数，三处口径不会分叉。
         projected.update(_mutual_row_fields(code, cache))
+        projected.update(_mutual_profile_fields(code, cache))
         if price_only:
             # 只展示单价，不是涨幅异常，也不形成模型证据。
             projected.update(est_rate=None, est_rate_raw=None, est_nav=None, official_rate_unusable=False)
@@ -326,8 +340,10 @@ def project_valuation(data, cache, fund_rows):
         # 「QDII ⚠」与主动 QDII 风险筛选只对它判定,与持仓收益置信度的「QDII Alpha 风险」同一判据。
         # 互认份额只有真在用参照指数估值时(参与今日汇总)才谈得上「指数近似」的风险;只有单价、
         # 或参照指数未核实不出估值的份额不标,免得把「没有估值」说成「估值不准」。
-        projected["active_qdii"] = (regions.is_active_qdii(projected.get("region"), projected.get("name"))
-                                    and projected.get("daily_ready") is not False)
+        projected["active_qdii"] = projected.get("daily_ready") is not False and regions.index_approximation_risk(
+            projected.get("region"), projected.get("name"), projected.get("est_source"),
+            (projected.get("mutual_profile") or {}).get("anchor"),
+        )
         funds.append(projected)
     # 最终展示证据必须在 echo / 官净不可用投影之后采集。一次请求整批合并、至多一次原子写，
     # 同代码由全局账本按「目标净值日 × 展示策略版本」去重；训练 error_history 完全不动。
@@ -580,6 +596,7 @@ def get_watchlist_payload(store, *, _snapshot=None):
             "name": item["name"],
             "region": "MRF" if hk_mutual.is_mutual(code) else regions.classify_region(item["name"]),
             **_mutual_row_fields(code, cache),
+            **_mutual_profile_fields(code, cache),
             # v1.8.3:市场分组视图系统桶 —— 与 region 同款「不依赖估值可用性」口径(自选/估值缺失
             # 基金也有桶,避免市场 tab/卡漏基金)。v1.8.12 #11:手动覆盖优先(resolve_market_group)。
             "market_group": resolve_market_group(item["name"], item.get("market_group"), item.get("code")),
@@ -587,6 +604,7 @@ def get_watchlist_payload(store, *, _snapshot=None):
             # v1.10.17(T52):申购在途落在零份额自选基金上时 positions 没有它,行上要能看到 ——
             # 与 /api/portfolio 行同一 helper,笔数 / 金额口径 = 汇总 pending_buy_count / _market。
             "pending_buy_count": _pending["pending_buy_count"],
+            **({"mutual_unchecked_count": _pending["mutual_unchecked_count"]} if _pending.get("mutual_unchecked_count") else {}),
             "pending_buy_amount": _pending["pending_buy_amount"],
             # v1.15.3(Review R1):零份额基金也可能还有在途赎回 / 待处理,删除确认框要写明
             "pending_sell_count": _pending["pending_sell_count"],

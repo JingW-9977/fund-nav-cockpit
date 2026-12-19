@@ -8,13 +8,14 @@ from decimal import Decimal
 from core import disclosure_timing as timing
 from core.money import strict_decimal
 from core.hk_mutual import daily_excluded
-from core.mutual_identity import actual_of
+from core.mutual_identity import actual_of, is_mutual
 from core.fund_sanitizer import addressable_rows
 from core.valuation import champion_model, nav_alignment, overseas_sessions as osx
 from core.valuation.constants import _DISPLAY_POLICY_VERSION, _DISPLAY_STATUS_RECORDED
 from web.services.daily_pnl_service import (
     _holding_runtime_source_allowed,
     _is_overnight,
+    _mutual_unverified_day,
     _no_estimate,
     _overseas_display_estimate,
     _shares_asof_nav_date,
@@ -76,7 +77,7 @@ def _estimate(item, position, entry, row, target, now, closed_session):
     if base is None or base <= 0:
         return None
     # 连续未披露日需要完整的前序展示链；不能直接拿过早官净当昨日净值。
-    cursor = timing.next_trading_day(act_day)
+    cursor = timing.next_trading_day(act_day, mutual=is_mutual(code))
     for _ in range(30):
         rate = _stored_rate(entry, code, cursor.isoformat())
         if rate is None or rate <= -HUNDRED:
@@ -84,7 +85,7 @@ def _estimate(item, position, entry, row, target, now, closed_session):
         if cursor == target_date:
             return shares * base * rate / HUNDRED
         base *= Decimal("1") + rate / HUNDRED
-        cursor = timing.next_trading_day(cursor)
+        cursor = timing.next_trading_day(cursor, mutual=is_mutual(code))
         if cursor > target_date:
             return None
     return None
@@ -118,7 +119,8 @@ def build_preview(fund_list, positions, cache, row_map, booked, nav_log, profile
         relevant = position is not None or fact is not None
         try:
             if policy.get("status") == "identified" and policy.get("lag") is not None:
-                target = timing.target_day(now.date(), policy["lag"])
+                target = (timing.target_day(now.date(), policy["lag"], mutual=True) if is_mutual(code)
+                          else timing.target_day(now.date(), policy["lag"]))
                 if target is not None:
                     shares = _shares_asof_nav_date(item, target)
                     relevant = relevant or (shares is not None and shares > 0)
@@ -127,7 +129,11 @@ def build_preview(fund_list, positions, cache, row_map, booked, nav_log, profile
                                 and "replaces" not in e and not e.get("gap_from") for e in events)
                     act = actual_of(cache.get(code), code) or {}
                     known = known or act.get("date") == target
-                    if known:
+                    waiting = _mutual_unverified_day(code, act, target)
+                    if waiting and target not in dates and shares != 0:
+                        # 净值单价先到、分红仍待核，不能判成已入账的零收益。
+                        reason = "official_pending"
+                    elif known:
                         # 事实已确认：本日入账取上面的真实事件，过去已入账不重复计一次。
                         pending_amount, complete = ZERO, True
                         if not fact:

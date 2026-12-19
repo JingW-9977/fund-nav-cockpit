@@ -49,6 +49,9 @@ export default function NavChart({ code, showTable = false, active = true, offic
   const [days, setDays] = useState(90)
   const [displayed, setDisplayed] = useState<{ days: number; data: NavHistoryPayload } | null>(null)
   const payload = displayed?.data ?? null
+  const [showUnit, setShowUnit] = useState(false)
+  const rawList = payload?.raw_nav_list
+  const viewingUnit = showUnit && !!rawList
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState<'network' | 'empty' | 'sync' | null>(null)
   const [hover, setHover] = useState<number | null>(null)   // 悬停的本基金序号
@@ -68,7 +71,7 @@ export default function NavChart({ code, showTable = false, active = true, offic
   useLayoutEffect(() => {
     setHover(null)
     return cancelPointer
-  }, [displayed, cancelPointer])
+  }, [displayed, viewingUnit, cancelPointer])
   const pendingFrac = useRef(0)                 // 最近一次指针的 x 比例,留给 rAF 取用
 
   useEffect(() => {
@@ -127,9 +130,11 @@ export default function NavChart({ code, showTable = false, active = true, offic
     return () => window.clearTimeout(timer)
   }, [err, active, visible])
 
-  const navList = payload?.nav_list ?? []
-  const navOnly = payload?.nav_only === true
-  const benchPts = payload?.benchmark?.points ?? []
+  const navList = viewingUnit ? rawList : payload?.nav_list ?? []
+  const navOnly = viewingUnit || payload?.nav_only === true
+  const benchmark = navOnly ? null : payload?.benchmark
+  const reference = benchmark?.kind === 'price_reference'
+  const benchPts = benchmark?.points ?? []
 
   const geom = useMemo(() => {
     if (navList.length < 2) return null
@@ -165,9 +170,9 @@ export default function NavChart({ code, showTable = false, active = true, offic
       cls: dirClass(navOnly ? null : fundPct[fundPct.length - 1]),
       zeroY: yOf(0),
       yOf,
-      range: payload?.date_range ?? '',
+      range: viewingUnit ? `${navList[0].date} ~ ${navList.at(-1)?.date}` : payload?.date_range ?? '',
     }
-  }, [payload?.nav_list, payload?.benchmark?.points, payload?.date_range, navOnly])
+  }, [payload?.nav_list, rawList, benchmark?.points, payload?.date_range, navOnly, viewingUnit])
 
   // 历史净值表:date/nav/复权日收益(倒序,最近在前)
   const navRows = useMemo(() => {
@@ -176,7 +181,7 @@ export default function NavChart({ code, showTable = false, active = true, offic
       out.push({ date: navList[i].date, nav: navList[i].nav, chg: navList[i].daily_return_pct ?? null })
     }
     return out
-  }, [payload?.nav_list])
+  }, [payload?.nav_list, rawList, viewingUnit])
 
   // 指针在图上移动:仅 fine pointer(鼠标/笔)响应,触屏早退,避免滚动时误触十字线(#6)。
   // 日期时间戳 / x 坐标在 geom 一次预计算,每帧只做二分定位；再叠加 rAF 节流与序号去重，
@@ -235,7 +240,7 @@ export default function NavChart({ code, showTable = false, active = true, offic
   const hvBench = benchPoint?.return_pct
   const priorWindow = displayed && displayed.days !== days
     ? PERIODS.find((period) => period.d === displayed.days)?.label : null
-  const summary = payload?.summary
+  const summary = navOnly ? null : payload?.summary
 
   return (
     <div className="navchart">
@@ -252,6 +257,15 @@ export default function NavChart({ code, showTable = false, active = true, offic
         </div>
       </div>
 
+      {rawList && <>
+        <div className="seg" role="group" aria-label="走势类型">
+          <button type="button" className={viewingUnit ? '' : 'on'} aria-pressed={!viewingUnit} onClick={() => setShowUnit(false)}>含分红收益</button>
+          <button type="button" className={viewingUnit ? 'on' : ''} aria-pressed={viewingUnit} onClick={() => setShowUnit(true)}>单位净值</button>
+        </div>
+        {payload?.unverified_count ? <p className="navchart-note">{payload.unverified_count} 个净值日的收益待核，收益图仅显示最近连续核实区间。单位净值表保留全部日期。</p> : null}
+        {reference && <p className="navchart-note">对照线为估值参照的原币价格走势，未计汇率与分红，仅供参考。</p>}
+        {benchmark?.effective_from && <p className="navchart-note">人民币全收益业绩基准，自 {benchmark.effective_from} 生效。仅比较共同区间。</p>}
+      </>}
       {err ? <p className="drawer-empty">
         {err === 'sync' ? (payload ? '官净已更新，历史走势图待同步；稍后自动重试' : '历史净值暂不可用；稍后自动重试') : err === 'empty' ? '历史净值暂不可用' : '净值数据加载失败'}
         {' · '}<button type="button" className="acc-chip" onClick={() => setRetryKey((k) => k + 1)}>重试当前窗口</button>
@@ -277,9 +291,9 @@ export default function NavChart({ code, showTable = false, active = true, offic
             )}
           </div>
           <div className="navchart-plot" role="slider" tabIndex={0}
-            aria-label={navOnly ? '逐日查看单位净值' : '逐日比较基金和基准收益'} aria-valuemin={0} aria-valuemax={lastIndex} aria-valuenow={index}
-            aria-valuetext={navOnly ? `${navList[index]?.date}，单位净值 ${fmtNav(hv)} 元` : `${navList[index]?.date}，本基金 ${fmtPct(hv)}` + (payload.benchmark
-              ? `，${payload.benchmark.name} ${fmtPct(hvBench)}${benchPoint ? '，截至 ' + benchPoint.date : ''}` : '')}
+            aria-label={navOnly ? '逐日查看单位净值' : reference ? '逐日查看基金收益与价格参照' : '逐日比较基金和基准收益'} aria-valuemin={0} aria-valuemax={lastIndex} aria-valuenow={index}
+            aria-valuetext={navOnly ? `${navList[index]?.date}，单位净值 ${fmtNav(hv)} 元` : `${navList[index]?.date}，本基金 ${fmtPct(hv)}` + (benchmark
+              ? `，${benchmark.name} ${fmtPct(hvBench)}${benchPoint ? '，截至 ' + benchPoint.date : ''}` : '')}
             onKeyDown={onChartKey} onBlur={() => { cancelPointer(); setHover(null) }}>
             <svg
               ref={svgRef}
@@ -311,11 +325,15 @@ export default function NavChart({ code, showTable = false, active = true, offic
             {payload.history_refresh_failed ? <span className="navchart-stale-hint">本次刷新失败，显示缓存历史</span> : null}
           </div>
 
-          {summary?.benchmark_return_pct != null && summary.excess_return_pp != null ? (
+          {summary && (rawList || (summary.benchmark_return_pct != null && summary.excess_return_pp != null)) ? (
             <div className="navchart-summary" aria-label="区间收益摘要">
               <span>基金 <b className={dirClass(summary.fund_return_pct)}>{fmtPct(summary.fund_return_pct)}</b></span>
-              <span>{payload.benchmark?.name} <b className={dirClass(summary.benchmark_return_pct)}>{fmtPct(summary.benchmark_return_pct)}</b></span>
-              <span>超额 <b className={dirClass(summary.excess_return_pp)}>{fmtSignedNum(summary.excess_return_pp)}个百分点</b></span>
+              {benchmark && <span>{benchmark.name} <b className={dirClass(summary.benchmark_return_pct)}>{fmtPct(summary.benchmark_return_pct)}</b></span>}
+              {reference && summary.reference_difference_pp != null ? (
+                <span>与参照相差 <b className={dirClass(summary.reference_difference_pp)}>{fmtSignedNum(summary.reference_difference_pp)}个百分点</b></span>
+              ) : summary.excess_return_pp != null ? (
+                <span>超额 <b className={dirClass(summary.excess_return_pp)}>{fmtSignedNum(summary.excess_return_pp)}个百分点</b></span>
+              ) : null}
             </div>
           ) : null}
           {summary && !summary.period_complete ? (
@@ -324,7 +342,7 @@ export default function NavChart({ code, showTable = false, active = true, offic
             </p>
           ) : null}
 
-          {showTable ? <NavTable navOnly={navOnly} navRows={navRows} rows={rows} onMore={handleMore} /> : null}
+          {showTable ? <NavTable navOnly={navOnly && !rawList} navRows={navRows} rows={rows} onMore={handleMore} /> : null}
         </>
       )}
     </div>

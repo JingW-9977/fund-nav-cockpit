@@ -154,7 +154,7 @@ BASELINE: dict[str, int] = {
     #   ★ 那几处 `setdefault(...).append(...)` 之所以安全:`_settle_pending_*` 在动手前已用
     #     `container_entries` 校验过 failed_pending* 与 history 容器合法,不合法直接跳过整只
     #     (buy 侧尤其关键 —— history 落账在 shares/cost 提交之后,抛异常会让同一笔重复结算)。
-    "core/engine/monitor.py::LiveMonitorEngine._settle_pending_sells::container_raw": 8,
+    "core/engine/monitor.py::LiveMonitorEngine._settle_pending_sells::container_raw": 7,
     "core/engine/monitor.py::LiveMonitorEngine._settle_pending_buys::container_raw": 4,
     "core/engine/monitor.py::LiveMonitorEngine._try_settle_pending::container_raw": 15,
 

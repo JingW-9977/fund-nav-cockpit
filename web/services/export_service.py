@@ -15,11 +15,12 @@ import csv
 import io
 from decimal import Decimal
 
-from core import funds_schema
+from core import funds_schema, hk_mutual
+from core.money import stored_decimal, strict_decimal
 from core.funds_schema import FundViews
 from core.safe_num import safe_finite
 from core.user_store import require_store
-from core.timeutil import today_bjt, ymd_sort_key
+from core.timeutil import parse_ymd, today_bjt, ymd_sort_key
 from web.fund_ops import _row_pending_fields
 from web.fund_sanitizer import history_rows
 from web.services.monitor_service import get_monitor_result
@@ -87,6 +88,16 @@ def _fmt_decimal(v, places: int = 4) -> str:
     return f"{fv:.{places}f}" if fv is not None else ""
 
 
+def _nav_cell(code, value) -> str:
+    """互认净值最多十位小数，保留成交精度，不经二进制浮点。"""
+    if not hk_mutual.is_mutual(code):
+        return _fmt_decimal(value, 4)
+    nav = strict_decimal(value)
+    if nav is None or nav <= 0 or nav.adjusted() > 7 or nav.as_tuple().exponent < -10:
+        return ""
+    return format(nav, "f")
+
+
 def _fname(prefix: str) -> str:
     return f"{prefix}-{today_bjt().isoformat()}.csv"
 
@@ -117,7 +128,7 @@ def export_positions_csv(store) -> tuple[str, bytes]:
     payload = build_positions_payload(monitor, store=store)
     header = [
         "代码", "名称", "份额", "成本价", "净值", "市值", "持仓成本",
-        "收益率(%)", "实时涨幅(%)", "占比(%)", "今日真实", "待结算",
+        "收益率(%)", "实时涨幅(%)", "占比(%)", "今日真实", "待结算", "互认定投待核扣款笔数",
     ]
     rows = []
     for p in payload.get("positions", []):
@@ -130,7 +141,7 @@ def export_positions_csv(store) -> tuple[str, bytes]:
             p.get("name", ""),
             _fmt_decimal(p.get("shares"), 4),
             _fmt_decimal(p.get("cost"), 4),
-            _fmt_decimal(p.get("nav"), 4),
+            _nav_cell(p.get("code"), p.get("nav")),
             _fmt_decimal(p.get("market_val"), 2),
             _fmt_decimal(p.get("total_cost"), 2),
             "" if p.get("pnl_method") == PNL_METHOD_UNAVAILABLE else _fmt_decimal(p.get("pnl_rate"), 4),
@@ -138,6 +149,7 @@ def export_positions_csv(store) -> tuple[str, bytes]:
             _fmt_decimal(p.get("weight_pct"), 2),
             "是" if p.get("is_today_real") else "否",
             "是" if p.get("pending") else "否",
+            p.get("mutual_unchecked_count", 0),
         ])
     return _fname("positions"), _to_csv_bytes(rows, header)
 
@@ -148,7 +160,7 @@ def export_funds_csv(store) -> tuple[str, bytes]:
     # v1.10.17(T53):待结算笔数 = 赎回 + 申购(此前只数赎回,pending_buys 入队后导出看不到);
     # 追加两列把申购在途单独列出(笔数 / 扣款金额),与 /api/portfolio 汇总口径一致。
     header = ["代码", "名称", "份额", "成本价", "建仓日期", "买入次数", "卖出次数", "待结算笔数",
-              "申购在途笔数", "申购在途金额"]
+              "申购在途笔数", "申购在途金额", "互认定投待核扣款笔数"]
     rows = []
     for item in fund_list:
         # v1.9.23:子容器裸取在容器为 int 时 len() / 迭代都会抛 → /api/export/funds.csv 500。
@@ -170,6 +182,7 @@ def export_funds_csv(store) -> tuple[str, bytes]:
             pending_n,
             pending_row["pending_buy_count"],
             _fmt_decimal(pending_row["pending_buy_amount"], 2),
+            pending_row.get("mutual_unchecked_count", 0),
         ])
     return _fname("funds"), _to_csv_bytes(rows, header)
 
@@ -177,22 +190,25 @@ def export_funds_csv(store) -> tuple[str, bytes]:
 def export_transactions_csv(store) -> tuple[str, bytes]:
     """全部交易记录(buy + sell)CSV。按日期升序。"""
     fund_list = _funds_view(store, "export_transactions")
-    header = ["日期", "代码", "名称", "类型", "份额", "净值", "费率", "盈亏"]
+    header = ["日期", "代码", "名称", "类型", "份额", "净值", "费率", "盈亏", "申购金额", "原定日期"]
     rows = []
     for item in fund_list:
         # v1.9.23:history 为 dict 时裸迭代会拿到 key 字符串 → h.get() AttributeError
         for h in history_rows(item):
+            # 互认回单更正保留最初日期；普通基金顺延使用记录的原定日期。不可解析时不猜。
+            original = parse_ymd(h.get("mutual_original_date") if hk_mutual.is_mutual(item.get("code"))
+                                 else h.get("applied_date"))
             rows.append([
                 h.get("date", ""),
                 item.get("code", ""),
                 item.get("name", ""),
                 "买入" if h.get("type") == "buy" else "卖出",
                 _fmt_decimal(h.get("shares"), 4),
-                _fmt_decimal(h.get("nav"), 4),
-
-
+                _nav_cell(item.get("code"), h.get("nav")),
                 _fmt_decimal(h.get("fee_rate"), 8),
                 _fmt_decimal(h.get("pnl"), 2),
+                _fmt_decimal(stored_decimal(h.get("amount"), "amount")[0], 2) if h.get("type") == "buy" else "",
+                original.isoformat() if original else "",
             ])
     # R19-P1#3:交易导出按日历排序(r[0] 是原始日期串,混格式字典序与日历序相反;
     # 日期是 int 时原写法 TypeError 打挂导出)。同日再按 code 稳定排。

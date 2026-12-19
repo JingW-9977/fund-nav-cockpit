@@ -107,6 +107,31 @@ def test_closed_session_estimate_is_shown_while_official_rate_is_pending(monkeyp
     assert captures and captures[0]["est_rate"] == 1.25
 
 
+def test_mutual_export_uses_visible_closed_session_without_booking_it(monkeypatch):
+    import csv
+    import io
+    from web import fund_ops
+    from web.services import export_service
+
+    act = actual([], STEP)
+    cache = cache_for(act, {"20261211": closed("20261211", 1.25)})
+    row = echoed_row(act)
+    funds, *_ = project(monkeypatch, row, cache, today="20261212", closed="20261211")
+    monkeypatch.setattr(fund_ops, "now_bjt", lambda: datetime(2026, 12, 12, 15, tzinfo=BJT))
+    item = {"code": CNY, "name": NAME, "shares": "100", "total_cost": "100", "cost": "1", "created": "2026-12-07"}
+    data = {"results": [row]}
+    payload = fund_ops._build_positions_from_cache(cache, [item], data)
+    position = payload["positions"][0]
+    assert position["est_rate"] == funds[0]["est_rate"] == 1.25
+    assert not position["is_today_real"] and position["pnl_method"] == "unavailable"
+    monkeypatch.setattr(export_service, "get_monitor_result", lambda **_: data)
+    monkeypatch.setattr(fund_ops, "build_positions_payload", lambda *_a, **_kw: payload)
+    _, raw = export_service.export_positions_csv(object())
+    saved, = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
+    assert D(saved["实时涨幅(%)"]) == D("1.25")
+    assert saved["收益率(%)"] == "" and saved["今日真实"] == "否"
+
+
 def test_pending_official_rate_without_estimate_still_shows_a_gap(monkeypatch):
     # 没有别的可展示数值时照旧留空，由页面写明「分红待核」。
     act = actual([], STEP)

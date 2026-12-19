@@ -97,6 +97,46 @@ def _fresh(monkeypatch):
     champion_state.reset_cache()
 
 
+def test_missing_cache_skips_only_mutual_and_records_why(tmp_path, capsys, monkeypatch):
+    from scripts import valuation_weekly
+
+    monkeypatch.setenv(vc.SWITCH_ENV, "record")
+    _seed_lab(tmp_path)
+    user = tmp_path / "users" / "u1"
+    user.mkdir(parents=True)
+    mutual = "968996"
+    (user / "funds.json").write_text(json.dumps({"funds": [
+        {"code": code, "name": "示例", "cost": "1", "shares": "1"} for code in (CODE, mutual)
+    ]}))
+    ledger = LabStore(tmp_path).ledger()
+    ledger.append([("fund_pair", {"code": mutual, "date": "2026-12-18", "status": "eligible",
+                                  "official": 1, "errors": {CORE: 0},
+                                  "baseline": {"diff_display": 0.1, "mutual_registration": {"anchor": "usNDX"}}})],
+                  now=MONDAY - timedelta(hours=12))
+    result, out, _ = _run(tmp_path, capsys, "run", "--execute")
+    assert result == vc.EXIT_OK and out["tests"] == 1 and out["decisions"][0]["code"] == CODE
+    assert out["labs"]["cn"]["funds"] == 1 and "1 只互认" in out["input_notes"][0]
+    assert vc._batches(vc._track_log(tmp_path, "shadow"))[-1]["input_notes"] == out["input_notes"]
+    report = valuation_weekly.build_report(tmp_path, MONDAY)
+    assert report["funds"] == 1 and report["labs"]["cn"]["funds"] == 1
+    assert not report["interval"] and "缓存缺失" in valuation_weekly._digest(report)["input_notes"][0]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_cache_present_but_damaged_or_mixed_is_not_missing(tmp_path, mixed):
+    from scripts import valuation_weekly
+
+    cache = tmp_path / "quant_engine_cache.json"
+    cache.write_text("{}" if mixed else "{")
+    if mixed:
+        (tmp_path / "quant_cache").mkdir()
+        (tmp_path / "quant_cache" / "manifest.json").write_text("{}")
+    with pytest.raises(vc.InputError, match="缓存读不出"):
+        vc._evaluation_cache(tmp_path, ["968996"])
+    with pytest.raises(valuation_weekly.vc.InputError, match="缓存读不出"):
+        valuation_weekly.build_report(tmp_path, MONDAY)
+
+
 def test_switch_off_does_nothing(tmp_path, capsys):
     _seed_lab(tmp_path)
     code, out, _err = _run(tmp_path, capsys, "run", "--execute")

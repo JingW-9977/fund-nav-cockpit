@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, api } from '../../api/client'
-import { dirClass, fmtDate, fmtNav, fmtNum, fmtSignedNum, isMutualFund, toNum } from '../../format'
+import { dirClass, fmtDate, fmtNav, fmtNum, fmtSignedNum, feePercent, isMutualFund, toNum } from '../../format'
 import { maskMoney, useMask } from '../MaskContext'
 import { useAuth } from '../AuthContext'
 import { useConfirmDialog } from '../useConfirmDialog'
+import MutualPendingDialog, { type PendingSelection } from './MutualPendingDialog'
 
 /** v1.6.37:本基金交易流水(buy / sell / ⏳ 待结算赎回)。
  *  后端 /api/funds/{code}/history 已 sort(date desc)+ 把 pending_sells 注入条目
@@ -34,7 +35,7 @@ function appliedDateText(value: unknown): string {
   return fmtDate(typeof value === 'object' ? JSON.stringify(value) : String(value))
 }
 
-interface HistoryItem {
+export interface HistoryItem {
   type: 'buy' | 'sell'
   date: string
   shares: number | string | null
@@ -42,6 +43,7 @@ interface HistoryItem {
   pnl?: number | string | null
   fee_rate?: number | string | null
   pending?: boolean
+  mutual_legacy?: boolean
   // v1.8.5:待结算买入透出申购金额(份额/净值此刻未知 → 用金额展示「⏳ 待结算买入 ¥X」)
   amount?: number | string | null
   /** 待结算卖出的预估成本，仅作金额级参考，不冒充最终赎回款。 */
@@ -52,6 +54,15 @@ interface HistoryItem {
   expected_trade_date?: string | null
   stage?: 'waiting_nav' | 'retrying' | 'failed'
   retry_id?: string
+  correction_id?: string
+  correction_ref?: string
+  correction_min_date?: string
+  correction_max_date?: string
+  void_id?: string
+  void_mode?: 'remove' | 'restore' | 'confirm_holding'
+  void_holding?: { shares: string; total_cost: string; cash_dividend: string | null; cash_dividend_date: string | null }
+  void_blocked_reason?: string
+  mutual_original_date?: string
   stage_label?: string
   next_action?: string
   /** v1.14.3:原定成交日。有值 = 那天这只基金没有净值，结算顺延到 date(其后最早的净值日)。 */
@@ -78,8 +89,9 @@ export default function HistoryList({
   const mask = useMask()
   const mm = maskMoney(mask)
   const mutual = isMutualFund(code)
-  const canWrite = useAuth().canWrite && !mutual
+  const canWrite = useAuth().canWrite
   const { confirm, dialog } = useConfirmDialog()
+  const [selected, setSelected] = useState<PendingSelection | null>(null)
   const [dcaBusy, setDcaBusy] = useState<string | null>(null)
   const [dcaNote, setDcaNote] = useState<{ text: string; masked?: string } | null>(null)
   const [page, setPage] = useState(0)
@@ -140,7 +152,7 @@ export default function HistoryList({
       setDcaNote({ text: r?.message || receipt, masked: receipt })
       setLoading(true)
       setReloadKey((k) => k + 1)
-      if (action === 'void') onChanged?.()
+      if (mutual || action === 'void') onChanged?.()
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 401)) setDcaNote({ text: e instanceof Error ? e.message : '操作失败' })
     } finally {
@@ -182,7 +194,8 @@ export default function HistoryList({
   }
   const statusNote = dcaNote && <p className="drawer-empty" role="status">{(mask && dcaNote.masked) || dcaNote.text}</p>
   const history = data?.history ?? []
-  if (history.length === 0) {
+  const showOrder = selected && selected.code === code && data?.code === code && active && mutual && canWrite
+  if (history.length === 0 && !showOrder) {
     // v1.6.37-C5 codex P2:首次拉空 + 二次拉失败时,error 与 data(=[])同时存在,
     // 不能落到「暂无交易记录」吞错;此时显示 stale error 提示用户「刚买/卖那笔可能没拉到」。
     if (error !== null) {
@@ -200,10 +213,25 @@ export default function HistoryList({
   const pendingRead = loading || error !== null
   // refreshVersion 触发的重拉失败:旧表保留,顶部带 stale 提示 + 重试入口(对齐 FundErrorHistory)
   const showStaleError = error !== null
+  const openOrder = (row: HistoryItem, action: PendingSelection['action']) => {
+    const ref = row.correction_ref
+    const uniqueRef = ref && history.filter(h => h.pending && h.correction_ref === ref).length === 1 ? ref : undefined
+    setSelected({ action, code, row, uniqueRef })
+    setDcaNote(null)
+  }
 
   return (
     <>
       {dialog}
+      {showOrder && <MutualPendingDialog selection={selected} name={data.name} history={history}
+        loading={loading} readError={showStaleError} refresh={retry} close={() => setSelected(null)}
+        done={message => {
+          setSelected(null)
+          setDcaNote({ text: message })
+          setLoading(true)
+          retry()
+          onChanged?.()
+        }} />}
       {statusNote}
       {showStaleError ? (
         <p className="drawer-empty">
@@ -228,6 +256,7 @@ export default function HistoryList({
               const pnlNum = toNum(h.pnl)
               const showPnl = h.type === 'sell' && !h.pending && pnlNum !== null
               const applied = h.pending ? '' : appliedDateText(h.applied_date)
+              const original = mutual && typeof h.mutual_original_date === 'string' ? h.mutual_original_date : null
               // key 用 date+type+shares+i:同一天多笔(DCA 自动补录场景)date+type 会撞,
               // shares 进一步降碰撞概率;index 做最终兜底防止后端字段同值
               return (
@@ -237,6 +266,12 @@ export default function HistoryList({
                       <div className="pending-date">
                         <span>{h.order_date_inferred ? '记录' : '下单'} {fmtDate(h.order_date ?? h.date) || '—'}</span>
                         <span>预计成交 {fmtDate(h.expected_trade_date ?? h.date) || '—'}</span>
+                        {original && original !== h.date && <span>原定 {fmtDate(original)}</span>}
+                      </div>
+                    ) : original && original !== h.date ? (
+                      <div className="pending-date">
+                        <span>{fmtDate(h.date) || '—'}</span>
+                        <span>回单更正，原定 {fmtDate(original)}</span>
                       </div>
                     ) : applied ? (
                       <div className="pending-date" title="原定成交日当天这只基金没有净值，按其后最早的净值日成交">
@@ -248,9 +283,9 @@ export default function HistoryList({
                   <td className={h.pending ? 'pending-trade-cell' : undefined}>
                     {h.pending ? (
                       <div className="pending-trade">
-                        <span className="pending-trade-name">⏳ {h.type === 'buy' ? '待结算买入' : '待结算赎回'}</span>
+                        <span className="pending-trade-name">⏳ {mutual && h.dca_status === 'unchecked' ? '待核对扣款' : h.type === 'buy' ? '待结算买入' : '待结算赎回'}</span>
                         {h.type === 'buy' && h.amount != null ? (
-                          <span className="pending-trade-amount">申购金额 ¥{mm(fmtNum(h.amount, 2))}</span>
+                          <span className="pending-trade-amount">{mutual && h.dca_status === 'unchecked' ? '计划金额' : '申购金额'} ¥{mm(fmtNum(h.amount, 2))}</span>
                         ) : h.type === 'sell' && h.reference_amount != null ? (
                           <span className="pending-trade-amount" title="按卖出份额 × 记录时成本净值估算；不是最终赎回款">
                             参考成本 ¥{mm(fmtNum(h.reference_amount, 2))}
@@ -259,13 +294,25 @@ export default function HistoryList({
                         <span className={`pending-stage pending-stage-${h.stage ?? 'waiting_nav'}`}>
                           阶段：{h.stage_label ?? '等待官方净值'}
                         </span>
-                        <span className="pending-next">{mutual ? '保留原记录，互认基金暂不自动结算' :
-                          <>下一步：{h.next_action ?? '官方净值公布后系统自动结算'}</>}</span>
+                        {mutual && h.fee_rate != null && <span className="pending-next">费率 {feePercent(String(h.fee_rate))}</span>}
+                        <span className="pending-next">下一步：{h.next_action ?? '官方净值公布后系统自动结算'}</span>
                       </div>
                     ) : h.type === 'buy' ? '✓ 买入' : '✓ 卖出'}
                     {h.type === 'sell' && h.cost_review_pending ? (
                       <div className="dca-check"><span className="tag tag-pending">卖出收益待核对</span></div>
                     ) : null}
+                    {canWrite && mutual && h.pending && h.correction_id && (
+                      <button type="button" className="acc-chip" disabled={pendingRead || dcaBusy !== null || data?.code !== code}
+                        onClick={() => openOrder(h, 'correct')}>
+                        核对成交日
+                      </button>
+                    )}
+                    {canWrite && mutual && h.pending && !h.dca_status && h.void_id && h.void_mode && (
+                      <button type="button" className="acc-chip" disabled={pendingRead || dcaBusy !== null || data?.code !== code}
+                        onClick={() => openOrder(h, 'void')}>撤销未成交记录</button>
+                    )}
+                    {canWrite && mutual && h.pending && h.void_blocked_reason &&
+                      <span className="pending-next">{h.void_blocked_reason}</span>}
                     {canWrite && h.pending && h.type === 'buy' && h.stage === 'failed' && h.retry_id && !h.dca_status ? (
                       <button type="button" className="acc-chip" disabled={pendingRead || dcaBusy !== null || data?.code !== code}
                         onClick={() => void retryBuy(h)}>重试结算</button>
@@ -275,12 +322,12 @@ export default function HistoryList({
                         <span className={h.dca_status === 'checked' ? 'tag' : 'tag tag-pending'}>
                           {h.dca_status === 'checked' ? '定投·已核对' : '定投·待核对'}
                         </span>
-                        {h.dca_status === 'unchecked' && canWrite ? (
+                        {h.dca_status === 'unchecked' && canWrite && !h.mutual_legacy ? (
                           <>
                             <button type="button" className="acc-chip" disabled={dcaBusy !== null || pendingRead}
-                              onClick={() => void dcaAction(h.date, 'check', !!h.pending)}>核对无误</button>
+                              onClick={() => void dcaAction(original ?? h.date, 'check', !!h.pending)}>核对无误</button>
                             <button type="button" className="acc-chip" disabled={dcaBusy !== null || pendingRead}
-                              onClick={() => void dcaAction(h.date, 'void', !!h.pending)}>撤销这笔</button>
+                              onClick={() => void dcaAction(original ?? h.date, 'void', !!h.pending)}>撤销这笔</button>
                           </>
                         ) : null}
                       </div>

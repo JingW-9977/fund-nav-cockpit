@@ -233,6 +233,8 @@ def _nav_day_suggestions(data_dir: Path, samples_by_lab: dict) -> list[dict]:
 def _suggestions(data_dir: Path, funds_state: dict, decisions: dict, facts: dict, cache: dict, switches: dict,
                  groups: dict, samples_by_lab: dict) -> list[dict]:
     """全部建议(方案 8.5:结构级的调整只出建议)。各条的判据见 ``core/valuation/advice.py``。"""
+    # 未核实登记的互认份额没有参与分类，不能据此推断开关与分类不符。实际开关仍在单独一栏列全。
+    switches = {code: row for code, row in switches.items() if universe.mutual_ready(code, cache.get(code))}
     return [
         *advice.champion_family(funds_state, decisions, _family_of, profile.CANDIDATE_FAMILIES),
         *advice.anchor_review(decisions, facts, cache, (profile.DECISION_TRACKING, profile.DECISION_COMBINATION)),
@@ -317,8 +319,13 @@ def _second_source_section(data_dir: Path) -> dict:
 
 def build_report(data_dir: Path, now: datetime) -> dict:
     today = now.astimezone(_BEIJING).date()
-    names = universe.fund_names(data_dir)
-    cache = base._load_cache(data_dir)
+    cache = vc._evaluation_cache(data_dir)
+    notes = []
+    if cache is None:
+        notes.append("估值缓存缺失，周报未统计估值区间、未复核参照，无法核对登记的互认份额未纳入。")
+        cache = {}
+    names = {code: name for code, name in universe.fund_names(data_dir).items()
+             if universe.mutual_ready(code, cache.get(code))}
     previous = _previous_report(data_dir)
     profile_section, decisions, facts = _profile_section(data_dir, names, previous)
     champions = _champion_section(data_dir)
@@ -327,12 +334,15 @@ def build_report(data_dir: Path, now: datetime) -> dict:
         funds_state = champion.replay(vc._batches(live_log)) if live_log.directory.is_dir() else {}
     except ChainError:
         funds_state = {}                                    # 记录读不通:上面冠军那一段已经照实写了
+    # 互认登记无法核对时，不能把被排除的样本误报为「正式分类与冠军不符」。
+    funds_state = {code: row for code, row in funds_state.items() if universe.mutual_ready(code, cache.get(code))}
     groups = _share_groups(data_dir, names)
     # 同一组合的各份额:{代码: 组里代码最小的那只};漂移同行与区间样本按组合去重(Review 第二轮 P2-7)
     portfolio = {code: codes[0] for codes in groups.values() for code in codes}
     midnight = datetime.combine(today + timedelta(days=1), time(0, 0), tzinfo=_BEIJING)
-    samples_by_lab, labs = vc._load_samples(data_dir, format_ts(midnight), None)
-    histories = {code: entry.get("error_history") for code, entry in cache.items() if isinstance(entry, dict)}
+    samples_by_lab, labs = vc._load_samples(data_dir, format_ts(midnight), None, cache=cache)
+    histories = {code: entry.get("error_history") for code, entry in cache.items()
+                 if isinstance(entry, dict) and universe.mutual_ready(code, entry)}
     try:
         switches = display_switch.read_payload(data_dir / "valuation_display_switch.json")["codes"]
         active = {code: raw for code, raw in sorted(switches.items()) if raw["mode"] != display_switch.MODE_OFF}
@@ -343,6 +353,7 @@ def build_report(data_dir: Path, now: datetime) -> dict:
     return {
         "schema": REPORT_SCHEMA, "as_of": today.isoformat(), "generated_at": format_ts(now),
         "funds": len(names), "labs": labs, "champion": champions, "profile": profile_section,
+        **({"input_notes": notes} if notes else {}),
         "profile_decisions": decisions,
         "suggestions": _suggestions(data_dir, funds_state, decisions, facts, cache, switches, groups,
                                     samples_by_lab),
@@ -362,6 +373,7 @@ def _digest(report: dict) -> dict:
     """打印用的摘要(完整内容在文件里)。"""
     return {
         "as_of": report["as_of"], "funds": report["funds"],
+        **({"input_notes": report["input_notes"]} if report.get("input_notes") else {}),
         "champions": {track: info["champions"] for track, info in report["champion"].items()},
         "last_decisions": {track: len((info["last_batch"] or {}).get("decisions") or [])
                            for track, info in report["champion"].items()},

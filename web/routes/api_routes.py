@@ -211,6 +211,7 @@ async def api_find_workday(
     from_date: str = Query(..., alias="from", description="YYYY-MM-DD 起始日"),
     delta: int = Query(0, ge=-365, le=365, description="偏移天数,0=含 from 找第 1 个工作日,1=跳过 from 找下一个"),
     user: str = Depends(verify_session),
+    mutual: bool = False,
 ):
     """v1.6.36:A 股交易日历查询 — 给定日期 + 偏移,返回第 N 个【交易所】交易日。
 
@@ -222,4 +223,6 @@ async def api_find_workday(
     覆盖年限 = 上游 chinese_calendar + core/cn_calendar_overlay 覆盖层(core.trading_calendar.calendar_coverage);
     都未覆盖的年份降级 weekend-only,响应 fallback=true。
     """
+    if mutual:
+        return find_workday_payload(from_date, delta, mutual=True)
     return find_workday_payload(from_date, delta)

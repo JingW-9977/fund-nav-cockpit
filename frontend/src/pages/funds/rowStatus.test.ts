@@ -57,6 +57,9 @@ describe('isDataMissing', () => {
 })
 
 describe('deriveRowStatus 优先级', () => {
+  it('互认扣款待核不能当作已扣款的在途', () => {
+    expect(deriveRowStatus({ code: '968998', daily_ready: false, mutual_unchecked_count: 1 }, undefined).primary?.label).toBe('定投待核')
+  })
   it('按真实累计契约区分不完整、参考、在途与多场', () => {
     expect(deriveRowStatus({ est_accumulation: {
       completeness: 'partial', session_count: 1, includes_inflight: false, reference: false,

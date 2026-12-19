@@ -226,6 +226,29 @@ class TestWeeklyScript:
         assert suggest({"100001": "tracking"}) == []
         assert suggest({})[0]["profile"] == "unclassified"
 
+    def test_switch_advice_skips_unverifiable_mutuals_but_reports_actual_switches(self, tmp_path):
+        user = tmp_path / "users" / "u1"
+        user.mkdir(parents=True)
+        codes = ("100001", "968996", "968998")
+        (user / "funds.json").write_text(json.dumps({"funds": [
+            {"code": code, "name": "示例", "shares": "1", "cost": "1"} for code in codes]}))
+        switches = vw.display_switch.empty_payload()
+        for code in codes:
+            choice = {"mode": "pin", "lab": "cn", "candidate": "lab_constant"} if code == "968998" else {"mode": "none"}
+            switches = vw.display_switch.with_change(switches, code, since="2026-12-01", updated_at="t", **choice)
+        vw.display_switch.write_payload(switches, tmp_path / "valuation_display_switch.json")
+        report = vw.build_report(tmp_path, MONDAY)
+        assert report["display_switch"]["active"] == switches["codes"]
+        assert report["input_notes"] and [row["code"] for row in report["suggestions"]] == ["100001"]
+        # 缓存恢复后，登记有效的份额才重新参与建议。实际开关始终如实列出。
+        cache = {"968996": {
+            "strategy": {"anchor": "usNDX", "algo_id": "INDEX", "anchor_source": "manual", "fx_hedged": True},
+            "actual": {"date": "2026-12-18", "official_source": "hk_mutual", "nav": "1.01", "rate": 1}}}
+        (tmp_path / "quant_engine_cache.json").write_text(json.dumps(cache))
+        recovered = vw.build_report(tmp_path, MONDAY)
+        assert recovered["display_switch"]["active"] == switches["codes"]
+        assert [row["code"] for row in recovered["suggestions"]] == ["100001", "968996"]
+
     def test_unreadable_inputs_are_reported_not_hidden(self, tmp_path, capsys):
         _seed(tmp_path)
         (tmp_path / "valuation_profile.json").write_text("{broken", encoding="utf-8")

@@ -342,8 +342,12 @@ def target_market_contract_for(code, *, strategy=None, fund_labels=()) -> dict:
     生产者(monitor 留证)、候选记账台、冠军管理与离线回放都走这个入口,同一只基金在各处的判定因此一致。
     没有正式资料的基金与改动前完全一样。
     """
-    from core.valuation import market_facts
+    from core.mutual_identity import is_mutual
+    from core.valuation import market_facts, mutual_sessions
 
+    if is_mutual(code) and isinstance(strategy, dict) and strategy.get("mutual_alignment") == mutual_sessions.JOINT:
+        # 境内参照或含息均值明确按白天估值，与某账户的自定义名称无关。
+        return target_market_contract(strategy={"algo_id": strategy.get("algo_id"), "anchor": strategy.get("anchor")})
     return target_market_contract(strategy=strategy, fund_labels=fund_labels, official=market_facts.lookup(code))
 
 
@@ -469,6 +473,9 @@ def target_market_contract(*, strategy=None, fund_labels=(), official=None) -> d
 def alignment_mode_for(code, session_family) -> str:
     """Canonical target-date alignment mode used in evidence identity."""
     family = session_family if session_family in SESSION_FAMILIES else "unknown"
+    from core.mutual_identity import is_mutual
+    if family in ("hk", "cn") and is_mutual(code):
+        return f"{family}_nav_day:mutual_joint"
     if family == "us":
         # Lazy import avoids making the output-only ledger a dependency of alignment.
         from core.valuation import nav_alignment
