@@ -587,6 +587,9 @@ class _CodeState:
     # 以下对账基线与「已看到 / 已判定」登记 v1.15.5 起全部落盘:重启后不再把盘上现状当成新基线照单全收,
     # 重启前看到、还没判定的差异重启后接着判(见 `_state_extra` / `_install_extra`)。
     baseline_done: bool = False
+    # 互认份额：影子上次做账本干跑时盘上还没有主流程写下的首见日(落盘)。扫描看到首见日出现时立即重取一次，
+    # 不等长周期到期：主流程建基线用的可能是比影子手里更早的净值日，同一天稍后它就会记下影子已经见过的那一天。
+    baseline_wait: bool = False
     base_actual_dates: set = field(default_factory=set)
     base_ledger_sigs: set = field(default_factory=set)
     base_history_dates: set = field(default_factory=set)
@@ -1205,6 +1208,7 @@ class OfficialStream:
                     st.mirror_ready = True
                     st.ledger_mirror = ledger["mirror"]
                     st.mirror_wm = _mirror_wm(st.ledger_mirror)
+                    st.baseline_wait = hk_mutual.is_mutual(code) and not self._has_baseline(disk)
                     # 已登记过的事件不再出第二条决定(镜像按盘上重新对齐、或重启后从盘上还原时,会把还没被正式流程写下的
                     # 那条预测再算出来一遍;它的决定还在等对账)。
                     fresh = [event for event in ledger["events"] if _sig(event) not in st.handled_ledger]
@@ -1345,6 +1349,23 @@ class OfficialStream:
         else:
             mirror.pop("last_seen_basis", None)
         return mirror
+
+    @staticmethod
+    def _has_baseline(disk: _DiskView) -> bool:
+        """盘上的账本项有没有主流程写下的互认份额首见日。"""
+        floor = disk.ledger.get(_MUTUAL_FLOOR_KEY) if isinstance(disk.ledger, Mapping) else None
+        return isinstance(floor, str) and bool(_ymd(floor))
+
+    def _wake_on_baseline(self, st: _CodeState, disk: _DiskView) -> None:
+        """调用方持 `_lock`:影子在等主流程的首见日、这次读盘看到它出现了 → 立即重取一次。
+
+        影子比主流程先看到这只份额时不出预测，手里的净值又已是最新，按长周期要睡一整天。主流程建基线用的若是更早的
+        净值日，同一天稍后就会把影子已经见过的那一天记下；影子隔天才重取，同一笔的入账日就对不上。
+        盘上一直没有首见日的份额不受影响，不会因此多取。"""
+        if st.baseline_wait and self._has_baseline(disk):
+            st.baseline_wait = False
+            if not st.inflight:
+                st.retry_m = self._mono()
 
     def _decide_ledger(self, code, act, disk: _DiskView, st: _CodeState):
         """影子私有账本镜像上调 `plan_events`(只读 `st`);还没有镜像时先由 `_rebuild_mirror` 给出前态。"""
@@ -2314,11 +2335,15 @@ class OfficialStream:
                 matched += 1
             else:
                 mismatched += 1
+        # 互认份额：主流程写过标签、之后因分红存疑把整行移进了作废记录的日子。表里看不到这一行，但它确实写过。
+        voided_days = {_ymd(item["row"].get("date")) for item in voided
+                       if isinstance(item, Mapping) and item.get("table") == "error_history"
+                       and isinstance(item.get("row"), Mapping)}
         for day in d.get("popped") or []:
             if day in row_dates:
                 continue
-            if day in by_date:
-                mismatched += 1          # 影子判「弹槽不入表」,周期却写了标签
+            if day in by_date or day in voided_days:
+                mismatched += 1          # 影子判「弹槽不入表」,周期却写了标签(含写过之后又作废的)
             elif day in pending:
                 waiting += 1
             else:
@@ -2461,6 +2486,7 @@ class OfficialStream:
                     self._pass_seq += 1
                     seq = self._pass_seq      # 本 code 这一轮对账的轮次号(基线 / 认领的同轮判定用)
                     self._discard_early_removals(st, disk)
+                    self._wake_on_baseline(st, disk)
                     self._reconcile_code(code, st, disk, self._wall(), seq=seq)
         with self._lock:
             if self._live(gen):
@@ -2561,6 +2587,8 @@ class OfficialStream:
             known_from = max(known_from, kept[0])
         if kept or known_from:
             out["seen_from"] = known_from
+        if st.baseline_wait:
+            out["baseline_wait"] = True
         if st.baseline_done:
             out["baseline"] = {"actual": sorted(st.base_actual_dates), "ledger": sorted(st.base_ledger_sigs),
                                "history": sorted(st.base_history_dates)}
@@ -2808,6 +2836,7 @@ class OfficialStream:
         known_from = raw.get("seen_from")
         st.seen_known_from = known_from if isinstance(known_from, str) and (not known_from or _ymd(known_from) == known_from) \
             else None                        # None = 文件里没有(或读不懂):由 `_install` 收尾时按旧文件处理
+        st.baseline_wait = raw.get("baseline_wait") is True
         base = raw.get("baseline")
         if isinstance(base, dict):
             st.baseline_done = True

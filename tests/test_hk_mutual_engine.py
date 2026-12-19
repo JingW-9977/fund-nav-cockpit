@@ -289,16 +289,162 @@ def test_restarted_shadow_still_predicts_what_main_wrote_from_newer_evidence(tmp
     assert restored.ledger_mirror["last_seen_date"] == "2025-01-09"
 
 
-def test_weekend_first_sight_without_main_baseline_does_not_fork(tmp_path):
-    # 周末影子先看到这只份额、最新净值已核实（长周期），主流程还没写首见日；之后主流程首见、周一新净值公布。
+# 影子先看到、主流程用更早的净值日建基线：真实的周末时钟、到期调度、扫描唤醒与重启续接。
+
+WEEK = [("2026-12-14", "1.2000"), ("2026-12-15", "1.2100"), ("2026-12-16", "1.2200"), ("2026-12-17", "1.2300"),
+        ("2026-12-18", "1.2400")]
+
+
+def week_rows(upto):
+    """到第 upto 个净值日为止的官方记录（新 → 旧），两处来源都没有分红。"""
+    prices = dict(WEEK[:upto])
+    return hk_mutual.official_rows(prices, [], {day: (D(nav), D(nav)) for day, nav in prices.items()},
+                                   {day: [prices[day], WEEK[i - 1][0], WEEK[i - 1][1], "0"]
+                                    for i, (day, _nav) in enumerate(WEEK[:upto]) if i})
+
+
+class Weekend:
+    """周六上午起的时钟，影子流的到期、扫描和落盘都走真实路径；盘上数据在临时目录。"""
+
+    def __init__(self, tmp_path, monkeypatch):
+        from datetime import datetime
+        from core import quant_cache_store
+        from core.timeutil import BJT
+
+        root = tmp_path / "data"
+        root.mkdir()
+        monkeypatch.setattr(config, "DATA_DIR", root)
+        monkeypatch.setattr(config, "CACHE_FILE", root / "quant_engine_cache.json")
+        monkeypatch.setattr(config, "_mem_cache", {"data": None, "ts": 0})
+        quant_cache_store._memo.clear()
+        quant_cache_store._manifest_memo.clear()
+        monkeypatch.setattr(nav_confirm_log, "_LOG_FILE", root / "nav_confirm_log.json")
+        nav_confirm_log._reset_mem_cache()
+        monkeypatch.setenv(osm.MODE_ENV, "shadow")
+        self.clock = Clock()
+        self.clock.w = datetime(2026, 12, 19, 10, 0, tzinfo=BJT).timestamp()
+        self.now = lambda: datetime.fromtimestamp(self.clock.w, BJT)
+        monkeypatch.setattr(monitor_mod, "_now_bjt", self.now)
+        self.records = week_rows(5)
+        self.path = root / "official_stream.json"
+        self.stream = self.new_stream()
+
+    def new_stream(self):
+        stream = osm.OfficialStream(fetch_raw=lambda code: copy.deepcopy(self.records), wall=self.clock.wall,
+                                    mono=self.clock.mono, today=lambda: self.now().strftime("%Y-%m-%d"),
+                                    path_fn=lambda: self.path)
+        stream._bucket = osm._TokenBucket(1000.0, self.clock.m)
+        with stream._lock:
+            stream._loaded = True
+        return stream
+
+    def advance(self, seconds):
+        self.clock.w += seconds
+        self.clock.m += seconds
+
+    def fetch(self):
+        gen = self.stream._generation
+        assert gen.admission.try_acquire()
+        self.stream._fetch_task(gen, CNY)
+
+    def due_in(self):
+        return self.stream._due_m(self.stream._codes[CNY]) - self.clock.m
+
+    def main_sees(self, upto):
+        act, _ = official_fetch.parse_official_records(week_rows(upto), today=self.now().date(), mutual=True)
+        nav_confirm_log.observe_batch({CNY: act}, self.now().strftime("%Y-%m-%d"))
+        return nav_confirm_log.load_log_view((CNY,))["funds"][CNY]
+
+    def ledger_decisions(self):
+        return [(d["status"], d.get("reason"), [e["booked_date"] for e in d.get("events") or []])
+                for d in self.stream._decisions if d["kind"] == "ledger"]
+
+
+@pytest.fixture
+def weekend(tmp_path, monkeypatch):
+    from core import quant_cache_store
+
+    env = Weekend(tmp_path, monkeypatch)
+    yield env
+    # 进程内的账本与缓存镜像指着临时目录，用完清掉，不留给同一进程里的其它用例。
+    nav_confirm_log._reset_mem_cache()
+    quant_cache_store._memo.clear()
+    quant_cache_store._manifest_memo.clear()
+
+
+def reverse_first_sight(env):
+    with env.stream._lock:
+        env.stream._apply_codes({CNY})
+    # 周六上午影子先取到已核实的周五净值，盘上还没有这只份额的首见日：不出预测，手里已是最新，按长周期等。
+    env.fetch()
+    st = env.stream._codes[CNY]
+    assert st.act["date"] == "2026-12-18" and st.act["rate"] is not None
+    assert env.ledger_decisions() == [] and st.baseline_wait is True
+    assert env.due_in() == LiveMonitorEngine._NAV_CACHE_TTL_FRESH
+    # 主流程随后用先前取到的周四净值建基线（首见日 12-17），同一天再取到周五净值并入账：入账日是周六。
+    assert env.main_sees(4)["mutual_floor"] == "2026-12-17"
+    booked = env.main_sees(5)["events"]
+    assert [(e["nav_date"], e["booked_date"]) for e in booked] == [("2026-12-18", "2026-12-19")]
+
+
+def test_shadow_wakes_when_main_baseline_appears_so_the_booking_day_matches(weekend):
+    env = weekend
+    reverse_first_sight(env)
+    # 十分钟后的全量扫描看到主流程的首见日：立即到期重取，不睡到周日。
+    env.advance(600)
+    env.stream._full_scan(env.stream._generation)
+    st = env.stream._codes[CNY]
+    assert st.baseline_wait is False and env.due_in() <= 0
+    env.fetch()
+    # 影子预测的入账日与主流程同是周六，对账一致。
+    assert env.ledger_decisions() == [("match", None, ["2026-12-19"])]
+    # 之后回到原来的节奏：手里已是最新净值、没有待核的日子，按长周期。
+    assert env.due_in() == LiveMonitorEngine._NAV_CACHE_TTL_FRESH and st.retry_m is None
+
+
+def test_shadow_baseline_wait_survives_restart(weekend):
+    env = weekend
+    reverse_first_sight(env)
+    # 影子在看到首见日之前重启：等待标记随影子文件落盘，新进程第一次扫描照样唤醒。
+    assert env.stream._persist(env.stream._generation, final=True)
+    assert json.loads(env.path.read_text(encoding="utf-8"))["codes"][CNY]["baseline_wait"] is True
+    env.advance(120)
+    env.stream = env.new_stream()
+    with env.stream._lock:
+        env.stream._install(env.stream._load_file())
+    st = env.stream._codes[CNY]
+    assert st.baseline_wait is True and env.due_in() > 3600
+    env.stream._full_scan(env.stream._generation)
+    assert st.baseline_wait is False and env.due_in() <= 0
+    env.fetch()
+    assert env.ledger_decisions() == [("match", None, ["2026-12-19"])]
+
+
+def test_share_without_main_baseline_is_not_polled_more_often(weekend):
+    env = weekend
+    with env.stream._lock:
+        env.stream._apply_codes({CNY})
+    env.fetch()
+    # 主流程一直没给这只份额写首见日（比如只在别处出现过）：扫描多少次都不唤醒，仍按长周期。
+    for _ in range(3):
+        env.advance(600)
+        env.stream._full_scan(env.stream._generation)
+    assert env.stream._codes[CNY].baseline_wait is True
+    assert env.due_in() == LiveMonitorEngine._NAV_CACHE_TTL_FRESH - 1800
+    # 普通基金从不进入等待。
+    assert osm._CodeState().baseline_wait is False
+
+
+def test_first_sight_with_the_same_latest_day_on_both_sides_gives_the_same_events(tmp_path):
+    # 只核账本干跑本身（不涉及时钟和到期调度）：影子先看到，主流程随后用同一个净值日建基线，
+    # 之后两边对新净值日给出同样的事件。主流程用更早的净值日建基线的情形见上面带时钟的三条。
     stream, st, main = shadow(tmp_path, Clock()), osm._CodeState(), Main()
-    friday = ledger_record(ROWS[:3], asof=1.0)
-    assert shadow_sees(stream, st, friday, None) == []
-    assert main.see(friday, today="2025-01-11") == [] and main.entry["mutual_floor"] == "2025-01-08"
-    # 影子周日再取一次：读到盘上的首见日，仍没有可入账的日子。
+    first = ledger_record(ROWS[:3], asof=1.0)
+    assert shadow_sees(stream, st, first, None) == []
+    assert main.see(first, today="2025-01-11") == [] and main.entry["mutual_floor"] == "2025-01-08"
     assert shadow_sees(stream, st, ledger_record(ROWS[:3], asof=2.0), main.entry) == []
-    monday = ledger_record(ROWS, asof=3.0)
-    assert shadow_sees(stream, st, monday, main.entry) == main.see(monday) != []
+    later = ledger_record(ROWS, asof=3.0)
+    assert shadow_sees(stream, st, later, main.entry) == main.see(later) != []
 
 
 # ── 08 分红证据迟到：已配对的标签失效，用当时的预测重配 ─────────────────────────────
@@ -490,6 +636,38 @@ def test_shadow_pair_decision_still_flags_a_real_difference(tmp_path):
     assert reconciled(tmp_path, pair_decision(PLAIN, predicted), reload(entry)) == ("mismatch", "pair_differs")
     # 还没写下的仍旧等着。
     assert reconciled(tmp_path, pair_decision(CNY, predicted), {})[0] == "pending"
+
+
+def popped_only(code=CNY):
+    """影子判「弹槽、不写样本」（标签被学习闸拒收）的配对决定。"""
+    return {"id": 1, "kind": "pair", "code": code, "status": "pending", "date": YMD, "seen_at": 1.0,
+            "rows": [], "popped": [YMD]}
+
+
+def test_shadow_pop_only_decision_is_compared_against_what_main_really_wrote(tmp_path):
+    # 真实拒收：主流程也只弹了槽、没写样本，盘上这一天什么都没有：对上。
+    assert reconciled(tmp_path, popped_only(), {"strategy": dict(US_READY)}) == ("match", None)
+    # 主流程按 -0.8333 写过样本，随后因分红存疑整行移进作废记录；影子拿到的标签却被拒收、判不写样本。
+    # 表里看不到这一行，但两边做的事不同：不能记成对上。
+    entry = paired_entry()
+    assert LiveMonitorEngine._relabel_mutual_samples(entry, p8("dividend"), CNY)
+    assert not entry.get("error_history") and entry[evaluation.LABEL_VOIDED_KEY]
+    assert reconciled(tmp_path, popped_only(), reload(entry)) == ("mismatch", "pair_differs")
+    # 作废后按新标签放回：表里又有这一行，同样对不上。
+    assert LiveMonitorEngine._relabel_mutual_samples(entry, v8(rate=0.0, base_nav="1.2201"), CNY)
+    assert reconciled(tmp_path, popped_only(), reload(entry)) == ("mismatch", "pair_differs")
+    # 正常更正（影子预测的就是当时写下的那一笔）仍然对上。
+    fresh = paired_entry()
+    predicted = copy.deepcopy(fresh["error_history"][0])
+    assert LiveMonitorEngine._relabel_mutual_samples(fresh, v8(rate=0.0, base_nav="1.2201"), CNY)
+    assert reconciled(tmp_path, pair_decision(CNY, predicted), reload(fresh)) == ("match", None)
+    # 槽还在盘上时继续等；普通基金的作废记录键不看。
+    waiting = {"strategy": dict(US_READY), "pending_estimates": {YMD: slot()}}
+    assert reconciled(tmp_path, popped_only(), waiting)[0] == "pending"
+    plain = {"strategy": dict(US_READY), evaluation.LABEL_VOIDED_KEY: [
+        {"date": DAY, "table": "error_history", "key": None,
+         "row": {"date": DAY, "est_raw": 0.0, "official": -0.8333}, "reason": "dividend_disputed"}]}
+    assert reconciled(tmp_path, popped_only(PLAIN), plain) == ("match", None)
 
 
 # ── 11 参照指数资格读写一致；换指数保留官方净值 ─────────────────────────────────
