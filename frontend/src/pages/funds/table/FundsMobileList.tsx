@@ -105,9 +105,15 @@ export default function FundsMobileList({ sorted, posMap, mask, onSelect, onOpen
               title={`${pos ? dailyPnlTooltip(pos) : `${quote.rateLabel} ${fmtPct(rate)} · 来源 ${src || '未知'}`}；数据时间 ${stamp || '未知'}`}
               onClick={canOpenPnl ? (e) => { e.stopPropagation(); onOpenDailyPnl?.(f) } : undefined}>
               {rateMissing ? <>
-                <span className="mrow-caption" title={gapText?.detail}>官方涨跌幅 · {gapText?.label ?? '待核实'}</span>
+                {/* 这一栏在手机上只有三分之一宽：原因是要紧的信息，不参与省略(标题放不下时省略标题)；
+                    净值日和单位净值各占一行，不挤成一长行压到右边的持有收益上。 */}
+                <span className="mrow-caption" title={gapText?.detail}>
+                  <span className="mrow-caption-label">官方涨跌幅</span>
+                  <span className="mrow-caption-reason">{gapText?.label ?? '待核实'}</span>
+                </span>
                 <strong className="mrow-rate flat">—</strong>
-                <small className="mrow-time">净值日 {mutualNavDay}{toNum(f.actual?.nav) !== null ? ` · 净值 ${fmtNav(f.actual?.nav)}` : ''}</small>
+                <small className="mrow-time">净值日 {mutualNavDay}</small>
+                {toNum(f.actual?.nav) !== null ? <small className="mrow-time">净值 {fmtNav(f.actual?.nav)}</small> : null}
               </> : pos ? <>
                 {/* 最近确认 / 待披露的金额不属于今日，所属净值日紧跟在标题后(标题过长时先省略标题、日期不丢)。 */}
                 <span className={`mrow-caption${td.kind ? ` ${dailyPnlTagClass(td)}` : ''}`}>

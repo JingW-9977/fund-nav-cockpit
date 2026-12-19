@@ -411,7 +411,7 @@ button.tf-mkt:hover { background: var(--bg-elev-2); }
   .cockpit-mrow > .mrow-estimate.tag-btn:hover { outline: none; }
   .cockpit-mrow .mrow-caption { display: flex; gap: 4px; max-width: 100%; min-height: 0; border: 0; border-radius: 0; margin: 0; padding: 0; background: none; font: inherit; font-size: var(--fs-sm); line-height: 1.25; color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .cockpit-mrow .mrow-caption-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .cockpit-mrow .mrow-caption-date { flex: none; }
+  .cockpit-mrow .mrow-caption-date, .cockpit-mrow .mrow-caption-reason { flex: none; }
   .mrow-position > strong, .mrow-estimate > strong, .mrow-holding > strong { max-width: 100%; font-size: 13px; font-weight: 600; line-height: 1.25; white-space: normal; overflow-wrap: anywhere; }
   .cockpit-mrow .mrow-money { color: var(--text); }
   .cockpit-mrow .mrow-rate { font-size: var(--fs-sm); font-weight: 500; margin: 0; white-space: nowrap; }

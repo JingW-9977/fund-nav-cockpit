@@ -171,10 +171,24 @@ test('互认份额官方涨跌幅缺失时写明原因：分红待核、证据�
   await page.goto('/')
   if (info.project.name === 'mobile-chrome') {
     const estimate = (name: string) => page.locator('.mrow').filter({ hasText: name }).locator('.mrow-estimate')
-    await expect(estimate('示例环球对冲分派').locator('.mrow-caption')).toHaveText('官方涨跌幅 · 分红待核')
+    await expect(estimate('示例环球对冲分派').locator('.mrow-caption-reason')).toHaveText('分红待核')
     await expect(estimate('示例环球对冲分派').locator('.mrow-rate')).toHaveText('—')
-    await expect(estimate('示例环球对冲分派').locator('.mrow-time')).toHaveText('净值日 01-06 · 净值 1.2100')
-    await expect(estimate('示例亚洲债券累算').locator('.mrow-caption')).toHaveText('官方涨跌幅 · 证据不足')
+    await expect(estimate('示例环球对冲分派').locator('.mrow-time')).toHaveText(['净值日 01-06', '净值 1.2100'])
+    await expect(estimate('示例亚洲债券累算').locator('.mrow-caption-reason')).toHaveText('证据不足')
+    // 这一栏只有三分之一屏宽：原因、净值日和单位净值都要完整落在栏内，不被截断，也不压到右边的持有收益上。
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 844 })
+      for (const name of ['示例环球对冲分派', '示例亚洲债券累算']) {
+        const fits = await estimate(name).evaluate((column) => {
+          const outer = column.getBoundingClientRect()
+          return [...column.querySelectorAll('.mrow-caption-reason, .mrow-time')].every((node) => {
+            const box = node.getBoundingClientRect()
+            return box.width > 0 && box.left >= outer.left - 0.5 && box.right <= outer.right + 0.5
+          })
+        })
+        expect(fits, `${width}px ${name}`).toBe(true)
+      }
+    }
     await page.locator('.mrow').filter({ hasText: '示例环球对冲分派' }).click()
   } else {
     // 卡片：涨跌幅位置是「—」，原因与单位净值写在下方；官方记录完整的照常显示涨跌幅。

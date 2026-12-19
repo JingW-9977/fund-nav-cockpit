@@ -94,9 +94,11 @@ describe('卡片与手机列表同口径', () => {
     const { container } = render(<FundsMobileList sorted={[mutual({ official_pending: 'coverage' })]} posMap={{}} mask={false}
       onSelect={() => {}} onOpenAction={() => {}} />)
     const estimate = container.querySelector('.mrow-estimate')!
-    expect(estimate.querySelector('.mrow-caption')!.textContent).toBe('官方涨跌幅 · 证据不足')
+    // 原因单独一段(窄屏下不参与省略)，净值日和单位净值各占一行。
+    expect(estimate.querySelector('.mrow-caption-label')!.textContent).toBe('官方涨跌幅')
+    expect(estimate.querySelector('.mrow-caption-reason')!.textContent).toBe('证据不足')
     expect(estimate.querySelector('.mrow-rate')!.textContent).toBe('—')
-    expect(estimate.querySelector('.mrow-time')!.textContent).toBe('净值日 01-06 · 净值 1.2100')
+    expect([...estimate.querySelectorAll('.mrow-time')].map((node) => node.textContent)).toEqual(['净值日 01-06', '净值 1.2100'])
   })
 })
 
