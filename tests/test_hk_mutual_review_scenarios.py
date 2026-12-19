@@ -254,3 +254,74 @@ def test_repriced_withdrawal_is_replaced_after_the_entire_segment_is_verified():
         days[5]: D("-100"), days[6]: D("105"), days[7]: D("-5")}
     assert chain.amount() == D("900") and not chain.funds[CNY].get("mutual_rechecks")
     assert chain.see(prices, days[11]) == []
+
+
+@pytest.mark.parametrize("revised, secondary", [(4, "flat"), (4, None), (5, None), (15, "stale")])
+def test_reprice_without_withdrawal_keeps_both_bookings_through_rollover(revised, secondary):
+    days = nav_days(30)
+    chain = Chain()
+    for end in range(2, 30):
+        prices = {d: format(D("1.0000") + D(i) * D("0.01"), "f") for i, d in enumerate(days[:end + 1])}
+        other = "flat"
+        if end >= 23:
+            if secondary == "stale":
+                other = {d: (v, v) for d, v in prices.items()}
+            elif end == 23:
+                other = secondary
+            # 同一轮只修订单价。最后一组用超过舍入容差的差额，让副源一直停在旧价。
+            delta = D("0.0010" if secondary == "stale" else "0.0005")
+            prices[days[revised]] = format(D(prices[days[revised]]) + delta, "f")
+        added = chain.see(prices, days[end], secondary=other)
+        assert not any("revision_of" in e for e in added)
+        assert chain.amount() == D(100) * (end - 2 - int(other is None))
+        assert not chain.see(prices, days[end], secondary=other)
+    assert chain.amount() == D("2700")
+    assert chain.funds[CNY]["mutual_rechecks"][days[revised + 1]]["held"]
+
+
+def test_price_group_does_not_depend_on_a_previous_withdrawal_marker():
+    days = nav_days(12)
+    prices = {d: format(D("1.0000") + D(i) * D("0.01"), "f") for i, d in enumerate(days)}
+    chain = Chain()
+    for end in range(2, 12):
+        chain.see({d: prices[d] for d in days[:end + 1]}, days[end])
+    prices[days[6]] = "1.0620"
+    assert chain.see(prices, days[-1], secondary=None) == []
+    # 影子与主流程先前看过的中间状态可以不同，只要当前原账相同，两边就要做同一决定。
+    mirror = Chain()
+    mirror.funds = json.loads(json.dumps(chain.funds))
+    mirror.funds[CNY].pop("mutual_rechecks")
+    mirror.known = dict(chain.known)
+    partial = {d: (v, v) for d, v in prices.items() if d != days[5]}
+    for observer in (mirror, chain):
+        assert observer.see(prices, days[-1], secondary=partial) == []
+        assert observer.amount() == D("900")
+        fixes = observer.see(prices, days[-1])
+        assert [(e["revision_of"], observer.amount([e])) for e in fixes] == [
+            (days[6], D("20")), (days[7], D("-20"))]
+        assert not observer.funds[CNY].get("mutual_rechecks")
+        assert not observer.see(prices, days[-1])
+
+
+@pytest.mark.parametrize("reported, keep", [("0.0050", True), ("0.0100", False)])
+def test_withdrawal_checks_announced_cash_without_paying_it_early(reported, keep):
+    days = nav_days(10)
+    chain = Chain()
+    prices = {d: format(D("1.0000") + D(i) * D("0.01") - (D("0.0050") if i >= 5 else 0), "f")
+              for i, d in enumerate(days)}
+    for end in range(2, 10):
+        current = {d: prices[d] for d in days[:end + 1]}
+        secondary = {d: (v, str(D(v) + (D("0.0050") if d >= days[5] else 0))) for d, v in current.items()}
+        chain.see(current, days[end], events=[(days[5], "0.0050")], secondary=secondary)
+    assert chain.amount() == D("700")
+    # 撤掉除息日，公告归到后一天。金额不符时不能用原段填补，也不能凭公告发放新金额。
+    prices.pop(days[5])
+    events = [(days[5], reported)]
+    added = chain.see(prices, days[-1], events=events, secondary=None)
+    assert chain.funds[CNY]["mutual_rechecks"][days[6]]["held"] is keep
+    assert all("nav" not in e for e in added)
+    assert chain.amount() == D("700" if keep else "500")
+    secondary = {d: (v, str(D(v) + (D(reported) if d >= days[5] else 0))) for d, v in prices.items()}
+    chain.see(prices, days[-1], events=events, secondary=secondary)
+    assert chain.amount() == D("700" if keep else "750")
+    assert not chain.see(prices, days[-1], events=events, secondary=secondary)

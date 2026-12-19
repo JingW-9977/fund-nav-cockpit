@@ -184,22 +184,21 @@ def test_revised_history_nets_to_zero_without_inventing_dividend():
     assert ledger.day_total(d2) == D("400") and ledger.day_total(d3) == D("-400") and ledger.total() == D("0")
 
 
-def test_revised_history_without_verification_leaves_gap_then_restores():
+def test_unverified_reprice_preserves_the_original_until_verified():
     d0, d1, d2, d3 = nav_days(4)
     ledger = Ledger()
     ledger.see(record([(d0, "1.0000", "verified", "0"), (d1, "1.0000", "verified", "0")]), d1)
     ledger.see(record([(d0, "1.0000", "verified", "0"), (d1, "1.0000", "verified", "0"),
                        (d2, "1.0000", "verified", "0")], asof=2), d2)
-    # 净值改了但这一天还没核实：账上那笔按旧净值算的事实已不成立，冲销留缺口，不拿净值差充数。
+    # d2 仍待核，只保留已确认过的那一笔。d3 首次出现，按它自己的核实结果记账。
     pending = [(d0, "1.0000", "verified", "0"), (d1, "1.0000", "verified", "0"),
                (d2, "1.0400", "coverage", "0"), (d3, "1.0000", "verified", "0")]
-    undo, booked = ledger.see(record(pending, asof=3), d3)
-    assert undo["revision_of"] == d2 and "nav" not in undo and booked["nav_date"] == d3
-    assert ledger.day_total(d2) == D("0") and ledger.day_total(d3) == D("-400")
+    booked, = ledger.see(record(pending, asof=3), d3)
+    assert booked["nav_date"] == d3 and ledger.day_total(d3) == D("-400")
     verified = [(d0, "1.0000", "verified", "0"), (d1, "1.0000", "verified", "0"),
                 (d2, "1.0400", "verified", "0"), (d3, "1.0000", "verified", "0")]
     restored, = ledger.see(record(verified, asof=4), d3)
-    assert restored["nav_date"] == d2 and restored["catchup"] is True and ledger.total() == D("0")
+    assert restored["revision_of"] == d2 and ledger.total() == D("0")
 
 
 def test_late_revision_at_window_edge_keeps_booking_instead_of_losing_the_day():
@@ -216,21 +215,19 @@ def test_late_revision_at_window_edge_keeps_booking_instead_of_losing_the_day():
     rows = window(days, late, {days[5]: "boundary"}, 24)
     assert [row[0] for row in rows[:2]] == [days[4], days[5]]
     added = ledger.see(record(rows, asof=24), days[24])
-    # 不冲销：账上这一天仍是 +100 元（按改后的净值应是 +105），第 7 天按新前值更正成 +95 元。
-    # 两天合计 195 元，比改之前的 200 元少 5 元，就是修订的那一点；冲销的话少的是整整 100 元。
-    assert [item["nav_date"] for item in added if "revision_of" in item] == [days[6]]
-    assert ledger.day_total(days[5]) == D("100") and ledger.day_total(days[6]) == D("95")
-    assert ledger.total() == D("2195")
-    # 再过三个净值日：它先成了窗口里最早的一天，随后滚出窗口。这一天的收益一直在，不是永远少一整天。
+    # 前后两天一起保留，避免只把后一笔从 +100 改为 +95，永久少 5 元。
+    assert [item["nav_date"] for item in added] == [days[24]]
+    assert ledger.day_total(days[5]) == ledger.day_total(days[6]) == D("100")
+    assert ledger.total() == D("2200")
     for upto in (25, 26, 27):
-        rows = window(days, late, {}, upto)
+        rows = window(days, late, {days[5]: "boundary"}, upto)
         added = ledger.see(record(rows, asof=upto), days[upto])
         assert [item["nav_date"] for item in added] == [days[upto]]
     assert rows[0][0] > days[5]
-    assert ledger.day_total(days[5]) == D("100") and ledger.total() == D("2495")
+    assert ledger.day_total(days[5]) == D("100") and ledger.total() == D("2500")
 
 
-def test_unverified_revision_inside_window_is_still_reversed():
+def test_unverified_revision_inside_window_waits_for_both_days():
     days = nav_days(8)
     navs = [format(D("1.0000") + D("0.01") * i, "f") for i in range(8)]
     ledger = Ledger()
@@ -238,10 +235,27 @@ def test_unverified_revision_inside_window_is_still_reversed():
         ledger.see(record(window(days, navs, {}, upto), asof=upto), days[upto])
     late = list(navs)
     late[4] = "1.0405"
-    # 窗口里面的日子还有机会重新核实：照旧先冲销，核实后再按新事实入账。
+    # 先核实后一天，仍然不能单独改其中一笔。完整核实后两笔在同一次规划里更正。
     added = ledger.see(record(window(days, late, {days[4]: "coverage"}, 7), asof=7), days[7])
-    undone = [item for item in added if item.get("revision_of") == days[4]]
-    assert len(undone) == 1 and "nav" not in undone[0] and ledger.day_total(days[4]) == D("0")
+    assert [item["nav_date"] for item in added] == [days[7]]
+    assert ledger.day_total(days[4]) == ledger.day_total(days[5]) == D("100")
+    verified = record(window(days, late, {}, 7), asof=8)
+    assert [e["revision_of"] for e in ledger.see(verified, days[7])] == days[4:6]
+    assert ledger.day_total(days[4]) == D("105") and ledger.day_total(days[5]) == D("95")
+    assert not ledger.see(verified, days[7])
+
+
+def test_unverified_last_price_keeps_a_nonzero_booking_until_confirmation():
+    days = nav_days(5)
+    navs = ["1.0000"] * 4 + ["1.0100"]
+    ledger = Ledger()
+    ledger.see(record(window(days, navs, {}, 3)), days[3])
+    ledger.see(record(window(days, navs, {}, 4), asof=2), days[4])
+    navs[4] = "1.0150"
+    assert ledger.see(record(window(days, navs, {days[4]: "coverage"}, 4), asof=3), days[4]) == []
+    assert ledger.total() == D("100")
+    fix, = ledger.see(record(window(days, navs, {}, 4), asof=4), days[4])
+    assert fix["revision_of"] == days[4] and ledger.total() == D("150")
 
 
 # ── 已核实的分红按金额加回：补记、小额都不漏 ─────────────────────────────────

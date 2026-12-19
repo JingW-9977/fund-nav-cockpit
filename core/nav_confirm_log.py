@@ -380,10 +380,10 @@ def _mutual_same(state: dict, info: dict) -> bool:
 
 
 def _mutual_rechecks(original, booked, days, listed, today):
-    """撤日或补回把同一段收益拆成不同笔数。只有新段完整核实后才整体换掉原有的完整段。
+    """撤日、补回或单价修订都可能影响相邻多笔。新段完整核实后才整体更正原有的完整段。
 
     原链以事件中的前值日为准，重启后能沿原来的净值日逐笔回溯。没有原链、端点已变或已收到
-    与旧账矛盾的分红公告时不借旧账填缺口。待核记录只认原链仍在的关联，不能凭它生成新收益。
+    与旧账矛盾的分红公告时不借旧账填缺口。待核标记只作追溯，决定只看当前证据与有效原账。
     """
     first = listed[0]
     cutoff = (_dt.date.fromisoformat(today) - _dt.timedelta(days=_RETENTION_DAYS)).isoformat()
@@ -396,15 +396,14 @@ def _mutual_rechecks(original, booked, days, listed, today):
                 and all(days[d]["state"] == "verified" for d in listed if start < d <= end)):
             pending.pop(end)
     held = set()
-    # 从后往前找终点。撤日同时修订相邻价时，改价两侧的旧记录要在同一段里，
+    # 从后往前找终点。即使没有撤日，改价两侧的旧记录也要在同一段里，
     # 不能先冲销其中一侧，等另一侧滚到窗口边界才发现无从补证。
     for end in reversed(listed[1:]):
         last = booked.get((end, None))
         if end in held or not last or not _valid_date(last.get("base_date")):
             continue
         prior = last["base_date"]
-        reshaped = prior != days[end].get("base_date")
-        if not reshaped and not _nav_changed(last["base_nav"], days[end].get("base_nav")):
+        if prior == days[end].get("base_date") and not _nav_changed(last["base_nav"], days[end].get("base_nav")):
             continue
         old = [end]
         while prior >= first:
@@ -415,15 +414,8 @@ def _mutual_rechecks(original, booked, days, listed, today):
             if (not prev or not _valid_date(prev.get("base_date")) or prev["base_date"] >= prior
                     or _nav_changed(prev["nav"], prev_price)):
                 break
-            if prior not in days or (prior > first and prev["base_date"] != days[prior].get("base_date")):
-                reshaped = True
             old.append(prior)
             prior = prev["base_date"]
-        # 撤日恢复或移出窗口后，改价的两侧可能只是原保留段的子集。单独改价仍按逐日规则。
-        if not reshaped and not any(
-                group.get("held") is True and isinstance(group.get("booked"), list)
-                and all(day in group["booked"] for day in old) for group in pending.values()):
-            continue
         current = [day for day in listed if prior < day <= end]
         if not current:
             continue
@@ -452,12 +444,10 @@ def _plan_mutual(original, act: dict, today: str) -> tuple[dict | None, list]:
     所以不按「日期前进」记账，而是每次拿官方窗口里每个净值日的事实和账本逐日核对：
 
     - 已入账、证据已核实且事实不同 → 更正（新旧两笔各带自己的净值、前值和每份分红，不从涨幅反推）；
-    - 已入账、证据未核实 → 不动。存疑、覆盖不足、窗口边界都不是推翻旧账的证据；
-    - 已入账、官方公布的净值或前值已经和账上不同（证据未核实）→ 冲销，那笔事实已不成立；等核实后按新事实重新入账；
-      官方列表最早两天例外：它们的分红证据落在列表以外，改了净值也没法再核实，再过一个净值日就滚出列表，
-      冲销了永远补不回来。这两天净值、前值变了而没核实时不动旧账，账上只差修订的那一点，而不是丢掉一整天；
-    - 撤日与后继日、恢复日与此前的合并记录成组核对：新段完整核实才整组更正；有完整原账且
-      端点与分红没有被推翻时保留原段，暂缺证据的关联关系留在 mutual_rechecks，随账本保留期剪枝。
+    - 纯改价暂未核实 → 留原账。改价影响前后两笔时，完整的原段先一起保留，避免其中一笔
+      先被冲销或更正，而另一笔滚到窗口边缘再也无法核实。核实后才记更正，不从新单价推算收益。
+    - 撤日与后继日、恢复日与原合并记录同样成组核对。缺完整原段或公告明确推翻旧分红时，
+      仍按原规则处理撤日及前值日改变的记录。待核关系记在 mutual_rechecks，随保留期剪枝。
     - 未入账、晚于首见日、已核实 → 入账。不是作为最新一天入账的带 ``catchup``；
     - 未入账、未核实 → 留缺口。
 
@@ -504,8 +494,9 @@ def _plan_mutual(original, act: dict, today: str) -> tuple[dict | None, list]:
         if info["state"] == "verified":
             if not _mutual_same(state, info):
                 added.append(_revision_event(day, today, _mutual_fact(info), state))
-        elif day not in edge and (_nav_changed(state.get("nav"), info["nav"]) or (
-                info.get("base_nav") is not None and _nav_changed(state.get("base_nav"), info["base_nav"]))):
+        elif (day not in edge and state.get("base_date", info.get("base_date")) != info.get("base_date")
+              and (_nav_changed(state["nav"], info["nav"]) or _nav_changed(state["base_nav"], info.get("base_nav")))):
+            # 只有前值日已变、且没有完整原段可以保留时才撤销失效的旧笔。纯改价不在这里冲销。
             added.append(_revision_event(day, today, None, state))
     live = _booked_states([*events, *added])
     for day in sorted(days):
