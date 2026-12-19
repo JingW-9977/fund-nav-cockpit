@@ -170,3 +170,48 @@ def test_withdrawal_inside_window_is_reversed_and_folded_into_the_next_day():
     assert sorted((item["nav_date"], "revision_of" in item, "nav" in item) for item in added) == [
         (days[6], True, False), (days[7], True, True), (days[11], False, True)]
     assert chain.amount() == (D(prices[days[11]]) - D(prices[days[2]])) * SHARES
+
+
+def test_withdrawal_and_outage_do_not_lose_the_successor_at_the_boundary():
+    days = nav_days(30)
+    prices = {day: format(D("1.0000") + D("0.01") * i, "f") for i, day in enumerate(days)}
+    chain = Chain()
+    for end in range(2, 30):
+        present = {day: prices[day] for day in days[:end + 1] if end < 24 or day != days[5]}
+        chain.see(present, days[end], secondary=None if end == 24 else "flat")
+        if end == 24:
+            assert chain.amount() == D("2100")  # 当天待核，原来两天已经确认的 200 元仍在
+            assert chain.funds[CNY]["mutual_rechecks"]
+        if end == 25:
+            assert chain.amount() == D("2300")
+    assert chain.amount() == D("2700")
+    assert chain.funds[CNY]["mutual_rechecks"]
+
+
+def test_restored_day_at_boundary_does_not_split_a_verified_group_in_half():
+    days = nav_days(30)
+    prices = {day: format(D("1.0000") + D("0.01") * i, "f") for i, day in enumerate(days)}
+    chain = Chain()
+    for end in range(2, 30):
+        present = {day: prices[day] for day in days[:end + 1] if end != 23 or day != days[5]}
+        chain.see(present, days[end])
+        assert chain.amount() == D("100") * (end - 2)
+        assert chain.see(present, days[end]) == []
+    assert chain.funds[CNY]["mutual_rechecks"]
+
+
+def test_pending_withdrawal_can_resolve_or_reverse_before_window_rolls():
+    days = nav_days(14)
+    prices = {day: format(D("1.0000") + D("0.01") * i, "f") for i, day in enumerate(days)}
+    for restore in (False, True):
+        chain = Chain()
+        for end in range(2, 10):
+            chain.see({day: prices[day] for day in days[:end + 1]}, days[end])
+        left = {day: prices[day] for day in days[:11] if day not in days[5:7]}
+        chain.see(left, days[10], secondary=None)
+        assert chain.amount() == D("700")
+        assert chain.funds[CNY]["mutual_rechecks"]
+        final = prices if restore else {d: v for d, v in prices.items() if d not in days[5:7]}
+        chain.see(final, days[13])
+        assert chain.amount() == D("1100") and not chain.funds[CNY].get("mutual_rechecks")
+        assert chain.see(final, days[13]) == []

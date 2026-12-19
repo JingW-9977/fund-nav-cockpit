@@ -366,16 +366,70 @@ def _mutual_fact(info: dict) -> dict:
     """已核实的一天 → 入账的一笔。金额只用净值、前值和核实过的每份分红；涨幅仅作留痕。"""
     nav, base, cash = Decimal(str(info["nav"])), Decimal(str(info["base_nav"])), Decimal(str(info["dividend"]))
     growth = ((nav + cash) / base - 1) * 100
-    return {"nav": info["nav"], "base_nav": info["base_nav"],
+    return {"nav": info["nav"], "base_nav": info["base_nav"], "base_date": info["base_date"],
             "rate": format(growth.quantize(_RATE_PLACES), "f"),
             "rate_basis": "event" if cash > 0 else "nav", OFFICIAL_DIVIDEND_KEY: info["dividend"]}
 
 
 def _mutual_same(state: dict, info: dict) -> bool:
     """账上的一笔与这天已核实的事实是否一致（净值、前值、每份分红按数值比）。"""
-    return (not _nav_changed(state.get("nav"), info["nav"])
+    return (state.get("base_date", info["base_date"]) == info["base_date"]
+            and not _nav_changed(state.get("nav"), info["nav"])
             and not _nav_changed(state.get("base_nav"), info["base_nav"])
             and _finite_decimal(state.get(OFFICIAL_DIVIDEND_KEY)) == _finite_decimal(info["dividend"]))
+
+
+def _mutual_rechecks(original, booked, days, listed, today):
+    """撤日或补回把同一段收益拆成不同笔数。只有新段完整核实后才整体换掉原有的完整段。
+
+    原链以事件中的前值日为准，重启后能沿原来的净值日逐笔回溯。没有原链、端点已变或已收到
+    与旧账矛盾的分红公告时不借旧账填缺口。待核记录只用于追溯，不能凭它生成新收益。
+    """
+    first = listed[0]
+    cutoff = (_dt.date.fromisoformat(today) - _dt.timedelta(days=_RETENTION_DAYS)).isoformat()
+    saved = original.get("mutual_rechecks")
+    pending = {end: item for end, item in (saved if isinstance(saved, dict) else {}).items()
+               if isinstance(item, dict) and _valid_date(item.get("observed")) and item["observed"] >= cutoff}
+    for end, item in list(pending.items()):
+        start = item.get("base_date")
+        if (end in days and _valid_date(start) and first <= start < end
+                and all(days[d]["state"] == "verified" for d in listed if start < d <= end)):
+            pending.pop(end)
+    held = set()
+    for end in listed[1:]:
+        last = booked.get((end, None))
+        if not last or not _valid_date(last.get("base_date")):
+            continue
+        prior = last["base_date"]
+        if prior == days[end].get("base_date"):
+            continue
+        # 从共同终点逆推到最近的共同起点。中间撤掉多天也只处理一组。
+        old = [end]
+        while prior not in days and prior >= first:
+            prev = booked.get((prior, None))
+            if not prev or not _valid_date(prev.get("base_date")) or prev["base_date"] >= prior:
+                break
+            old.append(prior)
+            prior = prev["base_date"]
+        current = [day for day in listed if prior < day <= end]
+        if not current:
+            continue
+        if all(days[day]["state"] == "verified" for day in current):
+            continue
+        base = booked[old[-1], None]
+        complete = (prior < first or (prior in days and not _nav_changed(base["base_nav"], days[prior]["nav"])))
+        announced = sum((_finite_decimal(days[d].get("reported_dividend", days[d].get("dividend")))
+                         or Decimal(0) for d in current), Decimal(0))
+        booked_cash = sum((_finite_decimal(booked[d, None].get(OFFICIAL_DIVIDEND_KEY))
+                           or Decimal(0) for d in old), Decimal(0))
+        keep = (complete and not _nav_changed(last["nav"], days[end]["nav"])
+                and not (announced and announced != booked_cash))
+        if keep:
+            held.update(old)
+            held.update(current)
+        pending[end] = {"observed": today, "base_date": prior, "booked": sorted(old),
+                        "listed": current, "held": keep}
+    return held, pending
 
 
 def _plan_mutual(original, act: dict, today: str) -> tuple[dict | None, list]:
@@ -389,11 +443,8 @@ def _plan_mutual(original, act: dict, today: str) -> tuple[dict | None, list]:
     - 已入账、官方公布的净值或前值已经和账上不同（证据未核实）→ 冲销，那笔事实已不成立；等核实后按新事实重新入账；
       官方列表最早两天例外：它们的分红证据落在列表以外，改了净值也没法再核实，再过一个净值日就滚出列表，
       冲销了永远补不回来。这两天净值、前值变了而没核实时不动旧账，账上只差修订的那一点，而不是丢掉一整天；
-    - 已入账的一天从官方列表中间消失（撤日）→ 冲销；后一天的前值随之变成更早那天的净值，按上面的规则更正，
-      或先冲销、核实后按新前值重新入账，两天是一组，合计不丢。
-      后一天落在列表最早两天时例外：它再也核实不了、按上一条不动，这时只冲销撤掉的那天，合计就永久少一整天。
-      所以这种情形下撤掉的那天也不冲销，两天的旧账一起留着，合计仍等于这段净值变化；撤掉的那天日后回到列表，
-      账上本来就有它，什么都不用动；
+    - 撤日与后继日、恢复日与此前的合并记录成组核对：新段完整核实才整组更正；有完整原账且
+      端点与分红没有被推翻时保留原段，暂缺证据的关联关系留在 mutual_rechecks，随账本保留期剪枝。
     - 未入账、晚于首见日、已核实 → 入账。不是作为最新一天入账的带 ``catchup``；
     - 未入账、未核实 → 留缺口。
 
@@ -424,7 +475,11 @@ def _plan_mutual(original, act: dict, today: str) -> tuple[dict | None, list]:
     first = listed[0]
     edge = set(listed[:2])              # 最早两天：这次取到的证据不可能再把它们核实出来
     added = []
-    for (day, gap_from), state in sorted(_booked_states(events).items(), key=lambda item: item[0][0]):
+    booked = _booked_states(events)
+    held, rechecks = _mutual_rechecks(original, booked, days, listed, today)
+    for (day, gap_from), state in sorted(booked.items(), key=lambda item: item[0][0]):
+        if day in held:
+            continue
         if gap_from is not None:
             continue            # 旧版本留下的桥接记录不逐日对账
         info = days.get(day)
@@ -442,7 +497,7 @@ def _plan_mutual(original, act: dict, today: str) -> tuple[dict | None, list]:
     live = _booked_states([*events, *added])
     for day in sorted(days):
         info = days[day]
-        if info["state"] != "verified" or not floor < day <= today:
+        if day in held or info["state"] != "verified" or not floor < day <= today:
             continue
         if any(key[0] == day if key[1] is None else key[1] < day <= key[0] for key in live):
             continue            # 已入账，或被旧版本的桥接记录覆盖
@@ -451,11 +506,16 @@ def _plan_mutual(original, act: dict, today: str) -> tuple[dict | None, list]:
             event["catchup"] = True
         added.append(event)
     seen_now = {"last_seen_date": date, "last_seen_nav": act.get("nav"), "last_seen_rate": act.get("rate")}
-    if not added and all(_seen_equal(value, original.get(key)) for key, value in seen_now.items()):
+    if (not added and rechecks == (original.get("mutual_rechecks") or {})
+            and all(_seen_equal(value, original.get(key)) for key, value in seen_now.items())):
         return None, []         # 结论没变就不重写账本；证据时间只随结论一起推进
     ent = dict(original)
     ent.pop("last_seen_basis", None)
     ent.update(seen_now, events=[*events, *added])
+    if rechecks:
+        ent["mutual_rechecks"] = rechecks
+    else:
+        ent.pop("mutual_rechecks", None)
     ent[MUTUAL_ASOF_KEY] = format(max(asof, seen), "f")
     return ent, added
 
@@ -861,6 +921,7 @@ def _booked_states(events) -> dict:
         states[key] = {
             "nav": event["nav"],
             "base_nav": event["base_nav"],
+            **({"base_date": event["base_date"]} if "base_date" in event else {}),
             "rate": event.get("rate"),
             **_basis_field(event),
             **_dividend_field(event),
@@ -878,12 +939,14 @@ def _revision_event(nav_date, today, new, old) -> dict:
         "booked_date": today,
         "revision_of": nav_date,
         "replaces": {"nav": old["nav"], "base_nav": old["base_nav"], "rate": old.get("rate"),
+                     **({"base_date": old["base_date"]} if "base_date" in old else {}),
                      **_basis_field(old), **_dividend_field(old)},
     }
     if old.get("gap_from"):
         event["gap_from"] = old["gap_from"]
     if new is not None:
         event.update({"nav": new["nav"], "base_nav": new["base_nav"], "rate": new.get("rate"),
+                      **({"base_date": new["base_date"]} if "base_date" in new else {}),
                       **_basis_field(new), **_dividend_field(new)})
     return event
 
@@ -922,6 +985,16 @@ def _prune(funds: dict, today: str) -> bool:
         events = ent.get("events")
         if not isinstance(events, list):
             continue
+        checks = ent.get("mutual_rechecks")
+        if isinstance(checks, dict):
+            live = {d: item for d, item in checks.items()
+                    if isinstance(item, dict) and str(item.get("observed") or "") >= floor}
+            if len(live) != len(checks):
+                if live:
+                    ent["mutual_rechecks"] = live
+                else:
+                    ent.pop("mutual_rechecks")
+                changed = True
         kept = [e for e in events if isinstance(e, dict) and str(e.get("booked_date") or "") >= floor]
         if len(kept) > _EVENTS_PER_FUND_MAX:
             kept = kept[-_EVENTS_PER_FUND_MAX:]

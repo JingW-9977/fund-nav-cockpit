@@ -691,6 +691,9 @@ def official_rows(prices, events, secondary, known=None):
             record["FHFCBZ"] = ""
         else:
             record["PENDING"] = state
+            if day in bonus:
+                # 仅用于识别旧账已被明确推翻，未核实金额绝不作收益或学习标签。
+                record["PENDING_BONUS"] = format(bonus[day], "f")
         rows.append(record)
     return rows
 

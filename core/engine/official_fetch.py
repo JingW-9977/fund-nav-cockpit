@@ -255,6 +255,8 @@ def _mutual_days(records) -> dict:
             pending = row.get("PENDING")
             if pending in _MUTUAL_PENDING:
                 fact["state"] = pending
+                if row.get("PENDING_BONUS"):
+                    fact["reported_dividend"] = str(row["PENDING_BONUS"])
             elif official_window._rate(row.get("JZZZL")) is not None:
                 fact["state"] = "verified"
                 fact["dividend"] = str(row.get("FHFCZ") or "0")
