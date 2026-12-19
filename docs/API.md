@@ -21,7 +21,7 @@
 - `GET /api/export/funds.csv` 与 `positions.csv` 单列「互认定投待核扣款笔数」，未核对的计划不计入申购在途。零份额的待核计划看 `funds.csv`。
 - `GET /api/export/portfolio-history.csv` 的「收益率对应成本」只含能计算持有收益的持仓。历史未记录时留空，不能用整笔持仓成本替代。
 - `GET /api/export/positions.csv` 互认估值沿用页面相同场次的涨跌幅，休市回显行的“今日真实”为否，无法计算的持有收益率留空。
-- `GET /api/export/transactions.csv` 只列已入账流水。互认成交净值保留原精度，「申购金额」取实际记录的 `amount`，旧流水缺字段留空。
+- `GET /api/export/transactions.csv` 只列已入账流水。互认成交净值保留原精度，「申购金额」取实际记录的 `amount`。「原定日期」取互认更正记录的 `mutual_original_date` 或普通基金顺延记录的 `applied_date`，缺失或无法解析时留空。
 - `GET /api/fund-search` 可按代码、名称或「香港互认基金」搜人民币互认份额。互认目录关键词及 `968` 代码前缀支持从零开始的 `offset`，每次 `limit` 为 1 至 20，`total` 是匹配总数。添加时按目录核对币种和份额身份，手填名称不能覆盖目录。搜索结果带 `share_class`：`hk_code` 香港编号、`currency`、`hedge`（`hedged` / `unhedged` / `unknown`）和 `payout`（`distribution` / `accumulation` / `unknown`），只按目录名称里的明确字样判断，没写明的是 `unknown`。支持自选、调整持仓、按渠道回单记买卖与定投核对。估值行和自选行的 `mutual_profile` 只投影核过的香港编号、币种、目录类别和实际生效的 `anchor`、`fx_hedged`、`family`。资料缺失时不从同名基金推断。
 - `PUT /api/funds/{code}` 的 `anchor` 对互认份额同样是管理员专用的系统级设置：互认份额不按名称、注册地或 F10 推断参照指数，只认登记值。参照指数是美股、港股这类外币口径时，对冲份额估值不叠加汇率、非对冲份额叠加；目录名称没写明对冲方式的须同时传 `anchor_fx_hedge`（`hedged` / `unhedged`），否则返回 400。传空串撤销登记，之后只显示官方净值。境内人民币参照或 `mutual_mean`（最近五期已核实含息涨跌的均值）无需对冲选项。两者只接受带共同开市日标记的新登记。可通过 `anchor_family` 指定核实过的跟踪型 `tracking`、组合型 `combination` 或固收型 `fixed_income`，类别不明时不晋升模型。重复登记未传 `anchor_family` 时保留与新估值方法兼容的原类别，显式传 `null` 清空。管理员仍在页面逐只登记，全账户共用。
   - `GET /api/funds/{code}` 的 `fund.mutual_benchmark` 是独立的业绩比较基准登记，含 `hk_code`、`price_anchor`、`total_code`、`effective_from`、`revision`。初始各字段为空串，读坏返回 `null`，禁止据此覆盖。
@@ -44,8 +44,19 @@
 - `GET /api/funds/{code}/buy-fee` 互认份额只参考同一香港编号的上次有效买入，返回 `basis=previous_trade` 和当时的 `fee_rate`。没有记录时为 `basis=channel`、`fee_rate=null`。两种情况下 `source_rate`、`discount` 都为 `null`。
 - `POST /api/funds/{code}/dca-records/check`
 - `POST /api/funds/{code}/dca-records/void`
-- `GET /api/funds/{code}/history` 可重试的手工失败申购带 `retry_id`，只对应本次读取的那一笔。互认买卖遇到完整历史已覆盖更晚净值日、但该份额没有成交日净值时，原单转入待人工核对并带 `correction_id`。仅取数失败时继续等待。
-- `POST /api/funds/{code}/mutual-pending/correct` 用交易记录中的 `correction_id` 和回单成交日 `date` 更正原单。卖出同时传回单实际赎回费率 `redeem_fee_rate`，买入不传。只接受该份额已公布准确净值的共同开市日。成功返回 `ok`、`original_date`、`date`、`message`，原单恢复待结算，不重复扣份额或成本。原单变化或重复提交返回 409。更正后的交易记录带 `mutual_original_date`。若为定投，核对、撤销和去重使用原定扣款日，结算与成本计算使用回单成交日。同日成交的不同排期各自核对。
+- `GET /api/funds/{code}/history` 可重试的手工失败申购带 `retry_id`，只对应本次读取的那一笔。
+  - 互认成交日在完整历史首末两日之间、缺少该日净值，且历史末日与本轮官方净值日期和单价都吻合时，转为待人工核对。取数失败、历史不新鲜或成交日超出覆盖范围时保留在途。
+  - 可更正记录带 `correction_id`、`correction_min_date`、`correction_max_date` 和 `correction_ref`。资金版本改变后，旧提交凭证失效。仅在新旧记录里同一 `correction_ref` 都唯一时，才可由用户重新核对后沿用草稿。该字段不能替代提交凭证。
+  - 未成交手工记录可撤销时带 `void_id` 和 `void_mode`，需要先调整持仓时可能带 `void_blocked_reason`。定投核对与撤销沿用定投接口。
+- `POST /api/funds/{code}/mutual-pending/correct` 按回单更正互认手工在途、已核对扣款的定投在途或已归档的缺日记录。提交 `correction_id` 和 `date`。卖出同时传实际赎回费率 `redeem_fee_rate`，以小数表示，范围为 0 ≤ 费率 < 1。买入不传赎回费率。
+  - 成交日须在最初原定成交日前后 14 个自然日内，最晚到北京时间今天。只接受内地和香港共同开市、同份额已有确切官净的日期。再次更正仍以最初日期为准。
+  - 成交日不能早于建仓日。申购不得早于已分摊成本的卖出。赎回不得早于已计入该笔卖出成本的买入。若改到后记买入之后，标记相关卖出收益待核。
+  - 非互认份额、无法核实人民币份额身份、非共同开市日、超过更正窗口、缺失卖出费率或买入携带卖出费率返回 400。日期格式错误、早于 2000 年或晚于今天、费率越界、凭证格式错误或出现额外字段返回 422。原单变化、持仓成本顺序冲突、同份额净值未核实或重复提交返回 409。
+  - 成功返回 `ok`、`original_date`（此次操作前日期）、`date`、`message`。原单等待结算，不重复扣份额或成本。流水的 `mutual_original_date` 保留最初日期。定投核对、撤销和去重按原定扣款日，结算和成本计算按回单成交日。
+- `POST /api/funds/{code}/mutual-pending/void` 仅在渠道确认未成交时移除手工在途或失败记录。提交 `void_id` 与原样取自 `void_mode` 的 `mode`，不接受客户端提供的金额或份额。成功返回 `ok`、`date`、`type`、`mode`、`message`。版本、原单或处理方式不符返回 409，字段校验失败返回 422。
+  - `remove` 撤销未成交的申购，不增减持仓。`restore` 仅在记录保留扣减前原值、扣减后状态和成本顺序仍吻合时，恢复卖出前的份额、成本和实收分红。
+  - 带幂等键的新互认手工买卖重试时逐笔核对原单。原单已撤销，即使有同日同金额的新单，重试旧请求也返回 409。旧在途没有可核实的逐笔编号时，重试先返回 409，避免重复记账。
+  - `confirm_holding` 用于无法安全自动恢复的卖出。先在调整持仓中按渠道核对或修正，再确认 `void_holding` 中的份额、总成本、实收分红和截至日。该操作只移除原单，不再加回份额或金额。
 - `POST /api/funds/{code}/failed-buys/retry` 只接收 `retry_id`。确认已扣款且没有另行补录后，将原单放回待结算队列，不下单、不立即增加份额。定投预判、损坏或已变更的记录不能重试。重复操作返回 409，刷新后核对。
 - `GET /api/funds/{code}/holdings`
 - `GET /api/funds/{code}/nav-history` 互认份额缺少连续含息依据时返回 `nav_only=true`，保留单价，`summary` 与 `benchmark` 为空。证据齐备时 `raw_nav_list` 保存全窗口单价和可核日收益，`nav_list` 给最近连续核实段的复权走势，`unverified_count` 标记未核日数。新增持仓折算取原始单价末点，不取被裁剪的比较区间末点。
@@ -56,8 +67,8 @@
   - 白天估值跨日后，尚无新估值和对应官净时，可回显上个共同开市日已存的收盘估值或均值。`effective_date` 保留对应日期，`is_today_real=false`，不计入当天收益。缺少直接前值时不推算 `est_nav`。
   - 估值行的 `active_qdii` 对在用参照指数估值（`daily_ready` 为真）的主动管理型互认份额也为真：它和主动 QDII 一样用一个外盘指数近似估值。只有单位净值、或参照指数没核实不出估值的份额为假。持仓收益的可信度说明对这类份额写「指数近似估值风险」，不借用 QDII 的说法。
   - `GET /api/error-history` 里互认份额的展示误差按学习样本里现行的官方涨跌幅读出：某天的含息涨幅后来被分红证据更正时按更正后的值重算，存疑未决的那一天不计。
-  - 市值和总成本包含有核验净值的互认持仓。仅已核对分红的份额计入持有收益及对应成本。`daily_ready` 为真的互认份额与普通基金同一口径参与今日预估、收盘锁定、待披露、官方确认和按披露日入账；其余互认份额不计入这些金额、只数和缺数统计，行级 `data_status` 及估算和官方日收益状态为 `not_applicable`，无 `preview_kind`。披露节奏按共同开市日学习，排除更正、冲销和跨日补记。不确定时保持缺数，目标净值日仍待核时预览可给 `reason=official_pending`。今日各收益率和分组贡献率的分母 `daily_cost` 是参与今日计算的持仓成本合计，为零时百分比为空。
-  - 收益曲线与日历按份额、交易和已核含息历史纳入互认基金。单价不足以证明总收益时记缺口，覆盖率与固化完整性均考虑这部分。互认含息走势跨段时，缺口当天不计该份额贡献，分母仍含其期初市值，按覆盖率标记部分或缺数，后续从可核实区间续算。`quality.mutual_gap_dates` 给出缺口日期列表，`range.period_complete` 只说明起点是否覆盖。旧字段 `nav_only_excluded_count` 保留为 0。已固化历史不回写。
+  - 市值和总成本包含有核验净值的互认持仓。仅已核对分红的份额计入持有收益及对应成本。`daily_ready` 为真的互认份额与普通基金同一口径参与今日预估、收盘锁定、待披露、官方确认和按披露日入账；其余互认份额不计入这些金额、只数和缺数统计，行级 `data_status` 及估算和官方日收益状态为 `not_applicable`，无 `preview_kind`。披露节奏按共同开市日学习，排除更正、冲销和跨日补记。不确定时保持缺数，目标净值日仍待核时预览可给 `reason=official_pending`。若当日单价已发布但含息涨幅待核，持仓和已卖出部分都不沿用同日盘中预估。后续净值日的估值按各自条件独立判断。今日各收益率和分组贡献率的分母 `daily_cost` 是参与今日计算的持仓成本合计，为零时百分比为空。
+  - 收益曲线与日历按份额、交易和已核含息历史纳入互认基金。单价不足以证明总收益时记缺口，覆盖率与固化完整性均考虑这部分。互认含息走势跨段时，缺口当天不计该份额贡献，分母仍含其期初市值，按覆盖率标记部分或缺数，后续从可核实区间续算。低于部分披露门槛时，当天收益与当天累计均留空。`quality.mutual_gap_dates`、`quality.mutual_gap_codes` 分别列出缺口日期与受影响份额，`degraded_reasons` 保留已有的现金流净值缺失原因。`range.period_complete` 只说明起点是否覆盖。旧字段 `nav_only_excluded_count` 保留为 0。已固化历史不回写。
   - 目录失效时仅可回读同份额已核实的历史，标记 `history_refresh_failed=true`。历史末日回退或新旧历史没有交集时拒绝替换。上游窗口缩短时保留窗口以前的历史，窗口内部撤日需间隔至少 60 秒的两次完整响应一致才接受。请求中的官净版本只用于本次匹配，未匹配的响应不能用于金额折算，其他请求仍可使用经来源校验的完整历史。
   净值主源为天天基金香港专区，新浪可用时核对最新同日单价。目录和各份额的完整历史保存在 `data/hk_mutual/`，加锁原子更新。刷新失败保留旧快照，历史图用 `history_refresh_failed` 标记。
 - `POST /api/funds/{code}/sell`
