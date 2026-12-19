@@ -16,6 +16,7 @@ export interface WatchMeta {
   market_group?: MarketGroup
   /** v1.10.17(T52):申购在途笔数(零份额自选也有),行级「申购在途」徽标依据。 */
   pending_buy_count?: number
+  mutual_unchecked_count?: number
   /** v1.15.3:申购在途扣款金额(零份额自选也有),删除确认提示用。 */
   pending_buy_amount?: Num
   /** v1.15.3:在途赎回 / 结算失败待处理笔数(零份额基金也有),删除确认提示用。 */
@@ -39,6 +40,7 @@ export type FundsRow = ValuationFund &
     daily_pnl_error: number | null
     /** v1.10.17(T52):watchlist / position 任一给出的申购在途笔数,rowStatus 挂徽标。 */
     pending_buy_count: number
+    mutual_unchecked_count?: number
     /** 刚加入、页面数据还没带上的占位行(usePendingFunds);只展示,不可操作。 */
     pending_add?: AddKind
   }

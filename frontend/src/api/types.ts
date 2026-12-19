@@ -36,7 +36,18 @@ export interface FundAccuracy {
 export type MarketGroup = 'A股' | '海外'
 
 /** /api/valuation 的单只基金(白名单 _VALUATION_FIELDS 投影,不含持仓字段)。 */
+export interface MutualProfile {
+  hk_code?: string
+  currency?: 'CNY'
+  hedge?: 'hedged' | 'unhedged' | 'unknown'
+  payout?: 'distribution' | 'accumulation' | 'unknown'
+  anchor?: string
+  fx_hedged?: boolean | null
+  family?: 'tracking' | 'combination' | 'fixed_income' | null
+}
+
 export interface ValuationFund {
+  mutual_profile?: MutualProfile
   code: string
   /** 仅香港互认份额带：只有单位净值 / 是否参与今日预估与入账汇总 / 官方涨跌幅待核的原因。 */
   nav_only?: boolean
@@ -217,6 +228,9 @@ export interface ValuationPayload {
 
 /** 定投计划(阶段5):金额 + 频率 [+ 执行日]。 */
 export interface DcaPlan {
+  /** 人民币互认计划锁定的渠道费率与香港份额编号。 */
+  fee_rate?: string
+  mutual_hk?: string
   // 后端金额域为 Decimal(业务 loader 已转换),响应为 JSON number(v1.12.8 起 dashboard 冷启动快照恢复亦然);
   // 类型保留 string 以兼容 v1.12.7 及更早后端冷启动快照里的定点字符串。
   amount: number | string
@@ -244,6 +258,7 @@ export interface WatchlistFund {
   has_position: boolean
   /** v1.10.17(T52):该基金申购在途笔数 / 扣款金额(零份额自选也有)。 */
   pending_buy_count?: number
+  mutual_unchecked_count?: number
   pending_buy_amount?: Num
   /** v1.15.3:在途赎回笔数与结算失败待处理笔数(零份额基金也有),删除确认框用。 */
   pending_sell_count?: number
@@ -399,6 +414,15 @@ export interface BookingPreviewSummary {
 }
 
 export interface Position extends Partial<DailyPnlFields> {
+  mutual_cash?: {
+    checked_through: string | null
+    nav_date: string
+    gross: Num | null
+    difference: Num | null
+    last_ex_date: string | null
+    announcement?: { registered: string | null; issued: string | null; per_unit: string } | null
+    status: 'confirmed' | 'missing' | 'verified_no_payout' | 'receipt_pending'
+  }
   booking_preview?: BookingPreview | null
   /** 仅香港互认份额带：只有单位净值 / 是否参与今日预估与入账汇总 / 官方涨跌幅待核的原因。 */
   nav_only?: boolean
@@ -433,6 +457,7 @@ export interface Position extends Partial<DailyPnlFields> {
   pending: boolean
   pending_sell_count?: number
   pending_buy_count?: number
+  mutual_unchecked_count?: number
   pending_buy_amount?: Num
   /** v1.15.3:结算失败、等人工处理的在途笔数。 */
   failed_pending_count?: number
@@ -653,14 +678,17 @@ export interface NavHistorySummary {
   fund_return_pct: number
   benchmark_return_pct: number | null
   excess_return_pp: number | null
+  reference_difference_pp?: number
   total_return: true
   period_complete: boolean
 }
 
 export interface NavHistoryPayload {
   code: string
-  /** 互认基金仅有单位净值，不把价格涨跌标成含分红收益。 */
+  /** 互认份额缺含息证据时仍展示单位净值，复权图仅用连续已核实的区间。 */
   nav_only?: boolean
+  raw_nav_list?: { date: string; nav: number; daily_return_pct: number | null; return_pct?: never }[]
+  unverified_count?: number
   nav_list: (NavPoint | { date: string; nav: number; daily_return_pct?: never; return_pct?: never })[]
   date_range: string
   count?: number
@@ -674,7 +702,9 @@ export interface NavHistoryPayload {
   benchmark?: {
     code: string
     name: string
-    total_return: true
+    total_return: boolean
+    kind?: 'price_reference'
+    effective_from?: string
     points: BenchmarkPoint[]
   } | null
 }

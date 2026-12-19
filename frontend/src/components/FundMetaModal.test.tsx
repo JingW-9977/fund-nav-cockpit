@@ -20,7 +20,7 @@ beforeEach(() => {
 })
 afterEach(cleanup)
 
-it('互认基金只可关闭旧计划，不允许修改定投金额和频率', async () => {
+it('未核过渠道的旧互认计划仅保留或关闭', async () => {
   const dca = { amount: '12', freq: 'daily' }
   apiGet.mockResolvedValueOnce({ fund: { dca } })
   render(<FundMetaModal code="968998" name="示例分派" onClose={() => {}} onSaved={() => {}} />)
@@ -30,6 +30,22 @@ it('互认基金只可关闭旧计划，不允许修改定投金额和频率', a
   fireEvent.click(checkbox)
   fireEvent.click(screen.getByRole('button', { name: '保存' }))
   expect(apiPut).toHaveBeenCalledWith('/api/funds/968998', { dca: {}, expected_dca: dca })
+})
+
+it('互认定投保留小数费率，未填写时提示核对', async () => {
+  apiGet.mockResolvedValueOnce({ fund: {} })
+  render(<FundMetaModal code="968998" name="示例分派" onClose={() => {}} onSaved={() => {}} />)
+  fireEvent.click(await screen.findByRole('checkbox', { name: '定投计划' }))
+  fireEvent.change(screen.getByLabelText('金额(元)'), { target: { value: '100' } })
+  fireEvent.change(screen.getByLabelText('频率'), { target: { value: 'daily' } })
+  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  expect(screen.getByText(/互认定投按渠道填写/)).toBeTruthy()
+  expect(apiPut).not.toHaveBeenCalled()
+  fireEvent.change(screen.getByLabelText('定投申购费率'), { target: { value: '0.003' } })
+  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  expect(apiPut).toHaveBeenCalledWith('/api/funds/968998', {
+    dca: { amount: '100', freq: 'daily', fee_rate: '0.003' }, expected_dca: {},
+  })
 })
 
 describe('FundMetaModal 读取失败保护', () => {

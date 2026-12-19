@@ -81,12 +81,13 @@ export default function RowActionSheet(p: Props) {
   const rows = (
     <>
       <div className="sortsheet-head">{f.name} · {f.code}</div>
-      {canWrite && isMutualFund(f.code) ? (
-        p.onSetPosition && <button className="sortsheet-row" disabled={isCleared || pos?.refresh_pending}
-          onClick={() => { p.onSetPosition?.(f); onClose() }}>{pos ? '调整持仓' : '录入持仓'}</button>
-      ) : canWrite ? (
+      {canWrite ? (
         <>
           <button className="sortsheet-row" onClick={() => { p.onBuy(f); onClose() }}>买入</button>
+          {pos && isMutualFund(f.code) && p.onSetPosition && (
+            <button className="sortsheet-row" disabled={isCleared || pos.refresh_pending}
+              onClick={() => { p.onSetPosition?.(f); onClose() }}>调整持仓</button>
+          )}
           {!pos && p.onSetPosition ? (
             <button className="sortsheet-row" onClick={() => { p.onSetPosition?.(f); onClose() }}>录入持仓</button>
           ) : (

@@ -142,7 +142,7 @@ export default function FundsDesktopTable(p: Props) {
                     type="button"
                     className="row-more"
                     aria-label={`${f.name} 操作`}
-                    title={isMutualFund(f.code) ? '持仓 / 详情 / 删除' : '买入 / 卖出 / 详情 / 删除'}
+                    title={isMutualFund(f.code) ? '买入 / 卖出 / 持仓 / 详情 / 删除' : '买入 / 卖出 / 详情 / 删除'}
                     onClick={(e) => p.onOpenAction(f, e.currentTarget.getBoundingClientRect())}
                   >⋯</button>
                 </td>

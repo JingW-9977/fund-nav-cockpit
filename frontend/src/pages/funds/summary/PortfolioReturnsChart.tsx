@@ -1121,8 +1121,10 @@ export default function PortfolioReturnsChart({
   const partial = partialPoints.length > 0
   const hasAfterCutoffOfficial = afterCutoffOfficialPoints.length > 0
   const unavailablePrecision = visiblePayload?.quality.precision === 'unavailable'
+  const mutualGaps = Object.values(visiblePayload?.quality.degraded_reasons ?? {})
+    .filter((reason) => reason === 'mutual_return_unverified').length
   const approximate = visiblePayload?.quality.precision === 'inferred'
-    || (visiblePayload?.quality.degraded_codes.length ?? 0) > 0
+    || (visiblePayload?.quality.degraded_codes.length ?? 0) > mutualGaps
   const navUnavailableCount = visiblePayload?.quality.nav_unavailable_codes.length ?? 0
   const partialCoverages = partialPoints
     .map((point) => point.coverage_pct)
@@ -1134,8 +1136,15 @@ export default function PortfolioReturnsChart({
   ))
   const distinctOfficialDates = [...new Set(scopePayloadsForAlignment.map((candidate) => candidate.as_of).filter(Boolean))]
   const notes: DataNote[] = []
+  if (mutualGaps) {
+    notes.push({
+      key: 'mutual-gap',
+      label: `互认收益待核 ${mutualGaps} 只`,
+      detail: '部分净值日缺净值或分红依据，累计收益会在缺口处中断，待核实后再计算。',
+    })
+  }
   if (approximate) {
-    const count = visiblePayload?.quality.degraded_codes.length ?? 0
+    const count = Math.max(0, (visiblePayload?.quality.degraded_codes.length ?? 0) - mutualGaps)
     notes.push({
       key: 'approximate',
       label: '近似',
@@ -1173,7 +1182,7 @@ export default function PortfolioReturnsChart({
       detail: `${shownDates} 的累计收益留空，当前数据不足以算出连续的收益走势。`,
     })
   }
-  if (visiblePayload && !visiblePayload.range.period_complete) {
+  if (visiblePayload && !visiblePayload.range.period_complete && !mutualGaps) {
     notes.push({ key: 'range', label: '按可用区间', detail: '所选起点早于当前可用官方历史，曲线从可计算的首日开始。' })
   }
   if ((visiblePayload?.preview?.missing_count ?? 0) > 0) {

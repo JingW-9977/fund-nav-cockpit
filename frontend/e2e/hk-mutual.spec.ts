@@ -51,6 +51,7 @@ test('人民币互认基金显示官方单价、持仓与未复权走势', async
     est_rate: null, est_nav: null, est_source: '官方', est_time: null,
     est_rate_high: null, est_rate_low: null, est_rate_band: null, candidates: [],
     nav_only: true, daily_ready: false,
+    mutual_profile: { hk_code: '1000000001', currency: 'CNY', payout: 'distribution', hedge: 'hedged' },
   })
   // 与后端对只有单位净值的份额的真实返回一致：今日收益各状态都是「不适用」，不是缺数或等待。
   const holding = position(code, name, {
@@ -80,10 +81,24 @@ test('人民币互认基金显示官方单价、持仓与未复权走势', async
   }
   const drawer = page.getByRole('dialog', { name: '基金估值详情' })
   await expect(drawer.getByText('人民币单位净值 · 2025-01-06')).toBeVisible()
+  await drawer.getByText('份额资料与估值依据').click()
+  await expect(drawer.getByText('1000000001')).toBeVisible()
+  await expect(drawer.getByText('人民币对冲', { exact: true })).toBeVisible()
+  await drawer.getByText('份额资料与估值依据').click()
+  await page.route('**/api/funds/*/holdings', route => route.fulfill({ json: {
+    code, report_date: '2024-12-31', source_count: 1, parsed_count: 1, fetch_status: 'ok',
+    stocks: [{ code: '', name: '样例证券公司', industry: '', position_pct: 3.21, change: null, change_type: '' }],
+  } }))
+  await drawer.getByRole('button', { name: '前十重仓' }).click()
+  await expect(drawer.getByText('样例证券公司')).toBeVisible()
+  await expect(drawer.getByText(/2024-12-31/)).toBeVisible()
+  await expect(drawer.getByText('3.21%')).toBeVisible()
+  await drawer.getByRole('button', { name: '我的收益' }).click()
   await expect(drawer.getByText(/实收分红待核对/)).toBeVisible()
   await expect(drawer.getByText('暂未纳入今日收益')).toBeVisible()
   await expect(drawer.getByRole('button', { name: '调整', exact: true })).toBeVisible()
-  await expect(drawer.getByRole('button', { name: '买入' })).toHaveCount(0)
+  await expect(drawer.getByRole('button', { name: '买入' })).toBeVisible()
+  await expect(drawer.getByRole('button', { name: '卖出' })).toBeVisible()
   await drawer.getByRole('button', { name: '净值走势' }).click()
   await expect(drawer.getByRole('img', { name: '单位净值走势' })).toBeVisible()
   const slider = drawer.getByRole('slider', { name: '逐日查看单位净值' })

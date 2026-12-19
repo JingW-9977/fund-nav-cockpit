@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { api } from '../api/client'
-import { feePercent, feeRateConversion } from '../format'
+import { feePercent, feeRateConversion, isMutualFund } from '../format'
 import Modal from './Modal'
 import { bjtToday, defaultCutoffMode, type CutoffMode, type FindWorkdayResp } from './tradeCutoff'
 import {
@@ -35,7 +35,7 @@ interface BuyFeeResp {
   fee_rate: string
   source_rate: string | null
   discount: string
-  basis: 'cmb_discount' | 'fallback'
+  basis: 'cmb_discount' | 'fallback' | 'previous_trade' | 'channel'
 }
 
 const FEE_TEXT = /^\d+(\.\d+)?$/
@@ -52,6 +52,7 @@ function feeHint(state: 'loading' | 'ready' | 'failed', info: BuyFeeResp | null)
 export default function BuyModal({ code, name, onClose, onDone }: Props) {
   // a11y(v1.6.28 #10):label↔input 显式关联(htmlFor/id),读屏点 label 聚焦对应输入框。
   const uid = useId()
+  const mutual = isMutualFund(code)
   // v1.8.5:默认即时模式(行为/文案与历史一致);切到待结算只填金额。
   const [mode, setMode] = useState<BuyMode>('immediate')
   const [shares, setShares] = useState('')
@@ -89,7 +90,7 @@ export default function BuyModal({ code, name, onClose, onDone }: Props) {
         }
         setFeeDefault(r)
         setFeeDefaultState('ready')
-        if (!feeTouchedRef.current) setFeeRate(r.fee_rate)
+        if (!feeTouchedRef.current && !mutual) setFeeRate(r.fee_rate)
       })
       .catch(() => {
         if (!cancelled) setFeeDefaultState('failed')
@@ -98,7 +99,7 @@ export default function BuyModal({ code, name, onClose, onDone }: Props) {
       cancelled = true
       controller.abort()
     }
-  }, [code])
+  }, [code, mutual])
 
   // 进入待结算或切换时段 → 按服务端交易日历算成交日(15:00 前 = 今天起最近交易日，15:00 后 = 下一交易日)。
   // 切换后旧日期立即作废，避免在新结果返回前把上一时段的日期提交出去。
@@ -112,7 +113,7 @@ export default function BuyModal({ code, name, onClose, onDone }: Props) {
     setCutoffFallback(false)
     setPendingDateState('resolving')
     const delta = cutoffMode === 'before15' ? 0 : 1
-    api.get<FindWorkdayResp>(`/api/calendar/find-workday?from=${bjtToday()}&delta=${delta}`, { signal: controller.signal })
+    api.get<FindWorkdayResp>(`/api/calendar/find-workday?from=${bjtToday()}&delta=${delta}${mutual ? '&mutual=true' : ''}`, { signal: controller.signal })
       .then((r) => {
         if (cancelled || manualDateRef.current) return
         if (!/^\d{4}-\d{2}-\d{2}$/.test(r.date)) throw new Error('invalid workday response')
@@ -128,10 +129,14 @@ export default function BuyModal({ code, name, onClose, onDone }: Props) {
       controller.abort()
       if (resolveRef.current === controller) resolveRef.current = null
     }
-  }, [mode, cutoffMode])
+  }, [mode, cutoffMode, mutual])
 
   const submit = useCallback(async () => {
     const isPending = mode === 'pending'
+    if (mutual && (!date || !feeRate.trim())) {
+      setError('互认买入按渠道回单填写成交日期和申购费率，免手续费填 0')
+      return
+    }
     if (feeRate) {
       const fN = Number(feeRate)
       if (!Number.isFinite(fN) || fN < 0 || fN >= 1) {
@@ -226,7 +231,7 @@ export default function BuyModal({ code, name, onClose, onDone }: Props) {
     } finally {
       setSubmitting(false)
     }
-  }, [code, name, mode, shares, nav, amount, date, feeRate, onDone, pendingDateState, cutoffMode, requestKey])
+  }, [code, name, mode, shares, nav, amount, date, feeRate, onDone, pendingDateState, cutoffMode, requestKey, mutual])
 
   return (
     <Modal
@@ -244,6 +249,7 @@ export default function BuyModal({ code, name, onClose, onDone }: Props) {
         </>
       }
     >
+      {mutual && <div className="form-note">按销售渠道回单记账。成交日参考内地和香港共同交易日，渠道截止时间、开放状态和实际日期以回单为准。净值未公布时选待结算。</div>}
       {/* v1.8.5:买入模式切换 —— 即时(份额+净值)/ 待结算(只填金额) */}
       <div className="form-row">
         <label className="form-label">买入方式</label>
@@ -272,7 +278,7 @@ export default function BuyModal({ code, name, onClose, onDone }: Props) {
           </div>
           <div className="form-row">
             <label className="form-label" htmlFor={`${uid}-nav`}>买入净值</label>
-            <input id={`${uid}-nav`} className="input" type="number" step="0.0001" min="0" value={nav} onChange={(e) => setNav(e.target.value)} placeholder="确认净值" inputMode="decimal" />
+            <input id={`${uid}-nav`} className="input" type="number" step={mutual ? 'any' : '0.0001'} min="0" value={nav} onChange={(e) => setNav(e.target.value)} placeholder="确认净值" inputMode="decimal" />
           </div>
         </>
       ) : (
@@ -290,14 +296,14 @@ export default function BuyModal({ code, name, onClose, onDone }: Props) {
                 aria-checked={cutoffMode === 'before15'}
                 className={cutoffMode === 'before15' ? 'frac-chip on' : 'frac-chip'}
                 onClick={() => { setCutoffMode('before15'); setError(null) }}
-              >15:00 前</button>
+              >{mutual ? '渠道截止前' : '15:00 前'}</button>
               <button
                 type="button"
                 role="radio"
                 aria-checked={cutoffMode === 'after15'}
                 className={cutoffMode === 'after15' ? 'frac-chip on' : 'frac-chip'}
                 onClick={() => { setCutoffMode('after15'); setError(null) }}
-              >15:00 后</button>
+              >{mutual ? '渠道截止后' : '15:00 后'}</button>
             </div>
             <div
               className={`form-hint${pendingDateState === 'auto_failed' || (pendingDateState === 'manual' && !date) ? ' form-error' : ' muted'}`}
@@ -317,7 +323,7 @@ export default function BuyModal({ code, name, onClose, onDone }: Props) {
       )}
       <div className="form-grid">
         <div className="form-row">
-          <label className="form-label" htmlFor={`${uid}-date`}>{mode === 'pending' ? '成交日期' : '日期(可选)'}</label>
+          <label className="form-label" htmlFor={`${uid}-date`}>{mode === 'pending' || mutual ? '成交日期' : '日期(可选)'}</label>
           <input id={`${uid}-date`} className="input" type="date" value={date}
             onChange={(e) => {
               setDate(e.target.value)
@@ -329,12 +335,19 @@ export default function BuyModal({ code, name, onClose, onDone }: Props) {
             }} />
         </div>
         <div className="form-row">
-          <label className="form-label" htmlFor={`${uid}-fee`}>申购费率(可选)</label>
+          <label className="form-label" htmlFor={`${uid}-fee`}>{mutual ? '申购费率' : '申购费率(可选)'}</label>
           <input id={`${uid}-fee`} className="input" type="number" step="0.0001" min="0" max="1" value={feeRate}
             onChange={(e) => { feeTouchedRef.current = true; feeEditedRef.current = true; setFeeRate(e.target.value) }}
             placeholder="如 0.0015" inputMode="decimal" aria-describedby={`${uid}-fee-conv ${uid}-fee-hint`} />
           <div id={`${uid}-fee-conv`} className="form-hint fee-convert" aria-live="polite">{feeRateConversion(feeRate, '0.0015')}</div>
-          <div id={`${uid}-fee-hint`} className="form-hint muted">{feeHint(feeDefaultState, feeDefault)}</div>
+          <div id={`${uid}-fee-hint`} className="form-hint muted">{mutual
+            ? <>按渠道填写，免手续费填 0。{feeDefault?.basis === 'previous_trade' &&
+              <button type="button" className="link" onClick={() => {
+                feeTouchedRef.current = true
+                feeEditedRef.current = true
+                setFeeRate(feeDefault.fee_rate)
+              }}>采用上次同份额费率 {feePercent(feeDefault.fee_rate)}</button>}</>
+            : feeHint(feeDefaultState, feeDefault)}</div>
         </div>
       </div>
       {error ? <div className="form-error">{error}</div> : null}

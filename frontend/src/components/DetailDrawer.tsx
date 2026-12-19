@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { CostReview, Position, ValuationFund } from '../api/types'
 import NavChart from './NavChart'
 import HoldingsPanel from './HoldingsPanel'
+import MutualFacts from './detail-drawer/MutualFacts'
 import EstimateDecisionSection from './detail-drawer/EstimateDecisionSection'
 import DailyPnlPanel from './detail-drawer/DailyPnlPanel'
 import DrawerActions from './detail-drawer/DrawerActions'
@@ -52,7 +53,7 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
   const mutual = !!fund && isMutualFund(fund.code)
   // 只有单位净值、或参照指数尚未核实的互认份额没有盘中估值；其余互认份额的估值与误差和普通基金同样展示。
   const unestimated = !!fund && isDailyExcluded(fund)
-  const preferredTab = mutual && initialTab === 'hold' ? 'chart' : initialTab
+  const preferredTab = initialTab
   const [dtab, setDtab] = useState<DrawerTab>(() => (preferredTab === 'auto' ? (position ? 'mine' : 'chart') : preferredTab))
   // v1.6.37-C4:lazy mount + 保留 —— 已点过的 tab 不 unmount,只 display 切换,
   // 切回 instant 不闪。原方案每次切 tab 都 unmount/remount,NavChart useEffect 入口
@@ -160,6 +161,7 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
 
         {!holdingUnavailable ? (
         <div className="drawer-scroll">
+        {mutual ? <MutualFacts fund={fund} /> : null}
         {costReview ? <div className="form-error" role="status">
           {costReview.deferred.length ? `定投记账待核对 · ${costReview.deferred.join('、')}。后续记账暂缓，不影响渠道扣款。` : null}
           {costReview.late.length ? `${costReview.late.join('、')} 的买入已入账。相关卖出收益和剩余持仓成本待核对，受影响的卖出已在交易记录里标出。` : null}
@@ -169,7 +171,7 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
         <div className="dt-tabs">
           <button className={dtab === 'mine' ? 'dt-tab on' : 'dt-tab'} aria-pressed={dtab === 'mine'} onClick={() => setDtab('mine')}>我的收益</button>
           <button className={dtab === 'chart' ? 'dt-tab on' : 'dt-tab'} aria-pressed={dtab === 'chart'} onClick={() => setDtab('chart')}>{mutual ? '净值走势' : '业绩走势'}</button>
-          {!mutual && <button className={dtab === 'hold' ? 'dt-tab on' : 'dt-tab'} aria-pressed={dtab === 'hold'} onClick={() => setDtab('hold')}>前十重仓</button>}
+          <button className={dtab === 'hold' ? 'dt-tab on' : 'dt-tab'} aria-pressed={dtab === 'hold'} onClick={() => setDtab('hold')}>前十重仓</button>
         </div>
         {/* v1.6.18:tab 面板包 ErrorBoundary —— NavChart / 重仓 / 收益任一渲染崩了只换
             该面板的降级 UI,不拖垮整页。ErrorBoundary 自带「重试」按钮(用户主动 reset)。
@@ -187,7 +189,7 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
           {mountedTabs.has('chart') ? (
             <div style={{ display: dtab === 'chart' ? undefined : 'none' }}>
               <ErrorBoundary label="详情内容">
-                <NavChart code={fund.code} showTable active={dtab === 'chart'} officialNavRevision={fund.actual ? [fund.actual.date, fund.actual.nav, fund.actual.rate, fund.actual.ljjz].join(':') : null} />
+                <NavChart key={mutual ? historyVersion : 0} code={fund.code} showTable active={dtab === 'chart'} officialNavRevision={fund.actual ? [fund.actual.date, fund.actual.nav, fund.actual.rate, fund.actual.ljjz].join(':') : null} />
               </ErrorBoundary>
             </div>
           ) : null}

@@ -1027,6 +1027,23 @@ describe('PortfolioReturnsChart', () => {
     expect(chart.querySelector('.returns-tooltip strong')?.textContent).toBe('2026-08-29')
   })
 
+  it('互认份额的含息依据中断时单独解释，不误称为交易流水需要推断', async () => {
+    mockPayloads((scope) => {
+      const next = payload(scope)
+      next.quality.degraded_codes = ['968998']
+      next.quality.degraded_reasons = { '968998': 'mutual_return_unverified' }
+      next.range.period_complete = false
+      return next
+    })
+    render(<PortfolioReturnsChart />)
+    const overview = await screen.findByTestId('portfolio-returns-chart')
+    await waitFor(() => expect(within(overview).getByText('+2.31%')).toBeTruthy())
+    const chart = openDetails()
+    fireEvent.click(within(chart).getByRole('button', { name: /数据说明/ }))
+    expect(within(chart).getByText(/累计收益会在缺口处中断/)).toBeTruthy()
+    expect(within(chart).queryByText(/交易流水或公司行动需要推断/)).toBeNull()
+  })
+
   it('官净抓取失败与跨日预估都显式提示，不静默伪装精确', async () => {
     mockPayloads((scope) => {
       const next = payload(scope)

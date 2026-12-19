@@ -317,8 +317,9 @@ export default function SetPositionModal({ code, name, position: livePosition, c
     api.get<NavHistoryPayload>(`/api/funds/${encodeURIComponent(code)}/nav-history?days=30`)
       .then((payload) => {
         if (!alive) return
-        const last = payload?.nav_list?.[payload.nav_list.length - 1]
-        if (last && Number.isFinite(last.nav) && last.nav > 0 && !(payload.nav_only && payload.history_refresh_failed)) {
+        const points = payload?.raw_nav_list ?? payload?.nav_list
+        const last = points?.[points.length - 1]
+        if (last && Number.isFinite(last.nav) && last.nav > 0 && !((mutual || payload.nav_only) && payload.history_refresh_failed)) {
           setOfficial({ nav: expandExponent(String(last.nav)), date: last.date })
           setNavState('ok')
         } else {
@@ -327,7 +328,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
       })
       .catch(() => { if (alive) setNavState('error') })
     return () => { alive = false }
-  }, [code, hasKnownNav])
+  }, [code, hasKnownNav, mutual])
 
   // 对照表的持有金额与「金额 + 收益」回填用官方净值;净值没取到时退回持仓行自带的官净。
   const navText = official?.nav ?? decimalText(position?.nav)
@@ -350,6 +351,9 @@ export default function SetPositionModal({ code, name, position: livePosition, c
   // 已收现金分红只在录入 / 调整的「份额 + 成本价」里填(新加入的基金走 POST,没有持有期分红)。
   const showDividend = !create && mode === 'unit'
   const [confirmedDay, setConfirmedDay] = useState('')
+  const [cashOnly, setCashOnly] = useState(false)
+  // 单独核实渠道实收时保持原始投入，调整余额则沿用原有的摊薄成本输入。
+  const receiptOnly = mutual && showDividend && !!current && !review && cashOnly
 
   const [fundName, setFundName] = useState('')
   // 调整时首次买入日期默认收起(不改就沿用原日期);新录入直接展开。
@@ -388,7 +392,8 @@ export default function SetPositionModal({ code, name, position: livePosition, c
     // 动了任一项时，已收分红按计入的合计(已存值 + 截至日后官方记录)截至今天重存 ——
     // 回填的摊薄成本 / 收益都已扣掉这部分，仍按旧截至日存会让后端把截至日后的分红再加一次(Review R1 P1)。
     const countedDividend = current?.counted ?? null
-    const countedAsOf = current?.countedAsOf ?? null
+    // 自动续算只证明期间无分红，不替用户移动实收确认日。
+    const countedAsOf = (mutual ? current?.storedAsOf : current?.countedAsOf) ?? null
     if (mode === 'value') {
       if (!valueText.trim()) return null
       if (pendingProfit && !profitText.trim()) {
@@ -417,6 +422,10 @@ export default function SetPositionModal({ code, name, position: livePosition, c
       if (!parsed) return { error: '已收现金分红需为 ≥ 0 的数字,没有可留空' }
       dividend = formatDecimal(parsed)
     }
+    if (receiptOnly && current) {
+      if (!official?.date || dividend === null) return { error: '核对收款需要实收合计和官方净值日' }
+      return { target: { shares: current.shares, totalCost: current.totalCost, dividend, dividendAsOf: official.date } }
+    }
     if (current && kept && sameEntry(unitText, current.unitText, true)) {
       // 成本价没动(含只改写法):按原始单位成本(摊薄成本 ÷ 份额,不取 4 位)换算;份额也没动就是原值。
       const sharesSame = sameEntry(sharesText, current.sharesText)
@@ -436,7 +445,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
     }
     const result = convertUnitCost(sharesText, unitText, dividend)
     return 'error' in result ? result : { target: { ...result, dividend, dividendAsOf } }
-  }, [mode, current, official, navState, sharesText, unitText, valueText, profitText, dividendText, mutual, confirmedDay, pendingProfit])
+  }, [mode, current, official, navState, sharesText, unitText, valueText, profitText, dividendText, mutual, confirmedDay, pendingProfit, receiptOnly])
 
   const target = resolved && 'target' in resolved ? resolved.target : null
   const prevDividend = current?.dividend ?? null
@@ -473,9 +482,9 @@ export default function SetPositionModal({ code, name, position: livePosition, c
     if (!shares) return null
     return {
       shares, total_cost: current?.totalCost ?? null,
-      ...(current?.dividend != null ? { cash_dividend: current.dividend, cash_dividend_date: current.storedAsOf } : {}),
+      ...(current?.dividend != null || mutual ? { cash_dividend: current?.dividend ?? null, cash_dividend_date: current?.storedAsOf ?? null } : {}),
     }
-  }, [position, current, hasPosition])
+  }, [position, current, hasPosition, mutual])
   const submit = useCallback(async () => {
     if (submitting || clearing) return
     if (!expected) { setError('持仓份额无法核对，刷新后再试'); return }
@@ -486,11 +495,11 @@ export default function SetPositionModal({ code, name, position: livePosition, c
       return
     }
     if ('error' in resolved) { setError(resolved.error); return }
-    const createdResult = resolveCreated(dateOpen, dateMode, date, days)
+    const createdResult = resolveCreated(dateOpen && !receiptOnly, dateMode, date, days)
     if (createdResult.error) { setError(createdResult.error); return }
     const created = createdResult.created
     // 调整时什么都没改:直接关闭,不发请求、不报「已更新」。
-    if (unchanged && !created && !review) { onClose(); return }
+    if (unchanged && (!created || receiptOnly) && !review) { onClose(); return }
     const { shares: sharesValue, totalCost: totalCostValue } = resolved.target
     setSubmitting(true)
     setError(null)
@@ -517,7 +526,8 @@ export default function SetPositionModal({ code, name, position: livePosition, c
           : { cash_dividend: dividendValue === null ? {} : { amount: dividendValue, date: dividendAsOf ?? bjtDateDaysAgo(0) } }
         const expectedBody = { expected, ...(review ? { cost_review_revision: review.revision } : {}) }
         // 只核对不改数字时，不把显示精度写回持仓。
-        await api.put(`/api/funds/${code}`, unchanged && !created ? expectedBody
+        await api.put(`/api/funds/${code}`, receiptOnly ? { ...dividendBody, ...expectedBody }
+          : unchanged && !created ? expectedBody
           : { shares: sharesValue, total_cost: totalCostValue, created, ...dividendBody, ...expectedBody })
         onDone(`✓ 已更新持仓 ${name}`)
       }
@@ -532,7 +542,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
     } finally {
       setSubmitting(false)
     }
-  }, [code, name, fundName, displayName, create, group, review, checked, mode, resolved, unchanged, dividendChanged, dateOpen, dateMode, date, days, onClose, onDone, basisPending, expected, submitting, clearing])
+  }, [code, name, fundName, displayName, create, group, review, checked, mode, resolved, receiptOnly, unchanged, dividendChanged, dateOpen, dateMode, date, days, onClose, onDone, basisPending, expected, submitting, clearing])
 
   const doClear = useCallback(async () => {
     if (!hasPosition || basisPending || submitting || clearing) return
@@ -694,21 +704,25 @@ export default function SetPositionModal({ code, name, position: livePosition, c
         <div className="form-grid">
           <div className="form-row">
             <label className="form-label" htmlFor={`${uid}-shares`}>持仓份额</label>
-            <input id={`${uid}-shares`} className="input" value={sharesText} onChange={(e) => setSharesInput(e.target.value)} placeholder="如 10000" inputMode="decimal" autoFocus />
+            <input id={`${uid}-shares`} disabled={receiptOnly} className="input" value={sharesText} onChange={(e) => setSharesInput(e.target.value)} placeholder="如 10000" inputMode="decimal" autoFocus />
           </div>
           <div className="form-row">
             <label className="form-label" htmlFor={`${uid}-unit`}>成本价(元/份)</label>
-            <input id={`${uid}-unit`} className="input" value={unitText} onChange={(e) => setUnitInput(e.target.value)} placeholder="如 1.2345" inputMode="decimal" />
+            <input id={`${uid}-unit`} disabled={receiptOnly} className="input" value={unitText} onChange={(e) => setUnitInput(e.target.value)} placeholder="如 1.2345" inputMode="decimal" />
           </div>
         </div>
       )}
       {showDividend ? (
         <div className="form-row">
+          {mutual && current && !review ? <label className="form-label form-label-check">
+            <input type="checkbox" checked={cashOnly} onChange={e => setCashOnly(e.target.checked)} />
+            只核对分红，保持份额、原始投入和建仓日不变
+          </label> : null}
           <label className="form-label" htmlFor={`${uid}-dividend`}>已收现金分红(元)</label>
           <input id={`${uid}-dividend`} className="input" value={dividendText} onChange={(e) => setDividendInput(e.target.value)} placeholder={mutual ? "没有填 0，待核对留空" : "没有可留空"} inputMode="decimal" />
           {mutual ? <>
-            <div className="form-note">填写截至{official?.date ?? '官方净值日'}的实收现金分红合计，确认没有分红时填 0。已除息但尚未到账时，先不要确认，等到账后再核对。成本价填渠道摊薄成本价。</div>
-            {official?.date && current?.dividend != null && current.storedAsOf !== official.date &&
+            <div className="form-note">填写截至{official?.date ?? '官方净值日'}的实收现金分红合计，确认没有分红时填 0。连续核实无分红时会自动续算。已除息未到账时等到账后再核对，金额按税后实际收到的合计填写。{!receiptOnly && '成本价填渠道摊薄成本价。'}</div>
+            {!receiptOnly && official?.date && current?.dividend != null && current.storedAsOf !== official.date &&
               sameEntry(dividendText, current.dividendText) ? (
                 <label className="form-label form-label-check">
                   <input type="checkbox" checked={confirmedDay === official.date}
@@ -731,7 +745,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
         </div>
       ) : null}
       {pendingSells > 0 ? <div className="form-note">{pendingSells} 笔卖出待确认，份额已先扣除</div> : null}
-      <div className="form-row">
+      {!receiptOnly && <div className="form-row">
         <div className="form-label-row">
           {dateOpen
             ? <label className="form-label" htmlFor={`${uid}-date`}>首次买入日期</label>
@@ -757,7 +771,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
             : !dateOpen && position?.holding_days != null ? `已持有 ${position.holding_days} 天，不改就沿用`
               : '留空沿用原日期'}
         </div>
-      </div>
+      </div>}
       {error ? <div className="form-error" role="alert">{error}</div> : null}
       {!create && hasPosition ? (
         <div className="form-danger">

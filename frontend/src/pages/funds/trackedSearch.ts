@@ -15,6 +15,7 @@ export function positionsForDisplay(
       pnl_rate: null, pnl_method: 'unavailable', est_rate: null, holding_days: null,
       is_today_real: null, tags: null, weight_pct: null,
       pending: !!(meta.pending_buy_count || meta.pending_sell_count),
+      mutual_unchecked_count: meta.mutual_unchecked_count,
       pending_buy_count: meta.pending_buy_count, pending_buy_amount: rebuilding ? null : meta.pending_buy_amount,
       pending_sell_count: meta.pending_sell_count,
       failed_pending_count: meta.failed_pending_count,
@@ -42,6 +43,7 @@ export function buildTrackedSearchRows(
       pnl_amount: null,
       daily_pnl_error: null,
       pending_buy_count: meta.pending_buy_count ?? 0,
+      mutual_unchecked_count: meta.mutual_unchecked_count,
     })
   }
   return tracked

@@ -56,6 +56,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
   const statusFacts = previewStatusFacts(position)
   const briefStatus = [modelConf === 'low' ? '模型低可信' : null, statusFacts].filter(Boolean).join(' · ')
   // 已收分红会让持有收益与「市值减成本」不同，正常计入时也显示，不必进入编辑页核对。
+  const cash = position.mutual_cash
   const hasDividend = position.pnl_method === 'recorded_dividend'
   const methodHint = hasDividend || position.pnl_fallback_reason ? holdingPnlMethodHint(position, mm) : null
   // 入账逐只:金额原样取后端行级值(零份额「今日已卖」行也按后端给的值),null/缺字段不显示。
@@ -88,6 +89,18 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
         </div>}
       </div>
 
+      {cash && <div className="myret-explain">
+        {cash.status === 'receipt_pending' && <p className="form-note">已核实除息，到账后在调整持仓中核对实收合计。公告金额不自动入账为实收。</p>}
+        {cash.status === 'verified_no_payout' && <Row label="分红核对">无新增分红，已续算至 {cash.checked_through}</Row>}
+        {cash.last_ex_date && <Row label="最近核实除息日">{cash.last_ex_date}</Row>}
+        {cash.announcement && <>
+          <Row label="该次每份分红">{cash.announcement.per_unit} 元</Row>
+          <Row label="权益登记日">{cash.announcement.registered ?? '未披露'}</Row>
+          <Row label="公告发放日">{cash.announcement.issued ?? '未披露'}（以实际到账为准）</Row>
+        </>}
+        {cash.gross != null && cash.last_ex_date && <Row label="剩余份额公告合计">{mm(fmtMoney(cash.gross))} 元</Row>}
+        {cash.difference != null && cash.last_ex_date && <Row label="实收减公告">{mm(fmtMoney(cash.difference))} 元（差额未另计）</Row>}
+      </div>}
       {methodHint ? (
         <div className="myret-notice">
           <p className="myret-notice-line" data-testid="holding-pnl-method">{methodHint}</p>
@@ -102,12 +115,14 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
         if (position.booking_preview) {
           const b = position.booking_preview
           return <div className="myret-explain">
-            <Row label="对应净值日">{b.nav_dates.length ? b.nav_dates.map(fmtMD).join('、') : b.kind === 'closed' ? meta.label : '待确定'}</Row>
+            <Row label="对应净值日">{b.nav_dates.length ? b.nav_dates.map(fmtMD).join('、') : b.kind === 'closed' ? meta.label : b.target_nav_date ? fmtMD(b.target_nav_date) : '待确定'}</Row>
             <Row label="更新节奏">{b.policy.status === 'identified'
               ? b.policy.lag === 0 ? '通常当天更新' : '通常 T+' + b.policy.lag + ' 更新'
               : b.policy.status === 'unstable' ? '更新时间不稳定' : '自动识别中'}
               {disclosureBasisText(b.policy) ? ' · ' + disclosureBasisText(b.policy) : ''}</Row>
-            {!b.complete ? <Row label="状态">待确认，金额仅含已有部分</Row> : null}
+            {!b.complete ? <Row label="状态">{b.reason === 'official_pending' ? '官方涨跌待核实' :
+              b.reason === 'target_estimate_missing' ? '对应净值日缺少完整估值' :
+              b.reason === 'calendar_unavailable' ? '交易日历未覆盖' : '待确认，金额仅含已有部分'}</Row> : null}
           </div>
         }
         const ex = explainDailyPnl(position)

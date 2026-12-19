@@ -11,7 +11,7 @@ import type {
 import { bjtYear } from '../businessDate'
 import Modal from './Modal'
 import { maskMoney, useMask } from './MaskContext'
-import { dirClass, fmtMD } from '../format'
+import { dirClass, fmtMD, isMutualFund } from '../format'
 import { LOAD_TIMEOUT_MS } from '../pages/funds/constants'
 import { signed } from '../pages/funds/utils'
 
@@ -106,7 +106,9 @@ function monthDetails(month: MonthlyEarningsMonth, limit = Infinity): string[] {
   const parts: string[] = []
   if (month.missing_dates.length) {
     const funds = month.missing_codes.length ? `（${month.missing_codes.join('、')}）` : ''
-    parts.push(`缺少官方净值：${datesText(month.missing_dates, limit)}${funds}，合计只含已确认部分`)
+    parts.push(month.missing_codes.some(isMutualFund)
+      ? `${datesText(month.missing_dates, limit)}${funds}的净值或分红依据不足，合计只含已确认部分`
+      : `缺少官方净值：${datesText(month.missing_dates, limit)}${funds}，合计只含已确认部分`)
   }
   if (month.pending_dates.length) parts.push(`尚未公布：${datesText(month.pending_dates, limit)}`)
   if (month.approximate) parts.push(`近似收益涉及：${month.approximate_codes.join('、')}`)

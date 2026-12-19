@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, api } from '../api/client'
 import type { Holding, HoldingsPayload } from '../api/types'
-import { dirClass, fmtMD, fmtNum, fmtPct } from '../format'
+import { dirClass, fmtMD, fmtNum, fmtPct, isMutualFund } from '../format'
 import { formatDateSpan } from '../pages/funds/utils'
 import { describeHoldingsDisclosure } from './holdingsDisclosure'
 import { SkeletonRows } from './Skeleton'
@@ -85,31 +85,35 @@ export default function HoldingsPanel({ code, active = true }: { code: string; a
   const quoted = holdings.filter((h) => h.change_today != null && h.quote_date)
   const quoteDate = formatDateSpan(quoted.map((h) => h.quote_date))
   const missingQuotes = holdings.length - quoted.length
+  const mutual = isMutualFund(code)
 
   return (
     <>
       {failure}
       <div className="holdings-asof">
-        <span>重仓报告期 {payload.report_date ?? '未提供'}</span>
+        <span>{mutual ? '月度重仓报告期' : '重仓报告期'} {payload.report_date ?? '未提供'}</span>
         {quoteDate ? <span>有报价行情日期 {quoteDate}</span> : null}
         {missingQuotes > 0 ? <span>{missingQuotes} 只无当前行情</span> : null}
       </div>
       {/* 有行但不满十(FOF 常见)或解析丢行时,把原因讲清楚,别让用户以为数据坏了 */}
       {disclosure.note ? <p className="holdings-note">{disclosure.note}</p> : null}
+      {mutual && holdings.some(h => !h.code) ? (
+        <p className="holdings-note">月报按持仓名称披露。缺少证券代码或交易所时，无法核对行情与上期变动。</p>
+      ) : null}
       <table className="cand-table holdings-table">
       <thead>
-        <tr><th>股票</th><th>占净值</th><th>行情涨跌幅</th></tr>
+        <tr><th>{mutual ? '持仓名称' : '股票'}</th><th>占净值</th><th>行情涨跌幅</th></tr>
       </thead>
       <tbody>
-        {holdings.map((h) => (
-          <tr key={h.code}>
+        {holdings.map((h, index) => (
+          <tr key={h.code || h.name + '-' + index}>
             <td>
               <div className="stk-name">
                 {h.name}
                 {h.change_type === '增持' ? <span className="tag tag-add" title={`较上期变动 ${fmtNum(h.change, 2)} 个百分点`}>较上期增持</span> : null}
                 {h.change_type === '减持' ? <span className="tag tag-cut" title={`较上期变动 ${fmtNum(h.change, 2)} 个百分点`}>较上期减持</span> : null}
               </div>
-              <div className="stk-sub">{h.code}{h.industry ? ` · ${h.industry}` : ''}{h.quote_date && h.change_today != null ? ` · 行情 ${fmtMD(h.quote_date)}` : ' · 无当前行情'}</div>
+              <div className="stk-sub">{h.code || '代码未披露'}{h.industry ? ` · ${h.industry}` : ''}{h.quote_date && h.change_today != null ? ` · 行情 ${fmtMD(h.quote_date)}` : ' · 无当前行情'}</div>
             </td>
             <td>{fmtNum(h.position_pct, 2)}%</td>
             <td className={dirClass(h.change_today)} title={h.quote_date ? `行情日期 ${h.quote_date}` : '无行情日期'}>{h.change_today == null ? '—' : fmtPct(h.change_today)}</td>

@@ -27,6 +27,26 @@ describe('入账日预览汇总展示', () => {
 
 
 
+it('互认预览的待核日可见，区分公告日期和实际到账', () => {
+  const position: Position = {
+    code: '968996', name: '示例分派', shares: 100, cost: 1, nav: 1, market_val: 100, total_cost: 100,
+    pnl_rate: 0, est_rate: 0, holding_days: 10, is_today_real: false, pending: false, tags: null,
+    weight_pct: 100, daily_ready: true, nav_only: false,
+    mutual_cash: { checked_through: '2026-06-30', nav_date: '2026-07-02', gross: 1.2, difference: null,
+      last_ex_date: '2026-06-30', status: 'receipt_pending',
+      announcement: { registered: '2026-06-29', issued: '2026-07-02', per_unit: '0.012' } },
+    booking_preview: { amount: null, date: '2026-07-03', target_nav_date: '2026-07-02', nav_dates: [],
+      complete: false, kind: 'missing', reason: 'official_pending',
+      policy: { lag: 1, status: 'identified', sample_count: 5 } },
+  }
+  render(<DailyPnlPanel position={position} />)
+  expect(screen.getByText('07-02')).toBeTruthy()
+  expect(screen.getByText('官方涨跌待核实')).toBeTruthy()
+  expect(screen.getByText(/已核实除息/)).toBeTruthy()
+  expect(screen.getByText(/以实际到账为准/)).toBeTruthy()
+  expect(screen.queryByText('无新入账')).toBeNull()
+})
+
 it('详情对已在过去入账的目标明确显示无新入账，不挂旧日期', () => {
   const position: Position = { code: '998210', name: '测试基金', shares: 100, cost: 1, nav: 1,
     market_val: 100, total_cost: 100, pnl_rate: 0, est_rate: 0, holding_days: 10,

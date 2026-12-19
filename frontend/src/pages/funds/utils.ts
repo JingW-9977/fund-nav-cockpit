@@ -548,9 +548,9 @@ export function fallbackRow(p: Pick<Position, 'code' | 'name' | 'market_val' | '
 export const signed = (v: number | null): string => (v === null ? '—' : (v > 0 ? '+' : '') + fmtMoney(v))
 
 /** v1.15.3(11-10 审查 P2):删除基金会一并移除的在途 / 待处理。持仓行优先，没有持仓行(零份额)取 watchlist。 */
-export interface PendingDeleteInfo { buyCount: number; buyAmount: number | null; sellCount: number; failedCount: number }
+export interface PendingDeleteInfo { uncheckedCount?: number; buyCount: number; buyAmount: number | null; sellCount: number; failedCount: number }
 
-type PendingSource = { pending_buy_count?: number; pending_buy_amount?: unknown; pending_sell_count?: number; failed_pending_count?: number }
+type PendingSource = { mutual_unchecked_count?: number; pending_buy_count?: number; pending_buy_amount?: unknown; pending_sell_count?: number; failed_pending_count?: number }
 
 export function pendingDeleteInfo(pos: PendingSource | undefined | null, meta?: PendingSource | null): PendingDeleteInfo | null {
   const src = pos ?? meta ?? null
@@ -558,12 +558,14 @@ export function pendingDeleteInfo(pos: PendingSource | undefined | null, meta?: 
   const buyAmount = toNum(src?.pending_buy_amount ?? meta?.pending_buy_amount)
   const sellCount = src?.pending_sell_count ?? meta?.pending_sell_count ?? 0
   const failedCount = src?.failed_pending_count ?? meta?.failed_pending_count ?? 0
-  if (buyCount <= 0 && sellCount <= 0 && failedCount <= 0) return null
-  return { buyCount, buyAmount: buyAmount !== null && buyAmount > 0 ? buyAmount : null, sellCount, failedCount }
+  const uncheckedCount = src?.mutual_unchecked_count ?? meta?.mutual_unchecked_count ?? 0
+  if (buyCount <= 0 && sellCount <= 0 && failedCount <= 0 && uncheckedCount <= 0) return null
+  return { ...(uncheckedCount ? { uncheckedCount } : {}), buyCount, buyAmount: buyAmount !== null && buyAmount > 0 ? buyAmount : null, sellCount, failedCount }
 }
 
 function pendingParts(info: PendingDeleteInfo, mask: boolean): string {
   const parts: string[] = []
+  if (info.uncheckedCount) parts.push(`待核对扣款的互认定投 ${info.uncheckedCount} 笔`)
   if (info.buyCount > 0) parts.push(`在途申购 ${info.buyCount} 笔${!mask && info.buyAmount !== null ? `(约 ${fmtMoney(info.buyAmount)} 元)` : ''}`)
   if (info.sellCount > 0) parts.push(`在途赎回 ${info.sellCount} 笔`)
   if (info.failedCount > 0) parts.push(`结算失败待处理 ${info.failedCount} 笔`)
@@ -587,6 +589,7 @@ export function bulkPendingNote(entries: Array<[string, PendingDeleteInfo | null
   const hit = entries.filter((e): e is [string, PendingDeleteInfo] => e[1] !== null)
   if (hit.length === 0) return ''
   const total = hit.reduce<PendingDeleteInfo>((acc, [, info]) => ({
+    uncheckedCount: (acc.uncheckedCount ?? 0) + (info.uncheckedCount ?? 0),
     buyCount: acc.buyCount + info.buyCount,
     buyAmount: info.buyAmount === null ? acc.buyAmount : (acc.buyAmount ?? 0) + info.buyAmount,
     sellCount: acc.sellCount + info.sellCount,

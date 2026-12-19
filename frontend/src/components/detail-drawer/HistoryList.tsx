@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, api } from '../../api/client'
-import { dirClass, fmtDate, fmtNav, fmtNum, fmtSignedNum, isMutualFund, toNum } from '../../format'
+import { dirClass, fmtDate, fmtNav, fmtNum, fmtSignedNum, feePercent, isMutualFund, toNum } from '../../format'
 import { maskMoney, useMask } from '../MaskContext'
 import { useAuth } from '../AuthContext'
 import { useConfirmDialog } from '../useConfirmDialog'
@@ -42,6 +42,7 @@ interface HistoryItem {
   pnl?: number | string | null
   fee_rate?: number | string | null
   pending?: boolean
+  mutual_legacy?: boolean
   // v1.8.5:待结算买入透出申购金额(份额/净值此刻未知 → 用金额展示「⏳ 待结算买入 ¥X」)
   amount?: number | string | null
   /** 待结算卖出的预估成本，仅作金额级参考，不冒充最终赎回款。 */
@@ -78,7 +79,7 @@ export default function HistoryList({
   const mask = useMask()
   const mm = maskMoney(mask)
   const mutual = isMutualFund(code)
-  const canWrite = useAuth().canWrite && !mutual
+  const canWrite = useAuth().canWrite
   const { confirm, dialog } = useConfirmDialog()
   const [dcaBusy, setDcaBusy] = useState<string | null>(null)
   const [dcaNote, setDcaNote] = useState<{ text: string; masked?: string } | null>(null)
@@ -140,7 +141,7 @@ export default function HistoryList({
       setDcaNote({ text: r?.message || receipt, masked: receipt })
       setLoading(true)
       setReloadKey((k) => k + 1)
-      if (action === 'void') onChanged?.()
+      if (mutual || action === 'void') onChanged?.()
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 401)) setDcaNote({ text: e instanceof Error ? e.message : '操作失败' })
     } finally {
@@ -248,9 +249,9 @@ export default function HistoryList({
                   <td className={h.pending ? 'pending-trade-cell' : undefined}>
                     {h.pending ? (
                       <div className="pending-trade">
-                        <span className="pending-trade-name">⏳ {h.type === 'buy' ? '待结算买入' : '待结算赎回'}</span>
+                        <span className="pending-trade-name">⏳ {mutual && h.dca_status === 'unchecked' ? '待核对扣款' : h.type === 'buy' ? '待结算买入' : '待结算赎回'}</span>
                         {h.type === 'buy' && h.amount != null ? (
-                          <span className="pending-trade-amount">申购金额 ¥{mm(fmtNum(h.amount, 2))}</span>
+                          <span className="pending-trade-amount">{mutual && h.dca_status === 'unchecked' ? '计划金额' : '申购金额'} ¥{mm(fmtNum(h.amount, 2))}</span>
                         ) : h.type === 'sell' && h.reference_amount != null ? (
                           <span className="pending-trade-amount" title="按卖出份额 × 记录时成本净值估算；不是最终赎回款">
                             参考成本 ¥{mm(fmtNum(h.reference_amount, 2))}
@@ -259,8 +260,8 @@ export default function HistoryList({
                         <span className={`pending-stage pending-stage-${h.stage ?? 'waiting_nav'}`}>
                           阶段：{h.stage_label ?? '等待官方净值'}
                         </span>
-                        <span className="pending-next">{mutual ? '保留原记录，互认基金暂不自动结算' :
-                          <>下一步：{h.next_action ?? '官方净值公布后系统自动结算'}</>}</span>
+                        {mutual && h.fee_rate != null && <span className="pending-next">费率 {feePercent(String(h.fee_rate))}</span>}
+                        <span className="pending-next">下一步：{h.next_action ?? '官方净值公布后系统自动结算'}</span>
                       </div>
                     ) : h.type === 'buy' ? '✓ 买入' : '✓ 卖出'}
                     {h.type === 'sell' && h.cost_review_pending ? (
@@ -275,7 +276,7 @@ export default function HistoryList({
                         <span className={h.dca_status === 'checked' ? 'tag' : 'tag tag-pending'}>
                           {h.dca_status === 'checked' ? '定投·已核对' : '定投·待核对'}
                         </span>
-                        {h.dca_status === 'unchecked' && canWrite ? (
+                        {h.dca_status === 'unchecked' && canWrite && !h.mutual_legacy ? (
                           <>
                             <button type="button" className="acc-chip" disabled={dcaBusy !== null || pendingRead}
                               onClick={() => void dcaAction(h.date, 'check', !!h.pending)}>核对无误</button>

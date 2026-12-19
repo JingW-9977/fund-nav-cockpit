@@ -117,6 +117,7 @@ export function useFundsData() {
           region: w.region ?? null,
           market_group: w.market_group ?? undefined,
           pending_buy_count: w.pending_buy_count ?? undefined,
+          mutual_unchecked_count: w.mutual_unchecked_count,
           pending_buy_amount: w.pending_buy_amount ?? undefined,
           pending_sell_count: w.pending_sell_count ?? undefined,
           failed_pending_count: w.failed_pending_count ?? undefined,
