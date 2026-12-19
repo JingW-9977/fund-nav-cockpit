@@ -228,16 +228,13 @@ def _mirror_wm(mirror):
     """账本镜像的水位:镜像「上次看到」的净值日 / 净值 / 涨幅。重启后据此从盘上账本还原镜像(见 `_rebuild_mirror`)。"""
     if not isinstance(mirror, Mapping) or not isinstance(mirror.get("last_seen_date"), str):
         return None
-    wm = {"d": mirror.get("last_seen_date"), "n": mirror.get("last_seen_nav"), "r": mirror.get("last_seen_rate"),
-          "basis": mirror.get("last_seen_basis")}
-    # 互认份额账本项的首见日决定哪些日子可以入账；重启后丢了它，影子会把首见日之前的日子也当成可补记。
-    if isinstance(mirror.get(_MUTUAL_FLOOR_KEY), str):
-        wm["floor"] = mirror[_MUTUAL_FLOOR_KEY]
-    return wm
+    return {"d": mirror.get("last_seen_date"), "n": mirror.get("last_seen_nav"), "r": mirror.get("last_seen_rate"),
+            "basis": mirror.get("last_seen_basis")}
 
 
-# 互认份额账本项的首见日(约定第 4 节)，账本模块定义常量后改为引用它。
-_MUTUAL_FLOOR_KEY = "mutual_floor"        # 与 core.nav_confirm_log 账本项里的首见日同名
+# 互认份额账本项的首见日：与 core.nav_confirm_log 账本项里的键同名。哪些日子可以入账由它决定，
+# 影子一律取盘上主流程写下的那一个(见 `_decide_ledger`)，不另存自己的。
+_MUTUAL_FLOOR_KEY = "mutual_floor"
 # 决定重取间隔(`LiveMonitorEngine._official_ttl`)要看的 act 字段，随轮询节奏落盘。
 _TTL_FLAG_KEYS = (mutual_identity.OFFICIAL_SOURCE_KEY, "nav_only", "rate", "rate_pending")
 
@@ -1341,14 +1338,20 @@ class OfficialStream:
             mirror["last_seen_basis"] = wm["basis"]
         else:
             mirror.pop("last_seen_basis", None)
-        # 水位里没有首见日的(旧影子文件，或普通基金)沿用盘上账本项的值。
-        if isinstance(wm.get("floor"), str):
-            mirror[_MUTUAL_FLOOR_KEY] = wm["floor"]
         return mirror
 
     def _decide_ledger(self, code, act, disk: _DiskView, st: _CodeState):
         """影子私有账本镜像上调 `plan_events`(只读 `st`);还没有镜像时先由 `_rebuild_mirror` 给出前态。"""
         mirror = copy.deepcopy(st.ledger_mirror) if st.mirror_ready else self._rebuild_mirror(code, disk.ledger, st)
+        if hk_mutual.is_mutual(code) and isinstance(mirror, dict):
+            # 互认份额哪些日子可以入账，由主流程首次看到它那天(首见日)决定。影子比主流程先看到、或升级后两边各自
+            # 首次建基线时，两个首见日可能不同，影子就会预测出主流程永远不会记的日子。首见日因此一律取盘上的：
+            # 盘上还没有时镜像也不留，这一次按首见只记基线、不出预测；互认份额是逐日对账，晚一次不会丢事件。
+            floor = disk.ledger.get(_MUTUAL_FLOOR_KEY) if isinstance(disk.ledger, Mapping) else None
+            if isinstance(floor, str) and _ymd(floor):
+                mirror[_MUTUAL_FLOOR_KEY] = floor
+            else:
+                mirror.pop(_MUTUAL_FLOOR_KEY, None)
         today = self._today()
         funds_view = {code: mirror} if isinstance(mirror, dict) else {}
         plan = nav_confirm_log.plan_events(funds_view, {code: act}, today)
@@ -2786,8 +2789,6 @@ class OfficialStream:
             # 旧文件缺字段仍为未知；同日涨幅暂缺时保留原有不借旧涨幅的判据。
             if wm.get("basis") in ("nav", "event"):
                 st.mirror_wm["basis"] = wm["basis"]
-            if isinstance(wm.get("floor"), str) and _ymd(wm["floor"]):
-                st.mirror_wm["floor"] = wm["floor"]
         st.accepted_ledger = marks("accepted_ledger")
         st.pair_orphans = marks("pair_orphans")
         st.missed_days = marks("missed_days")

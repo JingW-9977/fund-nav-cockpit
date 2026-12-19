@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 
-from core import config, hk_mutual, mutual_identity
+from core import config, hk_mutual, mutual_identity, nav_confirm_log
 from core.data import FETCHER
 from core.engine import monitor as monitor_mod
 from core.engine import official_fetch
@@ -135,42 +135,138 @@ def test_old_shadow_file_without_flags_polls_mutual_share_on_short_cycle(tmp_pat
     assert after._codes[PLAIN].act == {"date": "2025-01-08"}
 
 
-def test_mirror_watermark_keeps_mutual_floor_across_restart(tmp_path):
+# ── 10 影子与主流程共用同一条入账基线 ──────────────────────────────────────────
+
+def ledger_record(rows, asof=1.0):
+    """rows: [(净值日, 单价, 状态, 每份分红)]，旧 → 新。整理成取数层给账本的官方记录（同账本专测）。"""
+    evidence = {}
+    for index, (day, nav, state, cash) in enumerate(rows):
+        info = {"nav": nav, "state": state if index else "boundary"}
+        if index:
+            info.update(base_date=rows[index - 1][0], base_nav=rows[index - 1][1])
+            if state == "verified":
+                info["dividend"] = cash
+        evidence[day] = info
+    day, nav, state, cash = rows[-1]
+    act = {"date": day, "nav": D(nav), "rate": None, "ljjz": None, **SRC,
+           mutual_identity.MUTUAL_DAYS_KEY: evidence, mutual_identity.MUTUAL_ASOF_KEY: asof}
+    base = D(rows[-2][1])
+    act.update(rate=float(((D(nav) + D(cash)) / base - 1) * 100), base_nav=base, base_date=rows[-2][0], dividend=cash)
+    return act
+
+
+ROWS = [("2025-01-06", "1.2000", "verified", "0"), ("2025-01-07", "1.2100", "verified", "0"),
+        ("2025-01-08", "1.2200", "verified", "0"), ("2025-01-09", "1.2300", "verified", "0")]
+
+
+class Main:
+    """主流程的账本：每次观测写盘再读回。"""
+
+    def __init__(self, funds=None):
+        self.funds = funds or {}
+
+    def see(self, act, today="2025-01-10"):
+        plan = nav_confirm_log.plan_events(self.funds, {CNY: act}, today)
+        self.funds = json.loads(json.dumps({**self.funds, **plan.baseline}, default=str))
+        return osm._jsonable(plan.events_by_code.get(CNY, []))
+
+    @property
+    def entry(self):
+        return copy.deepcopy(self.funds.get(CNY))
+
+
+def shadow_sees(stream, st, act, disk_ledger):
+    """影子的一次账本干跑：读到的盘上账本项是 `disk_ledger`，结果按调用方的做法写回镜像。"""
+    disk = osm._DiskView(entry=None, entry_ts=None, ledger=disk_ledger, rows={}, unreadable=set(),
+                         actual=None, actual_fresh=False)
+    with stream._lock:
+        out = stream._decide_ledger(CNY, act, disk, st)
+    st.mirror_ready, st.ledger_mirror = True, out["mirror"]
+    st.mirror_wm = osm._mirror_wm(st.ledger_mirror)
+    return out["events"]
+
+
+def test_shadow_seeing_the_share_first_waits_for_the_main_baseline(tmp_path):
+    stream, st, main = shadow(tmp_path, Clock()), osm._CodeState(), Main()
+    # 影子先看到：主流程还没给这只份额写下首见日，影子只记基线。
+    assert shadow_sees(stream, st, ledger_record(ROWS[:2]), None) == []
+    # 净值日前进了，主流程仍没看到：影子不抢先预测 01-08（主流程之后首见在 01-08，这一天它不会记）。
+    assert shadow_sees(stream, st, ledger_record(ROWS[:3], asof=2.0), None) == []
+    assert main.see(ledger_record(ROWS[:3], asof=2.0)) == [] and main.entry["mutual_floor"] == "2025-01-08"
+    # 主流程有了首见日之后，两边对同一份证据给出同样的事件：只有 01-09。
+    latest = ledger_record(ROWS, asof=3.0)
+    predicted = shadow_sees(stream, st, latest, main.entry)
+    assert [event["nav_date"] for event in predicted] == ["2025-01-09"]
+    assert predicted == main.see(latest)
+    # 主流程写下之后再看一遍：没有新的预测。
+    assert shadow_sees(stream, st, latest, main.entry) == []
+
+
+def test_shadow_adopts_the_main_baseline_when_both_start_after_an_upgrade(tmp_path):
+    stream, st = shadow(tmp_path, Clock()), osm._CodeState()
+    # 升级后影子先建了基线（首见 01-07），主流程晚一拍、净值日已到 01-08 才首次看到。
+    assert shadow_sees(stream, st, ledger_record(ROWS[:2]), None) == []
+    main = Main()
+    assert main.see(ledger_record(ROWS[:3], asof=2.0)) == []
+    # 影子这一次读到盘上的首见日 01-08：改用它，不把 01-08 当成可入账的日子。
+    assert shadow_sees(stream, st, ledger_record(ROWS[:3], asof=2.0), main.entry) == []
+    assert st.ledger_mirror["mutual_floor"] == "2025-01-08"
+    latest = ledger_record(ROWS, asof=3.0)
+    assert shadow_sees(stream, st, latest, main.entry) == main.see(latest) != []
+
+
+def test_shadow_follows_main_when_old_ledger_entry_has_no_baseline_yet(tmp_path):
+    stream, st = shadow(tmp_path, Clock()), osm._CodeState()
+    # 旧版本留下的账本项没有首见日：主流程下一次观测才补，影子同样只记基线。
+    old = {"last_seen_date": "2025-01-07", "last_seen_nav": "1.2100", "last_seen_rate": None, "events": []}
+    main = Main({CNY: copy.deepcopy(old)})
+    act = ledger_record(ROWS[:3], asof=2.0)
+    assert shadow_sees(stream, st, act, copy.deepcopy(old)) == [] == main.see(act)
+    latest = ledger_record(ROWS, asof=3.0)
+    assert shadow_sees(stream, st, latest, main.entry) == main.see(latest) != []
+
+
+def test_shadow_baseline_survives_restart_without_its_own_copy(tmp_path):
     clock = Clock()
-    mirror = {"last_seen_date": "2025-01-08", "last_seen_nav": "1.2100", "last_seen_rate": 0.8333,
-              "mutual_floor": "2025-01-06", "events": []}
-    st = fetched_state(verified(), clock)
-    st.baseline_done, st.ledger_mirror, st.mirror_ready = True, mirror, True
-    st.mirror_wm = osm._mirror_wm(mirror)
+    stream, st, main = shadow(tmp_path, clock), fetched_state(verified(), clock), Main()
+    assert main.see(ledger_record(ROWS[:3], asof=2.0)) == []
+    assert shadow_sees(stream, st, ledger_record(ROWS[:3], asof=2.0), main.entry) == []
+    st.baseline_done = True
+    # 影子状态里不另存首见日：重启后照样从盘上取，普通基金的水位也没有多出字段。
+    assert "floor" not in st.mirror_wm
     _, after = restart(tmp_path, clock, {CNY: st})
     restored = after._codes[CNY]
-    assert restored.mirror_wm["floor"] == "2025-01-06" and not restored.mirror_ready
-    # 盘上账本项（例如主流程还没写下首见日）没有这个字段：还原的镜像仍按影子自己的首见日判断。
-    disk_ledger = {"last_seen_date": "2025-01-08", "last_seen_nav": "1.2100", "events": []}
-    with after._lock:
-        rebuilt = after._rebuild_mirror(CNY, disk_ledger, restored)
-    assert rebuilt["mutual_floor"] == "2025-01-06"
-    # 普通基金的水位不多出这个字段。
-    assert "floor" not in osm._mirror_wm({"last_seen_date": "2025-01-08", "events": []})
+    assert not restored.mirror_ready and "floor" not in restored.mirror_wm
+    latest = ledger_record(ROWS, asof=3.0)
+    assert shadow_sees(after, restored, latest, main.entry) == main.see(latest) != []
 
 
 # ── 08 分红证据迟到：已配对的标签失效，用当时的预测重配 ─────────────────────────────
+# 学习闸不打桩：用美股指数作参照、两地与美股都开市的平常日，配对走真实的场次与身份核验。
 
-@pytest.fixture(autouse=True)
-def _no_session_gate(monkeypatch):
-    # 学习闸另有专测；这里只看标签更正，配对不因虚构名称的身份核验被拦下。
-    monkeypatch.setattr(LiveMonitorEngine, "_multi_session_gate_reasons", staticmethod(lambda *a, **k: ()))
+DAY, BASE = "2026-12-09", "2026-12-08"
+YMD = DAY.replace("-", "")
+US_READY = {**READY, "anchor": "usINX"}
+
+
+def v8(**kw):
+    return verified(day=DAY, base_day=BASE, **kw)
+
+
+def p8(reason):
+    return pending(reason, day=DAY, window={BASE.replace("-", ""): 0.0, YMD: None})
 
 
 def slot(rate=0.0):
-    return {"rate": rate, "nav_date": "20250108", "source": "拟合(海外)", "display_rate": rate,
+    return {"rate": rate, "nav_date": YMD, "source": "拟合(海外)", "display_rate": rate,
             "candidates": {"fit": rate}, "candidate_versions": copy.deepcopy(evaluation._CANDIDATE_FORMULA_VERSIONS)}
 
 
 def paired_entry():
-    entry = {"strategy": dict(READY), "pending_estimates": {"20250108": slot()}}
-    first = verified(rate=-0.8333, base_nav="1.2201")     # 漏算了分红的涨幅
-    assert LiveMonitorEngine._record_error_history(entry, "20250108", first["rate"], "拟合(海外)",
+    entry = {"strategy": dict(US_READY), "pending_estimates": {YMD: slot()}}
+    first = v8(rate=-0.8333, base_nav="1.2201")     # 漏算了分红的涨幅
+    assert LiveMonitorEngine._multi_session_gate_reasons(CNY, None, YMD, anchor="usINX") == ()
+    assert LiveMonitorEngine._record_error_history(entry, YMD, first["rate"], "拟合(海外)",
                                                    code=CNY, act=first)
     row = entry["error_history"][0]
     assert row["official"] == -0.8333 and row["diff"] == 0.8333
@@ -184,7 +280,7 @@ def reload(entry):
 
 def test_late_dividend_relabels_paired_sample_with_original_prediction():
     entry = paired_entry()
-    corrected = verified(rate=0.0, base_nav="1.2201")      # 分红核实后的含息涨幅
+    corrected = v8(rate=0.0, base_nav="1.2201")      # 分红核实后的含息涨幅
     assert LiveMonitorEngine._relabel_mutual_samples(entry, corrected, CNY)
     row = entry["error_history"][0]
     assert (row["est_raw"], row["official"], row["diff"]) == (0.0, 0.0, 0.0)
@@ -193,7 +289,7 @@ def test_late_dividend_relabels_paired_sample_with_original_prediction():
     fit = entry["candidate_errors"]["fit"][0]
     assert (fit["official"], fit["diff"]) == (0.0, 0.0) and fit["label_history"][0]["official"] == -0.8333
     # 再配对入口照常：这一天已有标签，不重复写。
-    assert not LiveMonitorEngine._record_error_history(entry, "20250108", 0.0, "拟合(海外)", code=CNY, act=corrected)
+    assert not LiveMonitorEngine._record_error_history(entry, YMD, 0.0, "拟合(海外)", code=CNY, act=corrected)
     assert len(entry["error_history"]) == 1
     # 学习统计只看到新标签。
     assert evaluation._recent_finite_diffs(entry["error_history"], 10) == [0.0]
@@ -201,7 +297,7 @@ def test_late_dividend_relabels_paired_sample_with_original_prediction():
 
 def test_disputed_dividend_voids_label_then_restores_after_verification():
     entry = paired_entry()
-    disputed = pending("dividend", window={"20250107": 0.0, "20250108": None})
+    disputed = p8("dividend")
     assert LiveMonitorEngine._relabel_mutual_samples(entry, disputed, CNY)
     assert entry["error_history"] == [] and entry["candidate_errors"]["fit"] == []
     kept = entry[evaluation.LABEL_VOIDED_KEY]
@@ -209,12 +305,12 @@ def test_disputed_dividend_voids_label_then_restores_after_verification():
     assert all(item["row"]["official"] == -0.8333 and item["reason"] == "dividend_disputed" for item in kept)
     # 作废期间：证据只是没取全，不动缺口；不会被配对入口补出一条诊断。
     entry = reload(entry)
-    assert not LiveMonitorEngine._relabel_mutual_samples(entry, pending("coverage"), CNY)
-    assert not LiveMonitorEngine._record_error_history(entry, "20250108", -0.8333, "拟合(海外)", code=CNY,
-                                                       act=verified(rate=-0.8333))
+    assert not LiveMonitorEngine._relabel_mutual_samples(entry, p8("coverage"), CNY)
+    assert not LiveMonitorEngine._record_error_history(entry, YMD, -0.8333, "拟合(海外)", code=CNY,
+                                                       act=v8(rate=-0.8333))
     assert "pending_missing_diag" not in entry and entry["error_history"] == []
     # 核实后用当时记下的预测重配放回。
-    assert LiveMonitorEngine._relabel_mutual_samples(entry, verified(rate=0.0), CNY)
+    assert LiveMonitorEngine._relabel_mutual_samples(entry, v8(rate=0.0), CNY)
     row = entry["error_history"][0]
     assert (row["official"], row["diff"]) == (0.0, 0.0)
     assert row["label_history"] == [{"official": -0.8333, "diff": 0.8333, "diff_display": 0.8333,
@@ -227,13 +323,13 @@ def test_unverified_coverage_or_boundary_keeps_existing_label():
     entry = paired_entry()
     before = copy.deepcopy(entry)
     for reason in ("coverage", "boundary"):
-        assert not LiveMonitorEngine._relabel_mutual_samples(entry, pending(reason), CNY)
+        assert not LiveMonitorEngine._relabel_mutual_samples(entry, p8(reason), CNY)
     assert entry == before
 
 
 def test_relabel_is_idempotent_across_restart():
     entry = paired_entry()
-    corrected = verified(rate=0.0, base_nav="1.2201")
+    corrected = v8(rate=0.0, base_nav="1.2201")
     LiveMonitorEngine._relabel_mutual_samples(entry, corrected, CNY)
     once = reload(entry)
     restarted = reload(once)
@@ -241,9 +337,9 @@ def test_relabel_is_idempotent_across_restart():
     assert restarted == once
     # 作废 → 重启 → 核实：同样只放回一条。
     entry = paired_entry()
-    LiveMonitorEngine._relabel_mutual_samples(entry, pending("dividend"), CNY)
+    LiveMonitorEngine._relabel_mutual_samples(entry, p8("dividend"), CNY)
     entry = reload(entry)
-    assert not LiveMonitorEngine._relabel_mutual_samples(entry, pending("dividend"), CNY)
+    assert not LiveMonitorEngine._relabel_mutual_samples(entry, p8("dividend"), CNY)
     LiveMonitorEngine._relabel_mutual_samples(entry, corrected, CNY)
     entry = reload(entry)
     assert not LiveMonitorEngine._relabel_mutual_samples(entry, corrected, CNY)
@@ -253,15 +349,32 @@ def test_relabel_is_idempotent_across_restart():
 def test_ordinary_fund_labels_are_never_rewritten():
     entry = paired_entry()
     before = copy.deepcopy(entry)
-    act = {k: v for k, v in verified(rate=0.0).items() if k != mutual_identity.OFFICIAL_SOURCE_KEY}
+    act = {k: v for k, v in v8(rate=0.0).items() if k != mutual_identity.OFFICIAL_SOURCE_KEY}
     assert not LiveMonitorEngine._relabel_mutual_samples(entry, act, PLAIN)
+    assert entry == before
+
+
+def test_relabel_does_not_revive_days_the_learning_gate_blocked():
+    # 2026-07-01 香港放假、内地开市：07-02 的净值含两场，学习闸不让这一天进任何学习表。
+    day, base = "2026-07-02", "2026-06-30"
+    ymd = day.replace("-", "")
+    entry = {"strategy": dict(US_READY), "pending_estimates": {ymd: {**slot(), "nav_date": ymd}}}
+    first = verified(day=day, base_day=base, rate=-0.8333, base_nav="1.2201")
+    assert not LiveMonitorEngine._record_error_history(entry, ymd, first["rate"], "拟合(海外)", code=CNY, act=first)
+    assert "error_history" not in entry and entry["multi_session_diag"][0]["block"] == "multi_session_target"
+    before = copy.deepcopy(entry)
+    # 之后标签被更正或存疑：没有已配对的样本可改，也不会凭空补出一条。
+    corrected = verified(day=day, base_day=base, rate=0.0, base_nav="1.2201")
+    disputed = pending("dividend", day=day, window={base.replace("-", ""): 0.0, ymd: None})
+    assert not LiveMonitorEngine._relabel_mutual_samples(entry, corrected, CNY)
+    assert not LiveMonitorEngine._relabel_mutual_samples(entry, disputed, CNY)
     assert entry == before
 
 
 def test_shadow_dry_run_pairing_sees_the_same_relabel():
     entry = paired_entry()
     copy_for_shadow = copy.deepcopy(entry)
-    corrected = verified(rate=0.0, base_nav="1.2201")
+    corrected = v8(rate=0.0, base_nav="1.2201")
     LiveMonitorEngine._relabel_mutual_samples(entry, corrected, CNY)
     osm._ShadowEngine._relabel_mutual_samples(copy_for_shadow, corrected, CNY)
     assert copy_for_shadow == entry

@@ -2572,11 +2572,14 @@ class LiveMonitorEngine:
     def _keep_official(entry):
         """互认份额清参照指数派生累积时原样放回官方净值（与撤销登记同一做法）。"""
         official, official_ts = entry.get("actual"), entry.get("actual_ts")
-        yield
-        if isinstance(official, dict):
-            entry["actual"] = official
-            if official_ts is not None:
-                entry["actual_ts"] = official_ts
+        try:
+            yield
+        finally:
+            # 清理中途出错也要放回：官方净值与参照指数无关，不能因为换登记失败而丢。
+            if isinstance(official, dict):
+                entry["actual"] = official
+                if official_ts is not None:
+                    entry["actual_ts"] = official_ts
 
     def _override_anchor(self, entry, code, old_anchor, new_anchor, desc, kind, anchor_source, tracking=None,
                          full_strategy=None):
