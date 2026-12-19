@@ -1,15 +1,15 @@
 """官方净值的观察、预测的配对与对照基准。纯函数,不做网络与文件 IO。
 
 两样东西分开:
-- **合格配对标签**:生产配对链随配对落盘的 ``error_history.official``。生产对已有日期不改写,
+- **合格配对标签**:生产配对链随配对落盘的 ``error_history.official``。普通基金已有日期不改写,
   所以它是「配对那一刻的官方值」;同一行的 ``est_display`` / ``diff_display`` 就是同期现行算法的
   冻结预测,直接复用、不重复建。
 - **最新官方观察**:``actual`` 的官方多日窗口(经 ``official_window.window_from_actual`` 规范化)。
   窗口里的 ``None`` 表示这一天的官方值已经出现但不可用(同日记录冲突等),不能拿别的字段填回去。
-  窗口没覆盖的日子就是「此刻没有观察」,不拿配对链的旧值冒充新观察。训练历史、首次见到的时间、
-  修订监测都只看最新官方观察。
+  窗口没覆盖的日子就是「此刻没有观察」，不拿配对链的旧值冒充新观察。互认停跑后才看到已出窗的配对，
+  单独标记观察来自配对链，保留真实首见时间。
 
-两者对不上,说明官方值在配对之后被修订过:样本不再合格。
+互认标签可由主链核实后重算。冲突时先等，恢复后仍用同一份冻结预测参与比较。
 """
 from __future__ import annotations
 
@@ -55,7 +55,9 @@ def paired_labels(cache: dict) -> dict:
     out = {}
     for code, entry in _entries(cache):
         per, conflicts = {}, set()
-        facts = official_window.daily_conclusions(actual_of(entry, code)) if is_mutual(code) else None
+        actual = actual_of(entry, code)
+        facts = official_window.daily_conclusions(actual) if is_mutual(code) else None
+        first = min(official_window.window_from_actual(actual)) if facts else ""
         history = entry.get("error_history")
         for row in history if isinstance(history, list) else ():
             if not isinstance(row, dict):
@@ -64,9 +66,14 @@ def paired_labels(cache: dict) -> dict:
             if not day or rate is None or day in conflicts:
                 continue
             if facts is not None:
-                verified = (facts.get(day.replace("-", "")) or {}).get("rate")
-                if verified is None or abs(verified - rate) > _EQ_TOL:
-                    continue  # 存疑日继续等主链重核，旧标签不得抢先封口
+                compact = day.replace("-", "")
+                detail = actual["mutual_days"].get(day)
+                boundary = compact == first and isinstance(detail, dict) and detail.get("state") == "boundary"
+                if compact >= first and not boundary:
+                    verified = (facts.get(compact) or {}).get("rate")
+                    if verified is None or abs(verified - rate) > _EQ_TOL:
+                        continue  # 窗口内撤日、存疑或改价尚未重配时，旧标签不得抢先封口
+                # 出窗后只认本份额已落盘的合格配对，不能把窗口滚动当作撤回。
             if day in per and abs(per[day] - rate) > _EQ_TOL:
                 per.pop(day)
                 conflicts.add(day)
@@ -188,13 +195,23 @@ def observe(latest: dict, nav_history: dict, codes, observed: dict) -> tuple[lis
     for code in sorted(set(codes) & set(latest)):
         series = updated.setdefault(code, {})
         if is_mutual(code) and latest[code]:
-            # 只对已观察过且落在当前窗口内部的撤回日期作废，窗口外保持原样。
+            # 先回放留存的观察，覆盖账本追加后、历史保存前崩溃，且重启时该日已经出窗的情况。
             days = latest[code]
             first, last = min(days), max(days)
+            for (fund, day), (value, _source) in observed.items():
+                if fund != code or day in days:
+                    continue
+                if value is None:
+                    series.pop(day, None)
+                else:
+                    series[day] = value
             for missing in sorted(set(series).difference(days)):
                 if first < missing < last:
-                    series.pop(missing)
-                    rows.append([code, missing, None, LABEL_WINDOW, (observed.get((code, missing)) or (None,))[0]])
+                    previous = observed.get((code, missing))
+                    old = series.pop(missing, None)
+                    # 观察已追加、训练历史尚未保存时崩溃，重跑只修历史，不能重复追加撤回。
+                    if not _same_observation(previous, None):
+                        rows.append([code, missing, None, LABEL_WINDOW, previous[0] if previous else old])
         for day in sorted(latest[code]):
             rate, source = latest[code][day]
             last = observed.get((code, day))

@@ -8,6 +8,8 @@ import pytest
 from core import hk_mutual
 from core.candidate_lab import nightly, pairing, second_source, universe
 from core.candidate_lab import overseas as ov
+from core.candidate_lab.chainlog import format_ts
+from core.candidate_lab.store import LabStore
 from core.engine.monitor import LiveMonitorEngine
 from core.valuation import champion, champion_display, mutual_sessions as ms, overnight_identity
 from core.valuation import evidence_ledger
@@ -226,3 +228,229 @@ def test_mutual_pair_revision_withdrawal_and_registration_boundary():
     events = nightly.plan(state, paired={}, latest=latest, baselines={}, new_rows=changed, now_ts="2026-11-13",
                           today=date(2026, 11, 13), today_closed=False, etf_prev_nav={})
     assert any(kind == "pair_revision" and row["date"] == DAY and row["new"] is None for kind, row in events)
+
+
+@pytest.mark.parametrize("lab,anchor", [("hk", "hkHSI"), ("us", "usNDX")])
+def test_offline_hedge_uses_local_leg_for_baseline_and_candidate_and_excludes_multi(lab, anchor):
+    from core.valuation import offline
+
+    other = "968999"
+    profiles = {code: ov.profile(code, "示例", entry(anchor, hedge)) for code, hedge in ((CODE, True), (other, False))}
+    multi, absent = "2026-10-08", "2026-11-12"
+    nav = {code: {multi: 4.1, DAY: 1.1, absent: 2.1} for code in profiles}
+    factors = {anchor: {multi: 3.4, DAY: 2, absent: 2}, "local:" + anchor: {multi: 3, DAY: 1}}
+    panel = offline.walk_forward(profiles, nav, factors, days=[multi, DAY, absent], lab=lab)["panel"]
+    assert [row["day"] for row in panel[CODE]] == [DAY]
+    assert [row["day"] for row in panel[other]] == [DAY, absent]
+    for code, expected in ((CODE, 1), (other, 2)):
+        assert panel[code][0]["baseline"] == panel[code][0]["preds"]["lab_ov_track_unit"] == expected
+
+
+def test_offline_panel_skips_disputed_local_and_converted_legs(tmp_path, monkeypatch):
+    from scripts import valuation_offline as script
+
+    anchor, prior = "usNDX", "2026-11-10"
+    store = LabStore(tmp_path, ov.LABS["us"].store_name)
+    profiles = {code: ov.profile(code, "示例", entry(anchor, hedged))
+                for code, hedged in ((CODE, True), ("968998", False))}
+    monkeypatch.setattr(script, "_lab_inputs", lambda data_dir, lab: (profiles, store))
+    monkeypatch.setattr(script.base, "_second_source_on", lambda: True)
+    now = datetime(2026, 11, 12, tzinfo=BJ)
+    history = {day: 0.5 for day in universe.trading_days_before(now.date(), 100)}
+    store.save_nav_history(dict.fromkeys(profiles, history), now)
+    store.save_factor_history({anchor: {prior: 2, DAY: 2}, "local:" + anchor: {prior: 1, DAY: 1}}, now)
+    store.save_second_source({**second_source.empty_state(), "excluded": {anchor: {DAY: True}}}, now)
+    panel = script.build_panel(tmp_path, days=2, retrain_every=2, lab="us")["panel"]
+    assert set(panel) == set(profiles)
+    assert all([row["day"] for row in rows] == [prior] for rows in panel.values())
+    assert store.load_factor_history()["local:" + anchor][DAY] == 1
+
+
+def test_mean_after_holiday_uses_joint_gate_for_admission_training_display_and_replay(monkeypatch):
+    from core.valuation import offline
+
+    data = entry(ms.MEAN)
+    prof = universe.profile(CODE, "示例", data)
+    target = "2026-12-28"
+    nav = {"2026-12-18": 1, "2026-12-21": 2, "2026-12-22": 3, "2026-12-23": 4, "2026-12-24": 5,
+           "2026-12-25": 9, target: 6}
+    filtered = universe.training_nav(prof, nav)
+    assert target in filtered and "2026-12-25" not in filtered
+    assert "multi_session_target" not in universe.admission(prof, nav, date.fromisoformat(target))[1]
+    assert offline._baseline_proxy(prof, filtered, None, target) == 3
+    filtered.pop("2026-12-21")
+    assert offline._baseline_proxy(prof, filtered, None, target) is None
+    data["strategy"]["mutual_family"] = "fixed_income"
+    choice = champion_display.Choice("cn", "示例", "fixed_income", "v1", 1, "fixed")
+    monkeypatch.setattr(champion_display, "live_rate", lambda *a, **k: (0.2, "", {}))
+    result = champion_display.display_value(
+        CODE, choice, anchor=ms.MEAN, prices={}, target_compact="20261228",
+        now=datetime(2026, 12, 28, 13, tzinfo=BJ), quote_is_live=True, overseas_source=False,
+        mutual_strategy=data["strategy"])
+    assert result[0] == 0.2
+
+
+def _seed_prediction(tmp_path, data):
+    row = {"code": CODE, "date": DAY, "facts": universe.registration(CODE, data), "status": "eligible",
+           "preds": {"test": 1.1}}
+    LabStore(tmp_path).ledger().append([("fund_prediction", row)], now=datetime(2026, 11, 11, 7, tzinfo=BJ))
+
+
+def _night(tmp_path, data, stamp, *, crash=False):
+    # 每轮重开实例。模拟追加记录后、训练历史保存前崩溃。
+    store = LabStore(tmp_path)
+    ledger = store.ledger()
+    cache = {CODE: data}
+    latest = pairing.latest_official(cache)
+    watch = {(CODE, day) for day in latest[CODE]}
+    state = nightly.scan(ledger, today=stamp.date(), watch=watch)
+    rows, history = pairing.observe(latest, store.load_nav_history(), [CODE], state.observed)
+    writes = nightly.plan(
+        state, paired=pairing.paired_labels(cache), latest=latest, baselines=pairing.baselines(cache),
+        new_rows=rows, now_ts=format_ts(stamp), today=stamp.date(), today_closed=False, etf_prev_nav={})
+    if writes:
+        ledger.append(writes, now=stamp)
+    if not crash:
+        store.save_nav_history(history, stamp)
+    return writes
+
+
+@pytest.mark.parametrize("withdraw", [True, False])
+def test_ledger_retry_after_revision_restores_only_reverified_original_pair(tmp_path, withdraw):
+    data = entry()
+    actual = data["actual"]
+    _seed_prediction(tmp_path, data)
+    start = datetime(2026, 11, 12, tzinfo=BJ)
+    _night(tmp_path, data, start)
+    assert LabStore(tmp_path).load_nav_history()[CODE][DAY] == 1
+
+    def scoring(before):
+        ledger = LabStore(tmp_path).ledger()
+        ledger.verify()
+        scores = champion.samples_from_records(
+            ledger.iter_records(), before_ts=format_ts(before),
+            mutual_registrations={CODE: universe.registration(CODE, data)["mutual_registration"]})
+        return scores.get(CODE, [])
+
+    # 滚动回看期之后仍能识别同一窗口内的撤回，缺日和显式待核均只追加一次。
+    later = start + timedelta(days=48)
+    for day in ("20261110", "20261112"):
+        actual["official_window"][day] = 0.5
+        actual["mutual_days"][pairing.iso_day(day)] = {"state": "verified"}
+    if withdraw:
+        del actual["official_window"]["20261111"]
+        del actual["mutual_days"][DAY]
+    else:
+        actual["mutual_days"][DAY]["state"] = "coverage"
+    written = _night(tmp_path, data, later, crash=True)
+    assert [kind for kind, _ in written] == ["nav_obs", "pair_revision"]
+    assert _night(tmp_path, data, later) == []
+    assert DAY not in LabStore(tmp_path).load_nav_history()[CODE]
+    assert scoring(later)[0].official == 1
+    verified = later + timedelta(days=1)
+    assert scoring(verified) == []
+    actual["official_window"]["20261111"] = 1.5
+    actual["mutual_days"][DAY] = {"state": "verified"}
+    actual.update(nav="1.0150", rate=1.5)
+    # 主链仍是旧标签时只观察，不让旧误差重新入选。
+    assert [kind for kind, _ in _night(tmp_path, data, verified)] == ["nav_obs"]
+    restored = verified + timedelta(minutes=5)
+    data["error_history"][0].update(official=1.5, diff_display=-0.3)
+    assert [kind for kind, _ in _night(tmp_path, data, restored)] == ["pair_revision"]
+    assert not _night(tmp_path, data, restored)
+    assert scoring(restored) == []
+    assert scoring(restored + timedelta(minutes=1)) == [champion.Sample(DAY, {"test": -0.4}, -0.3, 1.5)]
+    data["strategy_ts"] = 2
+    assert not scoring(restored + timedelta(minutes=2))
+
+
+def test_restart_after_window_rolled_forward_replays_last_observation_before_training():
+    first, second = "2026-11-09", "2026-11-10"
+    known = {(CODE, first): (None, pairing.LABEL_WINDOW), (CODE, second): (0.4, pairing.LABEL_WINDOW)}
+    latest = {CODE: {DAY: (1, pairing.LABEL_WINDOW)}}
+    rows, history = pairing.observe(latest, {CODE: {first: 2, second: 3}}, [CODE], known)
+    assert rows == [[CODE, DAY, 1, pairing.LABEL_WINDOW, None]]
+    assert history == {CODE: {second: 0.4, DAY: 1}}
+
+
+@pytest.mark.parametrize("age,eligible", [(29, True), (31, False)])
+def test_outage_uses_primary_pair_outside_window_without_backdating_or_extending_expiry(tmp_path, age, eligible):
+    data = entry()
+    _seed_prediction(tmp_path, data)
+    data["actual"].update(date="2026-12-09", official_window={"20261209": 1},
+                          mutual_days={"2026-12-09": {"state": "verified"}})
+    now = datetime(2026, 11, 11, tzinfo=BJ) + timedelta(days=age)
+    writes = _night(tmp_path, data, now)
+    [pair] = [body for kind, body in writes if kind == "fund_pair"]
+    assert pair["official_first_seen"] == format_ts(now)
+    assert (pair["status"] == "eligible") is eligible
+    assert not _night(tmp_path, data, now)
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, RuntimeError, ValueError])
+def test_champion_cache_failure_becomes_input_error(tmp_path, monkeypatch, error):
+    from core import quant_cache_store
+    from scripts import valuation_champion as vc
+
+    def broken(*a):
+        raise error("缓存变化")
+
+    (tmp_path / "quant_cache").mkdir()
+    monkeypatch.setattr(universe, "fund_names", lambda root: {CODE: "示例"})
+    monkeypatch.setattr(quant_cache_store, "read_cache_at", broken)
+    with pytest.raises(vc.InputError, match="缓存变化") as caught:
+        vc._load_samples(tmp_path, "2026-12-01", None)
+    assert isinstance(caught.value.__cause__, error)
+
+
+def test_weekly_counts_only_ready_mutual_shares(tmp_path):
+    from scripts import valuation_weekly as weekly
+
+    path = tmp_path / "users" / "u1" / "funds.json"
+    path.parent.mkdir(parents=True)
+    funds = [{"code": code, "name": "示例", "shares": "1", "cost": "1"} for code in (CODE, "968996")]
+    path.write_text(json.dumps({"funds": funds}))
+    (tmp_path / "quant_engine_cache.json").write_text(json.dumps({CODE: entry(), "968996": {}}))
+    report = weekly.build_report(tmp_path, datetime(2026, 12, 21, tzinfo=BJ))
+    assert report["funds"] == report["share_classes"]["portfolios"] == report["profile"]["unprofiled"] == 1
+
+
+def test_new_local_columns_backfill_in_batches_without_delaying_recent_repairs(tmp_path, monkeypatch):
+    from scripts import candidate_lab_ov as job
+    from core.candidate_lab import contract
+
+    codes = sorted(ov.US_ETF)[:job.LOCAL_BACKFILL_LIMIT + 2]
+    assert len(codes) > job.LOCAL_BACKFILL_LIMIT
+    stamp = datetime(2026, 11, 12, tzinfo=BJ)
+    last = date.fromisoformat(DAY)
+    old = job._span(last, 100)[:-job.REPAIR_NAV_DAYS]
+    history = {code: dict.fromkeys(old, 2) for code in codes}
+    parsed = dict.fromkeys(codes)
+    long_calls = []
+    regular = []
+
+    def inputs(session, group, count, *, parsed, recorded):
+        if parsed is None:
+            long_calls.append(set(group))
+            days = job._span(last, job.BACKFILL_DAYS)
+        else:
+            regular.append(set(group))
+            days = [DAY]
+        return {"local": {code: dict.fromkeys(days, 1) for code in group}, "cn": {}, "references": 0,
+                "partial": {}, "failed": {}}
+
+    monkeypatch.setattr(job, "_history_inputs", inputs)
+    monkeypatch.setattr(job, "fetch_mid", lambda *a, **k: ({}, None))
+    for i in range(3):
+        store = LabStore(tmp_path, ov.LABS["us"].store_name)
+        if i:
+            history = store.load_factor_history()
+        report = job._repair_factor_history(
+            None, ov.LABS["us"], history, codes, last, last + timedelta(days=i), parsed, None, include_local=True)
+        store.save_factor_history(history, stamp + timedelta(days=i))
+        assert len(report["local_backfill"]) <= job.LOCAL_BACKFILL_LIMIT
+        assert all(history["local:" + code][DAY] == 1 and history[code][old[-1]] == 2 for code in codes)
+        assert bool(report["local_deferred"]) == (i == 0)
+    assert regular == [set(codes)] * 3
+    assert len(long_calls) == 2 and long_calls[0].isdisjoint(long_calls[1])
+    assert all(len(history["local:" + code]) >= contract.TRAIN_MIN_ROWS for code in codes)

@@ -1116,6 +1116,14 @@ def exclusions_for(prediction_body: dict, changed, unverified=()) -> dict:
     return out
 
 
+def factor_inputs(prof: dict, factors_by_code: dict) -> dict:
+    """训练与离线重放共用。对冲份额的外盘因子只取本币，境内因子始终取人民币。"""
+    if prof.get("fx_hedged") is not True:
+        return factors_by_code
+    return {key.removeprefix("local:"): values for key, values in factors_by_code.items()
+            if key.startswith("local:") or market_of(key) == "cn"}
+
+
 def train(lab: Lab, profiles: dict, nav_history: dict, factor_history: dict, previous) -> dict:
     """重学这个截面全部基金的参数 → 参数快照的正文。规则与境内实例相同(``training``)。"""
     prev_funds = previous["funds"] if isinstance(previous, dict) else {}
@@ -1125,11 +1133,7 @@ def train(lab: Lab, profiles: dict, nav_history: dict, factor_history: dict, pre
     for code in sorted(profiles):
         prof = profiles[code]
         nav = universe.training_nav(prof, nav_history.get(code) or {})
-        # 本币和已换汇因子分别落盘，境内因子永远只取人民币序列。
-        series = factor_history
-        if prof.get("fx_hedged") is True:
-            series = {key.removeprefix("local:"): values for key, values in factor_history.items()
-                      if key.startswith("local:") or market_of(key) == "cn"}
+        series = factor_inputs(prof, factor_history)
         if nav:
             cutoff = max(cutoff, max(nav))
         prior = training.tracking_prior(prof["name"])

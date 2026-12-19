@@ -55,6 +55,7 @@ CAPTURE_KLINE_COUNT = 5
 REPAIR_NAV_DAYS = 30                # 外盘因子每晚重算的净值日个数;境内因子补缺口也取这么长的日线
 REPAIR_LOOKBACK_DAYS = 10           # 境内因子:最近这么多个净值日里有缺的才补
 BACKFILL_DAYS = 300                 # 回填覆盖的净值日个数(训练窗口 120,留出余量)
+LOCAL_BACKFILL_LIMIT = 4            # 每晚仅为补本币历史新增的长日线请求上限(另有必要的除权对照)
 KLINE_SLACK_ROWS = 4                # 日线行数的余量:基期那一行、可能还在交易的一行,再多两行
 US_NIGHTLY_DUE_HOUR = 12            # 北京时间这个钟点之后,前一个美东场次的采样窗口必然已经结束
 
@@ -412,7 +413,7 @@ def _history_inputs(session, codes, count: int, *, parsed=None, recorded=None) -
 
 
 def _fill_factor_history(session, lab, history: dict, codes, last_due: date, nav_days: int, today: date, *,
-                         parsed=None, recorded=None, mid=None, include_local=False) -> dict:
+                         parsed=None, recorded=None, mid=None, include_local=False, local_only=False) -> dict:
     """按与采样相同的口径,用日线和中间价算这些因子最近 ``nav_days`` 个净值日的历史。
 
     → ``{"failed": {代码: 原因}, "partial": {代码: 原因}, "written": 写入或改动的格数, "removed": 拿掉的格数,
@@ -432,6 +433,8 @@ def _fill_factor_history(session, lab, history: dict, codes, last_due: date, nav
     written = removed = 0
     for code, rows in ov.backfill_factor_history(lab, inputs["local"], inputs["cn"], mid, span,
                                                   include_local=include_local).items():
+        if local_only and not code.startswith("local:"):
+            continue
         target = history.setdefault(code, {})
         foreign = ov.market_of(code) != "cn"
         for day, rate in rows.items():
@@ -469,14 +472,22 @@ def _repair_factor_history(session, lab, history: dict, codes, last_due: date, t
     但日线已经说明不能用的日子照样拿掉。
     """
     recent = _recent_single_days(lab, last_due, REPAIR_LOOKBACK_DAYS)
-    short = [code for code in codes if len(history.get(code) or {}) < contract.TRAIN_MIN_ROWS
-             or (include_local and ov.market_of(code) != "cn"
-                 and len(history.get("local:" + code) or {}) < contract.TRAIN_MIN_ROWS)]
+    short = [code for code in codes if len(history.get(code) or {}) < contract.TRAIN_MIN_ROWS]
     foreign = [code for code in codes if code not in short and ov.market_of(code) != "cn"]
+    # 本币列首次启用时只分批补旧日。近期照常重算全部外盘因子，复用已取的日线与中间价。
+    # 按日期轮转，某些因子长期取不到时其它因子仍有机会回填。成功的由落盘列长度自然出队。
+    waiting = sorted(code for code in foreign if include_local
+                     and len(history.get("local:" + code) or {}) < contract.TRAIN_MIN_ROWS)
+    if waiting:
+        offset = today.toordinal() % len(waiting)
+        waiting = waiting[offset:] + waiting[:offset]
+    backfill = waiting[:LOCAL_BACKFILL_LIMIT]
     gaps = [code for code in codes if code not in short and ov.market_of(code) == "cn"
             and any(day not in (history.get(code) or {}) for day in recent)]
     report = {"codes": len(short) + len(foreign) + len(gaps), "failed_codes": {}, "partial_codes": {}, "written": 0,
               "removed": 0, "reference_requests": 0}
+    if include_local:
+        report.update(local_backfill=backfill, local_deferred=waiting[LOCAL_BACKFILL_LIMIT:])
     mid = {}
     short_foreign = any(ov.market_of(code) != "cn" for code in short)
     if foreign or short_foreign:
@@ -485,12 +496,15 @@ def _repair_factor_history(session, lab, history: dict, codes, last_due: date, t
             mid, _safe = fetch_mid(session, date.fromisoformat(start), last_due, with_safe=False)
         except (requests.RequestException, base.InputError) as exc:
             report["fx_error"] = str(exc)
-    for group, nav_days, reuse in ((short, BACKFILL_DAYS, None), (foreign, REPAIR_NAV_DAYS, parsed),
-                                   (gaps, REPAIR_NAV_DAYS, None)):
+    for group, nav_days, reuse, local_only in (
+        (short, BACKFILL_DAYS, None, False), (foreign, REPAIR_NAV_DAYS, parsed, False),
+        (gaps, REPAIR_NAV_DAYS, None, False), (backfill, BACKFILL_DAYS, None, True),
+    ):
         if not group:
             continue
         done = _fill_factor_history(session, lab, history, group, last_due, nav_days, today, parsed=reuse,
-                                    recorded=recorded, mid=mid, include_local=include_local)
+                                    recorded=recorded, mid={} if local_only else mid, include_local=include_local,
+                                    local_only=local_only)
         report["failed_codes"].update(done["failed"])
         report["partial_codes"].update(done["partial"])
         report["reference_requests"] += done["reference_requests"]

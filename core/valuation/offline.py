@@ -9,7 +9,7 @@
 
 - 因子用的是日线口径的收盘涨跌幅,不是收盘采样的报价;跟踪型的锚不用参考净值。
 - 「现行算法」没有长历史可重放,用代理:有锚的基金取「锚的涨跌 × 1」,没有锚的固收基金取「此前 20 个净值日涨跌的均值」
-  (就是现行均值法)。代理不含现行算法的偏移与校准。
+  (互认的均值份额取此前五个连续共同开市日)。代理不含现行算法的偏移与校准。
 - 可以每隔几天才重学一次参数(``retrain_every``),省时间;缺省每天重学,与每晚任务一致。
 
 **误报率试验**(``false_promotion_trial``,协议 ``false_promotion_trial``):在重放出来的误差上人为制造「挑战者其实没有优势」
@@ -29,7 +29,7 @@
 **封存验证**(``sealed_summary``):只统计候选定义冻结之后的日子。冻结之前的日子是定公式时看过的,不算封存。
 
 **三个实例**:境内实例如上。港股、美股截面(``lab="hk"`` / ``"us"``)的训练历史本来就是按净值日存的人民币口径
-涨跌(外盘因子已经折过汇率),重放时直接拿来当因子涨跌,训练与预测调各自实例的函数(``overseas.train`` /
+涨跌，互认对冲份额用另存的本币涨跌。训练与预测调各自实例的函数(``overseas.train`` /
 ``overseas.predict_fund``);对照的代理同样是「锚的涨跌 × 1」。净值日都是 A 股交易日,分块、错后用同一份日历。
 """
 from __future__ import annotations
@@ -37,8 +37,8 @@ from __future__ import annotations
 import random
 from datetime import date, timedelta
 
-from core.candidate_lab import capture, contract, nightly, universe
-from core.valuation import champion
+from core.candidate_lab import capture, contract, nightly, overseas, universe
+from core.valuation import champion, mutual_sessions
 
 BASELINE_MEAN_WINDOW = 20            # 没有锚的固收基金:现行均值法 = 此前 20 个净值日涨跌的均值
 BLOCK_TRADING_DAYS = 5
@@ -61,6 +61,15 @@ def _baseline_proxy(prof: dict, nav_rows: dict, anchor_rate, day: str):
     """现行算法的代理:有锚取锚的涨跌;没有锚取此前 20 个净值日涨跌的均值;都没有返回 None。"""
     if prof["anchor"]:
         return anchor_rate
+    if universe.mean_profile(prof):
+        recent = []
+        for _ in range(5):
+            previous = mutual_sessions.preceding_joint(day)
+            if not previous or nav_rows.get(previous.isoformat()) is None:
+                return None
+            day = previous.isoformat()
+            recent.append(nav_rows[day])
+        return round(sum(recent) / len(recent), 4)
     earlier = [nav_rows[d] for d in sorted(d for d in nav_rows if d < day and nav_rows[d] is not None)]
     earlier = earlier[-BASELINE_MEAN_WINDOW:]
     if len(earlier) < BASELINE_MEAN_WINDOW:
@@ -88,7 +97,6 @@ def lab_functions(lab: str):
     """一个实例重放用的训练与预测函数 → ``(train(profiles, nav, factors, previous), predict(prof, rates, day, params))``。"""
     if lab == "cn":
         return nightly.train, _predict_domestic
-    from core.candidate_lab import overseas
     spec = overseas.LABS[lab]
 
     def train(profiles, nav_history, factor_history, previous):
@@ -112,6 +120,8 @@ def walk_forward(profiles: dict, nav_history: dict, factor_history: dict, *, day
     ``days`` 是要重放的净值日(升序)。每一天只用它之前的历史训练;``retrain_every`` > 1 时沿用最近一次学出的参数。
     ``lab`` 决定用哪个实例的训练与预测函数;``train`` 给了就用给的(测试用)。
     """
+    nav_history = {code: universe.training_nav(profiles.get(code, {}), rows)
+                   for code, rows in nav_history.items()}
     lab_train, predict = lab_functions(lab)
     train = lab_train if train is None else train
     panel: dict = {}
@@ -127,8 +137,9 @@ def walk_forward(profiles: dict, nav_history: dict, factor_history: dict, *, day
             if official is None:
                 continue
             anchor = prof["anchor"]
-            anchor_rate = rates.get(anchor) if anchor else None
-            preds = predict(prof, rates, day, body["funds"].get(code))
+            inputs = overseas.factor_inputs(prof, rates)
+            anchor_rate = inputs.get(anchor) if anchor else None
+            preds = predict(prof, inputs, day, body["funds"].get(code))
             baseline = _baseline_proxy(prof, nav_history.get(code) or {}, anchor_rate, day)
             if baseline is None or not preds:
                 continue
@@ -141,7 +152,6 @@ def walk_forward(profiles: dict, nav_history: dict, factor_history: dict, *, day
 
 def candidate_names(panel: dict) -> list[str]:
     names = {name for rows in panel.values() for row in rows for name in row["preds"]}
-    from core.candidate_lab import overseas
     order = {spec.name: index for index, spec in enumerate((*contract.CANDIDATES, *overseas.CANDIDATES))}
     return sorted(names, key=lambda name: (order.get(name, len(order)), name))
 

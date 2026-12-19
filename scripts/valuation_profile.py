@@ -189,13 +189,20 @@ def fetch_allocation(session, code: str):
     return {"date": day[:10], "stock": number("GP"), "bond": number("ZQ"), "fund": number("JJ")}
 
 
-def _nav_histories(data_dir: Path) -> dict:
-    """各记账台实例的净值历史并在一起(每只基金只在一个实例里)。实例目录不存在就跳过,不建目录。"""
+def _nav_histories(data_dir: Path, cache: dict | None = None) -> dict:
+    """互认改登记后只认当前实例。新实例没有历史时保留缺口，避免旧实例影响每日披露判定。"""
     merged = {}
-    stores = [LabStore(data_dir)] + [LabStore(data_dir, lab.store_name) for lab in overseas.LABS.values()]
-    for store in stores:
+    stores = {"cn": LabStore(data_dir), **{
+        name: LabStore(data_dir, lab.store_name) for name, lab in overseas.LABS.items()
+    }}
+    for market, store in stores.items():
         if store.nav_history_path.exists():
             for code, rows in store.load_nav_history().items():
+                if is_mutual(code):
+                    if cache is None:
+                        cache = base._load_cache(data_dir)
+                    if universe.profile(code, "", cache.get(code))["session_family"] != market:
+                        continue
                 merged.setdefault(code, rows)
     return merged
 
@@ -394,7 +401,7 @@ def _refresh(args, *, clock, session, sleep) -> int:
     cache = base._load_cache(data_dir)
     names = {code: name for code, name in universe.fund_names(data_dir).items()
              if universe.mutual_ready(code, cache.get(code))}
-    histories = _nav_histories(data_dir)
+    histories = _nav_histories(data_dir, cache)
     funds = {code: dict(row) for code, row in payload["funds"].items() if code in names}
     limit = max(0, args.max)
     # 互认份额不查境内产品档案，只有管理员对该份额登记过的候选类别才能晋升。

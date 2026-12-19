@@ -23,7 +23,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from core.candidate_lab import contract, scoring
+from core.candidate_lab import contract, pairing, scoring
+from core.mutual_identity import is_mutual
 from core.valuation import registry
 
 BASELINE = ""                      # 现行算法在冠军状态里的名字
@@ -50,9 +51,9 @@ def samples_from_records(records, *, before_ts: str, mutual_registrations=None) 
     """记账台记录 → ``{代码: [合格配对样本,按净值日升序]}``。
 
     只收评价日之前记下的配对(``ts < before_ts``)。按协议排除:诊断样本、标签被修订过的样本
-    (配对之后出现过 ``pair_revision``)、被排除的候选(那个候选当天的误差不计,别的候选照计)。
+    和被排除的候选（只排除该候选的当日误差）。互认份额同次登记下重核通过的可恢复。
     """
-    pairs, revised = {}, set()
+    pairs, revised, registrations = {}, {}, {}
     for row in records:
         if row["ts"] >= before_ts:
             continue
@@ -60,12 +61,12 @@ def samples_from_records(records, *, before_ts: str, mutual_registrations=None) 
         if kind == "fund_pair":
             key = (body["code"], body["date"])
             baseline = body.get("baseline")
-            if mutual_registrations is not None:
-                from core.mutual_identity import is_mutual
-                if is_mutual(body["code"]):
-                    current = mutual_registrations.get(body["code"])
-                    if not current or not isinstance(baseline, dict) or baseline.get("mutual_registration") != current:
-                        continue
+            if is_mutual(body["code"]):
+                registration = baseline.get("mutual_registration") if isinstance(baseline, dict) else None
+                if not registration or (mutual_registrations is not None
+                                        and mutual_registrations.get(body["code"]) != registration):
+                    continue
+                registrations[key] = registration
             value = _finite(baseline.get("diff_display")) if isinstance(baseline, dict) else None
             if body.get("status") != "eligible" or value is None:
                 pairs.pop(key, None)
@@ -75,11 +76,23 @@ def samples_from_records(records, *, before_ts: str, mutual_registrations=None) 
                       if name not in excluded and _finite(err) is not None}
             pairs[key] = Sample(body["date"], errors, value, _finite(body.get("official")))
         elif kind == "pair_revision":
-            revised.add((body["code"], body["date"]))
+            revised[(body["code"], body["date"])] = body
     out: dict[str, list[Sample]] = {}
-    for (code, _day), sample in sorted(pairs.items()):
-        if (code, sample.day) not in revised:
-            out.setdefault(code, []).append(sample)
+    for key, sample in sorted(pairs.items()):
+        code = key[0]
+        if key in revised:
+            revision = revised[key]
+            label = _finite(revision.get("new"))
+            if (key not in registrations or revision.get("mutual_registration") != registrations[key]
+                    or revision.get("label_source") != pairing.LABEL_PAIRED
+                    or label is None or sample.official is None):
+                continue
+            # 互认只恢复同次登记下已重核的合格样本。以原配对为基准修正双方误差，
+            # 不重新预测，也不逐次叠加修订造成舍入误差。
+            delta = sample.official - label
+            errors = {name: round(err + delta, contract.RATE_DIGITS) for name, err in sample.errors.items()}
+            sample = Sample(sample.day, errors, round(sample.baseline + delta, contract.RATE_DIGITS), label)
+        out.setdefault(code, []).append(sample)
     return out
 
 

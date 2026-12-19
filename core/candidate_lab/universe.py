@@ -61,12 +61,21 @@ def registration(code, entry):
     }}
 
 
+def mean_profile(prof):
+    return (prof.get("mutual_registration") or {}).get("anchor") == mutual_sessions.MEAN
+
+
+def learning_gate(prof, day):
+    """均值按共同净值日，市场因子另核对参照市场的场次。"""
+    market = "mean" if mean_profile(prof) else (prof.get("lab") or prof.get("session_family"))
+    return mutual_sessions.learning_gate(day, market)
+
+
 def training_nav(prof, nav):
     """跨市场多场收益不能和单场行情配对训练。"""
     if not is_mutual(prof.get("code")):
         return nav
-    family = prof.get("session_family")
-    return {day: value for day, value in nav.items() if not mutual_sessions.learning_gate(day, family)}
+    return {day: value for day, value in nav.items() if not learning_gate(prof, day)}
 
 
 def profile(code: str, name: str, entry) -> dict:
@@ -136,7 +145,7 @@ def admission(prof: dict, nav_rows, target: date) -> tuple[dict, list[str]]:
     reasons = []
     if is_mutual(prof["code"]):
         facts["mutual_registration"] = prof["mutual_registration"]
-        gate = mutual_sessions.learning_gate(target.isoformat(), "cn")
+        gate = learning_gate(prof, target.isoformat())
         if gate:
             reasons.append(gate)
     if facts["session_family"] != contract.SESSION_FAMILY:

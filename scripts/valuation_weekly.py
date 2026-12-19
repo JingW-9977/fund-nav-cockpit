@@ -317,8 +317,9 @@ def _second_source_section(data_dir: Path) -> dict:
 
 def build_report(data_dir: Path, now: datetime) -> dict:
     today = now.astimezone(_BEIJING).date()
-    names = universe.fund_names(data_dir)
     cache = base._load_cache(data_dir)
+    names = {code: name for code, name in universe.fund_names(data_dir).items()
+             if universe.mutual_ready(code, cache.get(code))}
     previous = _previous_report(data_dir)
     profile_section, decisions, facts = _profile_section(data_dir, names, previous)
     champions = _champion_section(data_dir)
@@ -332,7 +333,8 @@ def build_report(data_dir: Path, now: datetime) -> dict:
     portfolio = {code: codes[0] for codes in groups.values() for code in codes}
     midnight = datetime.combine(today + timedelta(days=1), time(0, 0), tzinfo=_BEIJING)
     samples_by_lab, labs = vc._load_samples(data_dir, format_ts(midnight), None)
-    histories = {code: entry.get("error_history") for code, entry in cache.items() if isinstance(entry, dict)}
+    histories = {code: entry.get("error_history") for code, entry in cache.items()
+                 if isinstance(entry, dict) and universe.mutual_ready(code, entry)}
     try:
         switches = display_switch.read_payload(data_dir / "valuation_display_switch.json")["codes"]
         active = {code: raw for code, raw in sorted(switches.items()) if raw["mode"] != display_switch.MODE_OFF}

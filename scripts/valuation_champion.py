@@ -197,10 +197,15 @@ def _load_samples(data_dir: Path, before_ts: str, stack: ExitStack | None):
     if codes:
         for root in (data_dir / "quant_cache", data_dir / "quant_engine_cache.json"):
             if root.exists():
-                cache = read_cache_at(root, codes)
+                try:
+                    cache = read_cache_at(root, codes)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise InputError(f"互认份额的估值缓存读不出: {exc}") from exc
                 registrations = {code: universe.registration(code, cache.get(code)).get("mutual_registration")
                                  for code in codes}
                 break
+        else:
+            raise InputError("找不到互认份额的估值缓存")
     samples_by_lab, info = {}, {}
     for lab in registry.LAB_NAMES:
         store = _lab_store(data_dir, lab)

@@ -35,7 +35,7 @@ for _path in (ROOT, ROOT / "scripts"):
 import candidate_lab as base  # noqa: E402
 from core.valuation import market_facts  # noqa: E402
 from core import trading_calendar  # noqa: E402
-from core.candidate_lab import contract  # noqa: E402
+from core.candidate_lab import contract, second_source, universe  # noqa: E402
 from core.candidate_lab.store import LabStore, StoreError  # noqa: E402
 from core.valuation import offline  # noqa: E402
 
@@ -70,7 +70,10 @@ def build_panel(data_dir: Path, *, days: int, retrain_every: int, lab: str = "cn
     if not store.nav_history_path.exists() or not store.factor_history_path.exists():
         raise base.InputError(f"记账台实例 {lab} 还没有训练历史(先做历史回填)")
     nav_history, factor_history = store.load_nav_history(), store.load_factor_history()
-    picked = target_days({code: rows for code, rows in nav_history.items() if code in profiles}, days)
+    if base._second_source_on():
+        factor_history = second_source.masked(factor_history, store.load_second_source())
+    picked = target_days({code: universe.training_nav(profiles[code], rows)
+                          for code, rows in nav_history.items() if code in profiles}, days)
     if not picked:
         raise base.InputError("净值历史太短,重放不出任何一天")
     result = offline.walk_forward(profiles, nav_history, factor_history, days=picked, retrain_every=retrain_every,

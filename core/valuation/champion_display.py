@@ -670,7 +670,8 @@ def display_value(code, choice: Choice, *, anchor, prices, target_compact: str, 
                 or mutual_strategy.get("mutual_family") != choice.family):
             return None, "mutual_policy_mismatch", None
         market = anchor[:2] if anchor.startswith(("us", "hk")) else "cn"
-        if market != choice.lab or mutual_sessions.learning_gate(target_compact, market):
+        gate_market = "mean" if anchor == mutual_sessions.MEAN else market
+        if market != choice.lab or mutual_sessions.learning_gate(target_compact, gate_market):
             return None, "mutual_session_mismatch", None
     if choice.lab in LIVE_LABS:
         if overseas_source:
