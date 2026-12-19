@@ -303,15 +303,16 @@ def _night(tmp_path, data, stamp, *, crash=False):
     cache = {CODE: data}
     latest = pairing.latest_official(cache)
     watch = {(CODE, day) for day in latest[CODE]}
-    state = nightly.scan(ledger, today=stamp.date(), watch=watch)
-    rows, history = pairing.observe(latest, store.load_nav_history(), [CODE], state.observed)
+    state, history = candidate_lab._resume_nav(store, ledger, stamp.date(), watch)
+    rows, history = pairing.observe(latest, history, [CODE], state.observed)
     writes = nightly.plan(
         state, paired=pairing.paired_labels(cache), latest=latest, baselines=pairing.baselines(cache),
         new_rows=rows, now_ts=format_ts(stamp), today=stamp.date(), today_closed=False, etf_prev_nav={})
-    if writes:
+    candidate_lab._include_resumed_labels(writes, history)
+    if crash:
         ledger.append(writes, now=stamp)
-    if not crash:
-        store.save_nav_history(history, stamp)
+    else:
+        candidate_lab._save_observations(store, ledger, state, writes, history, stamp)
     return writes
 
 
@@ -364,13 +365,53 @@ def test_ledger_retry_after_revision_restores_only_reverified_original_pair(tmp_
     assert not scoring(restored + timedelta(minutes=2))
 
 
-def test_restart_after_window_rolled_forward_replays_last_observation_before_training():
+def test_restart_replays_only_uncommitted_observations_and_keeps_later_dividend(tmp_path):
     first, second = "2026-11-09", "2026-11-10"
-    known = {(CODE, first): (None, pairing.LABEL_WINDOW), (CODE, second): (0.4, pairing.LABEL_WINDOW)}
+    store = LabStore(tmp_path)
+    stamp = datetime(2026, 11, 12, tzinfo=BJ)
+    store.save_nav_history({CODE: {first: 2, second: 3}}, stamp, observed_through=0)
+    ledger = store.ledger()
+    ledger.append([("nav_obs", {"rows": [[CODE, first, None, pairing.LABEL_WINDOW, 2],
+                                         [CODE, second, 0.4, pairing.LABEL_WINDOW, 3]]})], now=stamp)
+    # 模拟追加成功，训练历史仍是旧的。重启时实时窗口已前移。
     latest = {CODE: {DAY: (1, pairing.LABEL_WINDOW)}}
-    rows, history = pairing.observe(latest, {CODE: {first: 2, second: 3}}, [CODE], known)
+    state, history = candidate_lab._resume_nav(LabStore(tmp_path), ledger, stamp.date())
+    rows, history = pairing.observe(latest, history, [CODE], state.observed)
     assert rows == [[CODE, DAY, 1, pairing.LABEL_WINDOW, None]]
     assert history == {CODE: {second: 0.4, DAY: 1}}
+    candidate_lab._save_observations(store, ledger, state, [("nav_obs", {"rows": rows})], history, stamp)
+    # 分红证据补齐，当日收益从 0.4 修订为 0.8。再次重启不重新套用早已落地的 0.4。
+    candidate_lab._merge_history(history[CODE], {second: 0.8, DAY: 2}, None, code=CODE, latest=latest)
+    store.save_nav_history(history, stamp, observed_through=2)
+    state, restored = candidate_lab._resume_nav(LabStore(tmp_path), ledger, stamp.date())
+    assert not state.unapplied
+    assert pairing.observe(latest, restored, [CODE], state.observed) == ([], {CODE: {second: 0.8, DAY: 1}})
+
+
+def test_legacy_training_keeps_newer_history_and_handles_crash_while_upgrading(tmp_path, monkeypatch):
+    store = LabStore(tmp_path)
+    stamp = datetime(2026, 11, 12, tzinfo=BJ)
+    store.save_nav_history({CODE: {DAY: 1.5}}, stamp)
+    ledger = store.ledger()
+    ledger.append([("nav_obs", {"rows": [[CODE, DAY, 1, pairing.LABEL_WINDOW, None]]})], now=stamp)
+    state, history = candidate_lab._resume_nav(store, ledger, stamp.date())
+    assert history[CODE][DAY] == 1.5
+    original = store.save_nav_history
+
+    def crash(rows, stamp, *, observed_through):
+        if observed_through == 2:
+            raise OSError("模拟中断")
+        original(rows, stamp, observed_through=observed_through)
+
+    monkeypatch.setattr(store, "save_nav_history", crash)
+    day = "2026-11-12"
+    with pytest.raises(OSError, match="模拟中断"):
+        candidate_lab._save_observations(store, ledger, state, [
+            ("nav_obs", {"rows": [[CODE, day, 0.5, pairing.LABEL_WINDOW, None]]})
+        ], {CODE: {DAY: 1.5, day: 0.5}}, stamp)
+    assert store.load_nav_checkpoint() == ({CODE: {DAY: 1.5}}, 1)
+    _, history = candidate_lab._resume_nav(LabStore(tmp_path), ledger, stamp.date() + timedelta(days=60))
+    assert history == {CODE: {DAY: 1.5, day: 0.5}}
 
 
 @pytest.mark.parametrize("age,eligible", [(29, True), (31, False)])
@@ -446,7 +487,8 @@ def test_new_local_columns_backfill_in_batches_without_delaying_recent_repairs(t
         if i:
             history = store.load_factor_history()
         report = job._repair_factor_history(
-            None, ov.LABS["us"], history, codes, last, last + timedelta(days=i), parsed, None, include_local=True)
+            None, ov.LABS["us"], history, codes, last, last + timedelta(days=i), parsed, None, include_local=True,
+            store=store)
         store.save_factor_history(history, stamp + timedelta(days=i))
         assert len(report["local_backfill"]) <= job.LOCAL_BACKFILL_LIMIT
         assert all(history["local:" + code][DAY] == 1 and history[code][old[-1]] == 2 for code in codes)

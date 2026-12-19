@@ -579,16 +579,26 @@ def _pending_floor(pending) -> dict:
     return floor
 
 
-def _merge_history(rows: dict, incoming: dict, floor) -> None:
+def _merge_history(rows: dict, incoming: dict, floor, *, code="", latest=None) -> None:
+    from core.mutual_identity import is_mutual
+
+    # 互认历史来自已核验的含息记录。只在实时窗口之外采用后来核实的更正；
+    # 窗口内仍以当轮观察为准，不能拿历史回填恢复撤日、待核或当前已拒绝的标签。
+    window = (latest or {}).get(code) if is_mutual(code) else None
+    first = min(window) if window else None
     for day, rate in incoming.items():
-        if floor is None or day < floor:
+        if floor is not None and day >= floor:
+            continue
+        if first and day < first:
+            rows[day] = rate
+        elif not first or (day in window and window[day][0] == rate):
             rows.setdefault(day, rate)
 
 
-def _top_up_new_funds(session, nav_history: dict, profiles: dict, pending, *, data_dir=None) -> list[str]:
+def _top_up_new_funds(session, nav_history: dict, profiles: dict, pending, *, data_dir=None, latest=None) -> list[str]:
     """回填之后才出现的基金补历史净值(每晚最多 NEW_FUND_TOPUP_MAX 只,从没有任何历史的开始)。
 
-    不补的话,新加进来的老基金要等 60 个交易日才有参数、才过准入。已有的日期不覆盖;
+    不补的话,新加进来的老基金要等 60 个交易日才有参数、才过准入。普通基金已有的日期不覆盖;
     还有预测在等的日期不写(见 ``_pending_floor``)。
     """
     floor = _pending_floor(pending)
@@ -599,9 +609,53 @@ def _top_up_new_funds(session, nav_history: dict, profiles: dict, pending, *, da
         merged = _nav_pages(session, code, BACKFILL_NAV_PAGES, data_dir=data_dir)
         if merged is None:
             continue
-        _merge_history(nav_history.setdefault(code, {}), merged, floor.get(code))
+        _merge_history(nav_history.setdefault(code, {}), merged, floor.get(code), code=code, latest=latest)
         done.append(code)
     return done
+
+
+def _resume_nav(store, ledger, today, watch=frozenset()):
+    """只回放上次原子保存历史之后已提交的互认观察。事实窗口已滚动也能续接。"""
+    from core.candidate_lab import nightly
+
+    history, cursor = store.load_nav_checkpoint()
+    state = nightly.scan(ledger, today=today, watch=watch, observed_through=cursor)
+    if cursor is not None and cursor > state.nav_seq:
+        raise StoreError("训练历史的净值观察序号领先账本")
+    state.legacy_nav = cursor is None
+    for (code, day), (value, source) in state.unapplied.items():
+        if value is None:
+            rows = history.get(code, {})
+            rows.pop(day, None)
+            if not rows:
+                history.pop(code, None)
+        elif source == pairing.LABEL_PAIRED:
+            history.setdefault(code, {}).setdefault(day, value)
+        else:
+            history.setdefault(code, {})[day] = value
+    return state, history
+
+
+def _include_resumed_labels(entries, history):
+    """停跑期间已出窗的配对在 plan 阶段才补入，训练与重启重放都只补空缺。"""
+    for kind, body in entries:
+        if kind == "nav_obs":
+            for code, day, value, source, _old in body["rows"]:
+                if source == pairing.LABEL_PAIRED and value is not None:
+                    history.setdefault(code, {}).setdefault(day, value)
+
+
+def _save_observations(store, ledger, state, entries, history, stamp):
+    """观察先追加到账本，随后把已应用的序号与训练历史一起原子保存。"""
+    cursor = state.nav_seq
+    if entries:
+        if state.legacy_nav:
+            # 首次升级也要能在下一步追加后崩溃时续接。只给旧副本补进度，不提前保存本轮结果。
+            store.save_nav_history(store.load_nav_history(), stamp, observed_through=cursor)
+        for row in ledger.append(entries, now=stamp):
+            if row["kind"] == "nav_obs":
+                cursor = row["seq"]
+    store.save_nav_history(history, stamp, observed_through=cursor)
 
 
 def cmd_nightly(args, *, clock=_utc_now, session=None) -> int:
@@ -626,13 +680,13 @@ def cmd_nightly(args, *, clock=_utc_now, session=None) -> int:
         paired = pairing.paired_labels(cache)
         latest = pairing.latest_official(cache)
         watch = frozenset((code, day) for code, days in latest.items() for day in days)
-        state = nightly.scan(ledger, today=today, watch=watch)
+        state, nav_history = _resume_nav(store, ledger, today, watch)
         if write:
             previous, note = _training_gate(store, ledger, state.snapshots, clock)
         else:
             previous, note = store.load_snapshot()
         watched = set(profiles) | nightly.frozen_codes(state)
-        new_rows, nav_history = pairing.observe(latest, store.load_nav_history(), watched, state.observed)
+        new_rows, nav_history = pairing.observe(latest, nav_history, watched, state.observed)
         network = write and not args.no_network          # 试运行与开关关闭时不联网
         http = session or _session()
         etf_prev = _etf_prev_nav(http, nightly.iopv_checks_needed(state, paired), enabled=network)
@@ -642,6 +696,7 @@ def cmd_nightly(args, *, clock=_utc_now, session=None) -> int:
             state, paired=paired, latest=latest, baselines=pairing.baselines(cache), new_rows=new_rows,
             now_ts=format_ts(stamp), today=today, today_closed=today_closed, etf_prev_nav=etf_prev,
         )
+        _include_resumed_labels(entries, nav_history)
         counts = {}
         for kind, _body in entries:
             counts[kind] = counts.get(kind, 0) + 1
@@ -665,7 +720,7 @@ def cmd_nightly(args, *, clock=_utc_now, session=None) -> int:
                 summary["second_source"] = {"skipped": True, "excluded_days": sum(
                     len(days) for days in cross_state["excluded"].values())}
         summary["topped_up_funds"] = (
-            _top_up_new_funds(http, nav_history, profiles, state.pending, data_dir=args.data_dir)
+            _top_up_new_funds(http, nav_history, profiles, state.pending, data_dir=args.data_dir, latest=latest)
             if network and profiles else [])
         training_factors = second_source.masked(factor_history, cross_state) if cross_state else factor_history
         training_nav, training_previous, summary["build_up"] = train_inputs(Path(args.data_dir), nav_history, previous)
@@ -676,9 +731,7 @@ def cmd_nightly(args, *, clock=_utc_now, session=None) -> int:
         if not write:
             _emit({**summary, "result": "dry_run", "snapshot": "unchanged" if unchanged else "would_publish"})
             return EXIT_OK
-        if entries:
-            ledger.append(entries, now=stamp)
-        store.save_nav_history(nav_history, now)
+        _save_observations(store, ledger, state, entries, nav_history, stamp)
         store.save_factor_history(factor_history, now)
         if cross_state is not None and "skipped" not in summary["second_source"]:
             store.save_second_source(cross_state, now)
@@ -715,12 +768,12 @@ def cmd_backfill(args, *, clock=_utc_now, session=None) -> int:
     with store.job_lock():
         ledger = store.ledger()
         _ensure_ledger(ledger)
-        state = nightly.scan(ledger, today=_beijing(now).date())
+        state, nav_history = _resume_nav(store, ledger, _beijing(now).date())
         previous, note = _training_gate(store, ledger, state.snapshots, clock)
         factor_history = store.load_factor_history()
-        nav_history = store.load_nav_history()
         cross_state = store.load_second_source() if _second_source_on() else None
         floor = _pending_floor(state.pending)
+        latest = pairing.latest_official(cache)
         failed_codes, failed_funds, first = [], [], True
         for code in codes:
             if not first:
@@ -742,13 +795,13 @@ def cmd_backfill(args, *, clock=_utc_now, session=None) -> int:
             if merged is None:
                 failed_funds.append(code)
                 continue
-            _merge_history(nav_history.setdefault(code, {}), merged, floor.get(code))
+            _merge_history(nav_history.setdefault(code, {}), merged, floor.get(code), code=code, latest=latest)
         summary.update(failed_factor_codes=failed_codes, failed_funds=failed_funds)
         if len(failed_funds) > 0.2 * len(profiles) or len(failed_codes) > 0.2 * len(codes):
             raise InputError(f"回填失败过多: 因子 {len(failed_codes)}、基金 {len(failed_funds)};回填的历史没有写入")
         done = clock()
         store.save_factor_history(factor_history, done)
-        store.save_nav_history(nav_history, done)
+        store.save_nav_history(nav_history, done, observed_through=state.nav_seq)
         training_nav, training_previous, summary["build_up"] = train_inputs(Path(args.data_dir), nav_history, previous)
         # 回填复用已核对的隔离记录，与每晚重训一致，不改写原始历史。
         training_factors = second_source.masked(factor_history, cross_state) if cross_state else factor_history

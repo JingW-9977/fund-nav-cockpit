@@ -82,6 +82,7 @@ class LabStore:
         self.nav_history_path = self.root / "nav_history.json"
         self.factor_history_path = self.root / "factor_history.json"
         self.second_source_path = self.root / "second_source.json"
+        self.local_backfill_path = self.root / "local_backfill.json"
         self.job_lock_path = self.root / ".job.lock"
 
     def ledger(self) -> ChainLog:
@@ -105,12 +106,12 @@ class LabStore:
                 os.close(fd)
 
     # ── 历史(训练输入) ───────────────────────────────────────────────
-    def _load_history(self, path: Path, key: str) -> dict:
+    def _load_history(self, path: Path, key: str, *, with_cursor=False):
         try:
             with path.open("r", encoding="utf-8") as handle:
                 raw = json.load(handle)
         except FileNotFoundError:
-            return {}
+            return ({}, 0) if with_cursor else {}
         except (OSError, ValueError) as exc:
             raise StoreError(f"{path.name} 读不出: {exc}") from exc
         series = raw.get(key) if isinstance(raw, dict) else None
@@ -119,26 +120,55 @@ class LabStore:
         for code, rows in series.items():
             if not isinstance(rows, dict):
                 raise StoreError(f"{path.name} 里 {code} 不是对象")
+        if with_cursor:
+            if "observed_through" not in raw:
+                return series, None  # 旧文件没有进度，不能假定全部观察都没处理
+            cursor = raw["observed_through"]
+            if type(cursor) is not int or cursor < 0:
+                raise StoreError(f"{path.name} 里的观察序号无效")
+            return series, cursor
         return series
 
-    def _save_history(self, path: Path, key: str, series: dict, now) -> None:
+    def _save_history(self, path: Path, key: str, series: dict, now, *, observed_through=None) -> None:
         trimmed = {
             str(code): {day: rows[day] for day in sorted(rows)[-HISTORY_MAX_DAYS:]}
             for code, rows in sorted(series.items()) if rows
         }
-        _atomic_write_bytes(path, _dump({"schema": HISTORY_SCHEMA, "updated_at": format_ts(now), key: trimmed}))
+        payload = {"schema": HISTORY_SCHEMA, "updated_at": format_ts(now), key: trimmed}
+        if observed_through is not None:
+            payload["observed_through"] = observed_through
+        _atomic_write_bytes(path, _dump(payload))
 
     def load_nav_history(self) -> dict:
         return self._load_history(self.nav_history_path, "funds")
 
-    def save_nav_history(self, series: dict, now) -> None:
-        self._save_history(self.nav_history_path, "funds", series, now)
+    def load_nav_checkpoint(self):
+        return self._load_history(self.nav_history_path, "funds", with_cursor=True)
+
+    def save_nav_history(self, series: dict, now, *, observed_through=None) -> None:
+        self._save_history(self.nav_history_path, "funds", series, now, observed_through=observed_through)
 
     def load_factor_history(self) -> dict:
         return self._load_history(self.factor_history_path, "factors")
 
     def save_factor_history(self, series: dict, now) -> None:
         self._save_history(self.factor_history_path, "factors", series, now)
+
+    def load_local_backfill(self):
+        """调用方持实例任务锁。读不出时保留原件，不能清空后重领当天额度。"""
+        from core.candidate_lab import local_backfill
+        try:
+            state = json.loads(self.local_backfill_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
+            raise StoreError(f"本币回填记录读不出: {exc}") from exc
+        if not local_backfill.valid(state):
+            raise StoreError("本币回填记录结构不对")
+        return state
+
+    def save_local_backfill(self, state):
+        _atomic_write_bytes(self.local_backfill_path, _dump(state))
 
     # ── 第二来源交叉核对的状态(哪个因子核到哪天、哪些日子对不上) ──────────
     def load_second_source(self) -> dict:

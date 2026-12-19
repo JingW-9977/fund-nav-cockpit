@@ -27,9 +27,12 @@ class LedgerState:
         self.gaps = set()
         self.evicted = None                    # 刚滚出 recent_batches 的那一批:(目标日, 报价不合格的因子)
         self.records = 0
+        self.nav_seq = 0                      # 最近一条净值观察的账本序号
+        self.legacy_nav = False
+        self.unapplied = {}                   # 已追加、尚未随历史保存的互认观察
 
 
-def scan(ledger, *, today: date, watch=frozenset()) -> LedgerState:
+def scan(ledger, *, today: date, watch=frozenset(), observed_through=None) -> LedgerState:
     """扫一遍记录层。``watch`` 是此刻官方窗口里的 ``(代码, 净值日)``:这些日子今晚还要比,所以不管多旧,
     都要留着它们真正的最后一次观察、首见时间和配对时用的官方值。
 
@@ -67,7 +70,10 @@ def scan(ledger, *, today: date, watch=frozenset()) -> LedgerState:
                 else:
                     state.unconfirmed.discard(key)
         elif kind == "nav_obs":
+            state.nav_seq = row["seq"]
             for code, day, rate, source, _old in body["rows"]:
+                if observed_through is not None and state.nav_seq > observed_through and is_mutual(code):
+                    state.unapplied[(code, day)] = (rate, source)
                 state.first_seen.setdefault((code, day), row["ts"])
                 state.observed[(code, day)] = (rate, source)
         elif kind == "snapshot":

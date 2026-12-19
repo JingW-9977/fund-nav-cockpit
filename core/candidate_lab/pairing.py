@@ -195,17 +195,11 @@ def observe(latest: dict, nav_history: dict, codes, observed: dict) -> tuple[lis
     for code in sorted(set(codes) & set(latest)):
         series = updated.setdefault(code, {})
         if is_mutual(code) and latest[code]:
-            # 先回放留存的观察，覆盖账本追加后、历史保存前崩溃，且重启时该日已经出窗的情况。
+            # 账本里上次的观察只用于判重。出窗后历史可能因分红重核而更新，不能每晚盖回旧值。
             days = latest[code]
             first, last = min(days), max(days)
-            for (fund, day), (value, _source) in observed.items():
-                if fund != code or day in days:
-                    continue
-                if value is None:
-                    series.pop(day, None)
-                else:
-                    series[day] = value
-            for missing in sorted(set(series).difference(days)):
+            watched = {day for fund, day in observed if fund == code}
+            for missing in sorted((set(series) | watched).difference(days)):
                 if first < missing < last:
                     previous = observed.get((code, missing))
                     old = series.pop(missing, None)

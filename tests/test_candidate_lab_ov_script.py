@@ -259,6 +259,23 @@ def _capture_hk(lab):
     return ovs.cmd_capture(_args(lab.data_dir, "hk", execute=True), clock=lab.clock)
 
 
+def test_explicit_backfill_restarts_stopped_local_factors_but_keeps_daily_usage(lab, monkeypatch):
+    store = LabStore(lab.data_dir, ov.LABS["us"].store_name)
+    original = ovs._load_profiles
+
+    def hedged(*args):
+        profiles = original(*args)
+        profiles[FUND_US]["fx_hedged"] = True
+        return profiles
+
+    monkeypatch.setattr(ovs, "_load_profiles", hedged)
+    store.save_local_backfill({"schema": 1, "day": T, "used": ["usNDX"], "retry": {}, "stopped": {"usNDX": []}})
+    _backfill(lab, "us")
+    state = store.load_local_backfill()
+    assert state["used"] == ["usNDX"] and not state["stopped"]
+    assert len(store.load_factor_history()["local:usNDX"]) >= 60
+
+
 def test_backfill_respects_existing_exclusions_without_changing_history(lab, monkeypatch):
     _backfill(lab, "us")
     store = LabStore(lab.data_dir, ov.LABS["us"].store_name)
