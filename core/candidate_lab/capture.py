@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 
 from core.candidate_lab import contract, factors, models, universe
 from core.candidate_lab.chainlog import format_ts, parse_ts
+from core.safe_num import strict_finite
 from core.valuation import anchor_iopv
 
 _BEIJING = timezone(timedelta(hours=8))
@@ -115,6 +117,59 @@ def anchor_input(quote: dict):
     return "price", quote_rate(quote)
 
 
+ETF_BASIS_GUARD = "etf_reference_basis_v1"
+# 单独的价差可能来自折溢价或涨跌停；同时看到交易所昨收下调才隔离参考净值。
+_ETF_GAP_PP = Decimal("1.0")
+
+
+def etf_closes(batch: dict) -> dict:
+    """压缩已提交的境内收盘批次，只保留当日可核验的 ETF 成交收盘价。"""
+    quotes = batch.get("quotes")
+    if not isinstance(quotes, dict) or not isinstance(batch.get("target_date"), str):
+        return {}
+    day = batch["target_date"].replace("-", "")
+    closes = {}
+    for code, q in quotes.items():
+        if (not isinstance(q, dict) or q.get("sec_type") != "ETF" or q.get("problem")
+                or not isinstance(q.get("time"), str) or not re.fullmatch(r"15[0-2][0-9]", q["time"])
+                or strict_finite(q.get("price")) is None or close_quote_problem(q, day)):
+            continue
+        volume = strict_finite(q.get("volume"))
+        if volume is not None and volume > 0:
+            closes[code] = q["price"]
+    return closes
+
+
+def etf_gap(quote, reference_rate) -> bool:
+    """只筛查方向相符的大幅偏离，不能凭这一个信号判除息。"""
+    if not isinstance(quote, dict) or quote.get("sec_type") != "ETF":
+        return False
+    pct = strict_finite(quote.get("change_pct"))
+    rate = strict_finite(reference_rate)
+    return (pct is not None and rate is not None
+            and Decimal(str(pct)) - Decimal(str(rate)) > _ETF_GAP_PP)
+
+
+def etf_basis_risk(quote, reference_rate, previous_close) -> bool:
+    """昨收下调 + 参考净值明显偏低。只决定是否回退，不推算分红，也不修改预测。"""
+    if not etf_gap(quote, reference_rate):
+        return False
+    raw = (previous_close, quote.get("prev_close"))
+    if any(strict_finite(v) is None or v <= 0 for v in raw):
+        return False
+    close, base = (Decimal(str(v)) for v in raw)
+    # 小于半个百分点的昨收变化不足以解释大幅偏离；大比例折算也不当作普通现金除息。
+    adjustment = (close - base) * 100 / close
+    return Decimal("0.5") <= adjustment <= Decimal("20")
+
+
+def etf_guarded(prediction: dict) -> bool:
+    """展示和配对都只认采样时的同一份标记；旧批次不倒推。"""
+    facts = prediction.get("facts")
+    return (prediction.get("anchor_input") == "iopv" and isinstance(facts, dict)
+            and facts.get("etf_guard") == ETF_BASIS_GUARD)
+
+
 def in_capture_window(now: datetime) -> bool:
     hhmm = now.astimezone(_BEIJING).strftime("%H%M")
     return contract.CAPTURE_WINDOW_START_HHMM <= hhmm < contract.CAPTURE_WINDOW_END_HHMM
@@ -214,7 +269,7 @@ def predict_fund(*, anchor: str, candidates, quotes: dict, problems: dict, rates
 
 
 def recompute(batch: dict, fund: dict, snapshot_funds) -> dict:
-    """按记录重算一只基金的预测:批次里的行情 + 所用代次的参数 → 与 ``fund_prediction`` 同形的四个字段。
+    """按记录重算预测四个字段。带前收证据的新批次另核 ETF 隔离标记，旧批次不倒推。
 
     ``snapshot_funds`` 是该批次所用参数快照的 ``funds``(批次当时没有可用快照就传 ``{}``)。
     """
@@ -229,7 +284,17 @@ def recompute(batch: dict, fund: dict, snapshot_funds) -> dict:
         anchor=fund["anchor"], candidates=candidates, quotes=quotes, problems=problems, rates=rates,
         snap=batch["params"], fund_params=funds.get(fund["code"]),
     )
-    return {"anchor_input": source, "anchor_rate": anchor_rate, "preds": preds, "skipped": skipped}
+    result = {"anchor_input": source, "anchor_rate": anchor_rate, "preds": preds, "skipped": skipped}
+    if "etf_prior" in batch:
+        facts = dict(fund["facts"])
+        facts.pop("etf_guard", None)
+        prior = batch["etf_prior"]
+        anchor = fund["anchor"]
+        if (source == "iopv" and prior["date"] == universe.trading_days_before(date.fromisoformat(fund["date"]), 1)[0]
+                and etf_basis_risk(quotes[anchor], anchor_rate, prior["closes"].get(anchor))):
+            facts["etf_guard"] = ETF_BASIS_GUARD
+        result["facts"] = facts
+    return result
 
 
 def valid_quote_count(quotes: dict, codes, target: date) -> int:
@@ -247,7 +312,7 @@ def required_codes(profiles: dict) -> list[str]:
 
 def build_batch(*, target: date, now: datetime, profiles: dict, nav_history: dict, quotes: dict,
                 snapshot, snapshot_note: str, registered_snapshots: dict, known_official: dict,
-                fetch_meta: dict) -> list:
+                fetch_meta: dict, previous_batch=None) -> list:
     """组装一次采样要追加的全部记录:``[("batch", …), ("fund_prediction", …), …]``。
 
     ``profiles`` 只含适用候选非空的基金;``registered_snapshots`` 是记录层里登记过的参数快照
@@ -260,6 +325,12 @@ def build_batch(*, target: date, now: datetime, profiles: dict, nav_history: dic
     problems = {code: close_quote_problem(quote, target_compact) for code, quote in quotes.items()}
     rates = {code: quote_rate(quote) for code, quote in quotes.items() if not problems[code]}
 
+    prior_day = universe.trading_days_before(target, 1)[0]
+    prior = {}
+    if (isinstance(previous_batch, dict) and previous_batch.get("target_date") == prior_day
+            and previous_batch.get("contract_digest") == contract.contract_digest()):
+        prior = etf_closes(previous_batch)
+
     fund_rows, eligible = [], 0
     for code in sorted(profiles):
         prof = profiles[code]
@@ -271,6 +342,9 @@ def build_batch(*, target: date, now: datetime, profiles: dict, nav_history: dic
             anchor=anchor, candidates=[spec.name for spec in universe.applicable(prof)], quotes=quotes,
             problems=problems, rates=rates, snap=snap, fund_params=snap_funds.get(code),
         )
+        # 先冻结证据，配对阶段不可根据事后的误差大小决定是否排除。
+        if source == "iopv" and etf_basis_risk(quotes[anchor], anchor_rate, prior.get(anchor)):
+            facts["etf_guard"] = ETF_BASIS_GUARD
         status = "eligible" if not reasons else "diagnostic"
         eligible += status == "eligible" and bool(preds)
         fund_rows.append(("fund_prediction", {
@@ -299,6 +373,7 @@ def build_batch(*, target: date, now: datetime, profiles: dict, nav_history: dic
         "quote_source": contract.QUOTE_SOURCE,
         "single_source": True,
         "fetch": fetch_meta,
+        "etf_prior": {"date": prior_day, "closes": prior},
         "quotes": {code: {**quotes[code], "problem": problems[code]} for code in sorted(quotes)},
         "params": snap,
         "funds": len(fund_rows),

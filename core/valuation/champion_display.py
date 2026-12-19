@@ -11,7 +11,7 @@
 **同一批纯函数**:预测走 ``core.candidate_lab.capture.predict_fund``,参数取自记账台发布的参数快照。
 记账台模块在函数里按需 import——本模块被估值内核的公共模块引用,而记账台合同又引用证据账本。
 
-**与记账口径的差别**(合同 3.2):页面是盘中实时的,记账是收盘截面冻结的;主服务行情没有昨收,因子涨跌用
+**与记账口径的差别**(合同 3.2):页面是盘中实时的,记账是收盘截面冻结的;主服务不使用昨收计算因子涨跌,仍用
 行情自带的两位小数涨跌幅;展示不核参数快照是否在记录层登记过。冠军的资格只看记录层里的合格样本。
 
 **三个实例两种取法**:境内实例(``cn``)盘中用本轮实时行情现算(``live_rate``)。港股、美股截面(``hk`` / ``us``)
@@ -32,8 +32,8 @@
 回答「这一遍算的时候批次还没落盘、存盘的时候已经落了怎么办」——怎么核对都留有先算后落的缝。固定在窗口结束换:
 记账台取完行情时还在窗口里才会写这一批(``scripts/candidate_lab.py`` 的 ``cmd_capture``),定时任务的三次又都排在
 窗口结束前十分钟以上(``scripts/candidate-lab.cron``),窗口结束时这一天的批次早已落定,换班之后读到的不会再变。
-窗口结束之前(含批次已经落盘之后的那一段)一律现算:那是收盘之后、净值基期更换之前算出的有效值,与冻结的预测
-用的是同一份收盘行情;它稍后落盘、乃至在下一遍估值之前就被官方净值配对,都是允许的。批次万一在窗口结束之后
+窗口结束之前一律现算。ETF 参考净值异常时只查本地相邻收盘证据，不提前使用冻结预测。
+收盘后、净值基期更换前的现算值也可与官方净值配对。批次万一在窗口结束之后
 才落盘(记账台自己的异常),下一遍读到就换上。
 
 **一遍估值是一个整体**:主估值函数每一遍给一个时刻(这一遍开始的那一刻)和一个空的备忘表
@@ -309,6 +309,33 @@ def live_closed(target_compact: str, now: datetime) -> bool:
     return _wall_clock(now) >= (target_compact, contract.CAPTURE_WINDOW_END_HHMM)
 
 
+def _live_etf_guard(anchor, prices, target, reference_rate, batches):
+    """仅在 ETF 参考净值偏低时查本地相邻收盘记录，整轮共用一次读盘。"""
+    from core.candidate_lab import capture, universe
+    quote = prices.get(anchor)
+    if not isinstance(quote, dict) or "etf_prev_close" not in quote:
+        return False
+    q = {**quote, "sec_type": "ETF", "prev_close": quote["etf_prev_close"]}
+    if not capture.etf_gap(q, reference_rate):
+        return False
+    try:
+        prev = universe.trading_days_before(target, 1)[0]
+    except (NotImplementedError, ValueError, OverflowError, RuntimeError):
+        return False
+    batch, _note = _round_batch("cn", target.isoformat(), batches)
+    if batch is None:
+        return False
+    if batch["target_date"] == prev:
+        closes = batch.get("etf_closes")
+    elif batch["target_date"] == target.isoformat():
+        # 当日采样后仍用原来的前一日收盘价，不能把本轮收盘当成昨收。
+        prior = batch.get("etf_prior")
+        closes = prior.get("closes") if isinstance(prior, dict) and prior.get("date") == prev else None
+    else:
+        return False
+    return isinstance(closes, dict) and capture.etf_basis_risk(q, reference_rate, closes.get(anchor))
+
+
 def live_rate(code, choice: Choice, *, anchor, prices, target_compact: str, now: datetime, quote_is_live,
               batches=None):
     """用本轮行情算所选候选的涨跌幅 → ``(涨跌幅 | None, 原因, display_model | None)``。
@@ -361,6 +388,9 @@ def live_rate(code, choice: Choice, *, anchor, prices, target_compact: str, now:
     )
     rate = safe_finite(preds.get(choice.candidate))
     if rate is not None:
+        if (spec.family == "tracking" and _source == "iopv"
+                and _live_etf_guard(anchor, prices, target, _anchor_rate, batches)):
+            return None, capture.ETF_BASIS_GUARD, None
         generation = snapshot["generation"] if spec.needs_params else 0
         return rate, "", display_model(choice, generation)
     reason = skipped.get(choice.candidate) or "no_prediction"
@@ -379,6 +409,8 @@ def live_rate(code, choice: Choice, *, anchor, prices, target_compact: str, now:
         )
         value = safe_finite(more.get(name))
         if value is not None:
+            if _source == "iopv" and _live_etf_guard(anchor, prices, target, _anchor_rate, batches):
+                return None, capture.ETF_BASIS_GUARD, None
             degraded = Choice(choice.lab, name, fallback.family, fallback.formula_version,
                               choice.segment, choice.mode)
             generation = snapshot["generation"] if fallback.needs_params else 0
@@ -411,7 +443,12 @@ def _scan_tail(ledger, budget: int, expected: str):
             target = body.get("target_date")
             if not isinstance(target, str):
                 return (None, "bad_batch"), first_seq
+            evidence = {}
+            if body.get("session") == f"cn:{target}":
+                from core.candidate_lab import capture
+                evidence = {"etf_closes": capture.etf_closes(body), "etf_prior": body.get("etf_prior")}
             return ({
+                **evidence,
                 "target_date": target, "seq": row["seq"], "hash": row["hash"], "captured_at": body.get("captured_at"),
                 "funds": {code: item for code, item in funds.items() if item.get("date") == target},
             }, "ok"), first_seq
@@ -629,6 +666,10 @@ def _frozen_prediction(code, choice: Choice, batch: dict, anchor, *, mutual_stra
         # (现算时同样不用对着旧锚学出来的参数,见 capture._predict 的 params_anchor_mismatch)。
         if spec.applies == "anchored" and (not isinstance(anchor, str) or row.get("anchor") != anchor):
             return None, "frozen_anchor_mismatch", None
+        if spec.family == "tracking":
+            from core.candidate_lab import capture
+            if capture.etf_guarded(row):
+                return None, capture.ETF_BASIS_GUARD, None
         needs_params = spec.needs_params
     elif not isinstance(anchor, str) or not anchor or row.get("anchor") != anchor:
         return None, "frozen_anchor_mismatch", None

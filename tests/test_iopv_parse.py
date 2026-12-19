@@ -31,7 +31,7 @@ FIVE_KEYS = {
     row[0]: dict(price=row[2], change_pct=1.0, date="20260112", time="1500", volume=100.0)
     for row in _QUOTES
 }
-_IOPV_KEYS = {"iopv", "ref_nav", "premium_pct", "premium_basis"}
+_IOPV_KEYS = {"iopv", "ref_nav", "premium_pct", "premium_basis", "etf_prev_close"}
 
 
 def _with_field(code, index, value):
@@ -53,6 +53,16 @@ def test_original_five_keys_unchanged(code):
 def test_non_etf_rows_add_no_keys(code):
     _, quote = _parse_price_line(LINES[code])
     assert quote == FIVE_KEYS[code]
+
+
+def test_exchange_reference_price_is_only_for_etf_guard():
+    _, quote = _parse_price_line(_with_field("sh512070", 4, "1.112"))
+    assert quote["etf_prev_close"] == 1.112
+    assert quote["change_pct"] == 1.0
+    for code in ("sh501025", "sh000300", "usAAPL"):
+        assert "etf_prev_close" not in _parse_price_line(_with_field(code, 4, "1.112"))[1]
+    for value in ("nan", "inf", "0", "-1", "bad"):
+        assert "etf_prev_close" not in _parse_price_line(_with_field("sh512070", 4, value))[1]
 
 
 def test_etf_with_iopv_reports_iopv_basis():

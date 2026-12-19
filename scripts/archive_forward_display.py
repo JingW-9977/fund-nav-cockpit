@@ -90,7 +90,8 @@ def label(value):
 # 展示身份:全局展示策略版本,或 v1.15.2 起某只基金被候选记账台的候选接管展示时它那一段的身份
 # (``<全局版本>+lab.<实例>.<候选>@<公式版本>#s<开关段>``,core/valuation/champion_model.display_identity)。
 POLICY_RE = re.compile(
-    r"display_policy_v[0-9]+(\+lab\.(cn|hk|us)\.[a-z0-9_]{1,64}@[A-Za-z0-9_]{1,80}#s[0-9]{1,6})?")
+    r"display_policy_v[0-9]+(?:(?:\+lab\.(?:cn|hk|us)\.[a-z0-9_]{1,64}"
+    r"|_etf1\+lab\.cn\.lab_track_(?:beta|unit))@[A-Za-z0-9_]{1,80}#s[0-9]{1,6})?")
 
 
 def policy_label(value):

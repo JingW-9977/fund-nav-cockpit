@@ -152,6 +152,65 @@ def _official():
     return {"100001": 3.5, "100002": 0.02}
 
 
+def test_etf_basis_guard_survives_restart_and_only_excludes_tracking(lab, monkeypatch):
+    """相邻收盘批次跨进程衔接，原预测、组合评分与旧账重放均保留。"""
+    from core.valuation import champion, champion_display as cd, candidates, display_switch
+
+    root = lab.data_dir
+    clock = lab.clock
+    monkeypatch.setattr(cd, "DATA_DIR", root)
+    monkeypatch.setattr(display_switch, "SWITCH_FILE", root / "valuation_display_switch.json")
+    display_switch.change("100001", mode="pin", lab="cn", candidate="lab_track_beta",
+                          since="2026-11-17", updated_at="t", execute=True)
+    choice = cd.choice_for("100001")
+    call = cl.fetch_quotes
+
+    def quotes(session, codes):
+        result, meta = call(session, codes)
+        result[ETF].update(price=3.84, prev_close=3.84, change_pct=0.0, iopv=3.84, ref_nav=4.0)
+        return result, meta
+
+    monkeypatch.setattr(cl, "fetch_quotes", quotes)
+    old_quote = dict(price=4.0, date="20261117", time="1501", volume=1000, sec_type="ETF",
+                     problem="", change_pct=0.0, prev_close=4.0)
+    previous = {"target_date": "2026-11-17", "session": "cn:2026-11-17",
+                "contract_digest": cl.contract.contract_digest(), "quotes": {ETF: old_quote}}
+    clock.set(2026, 11, 17, 15, 5)
+    LabStore(root).ledger().append([("batch", previous)], now=clock())
+    clock.set(2026, 11, 17, 22, 0)
+    assert cl.cmd_backfill(_args(root, execute=True), clock=clock) == 0
+
+    def shown(h, m, pick=choice):
+        cd.reset_cache()
+        return cd.display_value(
+            "100001", pick, anchor=ETF, target_compact="20261118",
+            prices={ETF: dict(price=3.84, change_pct=0.0, date="20261118", time="1000", volume=500,
+                              etf_prev_close=3.84, iopv=3.84, ref_nav=4.0)},
+            now=datetime(2026, 11, 18, h, m, tzinfo=_BEIJING), quote_is_live=candidates.quote_is_live,
+            overseas_source=False)
+
+    blocked = (None, cl.capture.ETF_BASIS_GUARD, None)
+    assert shown(10, 0) == blocked
+    clock.set(2026, 11, 18, 15, 5)
+    assert cl.cmd_capture(_args(root, execute=True), clock=clock) == 0
+    assert shown(15, 10) == shown(16, 0) == blocked
+    combo = cl.contract.CANDIDATE_BY_NAME["lab_combo_core"]
+    pick = cd.Choice("cn", combo.name, combo.family, combo.formula_version, 1, "pin")
+    assert shown(16, 1, pick)[0] is not None
+    _write_cache(root, paired_day="2026-11-18", official=_official())
+    clock.set(2026, 11, 18, 23, 50)
+    assert cl.cmd_nightly(_args(root, execute=True), clock=clock) == 0
+    records = _records(root)
+    pair, = [row["body"] for row in records if row["kind"] == "fund_pair" and row["body"]["code"] == "100001"]
+    assert pair["status"] == "eligible" and pair["base_check"] == "ok"
+    assert pair["errors"]["lab_track_unit"] == -7.5
+    assert pair["excluded"] == dict.fromkeys(("lab_track_unit", "lab_track_beta"), blocked[1])
+    samples = champion.samples_from_records(records, before_ts="2026-11-20")
+    assert set(samples["100001"][0].errors) == {"lab_combo_core", "lab_combo_ext"}
+    assert cl.cmd_verify(_args(root, replay=True)) == 0
+    cd.reset_cache()
+
+
 def test_full_pipeline_backfill_capture_pair_and_retrain(lab, capsys):
     data_dir, clock = lab.data_dir, lab.clock
 

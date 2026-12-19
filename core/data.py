@@ -336,7 +336,7 @@ _IOPV_FUND_TYPES = frozenset({"ETF", "LOF"})
 
 
 def _etf_iopv_fields(qt_code: str, parts: list[str]) -> dict:
-    """A 股 ETF / LOF 行的 IOPV 影子字段(2026-10 运行时影子,只供 ``anchor_iopv`` 消费)。
+    """A 股 ETF / LOF 行的 IOPV 字段和 ETF 除息守门专用的行情昨收。
 
     腾讯 qt A 股格式 ETF / LOF 行:[61]=类型(ETF / LOF)、[77]=溢价率%、[78]=IOPV
     (基金份额参考净值)、[81]=最新已公布单位净值(行内不带日期)。只在 ``sh`` / ``sz``
@@ -353,6 +353,11 @@ def _etf_iopv_fields(qt_code: str, parts: list[str]) -> dict:
     if parts[61].strip() not in _IOPV_FUND_TYPES:
         return {}
     out = {}
+    # 只给 ETF 守门使用。即时报价的因子涨跌仍取 [32]，不得改用此字段重算。
+    if parts[61].strip() == "ETF":
+        prev = safe_finite(parts[4])
+        if prev is not None and prev > 0:
+            out["etf_prev_close"] = prev
     iopv = safe_finite(parts[78])
     if iopv is not None and iopv > 0:
         out["iopv"] = iopv

@@ -278,7 +278,7 @@ class TestSwitchOn:
         assert slot["display_model"] == {**COMBO_MODEL, "candidate": "lab_track_beta",
                                          "formula_version": "lab_track_beta_w120_l10_v1"}
         assert slot["display_policy_version"] == (
-            f"{_DISPLAY_POLICY_VERSION}+lab.cn.lab_track_beta@lab_track_beta_w120_l10_v1#s1")
+            f"{_DISPLAY_POLICY_VERSION}_etf1+lab.cn.lab_track_beta@lab_track_beta_w120_l10_v1#s1")
         assert slot["base_display_rate"] == pytest.approx(1.0) and slot["base_display_source"] == "拟合"
         assert champion_model.slot_identity_ok(slot, _DISPLAY_POLICY_VERSION)
         assert eng._champion_state[CODE] == "degraded:lab_track_beta:missing_leg:sh000905"
@@ -745,6 +745,27 @@ class TestFrozenOverseasCandidate:
         vr = self._overseas_run(eng, _cache())                         # 槽里没有章
         assert vr.est_source == "拟合(海外)" and eng._champion_state[CODE] == "no_frozen_batch:unreadable:ChainError"
 
+    def test_post_capture_refresh_preserves_prior_day_when_domestic_quote_rolls(self, lab, monkeypatch):
+        """境内代理锚与美股预测同日才接管。次日开盘后仍用昨晨的展示章对账。"""
+        _pin(CODE, "lab_ov_combo_core", lab_name="us")
+        self._batch(lab, target="2026-10-20")
+        eng, cache = LiveMonitorEngine(), _cache()
+        zone = timezone(timedelta(hours=8))
+        now = datetime(2026, 10, 22, 4, 2, tzinfo=zone)
+        monkeypatch.setattr(monitor_module, "_bjt_now_aware", lambda: now)
+        assert self._overseas_run(eng, cache).est_source == "拟合(海外)"
+        self._batch(lab)
+        now = now.replace(minute=37)
+        assert self._overseas_run(eng, cache).est_rate == pytest.approx(0.85)
+        assert _slot(cache)["display_policy_version"] == self.US_IDENTITY
+        now = now.replace(hour=9, minute=35)
+        with patch.object(eng, "_detect_overseas", return_value=True):
+            _run(eng, cache, prices=_prices(sh000300={"date": "20261022"}))
+        assert eng._champion_state[CODE] == "frozen_batch_other_day"
+        assert _slot(cache)["display_model"] == self.US_MODEL
+        assert _slot(cache)["display_rate"] == pytest.approx(0.85)
+        assert "display_model" not in cache[CODE]["pending_estimates"]["20261022"]
+
     def test_a_batch_for_another_day_is_not_used(self, lab):
         _pin(CODE, "lab_ov_combo_core", lab_name="us")
         self._batch(lab, target="2026-10-20")
@@ -837,7 +858,7 @@ class TestPreservedSlot:
     变成 9.9:槽里的训练口径仍是第一轮的,就证明槽确实被保留;测的是保留轮里盖章逻辑本身。"""
 
     NOW = datetime(2026, 10, 21, 7, 20, tzinfo=timezone.utc)       # 北京时间 15:20
-    TRACK_IDENTITY = f"{_DISPLAY_POLICY_VERSION}+lab.cn.lab_track_beta@lab_track_beta_w120_l10_v1#s1"
+    TRACK_IDENTITY = f"{_DISPLAY_POLICY_VERSION}_etf1+lab.cn.lab_track_beta@lab_track_beta_w120_l10_v1#s1"
 
     def _go(self, eng, cache, first=False):
         naive = self.NOW.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)

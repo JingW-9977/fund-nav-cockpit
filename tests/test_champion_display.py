@@ -79,6 +79,35 @@ def test_tracking_prefers_the_reference_nav_when_the_quote_carries_it(lab):
     assert _rate(choice, prices=prices)[0] == round(0.94 * 2.0, 4)
 
 
+def test_guard_also_protects_degraded_tracking_but_not_normal_price_gap(lab):
+    choice = _pin("lab_combo_core")
+    quotes = {"sh510300": _quote(2.0, iopv=3.9, ref_nav=4.0, etf_prev_close=4.0)}
+    batch = {"target_date": "2026-11-17", "etf_closes": {"sh510300": 4.2}}
+    memo = {"cn": (batch, "ok", batch)}
+    assert _shown(choice, quotes, NOW, batches=memo) == (None, capture.ETF_BASIS_GUARD, None)
+    assert _shown(choice, {**PRICES, **quotes}, NOW, batches=memo)[0] is not None
+    batch["etf_closes"]["sh510300"] = 4.0
+    assert _shown(choice, quotes, NOW, batches=memo)[1].startswith("degraded:")
+    batch["target_date"] = "2026-11-16"
+    batch["etf_closes"]["sh510300"] = 4.2
+    assert _shown(choice, quotes, NOW, batches=memo)[1].startswith("degraded:")
+
+
+def test_new_tracking_display_does_not_reuse_old_residuals(lab):
+    from core.valuation import champion_model
+
+    choice = _pin("lab_track_beta")
+    row = _stamped(choice)
+    identity = row["display_policy_version"]
+    assert "_etf1+lab.cn." in identity
+    assert cd.effective_identity(CODE, _DISPLAY_POLICY_VERSION) == identity
+    assert champion_model.current_takeover(row, _DISPLAY_POLICY_VERSION)
+    old = {**row, "display_policy_version": identity.replace("_etf1", "")}
+    assert champion_model.takeover_group_ok(old)
+    assert not champion_model.current_takeover(old, _DISPLAY_POLICY_VERSION)
+    assert champion_model.identity_base(identity) == champion_model.identity_base(old["display_policy_version"])
+
+
 def test_combination_is_the_weighted_sum_and_small_weights_need_no_quote(lab):
     choice = _pin("lab_combo_core")
     assert cd.needed_codes(CODE, "sh510300") == {"sh510300", "sh000905"}        # 0.001 的那条腿不订也不要
@@ -740,8 +769,8 @@ def test_domestic_candidate_shows_the_frozen_prediction_once_the_capture_window_
     assert _shown(_pin("lab_combo_core"), {}, _at(20, 35))[:2] == (1.31, ""), "换了候选:取同一条记录里它的那个预测"
 
 
-def test_ledger_is_not_read_until_the_capture_window_of_the_target_day_is_over(lab, monkeypatch):
-    """目标净值日的收盘采样窗口结束之前一律现算,不读记录——这一天的批次落没落盘都一样。"""
+def test_normal_quote_does_not_read_ledger_before_capture_window_ends(lab, monkeypatch):
+    """无需 ETF 昨收核对时，采样窗口结束前一律现算，不读冻结记录。"""
     choice = _pin("lab_track_beta")
     _cn_batch(lab, "2026-11-18", {CODE: _cn_pred()})
     monkeypatch.setattr(cd, "_load_batch", lambda lab_name: (_ for _ in ()).throw(AssertionError("不该读记录")))
