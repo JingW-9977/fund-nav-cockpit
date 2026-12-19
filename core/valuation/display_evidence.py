@@ -386,8 +386,59 @@ def _plan_batch(rows, *, display_policy_version, scope, now, incomparable_dates)
             "code": code, "policy": policy, "actual": actual, "official_day": official_day,
             "official_rate": safe_finite(actual.get("rate")), "block_reason": block_reason,
             "block_detail": block_detail, "intent": intent,
+            "window": _official_window(row), "blocked": blocked,
         })
     return plans
+
+
+def _official_window(row):
+    """调用方带来的逐日官方结论 {YYYYMMDD: {"rate": 涨跌幅或 None, "base_nav": 前值或 None}}；没带返回 None。
+
+    只有涨跌幅逐日核实、可能迟到的基金（香港互认份额）才带。带了以后，比最新官净日更早的待配对样本
+    不再一律按跳日收尾：那一天净值已出、涨跌幅还在核实的留着等；已经核实的按那一天的涨跌幅补配；
+    官方列表里没有的日子照旧按跳日处理。结构不合法的条目逐条丢弃。
+    """
+    raw = row.get("_official_window")
+    if not isinstance(raw, dict):
+        return None
+    window = {}
+    for day, item in raw.items():
+        if _day(day) != day or not isinstance(item, dict):
+            continue
+        rate = item.get("rate")
+        base_nav = strict_decimal(item.get("base_nav"))
+        window[day] = {
+            "rate": None if rate is None or isinstance(rate, bool) else safe_finite(rate),
+            "base_nav": str(base_nav) if base_nav is not None and base_nav > 0 else None,
+        }
+    return window
+
+
+def _past_plan(plan, day):
+    """把逐日结论里更早的某个净值日整理成与最新官净日同形的结算依据；这一天不在结论里返回 None。"""
+    window = plan.get("window")
+    item = window.get(day) if isinstance(window, dict) else None
+    if item is None:
+        return None
+    blocked = plan.get("blocked")
+    reason = blocked.get(day) if isinstance(blocked, dict) else (
+        MULTI_SESSION_INCOMPARABLE if day in (blocked or ()) else None)
+    detail = None
+    if isinstance(reason, dict):
+        detail = _block_label(reason.get("block"))
+        reason = reason.get("reason")
+    if not isinstance(reason, str) or not reason:
+        reason, detail = None, None
+    return {
+        "code": plan["code"], "actual": {"base_nav": item["base_nav"]}, "official_day": day,
+        "official_rate": item["rate"], "block_reason": reason, "block_detail": detail,
+    }
+
+
+def _awaiting_verification(plan, day) -> bool:
+    """更早的这个净值日净值已出、涨跌幅还在核实，也没有已知的不可比原因：样本留着等核实。"""
+    past = _past_plan(plan, day)
+    return past is not None and past["official_rate"] is None and not past["block_reason"]
 
 
 def _conflicts_obsolete(conflicts, revision) -> bool:
@@ -490,7 +541,8 @@ def _official_work(code_pending, plan, display_policy_version, now) -> bool:
         deferred = True
     if deferred:
         return False
-    return any(isinstance(day, str) and day < official_day for day in code_pending)
+    return any(isinstance(day, str) and day < official_day and not _awaiting_verification(plan, day)
+               for day in code_pending)
 
 
 def _needs_write(ledger, plans, display_policy_version, now) -> bool:
@@ -535,6 +587,14 @@ def _settle_official(ledger, code, code_pending, plan, display_policy_version, n
     # 收盘后展示的样本被越过时，按收盘前展示收尾，而不是记作跳日。
     for skipped_day in [day for day in code_pending
                         if isinstance(day, str) and day < official_day]:
+        past = _past_plan(plan, skipped_day)
+        if past is not None:
+            if past["official_rate"] is None and not past["block_reason"]:
+                continue        # 净值已出、涨跌幅还在核实：留着，核实后的那一轮再配
+            for version in _settle_versions(code_pending, past, display_policy_version):
+                changed = _settle_version(ledger, code, code_pending, past, version, now) or changed
+            if skipped_day not in code_pending:
+                continue        # 这一天的样本都已按当天的涨跌幅配对或记了诊断
         skipped = code_pending.pop(skipped_day, None)
         skipped_sample = skipped.get(display_policy_version) if isinstance(skipped, dict) else None
         awaiting = _awaiting_close(skipped_sample) or (isinstance(skipped, dict) and any(

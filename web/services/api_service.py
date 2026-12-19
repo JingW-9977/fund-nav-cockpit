@@ -18,7 +18,7 @@ from core.safe_num import finite_mean, safe_finite
 from core.tags import merged_tags
 from core.timeutil import today_bjt
 from core.valuation import nav_alignment, regions
-from core.valuation import champion_model, display_evidence, evidence_gate
+from core.valuation import champion_model, display_evidence, evidence_gate, official_window
 from core.valuation.constants import _DISPLAY_POLICY_VERSION
 from core.engine import quote_stream
 from web import dashboard_identity
@@ -271,6 +271,7 @@ def project_valuation(data, cache, fund_rows):
     # v1.15.2:每一行展示值的身份跟着值的来源走——引擎本轮的值用引擎给的身份;被海外回显改写成槽里那一笔的,
     # 用那个槽的章(且要与这一行的值、标签对得上)。{代码: (引擎身份, 是否被回显改写)}
     identity_inputs = {}
+    unusable_labels = set()
     for row in (data.get("results") or []):
         projected = {k: row.get(k) for k in _VALUATION_FIELDS}
         code = projected.get("code")
@@ -294,6 +295,9 @@ def project_valuation(data, cache, fund_rows):
         if override:
             projected.update(override)
         identity_inputs[code] = (row.get("display_identity"), bool(override))
+        # 回显接管成另一个净值日的估值后，页面上的数已不是引擎那笔官方涨跌幅：
+        # 那笔涨跌幅缺失或不可用，不能把接管后的估值也抹掉。
+        estimate_shown = bool(override) and override.get("est_source") != "官方"
 
 
         price_only = mutual_identity.entry_price_only(cache.get(code), code)
@@ -303,13 +307,16 @@ def project_valuation(data, cache, fund_rows):
         if price_only:
             # 只展示单价，不是涨幅异常，也不形成模型证据。
             projected.update(est_rate=None, est_rate_raw=None, est_nav=None, official_rate_unusable=False)
-        elif row.get("official_rate_unusable"):
+        elif row.get("official_rate_unusable") and not estimate_shown:
             projected["official_rate_unusable"] = True
             projected["est_rate"] = None
             # R6 P3-1:raw 同为引擎 0.0 占位,详情页「修正前估值」直接 fmtPct 会显 0.00% → 同样透 None(渲染「—」)
             projected["est_rate_raw"] = None
         else:
             projected["official_rate_unusable"] = False
+        if row.get("official_rate_unusable") and not price_only:
+            # 这笔官方涨跌幅能不能作展示误差的标签，只看引擎的判断，与页面此刻展示哪个数无关。
+            unusable_labels.add(code)
         hist = (cache.get(code) or {}).get("error_history") if code else None
         projected["accuracy"] = _compute_fund_accuracy(hist)
         # v1.8.3 市场分组视图:market_group(A股/美股/海外其他)投影后追加(与白名单字段独立)。
@@ -345,8 +352,8 @@ def project_valuation(data, cache, fund_rows):
             for item in (entry.get("official_rate_rejected") or [])
             if isinstance(item, dict)
         })
-        if projected.get("official_rate_unusable"):
-            actual = projected.get("actual") if isinstance(projected.get("actual"), dict) else {}
+        actual = projected.get("actual") if isinstance(projected.get("actual"), dict) else {}
+        if code in unusable_labels and not _rate_awaiting_verification(code, actual):
             unusable_day = cache_schema.normalized_date(actual.get("date"))
             if unusable_day:
                 blocked[unusable_day.replace("-", "")] = "official_label_unusable"
@@ -379,6 +386,12 @@ def project_valuation(data, cache, fund_rows):
             "_display_pending": bool(target and target in pending_days),
             "_display_revision": display_revision,
         }
+        if hk_mutual.is_mutual(code):
+            # 互认份额的涨跌幅逐日核实、可能迟到几天：把官方记录里每个净值日的结论带给展示账本，
+            # 待核的日子留着等核实，核实后按那一天的涨跌幅补配。普通基金不带，账本行为不变。
+            window = _mutual_display_window(entry, code)
+            if window is not None:
+                capture["_official_window"] = window
         # v1.15.2:这只基金这一行的展示是候选记账台的候选给的 → 把那一段展示身份带给展示账本(逐代码的
         # 展示身份);其余行不带,账本按全局版本记。标签是候选的却定不出身份的行,账本不记(身份不明)。
         if champion_model.is_champion_source(row.get("est_source")):
@@ -391,6 +404,35 @@ def project_valuation(data, cache, fund_rows):
                 capture["_display_identity"] = identity
         capture_rows.append(capture)
     return funds, capture_rows, incomparable_dates
+
+
+def _rate_awaiting_verification(code, actual) -> bool:
+    """互认份额最新净值日的涨跌幅只是还没核实（分红待核、证据没取全）。
+
+    这不是上游给了一笔坏涨跌幅：净值已出，核实后会补上。展示样本要留着等，不能记成「官方涨跌幅不可用」。
+    """
+    return (hk_mutual.is_mutual(code) and isinstance(actual, dict) and actual.get("rate") is None
+            and isinstance(actual.get("rate_pending"), str) and bool(actual["rate_pending"]))
+
+
+def _mutual_display_window(entry, code):
+    """互认份额官方记录里每个净值日的结论 → {YYYYMMDD: {"rate": 涨跌幅或 None, "base_nav": 前值或 None}}。
+
+    ``rate`` 只在这一天已核实时给出；None 表示净值已出、涨跌幅还在核实。没有完整官方记录时返回 None。
+    """
+    actual = mutual_identity.actual_of(entry, code)
+    facts = actual.get(mutual_identity.MUTUAL_DAYS_KEY) if isinstance(actual, dict) else None
+    if not isinstance(facts, dict):
+        return None
+    window = {}
+    for day, rate in official_window.window_from_actual(actual).items():
+        fact = facts.get(f"{day[:4]}-{day[4:6]}-{day[6:]}")
+        if not isinstance(fact, dict):
+            continue
+        base_nav = fact.get("base_nav")
+        window[day] = {"rate": rate if fact.get("state") == "verified" else None,
+                       "base_nav": base_nav if isinstance(base_nav, str) else None}
+    return window
 
 
 def _slot_display_identity(pending, target, row):
