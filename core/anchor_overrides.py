@@ -226,6 +226,10 @@ def load_overrides() -> dict:
     """
     with _overrides_lock():
         overrides = _load_raw_overrides()
+    return _canonical_overrides(overrides)
+
+
+def _canonical_overrides(overrides):
     out: dict = {}
     for code, entry in overrides.items():
         if not (isinstance(entry, dict) and entry.get("anchor")):
@@ -259,7 +263,7 @@ def _pop_equivalent_keys(overrides: dict, key) -> None:
         overrides.pop(k)
 
 
-def set_override(code: str, entry: dict):
+def set_override(code: str, entry: dict, *, preserve_families: tuple[str, ...] = ()):
     """登记/更新一只基金的手动锚。entry 至少含非空 anchor(合法性由调用方校验,
     与旧 funds.json 写路径分工一致:fund_service._valid_anchor / 脚本各自把关)。
 
@@ -274,6 +278,11 @@ def set_override(code: str, entry: dict):
         updated = dict(overrides)
         _pop_equivalent_keys(updated, key)
         updated[key] = dict(entry)
+        # 未编辑互认类别时沿用锁内最新登记。显式清空、撤销和不兼容的估值方法不继承。
+        if preserve_families and "family" not in entry:
+            previous = _canonical_overrides(overrides).get(key)
+            if is_explicit_override(previous) and previous.get("family") in preserve_families:
+                updated[key]["family"] = previous["family"]
         if updated == overrides:
             return
         _save_overrides(updated)

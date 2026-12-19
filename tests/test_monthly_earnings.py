@@ -709,6 +709,27 @@ class TestEarningsService:
         assert _ledger(store)["days"] == {"2026-03-10": "10.00", "2026-03-11": "10.00"}
         assert result["months"][0]["pnl"] == 50.0                            # 30 + 固化 10 + 10
 
+    @pytest.mark.parametrize("queue", ["pending_buys", "failed_pending_buys"])
+    @pytest.mark.parametrize("missing", ["mutual_hk", "fee_rate", None])
+    def test_only_eligible_mutual_buys_hold_future_days_open(self, store, fetch, monkeypatch, queue, missing):
+        pending = {"buy_date": "2026-03-10", "buy_amount": "50.00", "mutual_hk": "9999999998", "fee_rate": "0"}
+        if missing:
+            pending.pop(missing)
+        elif queue == "failed_pending_buys":
+            pending["mutual_missing_nav_date"] = pending["buy_date"]
+        store.funds.append(_fund("968998", 0, **{queue: [pending]}))
+        tasks = es.MonthlyEarningsTasks()
+        tasks.read(store)
+        assert es.earnings_snapshot(store)[1] == ({} if missing else {"968998": date(2026, 3, 10)})
+        monkeypatch.setattr(es, "today_bjt", lambda: date(2026, 3, 12))
+        records = list(NAV_RECORDS) + _records(("2026-03-10", "1.40", {}), ("2026-03-11", "1.50", {}))
+        monkeypatch.setattr(es, "fetch_official_nav_records", lambda funds, **_: OfficialNavFetch(
+            records_by_code={"000001": records}))
+        day = "2026-03-11"
+        result = es.MonthlyEarningsTasks().read(store, force=True)["result"]
+        assert (day in result["months"][0]["pending_dates"]) == (missing is None)
+        assert _ledger(store)["days"].get(day) == ("10.00" if missing else None)
+
     def test_days_after_an_unsettled_buy_wait_for_settlement_before_freezing(self, store, fetch, monkeypatch):
         """v1.14.2:新基金的申购还在途时,买入日之后的日子不固化;落账后按含这笔买入的金额固化。
 

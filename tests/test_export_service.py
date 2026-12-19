@@ -52,7 +52,7 @@ class TestExportFunds:
         assert fname.startswith("funds-") and fname.endswith(".csv")
         rows = _decode(data)
         assert rows[0] == ["代码", "名称", "份额", "成本价", "建仓日期", "买入次数", "卖出次数", "待结算笔数",
-                           "申购在途笔数", "申购在途金额"]
+                           "申购在途笔数", "申购在途金额", "互认定投待核扣款笔数"]
         assert rows[1][0] == "100001"
         assert rows[1][1] == "基金A"
         assert rows[1][5] == "2"  # 2 笔买入
@@ -69,6 +69,21 @@ class TestExportFunds:
         rows = _decode(data)
         # 仅表头
         assert len(rows) == 1
+
+
+def test_mutual_export_separates_pending_debit_and_preserves_trade_precision(monkeypatch):
+    item = {"code": "968997", "name": "示例", "shares": "10", "cost": "1",
+            "history": [{"date": "2026-01-06", "type": "buy", "nav": "1.1234567891", "amount": "101.10"},
+                        {"date": "2026-01-07", "type": "sell", "nav": "1.123456"}],
+            "pending_buys": [{"src": "dca_prediction", "buy_date": "2026-01-08", "buy_amount": "500"}]}
+    monkeypatch.setattr(STORE, "load_funds", lambda: [item])
+    funds = _decode(export_service.export_funds_csv(store=STORE)[1])
+    assert funds[1][-4:] == ["0", "0", "0.00", "1"]
+    history = _decode(export_service.export_transactions_csv(store=STORE)[1])
+    assert len(history) == 3
+    assert history[1][5] == "1.1234567891" and history[1][-1] == "101.10"
+    assert history[2][5] == "1.123456" and history[2][-1] == ""
+    assert export_service._nav_cell("968997", "1e-999999999") == ""
 
 
 class TestExportTransactions:
@@ -90,7 +105,7 @@ class TestExportTransactions:
         ])
         _, data = export_service.export_transactions_csv(store=STORE)
         rows = _decode(data)
-        assert rows[0] == ["日期", "代码", "名称", "类型", "份额", "净值", "费率", "盈亏"]
+        assert rows[0] == ["日期", "代码", "名称", "类型", "份额", "净值", "费率", "盈亏", "申购金额"]
         # 排序应该是日期升序: 2024-01-15(A buy), 2024-02-01(B buy), 2024-03-01(A sell)
         assert rows[1][0] == "2024-01-15"
         assert rows[1][3] == "买入"
@@ -260,7 +275,7 @@ class TestExportPositions:
         rows = _decode(data)
         assert rows[0] == [
             "代码", "名称", "份额", "成本价", "净值", "市值", "持仓成本",
-            "收益率(%)", "实时涨幅(%)", "占比(%)", "今日真实", "待结算",
+            "收益率(%)", "实时涨幅(%)", "占比(%)", "今日真实", "待结算", "互认定投待核扣款笔数",
         ]
         assert rows[1][0] == "100001"
         assert rows[1][10] == "是"  # is_today_real

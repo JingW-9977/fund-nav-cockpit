@@ -156,8 +156,6 @@ def _occupied_dates(item):
     containers_ok = True
 
     def _add(value):
-
-
         d = parse_ymd(value)
         if d is not None:
             taken.add(d.isoformat())
@@ -170,11 +168,19 @@ def _occupied_dates(item):
         for e in entries:
             if not isinstance(e, dict):
                 continue
-            if key == FIELD_HISTORY:
-                if e.get("type") == "buy":
-                    _add(e.get("date"))
+            if key == FIELD_HISTORY and e.get("type") != "buy":
+                continue
+            field = "date" if key == FIELD_HISTORY else "buy_date"
+            if (hk_mutual.is_mutual(item.get("code")) and "mutual_original_date" in e
+                    and (dca_records.is_dca_history_row(e) if key == FIELD_HISTORY else dca_records.is_dca_pending_row(e))):
+                # 只占原排期，另一笔同日成交的定投仍要逐笔核对扣款。
+                target = dca_records.scheduled_day(item, e, field)
+                if target is None:
+                    containers_ok = False
+                else:
+                    taken.add(target)
             else:
-                _add(e.get("buy_date"))
+                _add(e.get(field))
     # v1.15.3(Review R1 P0):网页上「撤销这笔」撤掉的日子同样占位 —— 游标可能还没越过它(同只基金另一笔
     # 入队失败时游标保留),不占位的话下一轮会把那天实际没扣款的定投重新补回来。字段读不懂同样 fail-closed。
     voided, voided_ok = dca_records.excluded_days(item)

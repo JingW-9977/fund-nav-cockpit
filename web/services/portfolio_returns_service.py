@@ -168,7 +168,7 @@ def get_portfolio_returns_cache_token(*, user: str, store) -> dict:
     codes = dashboard_identity.fund_codes(resolved)
     sources = {
         "business_date": today_bjt().isoformat(),
-        "mutual_history": "verified_dividend_v1",
+        "mutual_history": "verified_dividend_v2",
         "funds": _file_content_token(resolved.funds_file),
         "history": _file_content_token(resolved.history_file),
         # 账户相关分片的 actual、买入累计净值与入账账本共同构成官方金额依据；
@@ -598,6 +598,7 @@ def _serialize_official(result: Mapping) -> dict:
         "points": points,
         "degraded_codes": list(result.get("degraded_codes") or ()),
         "degraded_reasons": dict(result.get("degraded_reasons") or {}),
+        "mutual_gap_dates": list(result.get("mutual_gap_dates") or ()),
     }
 
 
@@ -735,8 +736,6 @@ def _preview_payload(
     today: date,
 ) -> dict | None:
     codes = _scope_codes(funds, scope_by_code, scope)
-    if "mutual_return_unverified" in (official_result.get("degraded_reasons") or {}).values():
-        return None  # 复权链中断时，不能把今日预估拼到旧的累计起点。
     base_point = _preview_base(official_result)
     base_date = base_point.get("date") if base_point is not None else None
     base_day = parse_ymd(base_date)
@@ -1013,6 +1012,7 @@ def _project_returns_payloads(
                 "precision": serialized["summary"]["precision"],
                 "degraded_codes": all_degraded,
                 "degraded_reasons": degraded_reasons,
+                "mutual_gap_dates": serialized["mutual_gap_dates"],
                 "nav_unavailable_codes": sorted(nav_degraded),
                 "earnings_degraded_codes": sorted(earnings_degraded),
             },

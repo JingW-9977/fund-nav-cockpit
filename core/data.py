@@ -1115,9 +1115,11 @@ class DataFetcher:
             logger.warning("获取历史LJJZ异常(%s %s): %s", fund_code, date_str, e)
         return None
 
-    def get_settle_nav(self, fund_code: str, date_str: str, *, session=None, on_request=None):
+    def get_settle_nav(self, fund_code: str, date_str: str, *, session=None, on_request=None, report_mutual_gap=False):
         """结算取价(v1.14.3):`date_str` 当天的官方单位净值,或「当天没有净值」的官方证据。→ (净值日, dwjz) 或 None。
 
+          - 互认只返回精确日净值。主流程可用 report_mutual_gap 请求完整历史的缺日证据 MissingNav，
+            它不携带可成交的价格。影子和即时交易缺价时仍返回 None。
           - 净值日 == date_str:当天的净值。
           - 净值日 >  date_str:官方数据确认当天没有净值(这只基金的非估值日),返回其后最早的净值日及其净值。
           - None:取不到 / 响应不合法 / 行数与 TotalCount 对不上 / 其后 `_SETTLE_NEXT_WINDOW_DAYS` 天内还没有净值。
@@ -1138,9 +1140,14 @@ class DataFetcher:
                 price = hk_mutual.shadow_settlement_price(source, fund_code.strip(), date_str, on_request)
                 return None if price is None else (date_str, price)
             prices, stale = hk_mutual.history(source, fund_code.strip())
-            if stale or date_str not in prices:
+            if stale or not prices:
                 return None
-            return date_str, Decimal(prices[date_str])
+            if date_str in prices:
+                return date_str, Decimal(prices[date_str])
+            if report_mutual_gap and date_str < (latest := max(prices)):
+                from core.mutual_trades import MissingNav
+                return MissingNav(date_str, latest, Decimal(prices[latest]))
+            return None
         url = "https://api.fund.eastmoney.com/f10/lsjz"
         http = self.session if session is None else session
 

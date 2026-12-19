@@ -1,13 +1,34 @@
 """互认基金交易记账约束。仅采用核实过的人民币份额、渠道费率和确切净值日。"""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, timedelta
+from decimal import Decimal
 import re
 
 from core import dca_records, hk_mutual
 from core.money import stored_decimal
 from core.timeutil import parse_ymd, today_bjt
 from core.valuation.regions import is_mutual_dealing_day
+
+
+MISSING_NAV_DATE = "mutual_missing_nav_date"
+MISSING_NAV_ERROR = "成交日缺少该份额官方净值，按渠道回单核对实际成交日"
+
+
+@dataclass(frozen=True)
+class MissingNav:
+    """完整历史确认的缺日。后续净值只校验历史与本轮行情一致，不能作成交价。"""
+
+    day: str
+    through: str
+    latest: Decimal
+
+    def matches(self, code, actual, trade_date):
+        if not hk_mutual.is_mutual(code) or not hk_mutual.verified_actual(code, actual):
+            return False
+        return (self.day == trade_date and self.day < self.through == actual["date"]
+                and self.latest == stored_decimal(actual["nav"], "nav")[0])
 
 
 def dealing_day(start: date, delta: int) -> date:

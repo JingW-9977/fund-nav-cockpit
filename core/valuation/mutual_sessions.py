@@ -35,10 +35,13 @@ def _open(day, market):
         return None
 
 
-def preceding_joint(target):
-    """上一互认净值日。日历不足时不猜。"""
+def preceding_joint(target, *, require_open=True):
+    """上一共同开市日。只有回看已收盘估值时，查询日才可以是休市日。"""
     day = _day(target)
-    if not day or regions.is_mutual_dealing_day(day) is not True:
+    if not day:
+        return None
+    joint = regions.is_mutual_dealing_day(day)
+    if joint is None or (require_open and not joint):
         return None
     for _ in range(62):
         day -= timedelta(days=1)
@@ -68,6 +71,9 @@ def market_sessions(target, market):
 
 
 def learning_gate(target, market):
+    if market == "mean":
+        # 每个共同开市日只生成一笔含息均值，单边开市不是额外指数场次。
+        return None if preceding_joint(target) else "session_calendar_unknown"
     if market == "us":
         from core.valuation import nav_alignment, overseas_sessions
         if preceding_joint(target) is None:
@@ -98,7 +104,19 @@ def latest_mean(actual):
     return round(mean, 4) if mean is not None else None
 
 
-def daytime_rate(entry, strategy, quote, rate, fx, now, *, valuation_day=None):
+def close_stamp(quote, market, raw, now):
+    """同一场已收到的收盘时间。当前时钟、报价日期和交易所收市时间都要吻合。"""
+    if not isinstance(quote, dict) or not _day(raw) or quote.get("date") != raw:
+        return None
+    close = session_schedule.session_close_hhmm("hk", raw) if market == "hk" else "1500"
+    stamp = str(quote.get("time") or "")[:4]
+    if (close and len(stamp) == 4 and stamp.isdigit() and close <= stamp <= "2359" and stamp[2:] < "60"
+            and now.strftime("%Y%m%d%H%M") >= raw + stamp):
+        return stamp
+    return None
+
+
+def daytime_rate(entry, strategy, quote, rate, fx, now):
     """只在共同开市日展示。错开的收盘场次写入原份额，缺场就留空。"""
     missing = (None, 0.0)
     if rate is None or not isinstance(quote, dict) or not isinstance(entry, dict):
@@ -107,7 +125,7 @@ def daytime_rate(entry, strategy, quote, rate, fx, now, *, valuation_day=None):
     market = "hk" if regions.is_real_hk_anchor(anchor) else "cn"
     raw = quote.get("date")
     day = _day(raw)
-    today = valuation_day or now.date()
+    today = now.date()
     if not day or raw != day.strftime("%Y%m%d") or day > today or _open(day, market) is not True:
         return missing
     if rate <= -100 or rate - fx <= -100:
@@ -117,10 +135,8 @@ def daytime_rate(entry, strategy, quote, rate, fx, now, *, valuation_day=None):
     table = table if isinstance(table, dict) else {}
     if joint is False:
         # 只保留最终收盘报价，不以开盘或中途观察补造缺场。半日盘按当日表。
-        close = session_schedule.session_close_hhmm("hk", raw) if market == "hk" else "1500"
-        stamp = str(quote.get("time") or "")[:4]
-        if (close and len(stamp) == 4 and stamp.isdigit() and close <= stamp <= "2359" and stamp[2:] < "60"
-                and now.strftime("%Y%m%d%H%M") >= raw + stamp):
+        stamp = close_stamp(quote, market, raw, now)
+        if stamp:
             previous = table.get(raw)
             if not isinstance(previous, dict) or str(previous.get("time", "")) <= stamp:
                 clean = {k: v for k, v in table.items() if _day(k)}
@@ -129,7 +145,7 @@ def daytime_rate(entry, strategy, quote, rate, fx, now, *, valuation_day=None):
                 entry[QUOTES_KEY] = {key: clean[key] for key in sorted(clean)[-62:]}
         return missing
     if day != today:
-        # 报价仍停在上一共同开市日，回显官方值，避免把旧行情标成实时或归零。
+        # 不把旧报价当实时重算。展示端单独回看已保存的上个共同开市日收盘估值。
         return missing
     sessions = market_sessions(raw, market)
     if not sessions or sessions[-1] != raw:

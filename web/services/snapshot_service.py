@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Lock
 
 from core import funds_schema, hk_mutual, mutual_history
+from core.mutual_trades import valid_terms
 from core.config import private_opener
 from core.funds_schema import FundViews
 from core.money import holding_total_cost, strict_decimal, usable_decimal
@@ -873,6 +874,8 @@ def _mutual_ledger_at(fund, day, timeline, cash_days):
     if shares <= 0 or cost is None:
         return None
     for buy in _iter_pending_buys(fund):
+        if not valid_terms(buy):
+            continue  # 和日历一致，旧互认记录没有可结算的份额
         on = parse_ymd(buy.get("buy_date"))
         if on is None or on <= point:
             return None  # 到期的在途申购尚无份额，不能补成完整快照

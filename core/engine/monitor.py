@@ -729,18 +729,40 @@ def settle_wait_reason(today: str, trade_day: str, nav_day: str) -> str | None:
     return None
 
 
-def _log_settle_wait(side, code, disp, nav_date, trade_date):
-    key = (side, code, trade_date, nav_date)
+def _log_settle_wait(side, code, disp, nav_date, trade_date, *, reason="nav_day"):
+    key = (side, code, trade_date, nav_date, reason)
     with _SETTLE_WAIT_LOCK:
         if key in _SETTLE_WAIT_LOGGED:
             return
         if len(_SETTLE_WAIT_LOGGED) >= _SETTLE_WAIT_LOGGED_LIMIT:
             _SETTLE_WAIT_LOGGED.clear()
         _SETTLE_WAIT_LOGGED.add(key)
-    if side == "buy":
+    if reason != "nav_day":
+        why = "成交日缺少官方净值，转人工核对" if reason == "gap" else "精确净值暂未核实，保留待重试"
+        logger.info("%s结算暂缓 %s，成交日 %s，最新净值日 %s，%s",
+                    "买入" if side == "buy" else "卖出", disp, trade_date, nav_date, why)
+    elif side == "buy":
         logger.info("买入结算跳过: %s nav_date(%s) < buy_date(%s), 等待最新净值", disp, nav_date, trade_date)
     else:
         logger.info("结算跳过: %s nav_date(%s) < sell_date(%s), 等待最新净值", disp, nav_date, trade_date)
+
+
+def _archive_mutual_gap(side, code, disp, act, trade_day, entry, exact_navs):
+    """仅把与最新官方净值吻合的完整历史缺日转人工。任何断数、时差或价格冲突仍等待。"""
+    digits = trade_day.replace("-", "")
+    nav_day = str(act["date"]).replace("-", "")
+    if not hk_mutual.is_mutual(code):
+        logger.warning("%s结算暂缓: %s nav_date(%s) 越过 %s_date(%s) 多日且精确净值未取到,保留待重试",
+                       "买入" if side == "buy" else "", disp, nav_day, side, digits)
+        return False
+    evidence = (exact_navs or {}).get((code, digits))
+    missing = isinstance(evidence, mutual_trades.MissingNav) and evidence.matches(code, act, trade_day)
+    _log_settle_wait(side, code, disp, nav_day, digits, reason="gap" if missing else "unverified")
+    if missing:
+        entry[mutual_trades.MISSING_NAV_DATE] = trade_day
+        entry["last_error"] = mutual_trades.MISSING_NAV_ERROR
+    return missing
+
 
 class LiveMonitorEngine:
     _cycle_holding_map = _cycle_attribute("holding")
@@ -1374,6 +1396,7 @@ class LiveMonitorEngine:
         (nav_date>sell_date)、且既非同日(nav_date!=sell_date)又非紧邻下一发布日
         (base_date!=sell_date)。同日/紧邻用 act 现成净值,无需网络。
         返回 {(code, sell_date_digits): (净值日 YYYYMMDD, Decimal(dwjz))};取不到的不入表(结算时保留重试)。
+        互认缺日只返回 MissingNav 证据，核实后转人工，不把下一天的单价用于成交。
         v1.14.3:取价改走 `FETCHER.get_settle_nav` —— 只认 sell_date 当天的净值;官方数据确认当天没有净值时
         给出其后最早的净值日(净值日 > sell_date),由结算函数处置。此前借用 `get_ljjz_at_date`,当天没有净值
         时拿到之后某天的净值却仍按 sell_date 入账。
@@ -1386,6 +1409,8 @@ class LiveMonitorEngine:
         # (非池 worker)运行、get_ljjz_at_date 内部不再起子任务,无嵌套死锁。预取失败不致命(保留重试)。
         def _fetch_one(code, sd, settle_date):
             try:
+                if hk_mutual.is_mutual(code):
+                    return (code, sd), FETCHER.get_settle_nav(code, settle_date, report_mutual_gap=True)
                 return (code, sd), FETCHER.get_settle_nav(code, settle_date)  # (净值日 'YYYY-MM-DD', dwjz) or None
             except Exception as e:  # noqa: BLE001
                 logger.warning("结算预取精确净值失败 %s %s: %s", code, settle_date, e)
@@ -1398,7 +1423,9 @@ class LiveMonitorEngine:
         ]
         for f in as_completed(futures):
             key, res = f.result()
-            if res:
+            if isinstance(res, mutual_trades.MissingNav):
+                out[key] = res
+            elif res:
                 out[key] = (str(res[0]).replace("-", ""), res[1])
         return out
 
@@ -1452,8 +1479,8 @@ class LiveMonitorEngine:
             # AttributeError,而归档那次 append 在 try **之外** → 打挂整轮结算;更糟的是 buy 侧
             # 的 history 追加发生在 shares/cost 提交**之后**(见 _settle_pending_buys),抛异常
             # → retry 落盘 → 同一笔买入下轮重复结算、份额翻倍。故一并 fail-closed。
-            if not (fund_sanitizer.container_entries(item, fund_sanitizer.FIELD_FAILED_PENDING)[1]
-                    and fund_sanitizer.container_entries(item, fund_sanitizer.FIELD_HISTORY)[1]):
+            failed, valid_failed = fund_sanitizer.container_entries(item, fund_sanitizer.FIELD_FAILED_PENDING)
+            if not valid_failed or not fund_sanitizer.container_entries(item, fund_sanitizer.FIELD_HISTORY)[1]:
                 continue
             if legacy:
                 item.pop("pending_sell")
@@ -1489,6 +1516,7 @@ class LiveMonitorEngine:
             nav_date = nav_date_p.strftime("%Y%m%d")
             remaining = []
             any_clear = False
+            failed_before = len(failed)
             for ps in pending_list:
                 if not mutual_trades.can_settle(code, ps):
                     remaining.append(ps)
@@ -1497,7 +1525,7 @@ class LiveMonitorEngine:
                 # ps["retry_count"] = ... 会再抛 TypeError,把整只基金的结算搞崩。
                 # 这里前置归档,带 original_type / raw 信息便于在 funds.json 里定位。
                 if not isinstance(ps, dict):
-                    item.setdefault("failed_pending", []).append({
+                    failed.append({
                         "original_type": type(ps).__name__,
                         "raw": repr(ps)[:200],
                         "last_error": "pending_sells 条目非 dict,无法解析",
@@ -1527,9 +1555,11 @@ class LiveMonitorEngine:
                     # sell_date 净值,会把错误价格永久写进 history/PnL。
                     resolved = self._resolve_settle_nav(act, nav_date, sell_date, code, exact_navs)
                     if resolved is None:
-                        logger.warning("结算暂缓: %s nav_date(%s) 越过 sell_date(%s) 多日且精确净值未取到,保留待重试",
-                                       disp, nav_date, sell_date)
-                        remaining.append(ps)
+                        if _archive_mutual_gap("sell", code, disp, act, sell_date_dash, ps, exact_navs):
+                            failed.append(ps)
+                            dirty = True
+                        else:
+                            remaining.append(ps)
                         continue
                     sell_nav, nav_day = resolved
                     # v1.14.3:sell_date 当天没有净值 → 顺延到其后最早的净值日成交,净值与日期配套入账
@@ -1584,6 +1614,8 @@ class LiveMonitorEngine:
                                    "nav": sell_nav, "pnl": pnl, "fee_rate": fee_rate}
                     if hk_mutual.is_mutual(code):
                         history_row.update(mutual_hk=ps["mutual_hk"], allocated_cost=allocated_cost)
+                        if parse_ymd(ps.get("mutual_original_date")):
+                            history_row["mutual_original_date"] = ps["mutual_original_date"]
                         if "mutual_fee_schedule" in ps:
                             history_row["mutual_fee_schedule"] = ps["mutual_fee_schedule"]
                         if "allocated_dividend" in ps:
@@ -1626,7 +1658,7 @@ class LiveMonitorEngine:
                     ps["last_error"] = f"{type(e).__name__}: {e}"
                     dirty = True
                     if ps["retry_count"] >= PENDING_SELL_MAX_RETRY:
-                        item.setdefault("failed_pending", []).append(ps)
+                        failed.append(ps)
                         logger.critical("结算重试 %d 次仍失败,归档 failed_pending: %s ps=%s err=%s", ps["retry_count"], disp, ps, e)
                     else:
                         logger.error("结算异常 %s (retry %d/%d): %s", disp, ps["retry_count"], PENDING_SELL_MAX_RETRY, e)
@@ -1644,6 +1676,8 @@ class LiveMonitorEngine:
             if any_clear and sh_after is not None and sh_after < _SHARES_EPSILON:
                 item["cost"] = _D_ZERO
                 item["total_cost"] = _D_ZERO
+            if len(failed) > failed_before:
+                item["failed_pending"] = failed
             if remaining:
                 item["pending_sells"] = remaining
             else:
@@ -1799,11 +1833,12 @@ class LiveMonitorEngine:
                     buy_date = buy_date_p.strftime("%Y%m%d")
                     buy_date_dash = buy_date_p.strftime("%Y-%m-%d")
                     if dca_records.is_dca_pending_row(pb):
-                        if not exclusions_valid:
+                        scheduled_day = dca_records.scheduled_day(item, pb, "buy_date")
+                        if not exclusions_valid or scheduled_day is None:
                             # 撤销证据损坏不能猜测成功或失败，不消耗重试次数。
                             remaining.append(pb)
                             continue
-                        if buy_date_dash in excluded:
+                        if scheduled_day in excluded:
                             dirty = True
                             if dropped is not None:
                                 dropped.append(pb)
@@ -1816,9 +1851,11 @@ class LiveMonitorEngine:
                         continue
                     resolved = self._resolve_settle_nav(act, nav_date, buy_date, code, exact_navs)
                     if resolved is None:
-                        logger.warning("买入结算暂缓: %s nav_date(%s) 越过 buy_date(%s) 多日且精确净值未取到,保留待重试",
-                                       disp, nav_date, buy_date)
-                        remaining.append(pb)
+                        if _archive_mutual_gap("buy", code, disp, act, buy_date_dash, pb, exact_navs):
+                            archived.append(pb)
+                            dirty = True
+                        else:
+                            remaining.append(pb)
                         continue
                     settle_nav, nav_day = resolved
                     trade_date_dash = buy_date_dash
@@ -1908,6 +1945,8 @@ class LiveMonitorEngine:
                          # 在途时已做的「核对无误」标记随之带进流水,不因结算丢失。
                          **({"amount": buy_amount} if history_src == BUY_ORIGIN_DCA_PREDICTION or hk_mutual.is_mutual(code) else {}),
                          **({"mutual_hk": pb["mutual_hk"]} if hk_mutual.is_mutual(code) else {}),
+                         **({"mutual_original_date": pb["mutual_original_date"]}
+                            if hk_mutual.is_mutual(code) and parse_ymd(pb.get("mutual_original_date")) else {}),
                          **({dca_records.CHECKED_KEY: pb[dca_records.CHECKED_KEY]}
                             if isinstance(pb.get(dca_records.CHECKED_KEY), str) and pb[dca_records.CHECKED_KEY]
                             else {})},
@@ -2563,7 +2602,8 @@ class LiveMonitorEngine:
         if hedge not in (mutual_identity.HEDGE_HEDGED, mutual_identity.HEDGE_UNHEDGED):
             hedge = (hk_mutual.local_profile(code) or {}).get("hedge")
         if hedge not in (mutual_identity.HEDGE_HEDGED, mutual_identity.HEDGE_UNHEDGED):
-            if isinstance(existing, dict) and existing.get("anchor") == anchor and "fx_hedged" in existing:
+            if (isinstance(existing, dict) and existing.get("anchor") == anchor
+                    and hk_mutual.strategy_ready({**existing, "anchor_source": "manual"})):
                 return dict(existing), True       # 同一参照指数此前已核实过对冲方式
             if isinstance(existing, dict) and existing.get("anchor") not in (None, "", anchor):
                 logger.warning("互认基金 %s 登记改为 %s 但对冲方式未说明,仍按原参照指数 %s 估值",
@@ -3405,6 +3445,12 @@ class LiveMonitorEngine:
         # 放进 FUNDS_LOCK(与 #4/#5 同口径)。用 caller 的 fund_list 预扫;若 fresh 里有新加的
         # pending 不在预取表内,该笔本轮保留、下轮再结算(与新加 pending 的既有行为一致)。
         # v1.8.5:_prefetch_settle_navs 已同时扫 pending_sells + pending_buys,buy/sell 共用此预取表。
+        # 互认同日可按回单重新核对。锁外取价期间该笔如已更正，旧缺日证据和旧单价均不能套用。
+        def mutual_orders(row):
+            return (fund_sanitizer.container_entries(row, fund_sanitizer.FIELD_PENDING_SELLS),
+                    fund_sanitizer.container_entries(row, fund_sanitizer.FIELD_PENDING_BUYS))
+
+        prior_orders = {row["code"]: mutual_orders(row) for row in settleable if hk_mutual.is_mutual(row["code"])}
         exact_navs = self._prefetch_settle_navs(settleable, cache)
         store = require_store(store)
         codes = {row["code"] for row in settleable}
@@ -3420,7 +3466,10 @@ class LiveMonitorEngine:
             # 在拷贝上结算写盘时会丢)。settle 只 mutate 元素、不改列表结构,变更直接反映到
             # fund_list_fresh;下面 save 的仍是完整原件,隔离行原位保留。
             writable = table.writable
-            settleable_fresh = [row for row in writable if row["code"] in current]
+            settleable_fresh = [
+                row for row in writable if row["code"] in current
+                and (row["code"] not in prior_orders or prior_orders[row["code"]] == mutual_orders(row))
+            ]
             settled_msgs, dirty = self._settle_pending_sells(settleable_fresh, cache, exact_navs)
             # v1.8.5:同一 fresh 列表上接着结算 pending_buys(选价共用 exact_navs);msgs/dirty 合并。
             buy_msgs, buy_dirty = self._settle_pending_buys(settleable_fresh, cache, exact_navs)
@@ -3895,8 +3944,7 @@ class LiveMonitorEngine:
         if (hk_mutual.is_mutual(code) and hk_mutual.strategy_ready(strat)
                 and (regions.is_real_hk_anchor(anchor) or _core_config.is_domestic_qt(anchor))):
             rate, fx, pair, mode = result
-            rate, fx = mutual_sessions.daytime_rate(entry, strat, prices.get(anchor), rate, fx, _now_bjt(),
-                                                    valuation_day=today_bjt())
+            rate, fx = mutual_sessions.daytime_rate(entry, strat, prices.get(anchor), rate, fx, _now_bjt())
             if rate is None:
                 return None, 0.0, None, None
             return rate, fx, pair, mode
@@ -4682,7 +4730,8 @@ class LiveMonitorEngine:
         # 不跟着某个账户改过的展示名走(没有正式资料时退回展示名,与旧行为相同)。
         if hk_mutual.is_mutual(code):
             market = ("hk" if regions.is_real_hk_anchor(anchor) else
-                      "cn" if _core_config.is_domestic_qt(anchor) or anchor == mutual_sessions.MEAN else None)
+                      "mean" if anchor == mutual_sessions.MEAN else
+                      "cn" if _core_config.is_domestic_qt(anchor) else None)
             if market:
                 reason = mutual_sessions.learning_gate(target_nav_date, market)
                 return (reason,) if reason else ()
@@ -4700,13 +4749,14 @@ class LiveMonitorEngine:
         return (reason,) if reason else ()
 
     @staticmethod
-    def _hk_multi_session_note(anchor, target_nav_date):
+    def _hk_multi_session_note(anchor, target_nav_date, *, code=None):
         """港股真外盘锚的目标净值日与学习闸同判据(A 股连休后首日)时返回可信度说明,否则 None。
 
         模型估值只含最新一场港股,官净含休市期间多场累计。
         (v1.16.0 之前「实时」来源例外不提示——盘中估值 GSZ 是否已含多场无从证实;该来源已随 GSZ 移除。)
         """
-        if not regions.is_real_hk_anchor(anchor):
+        # 互认按共同开市日复利，缺场时根本不会发拟合值。单场模型的说明和降级不适用。
+        if hk_mutual.is_mutual(code) or not regions.is_real_hk_anchor(anchor):
             return None
         if overseas_sessions.hk_multi_session_gate(target_nav_date) != "multi_session_target":
             return None
@@ -6463,7 +6513,13 @@ class LiveMonitorEngine:
                         # §5.5 槽级 FX 补算:该目标槽若已存在 fx_known=False 的参考场、且本轮
                         # 有新鲜 FX、且槽尚无 level_after → 记一对 (before, after) 价位,
                         # 供 derive_target_accumulation 做整段补算(不分配到任何一场)。
-                        if isinstance(anchor, str) and anchor.startswith("hk") and self._hk_final_quote(anchor, prices, fit_date_pre_shift):
+                        if mutual and (regions.is_real_hk_anchor(anchor) or _core_config.is_domestic_qt(anchor)):
+                            market = "hk" if regions.is_real_hk_anchor(anchor) else "cn"
+                            if mutual_sessions.close_stamp(prices.get(anchor), market, est_trading_date, _now_bjt()):
+                                pending[est_trading_date][f"{market}_close"] = {
+                                    "anchor": anchor, "session_date": est_trading_date,
+                                }
+                        elif isinstance(anchor, str) and anchor.startswith("hk") and self._hk_final_quote(anchor, prices, fit_date_pre_shift):
                             pending[est_trading_date]["hk_close"] = {
                                 "anchor": anchor, "session_date": fit_date_pre_shift,
                             }
@@ -6759,7 +6815,7 @@ class LiveMonitorEngine:
             # v1.12.6:港股真外盘锚 A 股连休后首日只压 low 并说明,数值不改;同样放在
             # confidence_raw 之后,不影响 adapt_status 派生。
             _hk_note = self._hk_multi_session_note(
-                strat.get("anchor") if isinstance(strat, dict) else None, effective_date,
+                strat.get("anchor") if isinstance(strat, dict) else None, effective_date, code=code,
             )
             if _hk_note:
                 confidence = "low"

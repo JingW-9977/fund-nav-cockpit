@@ -3,6 +3,7 @@ from web.services.fund_service import (
     batch_update_funds_entry as batch_update_funds_entry,
     buy_fund_entry as buy_fund_entry,
     check_dca_record_entry as check_dca_record_entry,
+    correct_mutual_pending_entry as correct_mutual_pending_entry,
     retry_failed_buy_entry as retry_failed_buy_entry,
     create_fund_entry as create_fund_entry,
     delete_fund_entry as delete_fund_entry,

@@ -5,7 +5,7 @@ import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -1642,7 +1642,7 @@ def _resolve_redeem_fee(item, payload, sell_date_str, sell_shares, schedule):
         )
         if any(part.confirm_day is None or part.confirm_day > sell_day for part in result.parts):
             raise HTTPException(status_code=409, detail="赎回日早于这批份额的确认日，请核对确认周期")
-        return result
+        return replace(result, basis=redeem_fee.BASIS_CHANNEL_SCHEDULE_FIFO)
     return redeem_fee.resolve_redeem_fee(
         explicit=None if explicit is None else D(explicit),
         schedule=schedule, lots=lots, sell_shares=sell_shares, sell_date=sell_day,

@@ -116,7 +116,8 @@ def _manual_retry_ids(store, item):
     for index, entry in enumerate(failed):
         if entry.get("src") is not None or "original_type" in entry or "raw" in entry:
             continue
-        if hk_mutual.is_mutual(item["code"]) and not mutual_trades.valid_terms(entry):
+        if hk_mutual.is_mutual(item["code"]) and (
+                not mutual_trades.valid_terms(entry) or mutual_trades.MISSING_NAV_DATE in entry):
             continue
         day = parse_ymd(entry.get("buy_date"))
         if day is None or day > now_bjt().date() or stored_decimal(entry.get("buy_amount"), "amount")[0] is None:
@@ -163,6 +164,126 @@ def retry_failed_buy_entry(code, payload, store):
     return {"ok": True, "date": entry["buy_date"], "message": "已放回待结算队列，等待官方净值核对"}
 
 
+_MUTUAL_QUEUES = (
+    ("failed_pending_buys", "pending_buys", "buy_date"),
+    ("failed_pending", "pending_sells", "sell_date"),
+)
+
+
+def _mutual_correction_ids(store, item):
+    """锁内将待核回单绑定到账户、资金版本、原队列和具体一笔。"""
+    from web.services.api_service import funds_revision_of
+
+    if not hk_mutual.is_mutual(item["code"]):
+        return {}
+    revision = funds_revision_of(store)
+    if not revision or revision == "missing":
+        return {}
+    result = {}
+    for failed, _, field in _MUTUAL_QUEUES:
+        for index, entry in enumerate(rows_of(item, failed)):
+            day = parse_ymd(entry.get(field))
+            if (not day or day.isoformat() != entry.get(mutual_trades.MISSING_NAV_DATE)
+                    or not mutual_trades.valid_terms(entry) or mutual_trades.needs_debit_check(entry)):
+                continue
+            raw = json.dumps([store.username, item["code"], revision, failed, index, entry],
+                             sort_keys=True, default=str)
+            result[id(entry)] = hashlib.sha256(raw.encode()).hexdigest()
+    return result
+
+
+def _mutual_gap_order(store, funds, code, payload):
+    _, item = get_fund_or_404(funds, code)
+    if sum(canonical_code(row) == code for row in funds) != 1 or cost_order.review_invalid(item):
+        raise HTTPException(status_code=409, detail="持仓记录不完整，先核对持仓")
+    require_writable_containers(item, "history", "pending_buys", "pending_sells", "failed_pending_buys", "failed_pending")
+    ids = _mutual_correction_ids(store, item)
+    for failed, pending, field in _MUTUAL_QUEUES:
+        for entry in rows_of(item, failed):
+            if ids.get(id(entry)) == payload.correction_id:
+                if (field == "sell_date") != (payload.redeem_fee_rate is not None):
+                    raise HTTPException(status_code=400, detail="卖出需确认渠道实际赎回费率，买入不填赎回费率")
+                return item, failed, pending, field, entry
+    raise HTTPException(status_code=409, detail="待核记录已变化，刷新交易记录后重新核对")
+
+
+def _correct_mutual_order(item, field, entry, payload, today):
+    """仅更正原单。已扣的份额、分摊成本和实收分红保持不动。"""
+    day = payload.date
+    original = entry[mutual_trades.MISSING_NAV_DATE]
+    corrected = {**entry, field: day, "last_error": None, "retry_count": 0}
+    corrected.pop(mutual_trades.MISSING_NAV_DATE)
+    corrected.setdefault("mutual_original_date", original)
+    sale = field == "sell_date"
+    if sale:
+        # 扣成本顺序来自原单。不能把已扣的赎回改到当时尚未买入的日期。
+        created = parse_ymd(item.get("created"))
+        if ((not created and item.get("created") is not None) or (created and created.isoformat() > day)):
+            raise HTTPException(status_code=409, detail="更正日早于建仓日或建仓日不明，先核对持仓")
+        if not cost_order.sequence(entry):
+            raise HTTPException(status_code=409, detail="缺少原单成本扣减顺序，先核对持仓")
+        for buy in history_rows(item):
+            if buy.get("type") != "buy":
+                continue
+            bought = parse_ymd(buy.get("date"))
+            if not bought:
+                raise HTTPException(status_code=409, detail="买入日期不完整，先核对持仓")
+            if cost_order.sequence(buy) < cost_order.sequence(entry):
+                if bought.isoformat() > day:
+                    raise HTTPException(status_code=409, detail="更正日早于计入这笔成本的买入，先核对成交日")
+            elif bought.isoformat() < day:
+                cost_order.note_review(item, "late", [bought.isoformat()])
+        corrected.pop("mutual_fee_schedule", None)
+        corrected.update(fee_rate=payload.redeem_fee_rate, fee_basis=redeem_fee.BASIS_EXPLICIT)
+    elif dca_records.is_dca_pending_row(entry):
+        excluded, ok = dca_records.excluded_days(item)
+        scheduled = dca_records.scheduled_day(item, entry, "buy_date")
+        if not ok or not scheduled or scheduled in excluded or len(dca_records._matches(item, scheduled)) != 1:
+            raise HTTPException(status_code=409, detail="原定扣款日已有重复或撤销记录，先核对扣款")
+        # 旧排期仍占位，防止定投任务重启补记。更正本身重新确认本次扣款。
+        corrected[dca_records.CHECKED_KEY] = today
+    try:
+        funds_schema.checked(funds_schema.PendingSell if sale else funds_schema.PendingBuy,
+                             corrected, what="更正互认成交日")
+    except funds_schema.SchemaWriteError as exc:
+        raise HTTPException(status_code=409, detail="原单记录不完整，无法更正成交日") from exc
+    return corrected
+
+
+def correct_mutual_pending_entry(code, payload, store):
+    """查验同份额同日官净，在用户锁内重新核对原单，随后只放回一笔在途。"""
+    from core.valuation.regions import is_mutual_dealing_day
+
+    code = _normalize_code(code)
+    day = parse_ymd(payload.date)
+    today = now_bjt().date()
+    if not hk_mutual.is_mutual(code) or not day or day > today or is_mutual_dealing_day(day) is not True:
+        raise HTTPException(status_code=400, detail="填写已过的内地与香港共同交易日")
+    with _funds_lock(store):
+        _mutual_gap_order(store, _load(store), code, payload)
+    key = _mutual_identity(code)
+    exact = FETCHER.get_settle_nav(code, payload.date)
+    if not exact or exact[0] != payload.date or stored_decimal(exact[1], "nav")[0] is None:
+        raise HTTPException(status_code=409, detail="该份额在更正日的官方净值尚未核实，原单保留待核")
+    with _funds_lock(store):
+        funds = _load(store)
+        item, failed, pending, field, entry = _mutual_gap_order(store, funds, code, payload)
+        before = _funds_event_before_token(store)
+        corrected = _correct_mutual_order(item, field, entry, payload, today.isoformat())
+        if entry.get("mutual_hk") != key or not mutual_trades.can_settle(code, corrected):
+            raise HTTPException(status_code=409, detail="互认份额或原单依据不符，暂不能恢复结算")
+        item[failed] = [row for row in item[failed] if row is not entry]
+        item[pending] = [*item.get(pending, []), corrected]
+        _save(store, funds)
+        invalidate_read_cache(*WRITE_INVALIDATION_KEYS, scope=_scope(store))
+        invalidate_today_snapshot(scope=_scope(store))
+        ticket = _register_funds_event(store, (code,), before)
+    _submit_funds_event(ticket)
+    _await_funds_event(ticket)
+    return {"ok": True, "date": payload.date, "original_date": entry[mutual_trades.MISSING_NAV_DATE],
+            "message": "已按回单核对成交日，原单等待同日官方净值结算"}
+
+
 def get_fund_history_payload(code, store):
     # v1.9.44 第二批:单基金交易历史的投影段(读 funds + pending/failed 队列归并 + 日期字符串化)。
     # 用显式起止而非 with,是为了不给这段既有逻辑做整体缩进改写(与 dashboard_aggregate 同法);
@@ -173,6 +294,7 @@ def get_fund_history_payload(code, store):
         fund_list = _load(store)
         _, item = get_fund_or_404(fund_list, code)
         retry_ids = _manual_retry_ids(store, item)
+        correction_ids = _mutual_correction_ids(store, item)
     # v1.9.23 codex R5-P1:history 为显式 null / 非 list 时 list() 会抛 → 交易历史抽屉 500
     affected = cost_order.affected_sale_ids(item)
     history = [{**row, "cost_review_pending": True} if id(row) in affected else row
@@ -204,10 +326,17 @@ def get_fund_history_payload(code, store):
                             next_action="保留原记录，缺少份额或费率依据，暂不自动结算")
             elif mutual_trades.needs_debit_check(entry):
                 meta.update(stage_label="等待核对扣款", next_action="按渠道回单核对日期、费率与扣款，未扣款可撤销")
+            elif failed and mutual_trades.MISSING_NAV_DATE in entry:
+                meta.update(stage_label="成交日缺少官方净值", next_action="按渠道回单核对实际成交日，系统不会自动顺延")
+                if id(entry) in correction_ids:
+                    meta["correction_id"] = correction_ids[id(entry)]
             elif not failed and meta.get("stage") == "waiting_nav":
                 meta.update(next_action="按指定互认成交日官方净值结算，不借用其他日期")
             if mutual_trades.valid_terms(entry):
                 meta["fee_rate"] = entry["fee_rate"]
+                original = parse_ymd(entry.get("mutual_original_date"))
+                if original:
+                    meta["mutual_original_date"] = original.isoformat()
         return meta
 
     for ps in _iter_pending_sells(item):
@@ -374,7 +503,9 @@ def get_nav_chart_payload(
             fund_dates = {point["date"] for point in nav_list}
             index_dates = {point["date"] for point in raw_points}
             common_dates = sorted(fund_dates & index_dates)
-            if len(common_dates) >= 2:
+            # 价格参照是可选的对照线，端点不齐就隐藏，不改变已核实的基金区间和区间收益。
+            covers_fund = nav_list[0]["date"] in index_dates and nav_list[-1]["date"] in index_dates
+            if len(common_dates) >= 2 and (not price_reference or covers_fund):
                 start_date, end_date = common_dates[0], common_dates[-1]
                 common_range_complete = (
                     start_date == nav_list[0]["date"] and end_date == nav_list[-1]["date"]
@@ -1086,7 +1217,12 @@ def update_fund_entry(code, payload, allow_anchor=False, *, store):
                     options = _mutual_anchor_fields(code, _a, payload.anchor_fx_hedge)
                     if family:
                         options["family"] = family
-                    anchor_overrides.set_override(code, {"anchor": _a, **options})
+                    registration = {"anchor": _a, **options}
+                    if hk_mutual.is_mutual(code) and "anchor_family" not in payload.model_fields_set:
+                        compatible = ("fixed_income",) if _a == MEAN else ("tracking", "combination")
+                        anchor_overrides.set_override(code, registration, preserve_families=compatible)
+                    else:
+                        anchor_overrides.set_override(code, registration)
                 elif hk_mutual.is_mutual(code):
                     # 互认份额没有自动来源可恢复：撤销登记后只显示官方净值，不触发名称或 F10 解析。
                     anchor_overrides.set_override(code, {

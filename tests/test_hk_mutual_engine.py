@@ -697,8 +697,11 @@ def test_unready_legacy_strategy_does_not_estimate(strategy, monkeypatch):
 
 
 def test_ready_strategy_still_estimates(monkeypatch):
-    from datetime import date
-    monkeypatch.setattr("core.engine.monitor.today_bjt", lambda: date(2026, 1, 9))
+    from datetime import datetime
+    from core.timeutil import BJT
+    now = datetime(2026, 1, 9, 14, 30, tzinfo=BJT)
+    monkeypatch.setattr(monitor_mod, "_now_bjt", lambda: now)
+    monkeypatch.setattr(monitor_mod, "today_bjt", lambda: now.date())
     engine = LiveMonitorEngine()
     cache = {CNY: {"actual": verified(day="2026-01-08", base_day="2026-01-07"), "strategy": dict(READY)}}
     quote = {"hkHSI": {"date": "20260109", "time": "1430", "change_pct": 1.0, "volume": 1}}

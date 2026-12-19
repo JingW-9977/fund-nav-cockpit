@@ -438,6 +438,44 @@ def anchored_cache(engine, funds, overrides, anchor="hkHSI", code=CNY):
     return cache
 
 
+def test_cold_dashboard_retains_profile_cash_and_unchecked_debit(store, overrides, monkeypatch, tmp_path):
+    """首次首页从磁盘恢复份额设置，持仓和关注列表共用未核扣款口径。"""
+    from core import quant_cache_store
+
+    monkeypatch.setattr(config, "CACHE_FILE", tmp_path / "quant_engine_cache.json")
+    funds = held(store)
+    funds[0].update(cash_dividend="0", cash_dividend_date="2025-01-03")
+    funds[0]["pending_buys"] = [{"buy_date": "2025-01-07", "buy_amount": "50", "fee_rate": "0",
+                                 "src": "dca_prediction", "mutual_hk": KEY}]
+    store.save_funds(funds)
+    engine = LiveMonitorEngine()
+    cache = anchored_cache(engine, funds, overrides)
+    config.save_cache(cache)
+    quant_cache_store._memo.clear()
+    view = config.load_cache_view([CNY])
+    row = engine._estimate_fund(funds[0], view, {}, {}, "20250108", set())
+    from core.cache_view_capture import publish_cache_view
+    from web import cache_state
+    from web.services import monitor_service
+
+    def run(funds, store=None):
+        publish_cache_view(view)
+        return [row], {}, [], {}
+
+    monkeypatch.delitem(cache_state.MONITOR_RESULT_CACHE, store.username, raising=False)
+    monkeypatch.setattr(monitor_service.monitor_engine, "run_monitor", run)
+    page = api_service.get_dashboard_payload(store, _state_seed={})
+    valuation = page["valuation"]["funds"][0]
+    position = page["portfolio"]["positions"][0]
+    watch = page["watchlist"]["funds"][0]
+    assert valuation["mutual_profile"] == watch["mutual_profile"]
+    assert valuation["mutual_profile"]["anchor"] == "hkHSI"
+    assert position["mutual_cash"]["status"] == "receipt_pending"
+    for item in (watch, position):
+        assert item["mutual_unchecked_count"] == 1
+        assert item["pending_buy_count"] == item["pending_buy_amount"] == 0
+
+
 def test_estimate_changes_today_only_and_official_nav_replaces_it(store, feed, overrides, monkeypatch):
     from datetime import datetime
     from core.timeutil import BJT
@@ -451,6 +489,7 @@ def test_estimate_changes_today_only_and_official_nav_replaces_it(store, feed, o
     engine = LiveMonitorEngine()
     cache = anchored_cache(engine, funds, overrides)
     monkeypatch.setattr("core.engine.monitor.today_bjt", lambda: date(2026, 1, 8))
+    monkeypatch.setattr("core.engine.monitor._now_bjt", lambda: datetime(2026, 1, 8, 14, 30, tzinfo=BJT))
     quote = {"hkHSI": {"date": "20260108", "time": "1430", "change_pct": 1.0, "volume": 1}}
     row = engine._estimate_fund(funds[0], cache, quote, {}, "20260108", set())
     assert row["est_source"].startswith("拟合") and row["is_today_real"] and not row["no_estimate"]
@@ -531,9 +570,30 @@ def test_daily_total_includes_ready_share_and_explains_excluded_one(store, feed,
 
 # ── 登记入口 ─────────────────────────────────────────────────────────────────
 
+def test_reregister_keeps_compatible_family_unless_explicitly_cleared(store):
+    funds = held(store)
+    engine = LiveMonitorEngine()
+    cache = {}
+
+    def register(anchor, **kwargs):
+        fund_service.update_fund_entry(CNY, FundUpdatePayload(anchor=anchor, **kwargs), allow_anchor=True, store=store)
+        overrides = anchor_overrides.load_overrides()
+        engine._init_mutual_strategy(CNY, funds[0], cache, overrides)
+        assert cache[CNY]["strategy"].get("mutual_family") == overrides[CNY].get("family")
+        return overrides[CNY].get("family")
+
+    assert register("usNDX", anchor_family="tracking") == "tracking"
+    assert register("usNDX") == "tracking"
+    assert register("sh000300") == "tracking"
+    assert register("sh000300", anchor_family=None) is None
+    assert register("mutual_mean", anchor_family="fixed_income") == "fixed_income"
+    assert register("mutual_mean") == "fixed_income"
+    assert register("sh000300") is None
+
+
 def test_admin_registers_anchor_and_must_state_hedge_when_name_is_silent(store, monkeypatch):
     saved = {}
-    monkeypatch.setattr(anchor_overrides, "set_override", lambda code, entry: saved.__setitem__(code, entry))
+    monkeypatch.setattr(anchor_overrides, "set_override", lambda code, entry, **kw: saved.__setitem__(code, entry))
     held(store)
     held(store, code=SIBLING)
     with pytest.raises(HTTPException) as denied:

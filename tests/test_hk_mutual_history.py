@@ -66,7 +66,11 @@ def test_missing_day_is_not_a_zero_or_a_price_return(feed):
     assert days[-1]["pnl"] == D("41")
     curve = _portfolio(series)
     points = curve["points"]
-    assert curve["period_complete"] is False and points[-1]["cumulative_pnl"] is None
+    assert curve["period_complete"] is True
+    assert curve["mutual_gap_dates"] == ["2025-01-06", "2025-01-07"]
+    assert [p["coverage_pct"] for p in points[-3:]] == [0, 0, 100]
+    assert [p["cumulative_pnl"] for p in points[-3:]] == [None, None, pytest.approx(D("41"))]
+    assert curve["summary"]["period_pnl"] == pytest.approx(D("41"))
     assert [p["daily_pnl"] for p in points[-3:]] == [None, None, pytest.approx(D("41"))]
     assert mutual_history.verified_dividends(None, CNY, START.isoformat(), END.isoformat()) is None
     assert mutual_history.verified_dividends(None, CNY, "2025-01-07", END.isoformat()) == {"2025-01-08": 0}
@@ -112,7 +116,11 @@ def test_revision_does_not_reuse_old_cash_or_wealth(feed, monkeypatch):
     assert _earnings(_series(data))["days"][-1]["status"] == DAY_PARTIAL
 
 
-def test_chart_reference_uses_common_dates_not_formal_benchmark(feed, monkeypatch):
+@pytest.mark.parametrize("first,last", [
+    ("2025-01-06", "2025-01-07"), ("2025-01-06", "2025-01-08"),
+    ("2025-01-03", "2025-01-07"), ("2025-01-03", "2025-01-08"),
+])
+def test_price_reference_never_shortens_verified_fund_history(feed, monkeypatch, first, last):
     monkeypatch.setattr(anchor_overrides, "get_override", lambda _: {"anchor": "usNDX", "fx_hedge": "hedged"})
     original = FETCHER.mutual_session.get
 
@@ -121,21 +129,28 @@ def test_chart_reference_uses_common_dates_not_formal_benchmark(feed, monkeypatc
             assert params["param"].startswith("us.NDX,day,")
             result = Mock(status_code=200, content=b"{}")
             result.json.return_value = {"data": {"us.NDX": {"day": [
-                ["2025-01-06", 0, "100"], ["2025-01-07", 0, "102"],
+                [first, 0, "100"], [last, 0, "102"],
             ]}}}
             return result
         return original(url, params=params, **kw)
 
     monkeypatch.setattr(FETCHER.mutual_session, "get", get)
     chart = fund_service.get_nav_chart_payload(CNY)
-    assert not chart["nav_only"] and chart["benchmark"]["kind"] == "price_reference"
-    assert chart["benchmark"]["total_return"] is False
-    assert chart["date_range"] == "2025-01-06 ~ 2025-01-07"
-    assert chart["summary"]["fund_return_pct"] == 1
-    assert chart["summary"]["benchmark_return_pct"] == 2
-    assert chart["summary"]["excess_return_pp"] is None
-    assert chart["summary"]["reference_difference_pp"] == -1
+    assert not chart["nav_only"]
+    assert chart["date_range"] == "2025-01-03 ~ 2025-01-08"
+    assert [p["date"] for p in chart["nav_list"]] == list(PRICES)[1:]
     assert chart["raw_nav_list"][-1]["date"] == END.isoformat()
+    assert chart["summary"]["fund_return_pct"] == 1.344538
+    assert chart["summary"]["excess_return_pp"] is None
+    if first != START.isoformat() or last != END.isoformat():
+        assert chart["benchmark"] is None
+        assert chart["summary"]["benchmark_return_pct"] is None
+        assert "reference_difference_pp" not in chart["summary"]
+    else:
+        assert chart["benchmark"]["kind"] == "price_reference"
+        assert chart["benchmark"]["total_return"] is False
+        assert chart["summary"]["benchmark_return_pct"] == 2
+        assert chart["summary"]["reference_difference_pp"] == -0.655462
 
 
 def test_known_missing_joint_trading_day_breaks_wealth(feed, monkeypatch):
@@ -146,8 +161,8 @@ def test_known_missing_joint_trading_day_breaks_wealth(feed, monkeypatch):
     assert "FHFCZ" not in data[0]
 
 
-@pytest.mark.parametrize("pending", [False, True])
-def test_snapshot_restores_shares_cost_and_only_receipted_cash(feed, pending):
+@pytest.mark.parametrize("queue", ["history", "pending_sells", "failed_pending"])
+def test_snapshot_restores_shares_cost_and_only_receipted_cash(feed, queue):
     from web.services.snapshot_service import _build_daily_snapshots
 
     mutual_history.records(FETCHER.mutual_session, CNY)
@@ -156,8 +171,8 @@ def test_snapshot_restores_shares_cost_and_only_receipted_cash(feed, pending):
     fund = {**FUND, "shares": "75", "total_cost": "90", "cash_dividend_date": d1, "cash_dividend": "0.50",
             "history": [{"type": "buy", "date": START.isoformat(), "shares": "100", "amount": "120"}, buy]}
     sell = {"allocated_cost": "90", "allocated_dividend": "0.50", "allocated_dividend_date": d1}
-    if pending:
-        fund["pending_sells"] = [{**sell, "sell_date": d3, "sell_shares": "75"}]
+    if queue != "history":
+        fund[queue] = [{**sell, "sell_date": d3, "sell_shares": "75"}]
     else:
         fund["history"].append({**sell, "type": "sell", "date": d3, "shares": "75"})
     result = _build_daily_snapshots([fund], {CNY: PRICES}, {}, {}, START.isoformat())
@@ -170,6 +185,21 @@ def test_snapshot_restores_shares_cost_and_only_receipted_cash(feed, pending):
     assert result[3]["pnl_rate"] == pytest.approx(1.0556)
 
 
+def test_failed_full_redemption_restores_pre_sale_cost_and_cash(feed):
+    from web.services.snapshot_service import _build_daily_snapshots
+
+    mutual_history.records(FETCHER.mutual_session, CNY)
+    fund = {**FUND, "shares": "0", "total_cost": "0", "failed_pending": [{
+        "sell_date": END.isoformat(), "sell_shares": "10000", "allocated_cost": "12000",
+        "allocated_dividend": "100", "allocated_dividend_date": "2025-01-06",
+        "mutual_missing_nav_date": END.isoformat(),
+    }]}
+    snapshots = _build_daily_snapshots([fund], {CNY: PRICES}, {}, {}, START.isoformat())
+    assert [r["date"] for r in snapshots] == ["2025-01-03", "2025-01-06", "2025-01-07"]
+    assert [r["total_cost"] for r in snapshots] == [12000, 12000, 12000]
+    assert [r["pnl_rate"] for r in snapshots] == [None, 0, pytest.approx(.9917)]
+
+
 def test_snapshot_never_counts_announced_dividend_as_received(feed):
     from web.services.snapshot_service import _build_daily_snapshots
 
@@ -180,11 +210,29 @@ def test_snapshot_never_counts_announced_dividend_as_received(feed):
     assert result[1]["market_val"] == 11900
 
 
-def test_missing_history_cost_is_not_guessed(feed):
+@pytest.mark.parametrize("queue", ["pending_buys", "failed_pending_buys"])
+def test_snapshot_skips_ineligible_legacy_buys_only(feed, queue):
+    from web.services.snapshot_service import _build_daily_snapshots
+
+    buy = {"buy_date": "2025-01-07", "buy_amount": "100", "fee_rate": "0"}
+    fund = {**FUND, queue: [buy]}
+    snapshots = _build_daily_snapshots([fund], {CNY: PRICES}, {}, {}, START.isoformat())
+    assert snapshots[-1]["date"] == END.isoformat()
+    buy["mutual_hk"] = KEY
+    snapshots = _build_daily_snapshots([fund], {CNY: PRICES}, {}, {}, START.isoformat())
+    assert snapshots[-1]["date"] == "2025-01-06"
+
+
+@pytest.mark.parametrize("queue", ["history", "failed_pending"])
+def test_missing_history_cost_is_not_guessed(feed, queue):
     from web.services.snapshot_service import _build_daily_snapshots
 
     bad_trade = {"date": END.isoformat(), "shares": 1000, "type": "sell"}
-    fund = {**FUND, "shares": 9000, "total_cost": "10800", "history": [*FUND["history"], bad_trade]}
+    fund = {**FUND, "shares": 9000, "total_cost": "10800"}
+    if queue == "history":
+        fund["history"] = [*FUND["history"], bad_trade]
+    else:
+        fund[queue] = [{"sell_date": END.isoformat(), "sell_shares": 1000}]
     result = _build_daily_snapshots([fund], {CNY: PRICES}, {}, {}, START.isoformat())
     assert [r["date"] for r in result] == [END.isoformat()]
 

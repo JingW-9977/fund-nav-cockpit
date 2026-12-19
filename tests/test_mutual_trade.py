@@ -1,7 +1,9 @@
 """香港互认份额的记账、逐笔持久化和重启补记。"""
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import date, datetime
 from decimal import Decimal
+from threading import Barrier
 from types import SimpleNamespace
 
 from fastapi import HTTPException
@@ -14,7 +16,10 @@ from core.engine import monitor
 from core.engine.monitor import LiveMonitorEngine
 from core.user_store import UserStore
 from scripts import dca_reconcile
-from web.schemas import BuyPayload, DcaRecordPayload, FundUpdatePayload, RetryFailedBuyPayload, SellPayload
+from tests.test_multi_user_e2e import env  # noqa: F401
+from web.schemas import (
+    BuyPayload, DcaRecordPayload, FundUpdatePayload, MutualPendingCorrectionPayload, RetryFailedBuyPayload, SellPayload,
+)
 from web.services import fund_service as svc
 from web import fund_ops
 from web.services.calendar_service import find_workday_payload
@@ -47,6 +52,253 @@ def store(monkeypatch, tmp_path):
 
 def cached():
     return {CODE: {"actual": {"date": DAY, "nav": NAV, "official_source": "hk_mutual"}}}
+
+
+
+LATER = "2026-07-03"
+GAP = {"2026-06-30": "1.06", LATER: "1.25"}
+
+
+def _later_cache():
+    cache = cached()
+    cache[CODE]["actual"].update(date=LATER, base_date="2026-06-30", base_nav=Decimal("1.06"))
+    return cache
+
+
+def _queue(store, sell):
+    if sell:
+        svc.sell_fund_entry(CODE, SellPayload(date=DAY, shares=40, redeem_fee_rate="0.02"), store)
+    else:
+        svc.buy_fund_entry(CODE, BuyPayload(date=DAY, amount=125, fee_rate=0), store)
+
+
+def _gap_order(store, monkeypatch, sell=False):
+    _queue(store, sell)
+    monkeypatch.setattr(hk_mutual, "history", lambda *a, **k: (GAP, False))
+    engine = LiveMonitorEngine()
+    assert not engine._try_settle_pending(store.load_funds(), _later_cache(), store)
+    failed, = [h for h in svc.get_fund_history_payload(CODE, store)["history"] if h.get("pending")]
+    assert failed["stage"] == "failed" and "缺少官方净值" in failed["stage_label"]
+    assert "retry_id" not in failed and failed["date"] == DAY
+    return failed["correction_id"]
+
+
+@pytest.mark.parametrize("sell", [True, False])
+def test_missing_day_moves_to_manual_once_then_settles_at_receipt_date(store, monkeypatch, sell):
+    from web.services.earnings_service import _unsettled_buy_starts
+
+    token = _gap_order(store, monkeypatch, sell)
+    pending, failed = ("pending_sells", "failed_pending") if sell else ("pending_buys", "failed_pending_buys")
+    engine = LiveMonitorEngine()
+    disk = UserStore("demo")
+    row, = disk.load_funds()
+    assert row["shares"] == (60 if sell else 100)
+    assert not row.get(pending) and not row.get("history")
+    assert row[failed][0]["mutual_missing_nav_date"] == DAY
+    assert row[failed][0].get("retry_count", 0) == 0
+    assert _unsettled_buy_starts([row]) == ({} if sell else {CODE: date.fromisoformat(DAY)})
+    before = disk.funds_file.read_bytes()
+    assert not engine._try_settle_pending([row], _later_cache(), disk)
+    assert before == disk.funds_file.read_bytes()
+    args = {"correction_id": token, "date": LATER, "redeem_fee_rate": "0.005" if sell else None}
+    for bad in ({"date": "2026-07-01"}, {"date": DAY}, {"redeem_fee_rate": None if sell else "0"}):
+        with pytest.raises(HTTPException):
+            svc.correct_mutual_pending_entry(CODE, MutualPendingCorrectionPayload(**{**args, **bad}), disk)
+        assert before == disk.funds_file.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(FETCHER, "get_settle_nav", lambda *a: (DAY, NAV))
+        with pytest.raises(HTTPException, match="尚未核实"):
+            svc.correct_mutual_pending_entry(CODE, MutualPendingCorrectionPayload(**args), disk)
+        assert before == disk.funds_file.read_bytes()
+    payload = MutualPendingCorrectionPayload(**args)
+    assert svc.correct_mutual_pending_entry(CODE, payload, disk)["original_date"] == DAY
+    with pytest.raises(HTTPException, match="已变化"):
+        svc.correct_mutual_pending_entry(CODE, payload, disk)
+    restored, = disk.load_funds()
+    assert restored["shares"] == row["shares"] and restored["total_cost"] == row["total_cost"]
+    assert not restored[failed] and len(restored[pending]) == 1
+    assert _unsettled_buy_starts([restored]) == ({} if sell else {CODE: date.fromisoformat(LATER)})
+    assert len(engine._try_settle_pending([restored], _later_cache(), disk)) == 1
+    assert not engine._try_settle_pending(disk.load_funds(), _later_cache(), disk)
+    final, = disk.load_funds()
+    assert _unsettled_buy_starts([final]) == {}
+    trade, = final["history"]
+    assert trade["date"] == LATER and trade["mutual_original_date"] == DAY and trade["nav"] == NAV
+    assert "applied_date" not in trade
+    if sell:
+        assert trade["pnl"] == Decimal("9.75") and trade["fee_basis"] == "explicit"
+        assert Decimal(trade["allocated_dividend"]) == 2 and Decimal(final["cash_dividend"]) == 3
+        assert final["shares"] == 60 and final["total_cost"] == 60
+    else:
+        assert final["shares"] == 200 and final["total_cost"] == 225
+
+
+@pytest.mark.parametrize("sell", [True, False])
+def test_late_or_stale_history_cannot_prove_gap_and_wait_logs_are_bounded(store, monkeypatch, caplog, sell):
+    _queue(store, sell)
+    monkeypatch.setattr(monitor, "_SETTLE_WAIT_LOGGED", set())
+    caplog.set_level("INFO", logger=monitor.logger.name)
+    before = store.funds_file.read_bytes()
+    engine = LiveMonitorEngine()
+    for snapshot in ((GAP, True), ({}, False), ({"2026-06-30": "1.06"}, False),
+                     ({**GAP, LATER: "1.28"}, False)):
+        monkeypatch.setattr(hk_mutual, "history", lambda *a, **k: snapshot)
+        assert not engine._try_settle_pending(store.load_funds(), _later_cache(), store)
+    waits = [r for r in caplog.records if "结算暂缓" in r.message]
+    assert len(waits) == 1 and waits[0].levelname == "INFO"
+    monkeypatch.setattr(hk_mutual, "history", lambda *a, **k: (GAP, False))
+    for cache in (cached(), {CODE: {"actual": {"date": LATER, "nav": NAV}}}):
+        assert not engine._try_settle_pending(store.load_funds(), cache, store)
+    assert before == store.funds_file.read_bytes()
+
+
+def test_same_day_receipt_restored_price_wins_over_inflight_gap(store, monkeypatch):
+    token = _gap_order(store, monkeypatch)
+    engine = LiveMonitorEngine()
+    # 模拟第二轮已出网，手工更正和同日补发的价格先于它在锁内读盘。
+    old = store.load_funds()
+    old[0]["pending_buys"] = old[0].pop("failed_pending_buys")
+    entry = old[0]["pending_buys"][0]
+    entry.pop("mutual_missing_nav_date")
+    entry.pop("last_error")
+    missing = engine._prefetch_settle_navs(old, _later_cache())
+    monkeypatch.setattr(hk_mutual, "history", lambda *a, **k: ({**GAP, DAY: "1.00"}, False))
+    svc.correct_mutual_pending_entry(CODE, MutualPendingCorrectionPayload(correction_id=token, date=DAY), store)
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "_prefetch_settle_navs", lambda *a: missing)
+        assert not engine._try_settle_pending(old, _later_cache(), store)
+    assert not store.load_funds()[0]["failed_pending_buys"]
+    assert len(engine._try_settle_pending(store.load_funds(), _later_cache(), store)) == 1
+    assert store.load_funds()[0]["shares"] == 225
+
+
+def test_same_amount_duplicate_orders_and_revision_change_during_correction(store, monkeypatch):
+    _queue(store, False)
+    _queue(store, False)
+    monkeypatch.setattr(hk_mutual, "history", lambda *a, **k: (GAP, False))
+    LiveMonitorEngine()._try_settle_pending(store.load_funds(), _later_cache(), store)
+    ids = [r["correction_id"] for r in svc.get_fund_history_payload(CODE, store)["history"]]
+    assert len(set(ids)) == 2
+    barrier = Barrier(2)
+
+    def concurrent_lookup(*args):
+        barrier.wait(timeout=5)
+        return LATER, NAV
+
+    monkeypatch.setattr(FETCHER, "get_settle_nav", concurrent_lookup)
+
+    def correct():
+        try:
+            payload = MutualPendingCorrectionPayload(correction_id=ids[0], date=LATER)
+            svc.correct_mutual_pending_entry(CODE, payload, store)
+            return 200
+        except HTTPException as exc:
+            return exc.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: correct(), range(2)))
+    assert sorted(results) == [200, 409]
+    rows = store.load_funds()
+    assert len(rows[0]["pending_buys"]) == len(rows[0]["failed_pending_buys"]) == 1
+
+
+def test_checked_dca_gap_retains_original_slot_and_requires_exact_day(store, monkeypatch):
+    row, = store.load_funds()
+    row["pending_buys"] = [{"buy_date": DAY, "buy_amount": "125", "mutual_hk": KEY,
+                              "fee_rate": "0", "src": "dca_prediction"}]
+    store.save_funds([row])
+    engine = LiveMonitorEngine()
+    monkeypatch.setattr(hk_mutual, "history", lambda *a, **k: (GAP, False))
+    assert not engine._try_settle_pending([row], _later_cache(), store)
+    assert "correction_id" not in svc.get_fund_history_payload(CODE, store)["history"][0]
+    svc.check_dca_record_entry(CODE, DcaRecordPayload(date=DAY), store)
+    assert not engine._try_settle_pending(store.load_funds(), _later_cache(), store)
+    token = svc.get_fund_history_payload(CODE, store)["history"][0]["correction_id"]
+    svc.correct_mutual_pending_entry(CODE, MutualPendingCorrectionPayload(correction_id=token, date=LATER), store)
+    assert dca_reconcile._occupied_dates(store.load_funds()[0]) == ({DAY}, True)
+    assert len(engine._try_settle_pending(store.load_funds(), _later_cache(), store)) == 1
+    trade, = store.load_funds()[0]["history"]
+    assert trade["dca_checked"] == LATER and trade["src"] == "dca_prediction"
+    assert dca_reconcile._occupied_dates(store.load_funds()[0]) == ({DAY}, True)
+
+
+@pytest.mark.parametrize("other_paid", [True, False])
+def test_two_debit_dates_land_together_without_merging_or_losing_the_other(store, monkeypatch, other_paid):
+    from core import dca_records
+
+    row, = store.load_funds()
+    row["pending_buys"] = [
+        {"buy_date": day, "buy_amount": amount, "mutual_hk": KEY, "fee_rate": "0", "src": "dca_prediction"}
+        for day, amount in [(DAY, "125"), (LATER, "100")]
+    ]
+    store.save_funds([row])
+    monkeypatch.setattr(hk_mutual, "history", lambda *a, **k: (GAP, False))
+    engine = LiveMonitorEngine()
+    svc.check_dca_record_entry(CODE, DcaRecordPayload(date=DAY), store)
+    assert not engine._try_settle_pending(store.load_funds(), _later_cache(), store)
+    orders = svc.get_fund_history_payload(CODE, store)["history"]
+    token, = [o["correction_id"] for o in orders if "correction_id" in o]
+    svc.correct_mutual_pending_entry(CODE, MutualPendingCorrectionPayload(correction_id=token, date=LATER), store)
+    row, = store.load_funds()
+    assert dca_reconcile._occupied_dates(row) == ({DAY, LATER}, True)
+    assert [o.get("mutual_original_date") for o in row["pending_buys"]] == [None, DAY]
+    action = svc.check_dca_record_entry if other_paid else svc.void_dca_record_entry
+    action(CODE, DcaRecordPayload(date=LATER), store)
+    assert len(engine._try_settle_pending(store.load_funds(), _later_cache(), store)) == (2 if other_paid else 1)
+    final, = store.load_funds()
+    assert final["shares"] == (280 if other_paid else 200)
+    assert dca_records._matches(final, DAY)[0][1]["date"] == LATER
+    assert len(dca_records._matches(final, LATER)) == int(other_paid)
+    assert dca_reconcile._occupied_dates(final) == ({DAY, LATER}, True)
+    svc.void_dca_record_entry(CODE, DcaRecordPayload(date=DAY), store)
+    after, = store.load_funds()
+    assert after["shares"] == (180 if other_paid else 100)
+    assert len(dca_records._matches(after, LATER)) == int(other_paid)
+    assert not dca_records._matches(after, DAY)
+    assert dca_reconcile._occupied_dates(after) == ({DAY, LATER}, True)
+
+
+@pytest.mark.parametrize("initial", [True, False])
+def test_reject_correction_before_opening_or_allocated_purchase(store, monkeypatch, initial):
+    if not initial:
+        svc.buy_fund_entry(CODE, BuyPayload(date=DAY, shares=10, nav=NAV, fee_rate=0), store)
+    token = _gap_order(store, monkeypatch, True)
+    target = "2026-06-24" if initial else "2026-06-30"
+    monkeypatch.setattr(hk_mutual, "history", lambda *a, **k: ({**GAP, target: "1.06"}, False))
+    payload = MutualPendingCorrectionPayload(correction_id=token, date=target, redeem_fee_rate=0)
+    before = store.funds_file.read_bytes()
+    with pytest.raises(HTTPException, match="更正日早于"):
+        svc.correct_mutual_pending_entry(CODE, payload, store)
+    assert before == store.funds_file.read_bytes()
+
+
+@pytest.mark.usefixtures("env")
+def test_mutual_gap_route_rejects_readonly_and_extra_fields_and_audits(monkeypatch):
+    from tests.test_multi_user_e2e import _client, _login
+
+    monkeypatch.setattr(svc, "_register_funds_event", lambda *a: None)
+    monkeypatch.setattr(hk_mutual, "catalog", lambda *a, **k: {CODE: PROFILE})
+    monkeypatch.setattr(hk_mutual, "local_profile", lambda code: hk_mutual.profile(PROFILE))
+    monkeypatch.setattr(hk_mutual, "history", lambda *a, **k: (GAP, False))
+    store = UserStore("alice")
+    store.ensure_dirs()
+    store.save_funds([{"code": CODE, "name": "示例", "shares": "100", "cost": "1", "total_cost": "100",
+                       "failed_pending_buys": [{"buy_date": DAY, "buy_amount": "125", "mutual_hk": KEY,
+                                                "fee_rate": "0", "mutual_missing_nav_date": DAY}]}])
+    client, viewer = _client(), _client()
+    headers = _login(client, "alice", "alice-pass-123")
+    readonly = _login(viewer, "viewer", "viewer-pass-123")
+    order, = client.get(f"/api/funds/{CODE}/history").json()["history"]
+    body = {"correction_id": order["correction_id"], "date": LATER}
+    url = f"/api/funds/{CODE}/mutual-pending/correct"
+    assert viewer.post(url, headers=readonly, json=body).status_code == 403
+    assert client.post(url, headers=headers, json={**body, "buy_amount": 1}).status_code == 422
+    audits = []
+    monkeypatch.setattr("web.routes.fund_routes.audit", lambda *a, **k: audits.append((a, k.get("ok", True))))
+    assert client.post(url, headers=headers, json=body).status_code == 200
+    assert client.post(url, headers=headers, json=body).status_code == 409
+    assert [ok for _, ok in audits] == [True, False]
+    assert audits[0][0][2]["original_date"] == DAY
 
 
 def test_shadow_exact_nav_limits_requests_and_never_writes(tmp_path, monkeypatch):
@@ -183,7 +435,7 @@ def test_channel_schedule_fifo_skips_hong_kong_holiday_and_keeps_terms(store, mo
     schedule = {"confirm_days": 1, "tiers": [{"start_days": 0, "rate": "0.01"},
                                               {"start_days": 1, "rate": "0"}]}
     result = svc.sell_fund_entry(CODE, SellPayload(date=DAY, shares=80, mutual_fee_schedule=schedule), store)
-    assert result["fee_rate"] == "0.005" and result["fee_basis"] == "fund_schedule_fifo"
+    assert result["fee_rate"] == "0.005" and result["fee_basis"] == "channel_schedule_fifo"
     assert [part[-1] for part in result["fee_lots"]] == ["2026-06-26", DAY]
     rows = store.load_funds()
     entry = rows[0]["pending_sells"][0]
@@ -193,7 +445,7 @@ def test_channel_schedule_fifo_skips_hong_kong_holiday_and_keeps_terms(store, mo
     exact = engine._prefetch_settle_navs(rows, cache)
     assert engine._settle_pending_sells(rows, cache, exact)[1]
     sale = rows[0]["history"][-1]
-    assert sale["mutual_fee_schedule"] == schedule
+    assert sale["mutual_fee_schedule"] == schedule and sale["fee_basis"] == "channel_schedule_fifo"
     assert sale["pnl"] == Decimal("19.50") and sale["fee_rate"] == Decimal("0.005")
 
 

@@ -780,6 +780,7 @@ def build_portfolio_return_series(
             },
             "points": [],
             "preview_covered_through_by_code": {},
+            "mutual_gap_dates": [],
             "degraded_codes": [],
             "degraded_reasons": {},
         }
@@ -809,6 +810,7 @@ def build_portfolio_return_series(
             },
             "points": [],
             "preview_covered_through_by_code": {},
+            "mutual_gap_dates": [],
             "degraded_codes": sorted(degraded),
             "degraded_reasons": degraded,
         }
@@ -852,6 +854,7 @@ def build_portfolio_return_series(
         "events": _events_on(states, baseline_day),
     }]
 
+    mutual_gap_dates: list[str] = []
     cumulative_factor = ONE
     cumulative_pnl = ZERO
     chain_valid = True
@@ -866,6 +869,7 @@ def build_portfolio_return_series(
         covered_codes: set[str] = set()
         precision_set: set[str] = set()
         unknown_exposure = False
+        mutual_gap = False
         shadow_daily_return = None
 
         for state in states:
@@ -910,8 +914,9 @@ def build_portfolio_return_series(
                 continue
             if current_nav.segment != previous_nav.segment:
                 degraded[state.code] = "mutual_return_unverified"
-                # 日收益仍展示已有部分。跨段无法补回缺口，不能把后段直接续到旧累计值上。
-                chain_valid = False
+                # 期初市值已进入完整分母。跨段不计该只贡献，也不按单位净值涨跌代替含息收益。
+                # 后段只计段内可核实的区间，缺口留在覆盖率和累计收益提示里。
+                mutual_gap = True
                 continue
             factor = _safe_ratio(current_nav.wealth, previous_nav.wealth)
             if factor is None or factor <= 0:
@@ -924,6 +929,8 @@ def build_portfolio_return_series(
             covered_pnl += pnl
             covered_codes.add(state.code)
 
+        if mutual_gap:
+            mutual_gap_dates.append(current_day.isoformat())
         if expected_exposure <= 0 and not unknown_exposure:
             coverage_pct = HUNDRED
             quality = QUALITY_NO_EXPOSURE
@@ -935,7 +942,7 @@ def build_portfolio_return_series(
             coverage_pct = coverage_ratio * HUNDRED if coverage_ratio is not None else ZERO
             if unknown_exposure:
                 quality = QUALITY_UNAVAILABLE
-            elif coverage_pct >= official_threshold_pct:
+            elif coverage_pct >= official_threshold_pct and not mutual_gap:
                 quality = QUALITY_OFFICIAL
             elif coverage_pct >= partial_threshold_pct:
                 quality = QUALITY_PARTIAL
@@ -1028,8 +1035,8 @@ def build_portfolio_return_series(
         "formula_version": FORMULA_VERSION,
         "scope": requested_scope,
         "period_start": baseline_day.isoformat(),
-        "period_complete": (requested_start is None or baseline_day <= requested_start)
-                           and "mutual_return_unverified" not in degraded.values(),
+        "period_complete": requested_start is None or baseline_day <= requested_start,
+        "mutual_gap_dates": mutual_gap_dates,
         "official_as_of": official_as_of,
         "summary": {
             "period_return": official_period_return,

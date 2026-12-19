@@ -612,6 +612,19 @@ class SellPayload(_TradePayload):
     # core/engine/monitor.py _settle_pending_sells 治本(仅当结算时 shares≈0 才抹 cost)。
 
 
+class MutualPendingCorrectionPayload(BaseModel):
+    """成交日来自渠道回单；赎回实际费率随持有天数变化，另行确认。"""
+    model_config = {"extra": "forbid"}
+    correction_id: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    date: str
+    redeem_fee_rate: BoundedDecimal | None = Field(default=None, ge=0, le=1)
+
+    @field_validator("date")
+    @classmethod
+    def check_date(cls, v):
+        return _validate_date_str(v)
+
+
 class RetryFailedBuyPayload(BaseModel):
     model_config = {"extra": "forbid"}
     retry_id: str = Field(..., pattern=r"^[0-9a-f]{64}$")

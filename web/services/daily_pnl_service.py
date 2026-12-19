@@ -22,7 +22,7 @@ from decimal import Decimal
 
 from core.money import is_dirty_zero, strict_decimal
 from core.hk_mutual import daily_excluded
-from core.mutual_identity import actual_of
+from core.mutual_identity import actual_of, is_mutual
 from core.safe_num import safe_finite, strict_finite
 # v1.10.21 T42:本模块所有「金额 / 比率 Decimal → float」出口一律走 safe_finite ——
 # Decimal 算术不溢出(1e310 份额是合法有限值),但 float(Decimal) 会静默成 inf,再到
@@ -113,7 +113,6 @@ def _official_lag_overdue(act, today_ymd, *, code=None) -> bool:
     if not (isinstance(act, dict) and isinstance(act.get("date"), str) and isinstance(today_ymd, str)):
         return False
     act_ymd = act["date"].replace("-", "")
-    from core.mutual_identity import is_mutual
     if is_mutual(code):
         from core.valuation.mutual_sessions import preceding_joint
         previous = preceding_joint(today_ymd)
@@ -661,6 +660,52 @@ def _overseas_display_estimate(cache_entry, row, today_ymd, *, name=None, code=N
     return est
 
 
+def _mutual_close_echo(entry, row, today_ymd, code):
+    """白天互认跨日只回看上一共同开市日的已展示值，不重算、不回填今日收益。"""
+    from core.valuation import mutual_sessions
+    from core.valuation.constants import _DISPLAY_STATUS_RECORDED
+
+    if (_no_estimate(row) or row.get("is_today_real") or row.get("est_source") != "官方"
+            or daily_excluded(entry, code)):
+        return None
+    previous = mutual_sessions.preceding_joint(today_ymd, require_open=False)
+    act = actual_of(entry, code)
+    if not previous or not act or previous.isoformat() <= act["date"]:
+        return None
+    day = previous.strftime("%Y%m%d")
+    pending = entry.get("pending_estimates")
+    slot = pending.get(day) if isinstance(pending, dict) else None
+    if (not isinstance(slot, dict) or slot.get("nav_date") != day
+            or slot.get("display_status") != _DISPLAY_STATUS_RECORDED):
+        return None
+    anchor = entry["strategy"]["anchor"]
+    if row.get("anchor_code") not in (None, "", anchor):
+        return None
+    if anchor == mutual_sessions.MEAN:
+        if slot.get("source") != "均值":
+            return None
+    else:
+        market = "hk" if regions.is_real_hk_anchor(anchor) else "cn"
+        if slot.get(f"{market}_close") != {"anchor": anchor, "session_date": day}:
+            return None
+    source = slot.get("display_source")
+    rate = strict_finite(slot.get("display_rate"))
+    raw = strict_finite(slot.get("rate"))
+    if not isinstance(source, str) or not source or source == "官方" or rate is None or raw is None or rate <= -100:
+        return None
+    # 中间还有未披露的净值日时，单日涨幅仍可展示，不能拿更早的单价推算估值净值。
+    base_day = mutual_sessions.preceding_joint(day)
+    nav = None
+    if base_day and base_day.isoformat() == act["date"]:
+        nav = D(act["nav"]) * (Decimal(1) + D(rate) / _D_HUNDRED)
+    return {
+        "est_rate": rate, "est_rate_raw": raw, "est_nav": nav, "est_source": source,
+        "est_time": previous.isoformat(), "effective_date": previous.isoformat(),
+        "confidence": "medium", "confidence_reason": "上一共同开市日估值，官方净值待披露",
+        "market_closed_today": None, "est_rate_raw_fallback": False,
+    }
+
+
 def echo_valuation_override(cache_entry, row, today_ymd, code=None, closed_session=None,
                             inflight_session=None):
     'v1.6.60:海外 echo 行的估值块覆盖,让「估值涨跌」列(valuation payload 的 est_rate)。'
@@ -670,15 +715,22 @@ def echo_valuation_override(cache_entry, row, today_ymd, code=None, closed_sessi
     # codex P2-1 + v1.6.61:估值列错位只发生在**隔夜市场**(美股/全球 今日盘前估值 vs 滞后官方)。
     # A 股 + 白天市场(港/日本)周末 echo(_should_echo_yesterday 无今日实时也返 True)不该被这里
     # 覆盖成「官方 echo + 清 band」—— 它们估值列本就该显示今日实时。显式隔夜闸。
+    daytime = None
     if not _is_overnight(name, row, cache_entry, code=code):
-        return None
-    act = actual_of(cache_entry, code or row.get("code"))
-    snapshot = None if _no_estimate(row) else _usable_intraday_snapshot(cache_entry, code or row.get("code"))
-    snapshot_is_today = isinstance(snapshot, dict) and snapshot.get("date") == today_ymd
-    today_dash = _today_dash(today_ymd)
-    if not _should_echo_yesterday(act, row, snapshot_is_today, today_dash, name=name,
-                                  anchor=_overnight_anchor(row, cache_entry), code=code):
-        return None
+        runtime_code = code or row.get("code")
+        if not is_mutual(runtime_code):
+            return None
+        daytime = _mutual_close_echo(cache_entry, row, today_ymd, runtime_code)
+        if not daytime:
+            return None
+    else:
+        act = actual_of(cache_entry, code or row.get("code"))
+        snapshot = None if _no_estimate(row) else _usable_intraday_snapshot(cache_entry, code or row.get("code"))
+        snapshot_is_today = isinstance(snapshot, dict) and snapshot.get("date") == today_ymd
+        today_dash = _today_dash(today_ymd)
+        if not _should_echo_yesterday(act, row, snapshot_is_today, today_dash, name=name,
+                                      anchor=_overnight_anchor(row, cache_entry), code=code):
+            return None
     # codex P2-2:覆盖 est_rate/source 后,原 monitor row 的「今日模型估值」衍生元数据(候选
     # 快照 / FX 调整)若残留,detail 抽屉会用今日 candidates/FX 解释一个昨日官方或 06-16 估值
     # 的数值 → 自相矛盾。一并清掉(band/offset 上面已清)。
@@ -693,6 +745,8 @@ def echo_valuation_override(cache_entry, row, today_ymd, code=None, closed_sessi
         "fit_amp_beta": None, "fit_amp_mae": None, "fit_amp_n": None,
         "candidates": None, "fx_adjustment_pp": 0.0, "fx_pair": None,
     }
+    if daytime:
+        return {**base, **daytime}
     # 未确认净值日的统一展示派生(方案 §5,estimate 为 None = 目标已确认 / 无可展示值):
     # - 常规单场:数值与 v1.10.14 逐字相同(在途取槽 raw、已收盘取 display 对 / raw);
     # - 多场(中国长假):Decimal 复利累计,标「拟合·累计(·盘中)(海外)」,不完整只给已记录部分;

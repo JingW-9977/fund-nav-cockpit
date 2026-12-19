@@ -35,6 +35,7 @@ from typing import Mapping, Sequence
 from core import config as core_config
 from core import cost_order, funds_schema
 from core.mutual_identity import is_mutual
+from core.mutual_trades import valid_terms
 from core.funds_schema import FundViews
 from core.fund_sanitizer import (
     FIELD_FAILED_PENDING,
@@ -143,6 +144,10 @@ def _unsettled_buy_starts(funds: FundViews) -> dict[str, date]:
             starts[fund["code"]] = min(parse_ymd(d) for d in review["late"] + review["deferred"])
         # 结算超限归档后钱仍已扣，未人工处理前不能把缺份额的日收益永久固化。
         for entry, _field in active_buy_entries(fund) + failed_buy_entries(fund):
+            # 缺香港编号或锁定费率的旧互认记录从未参与结算，不作为待补份额冻结此后的日历。
+            # 正常在途与暂缺净值转人工的记录仍需等待份额落账。
+            if is_mutual(fund["code"]) and not valid_terms(entry):
+                continue
             day = (parse_ymd(entry.get("buy_date"))
                    or parse_ymd(str(entry.get("submitted_at") or "")[:10])
                    or date.min)
