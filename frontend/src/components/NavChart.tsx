@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, api } from '../api/client'
 import type { BenchmarkPoint, NavHistoryPayload } from '../api/types'
-import { dirClass, fmtNav, fmtPct, fmtSignedNum } from '../format'
+import { dirClass, fmtNav, fmtPct, fmtSignedNum, isMutualFund } from '../format'
 import { Skeleton } from './Skeleton'
 
 // 复权总收益走势:本基金 vs F10 对口中证全收益指数 + 十字线 hover + 历史净值表。
@@ -50,14 +50,20 @@ export default function NavChart({ code, showTable = false, active = true, offic
   const [displayed, setDisplayed] = useState<{ days: number; data: NavHistoryPayload } | null>(null)
   const payload = displayed?.data ?? null
   const [showUnit, setShowUnit] = useState(false)
+  const mutual = isMutualFund(code)
   const rawList = payload?.raw_nav_list
-  const viewingUnit = showUnit && !!rawList
+  const viewingUnit = payload?.nav_only === true || (showUnit && !!rawList)
+  const incomplete = mutual && (payload?.period_complete === false || payload?.summary?.period_complete === false || !!payload?.unverified_count)
+  const remaining = payload?.pending_batches ?? 0
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState<'network' | 'empty' | 'sync' | null>(null)
   const [hover, setHover] = useState<number | null>(null)   // 悬停的本基金序号
   const [retryKey, setRetryKey] = useState(0)
   const [visible, setVisible] = useState(() => !document.hidden)
   const loadedKey = useRef<string | null>(null)
+  // 只在待补量减少时持续自动请求，断网、持久化异常或上游持续缺数时允许手动续取。
+  const lastBatch = useRef<{ days: number; remaining: number } | null>(null)
+  const [stalled, setStalled] = useState(false)
   const [rows, setRows] = useState(8)                       // 历史净值表展开行数
   const svgRef = useRef<SVGSVGElement>(null)
   const rafRef = useRef<number | null>(null)   // pointermove rAF 节流句柄
@@ -109,7 +115,11 @@ export default function NavChart({ code, showTable = false, active = true, offic
         const needsSync = p.official_revision_matched === false
         if (p.nav_list?.length) {
           // 缓存标记只属于正在显示的那份数据；待同步或降级结果仍需重新获取。
-          loadedKey.current = needsSync || p.history_refresh_failed ? null : requestKey
+          loadedKey.current = needsSync || p.history_refresh_failed || p.pending_batches ? null : requestKey
+          const last = lastBatch.current
+          const pending = p.pending_batches ?? 0
+          setStalled(pending > 0 && last?.days === days && pending >= last.remaining)
+          lastBatch.current = pending ? { days, remaining: pending } : null
           setDisplayed({ days, data: p })
         }
         if (needsSync) setErr('sync')
@@ -130,18 +140,26 @@ export default function NavChart({ code, showTable = false, active = true, offic
     return () => window.clearTimeout(timer)
   }, [err, active, visible])
 
-  const navList = viewingUnit ? rawList : payload?.nav_list ?? []
-  const navOnly = viewingUnit || payload?.nav_only === true
-  const benchmark = navOnly ? null : payload?.benchmark
+  // 仅在当前图表可见时接着补证；切范围、切页和请求失败都会停止旧窗口的重试。
+  useEffect(() => {
+    if (!remaining || stalled || loading || err || displayed?.days !== days || !active || !visible) return
+    const timer = window.setTimeout(() => setRetryKey(key => key + 1), 1500)
+    return () => window.clearTimeout(timer)
+  }, [remaining, stalled, loading, err, displayed, days, active, visible])
+
+  const navList = viewingUnit && rawList ? rawList : payload?.nav_list ?? []
+  const navOnly = viewingUnit
+  const benchmark = navOnly || incomplete ? null : payload?.benchmark
   const reference = benchmark?.kind === 'price_reference'
   const benchPts = benchmark?.points ?? []
 
   const geom = useMemo(() => {
-    if (navList.length < 2) return null
-    const fundPct = navList.map((p) => navOnly ? p.nav : p.return_pct ?? NaN)
-    if (!fundPct.every(Number.isFinite)) return null
+    if (!navList.length || (!navOnly && navList.length < 2)) return null
+    const fundPct = navList.map((p) => navOnly ? p.nav : p.return_pct ?? null)
+    const values = fundPct.filter((v): v is number => v != null && Number.isFinite(v))
+    if (!values.length || (!mutual && values.length !== fundPct.length)) return null
     const benchPct = benchPts.map((p) => p.return_pct)
-    const all = navOnly ? fundPct : [...fundPct, ...benchPct, 0]
+    const all = navOnly ? values : [...values, ...benchPct, 0]
     const min = Math.min(...all)
     const max = Math.max(...all)
     const span = max - min || 1
@@ -153,18 +171,28 @@ export default function NavChart({ code, showTable = false, active = true, offic
       return PAD + ((ts - startMs) / timeSpan) * (VB_W - 2 * PAD)
     }
     const xOfDate = (value: string) => xOfMs(dateMs(value) ?? startMs)
-    const fundX = fundTimes.map(xOfMs)
+    const fundX = fundTimes.length === 1 ? [VB_W / 2] : fundTimes.map(xOfMs)
     const yOf = (v: number) => PAD + (1 - (v - min) / span) * (VB_H - 2 * PAD)
     const poly = (points: BenchmarkPoint[]) => points.length < 2
       ? ''
       : points.map((point) => `${xOfDate(point.date).toFixed(1)},${yOf(point.return_pct).toFixed(1)}`).join(' ')
-    const fundLine = fundPct.map((value, index) => (
-      `${fundX[index].toFixed(1)},${yOf(value).toFixed(1)}`
-    )).join(' ')
+    // 横轴始终按完整日期范围。线与填充分别分段，待核日不能被折线或底色跨过。
+    const segments: { start: number; end: number; points: string[] }[] = []
+    for (const [i, value] of fundPct.entries()) {
+      if (value == null || !Number.isFinite(value)) continue
+      const point = navList[i]
+      const starts = !navOnly && 'segment_start' in point && point.segment_start === point.date
+      if (starts || segments.at(-1)?.end !== i - 1) segments.push({ start: i, end: i, points: [] })
+      const segment = segments.at(-1)!
+      segment.end = i
+      segment.points.push(`${fundX[i].toFixed(1)},${yOf(value).toFixed(1)}`)
+    }
+    const paths = segments.map(({ start, end, points }) => ({
+      start, end, line: points.join(' '),
+      area: `${fundX[start]},${VB_H} ${points.join(' ')} ${fundX[end]},${VB_H}`,
+    }))
     return {
-      fundPct, fundTimes, fundX, startMs, timeSpan,
-      fundLine,
-      fundArea: `${fundX[0]},${VB_H} ${fundLine} ${fundX[fundX.length - 1]},${VB_H}`,
+      fundPct, fundTimes, fundX, startMs, timeSpan, paths,
       benchLine: poly(benchPts),
       fundLast: fundPct[fundPct.length - 1],
       cls: dirClass(navOnly ? null : fundPct[fundPct.length - 1]),
@@ -172,7 +200,7 @@ export default function NavChart({ code, showTable = false, active = true, offic
       yOf,
       range: viewingUnit ? `${navList[0].date} ~ ${navList.at(-1)?.date}` : payload?.date_range ?? '',
     }
-  }, [payload?.nav_list, rawList, benchmark?.points, payload?.date_range, navOnly, viewingUnit])
+  }, [payload?.nav_list, rawList, benchmark?.points, payload?.date_range, navOnly, viewingUnit, mutual])
 
   // 历史净值表:date/nav/复权日收益(倒序,最近在前)
   const navRows = useMemo(() => {
@@ -236,11 +264,15 @@ export default function NavChart({ code, showTable = false, active = true, offic
   // 悬停时各线取悬停点值,否则取末值
   const hv = geom && hover != null ? geom.fundPct[hover] : geom?.fundLast
   const hvDate = hover != null && navList[hover] ? navList[hover].date : null
-  const benchPoint = hvDate ? closestPointAtOrBefore(benchPts, hvDate) : benchPts.at(-1)
+  const nearest = hvDate ? closestPointAtOrBefore(benchPts, hvDate) : benchPts.at(-1)
+  const benchPoint = mutual && hvDate && nearest?.date !== hvDate ? null : nearest
+  const current = navList[index]
+  const base = current && 'segment_start' in current ? current.segment_start : null
+  const fundLabel = incomplete && !navOnly ? (hv == null ? '该日收益待核' : `本段自 ${base ?? navList[0]?.date}`) : '本基金'
   const hvBench = benchPoint?.return_pct
   const priorWindow = displayed && displayed.days !== days
     ? PERIODS.find((period) => period.d === displayed.days)?.label : null
-  const summary = navOnly ? null : payload?.summary
+  const summary = navOnly || incomplete ? null : payload?.summary
 
   return (
     <div className="navchart">
@@ -257,14 +289,23 @@ export default function NavChart({ code, showTable = false, active = true, offic
         </div>
       </div>
 
-      {rawList && <>
-        <div className="seg" role="group" aria-label="走势类型">
-          <button type="button" className={viewingUnit ? '' : 'on'} aria-pressed={!viewingUnit} onClick={() => setShowUnit(false)}>含分红收益</button>
-          <button type="button" className={viewingUnit ? 'on' : ''} aria-pressed={viewingUnit} onClick={() => setShowUnit(true)}>单位净值</button>
+      {(rawList || (mutual && payload?.nav_only)) && <>
+        <div className="navchart-mode">
+          <div className="seg" role="group" aria-label="走势类型">
+            <button type="button" className={viewingUnit ? '' : 'on'} aria-pressed={!viewingUnit} disabled={payload?.nav_only} onClick={() => setShowUnit(false)}>含分红收益</button>
+            <button type="button" className={viewingUnit ? 'on' : ''} aria-pressed={viewingUnit} onClick={() => setShowUnit(true)}>单位净值</button>
+          </div>
+          {!err && (stalled || (!remaining && (!!payload?.unverified_count || payload?.nav_only))) && (
+            <button type="button" className="acc-chip" disabled={loading}
+              onClick={() => { lastBatch.current = null; setRetryKey(key => key + 1) }}>重新核对历史</button>
+          )}
         </div>
-        {payload?.unverified_count ? <p className="navchart-note">{payload.unverified_count} 个净值日的收益待核，收益图仅显示最近连续核实区间。单位净值表保留全部日期。</p> : null}
+        {remaining > 0 && !err && <p className="navchart-note" role="status">{stalled ? '暂未取得新数据' : '正在分批核对历史数据'}，剩余 {remaining} 份资料。</p>}
+        {payload?.nav_only ? <p className="navchart-note">尚无可核实的连续收益，先显示单位净值。</p>
+          : payload?.unverified_count ? <p className="navchart-note">{payload.unverified_count} 个净值日的收益待核，缺口处断开，每段从首日重算，不显示全期收益。</p>
+          : incomplete ? <p className="navchart-note">历史不足，按实际净值日期展示，不显示所选区间累计收益。</p> : null}
         {reference && <p className="navchart-note">对照线为估值参照的原币价格走势，未计汇率与分红，仅供参考。</p>}
-        {benchmark?.effective_from && <p className="navchart-note">人民币全收益业绩基准，自 {benchmark.effective_from} 生效。仅比较共同区间。</p>}
+        {benchmark?.effective_from && <p className="navchart-note">人民币全收益业绩基准，自 {benchmark.effective_from} 生效。仅比较相同起止日期。</p>}
       </>}
       {err ? <p className="drawer-empty">
         {err === 'sync' ? (payload ? '官净已更新，历史走势图待同步；稍后自动重试' : '历史净值暂不可用；稍后自动重试') : err === 'empty' ? '历史净值暂不可用' : '净值数据加载失败'}
@@ -282,7 +323,7 @@ export default function NavChart({ code, showTable = false, active = true, offic
         <>
           <div className="navchart-legend">
             {navOnly ? <span className="lg-item">单位净值 <b>{fmtNav(hv)} 元</b>（未复权）</span> :
-              <span className="lg-item"><i className={`lg-line ${dirClass(hv)}`} />本基金 <b className={dirClass(hv)}>{fmtPct(hv)}</b></span>}
+              <span className="lg-item"><i className={`lg-line ${dirClass(hv)}`} />{fundLabel} <b className={dirClass(hv)}>{fmtPct(hv)}</b></span>}
             {benchPts.length > 0 && (
               <span className="lg-item">
                 <i className="lg-line lg-bench" />{payload.benchmark?.name} <b className={dirClass(hvBench)}>{fmtPct(hvBench)}</b>
@@ -292,7 +333,7 @@ export default function NavChart({ code, showTable = false, active = true, offic
           </div>
           <div className="navchart-plot" role="slider" tabIndex={0}
             aria-label={navOnly ? '逐日查看单位净值' : reference ? '逐日查看基金收益与价格参照' : '逐日比较基金和基准收益'} aria-valuemin={0} aria-valuemax={lastIndex} aria-valuenow={index}
-            aria-valuetext={navOnly ? `${navList[index]?.date}，单位净值 ${fmtNav(hv)} 元` : `${navList[index]?.date}，本基金 ${fmtPct(hv)}` + (benchmark
+            aria-valuetext={navOnly ? `${navList[index]?.date}，单位净值 ${fmtNav(hv)} 元` : `${navList[index]?.date}，${fundLabel} ${fmtPct(hv)}` + (benchmark
               ? `，${benchmark.name} ${fmtPct(hvBench)}${benchPoint ? '，截至 ' + benchPoint.date : ''}` : '')}
             onKeyDown={onChartKey} onBlur={() => { cancelPointer(); setHover(null) }}>
             <svg
@@ -309,13 +350,15 @@ export default function NavChart({ code, showTable = false, active = true, offic
               onPointerLeave={onPointerLeave}
             >
               {!navOnly && <line x1={PAD} y1={geom.zeroY} x2={VB_W - PAD} y2={geom.zeroY} stroke="var(--border)" strokeWidth="1" strokeDasharray="4 4" />}
-              <polygon points={geom.fundArea} fill="currentColor" opacity="0.1" />
+              {geom.paths.map(path => path.start === path.end
+                ? <circle key={path.start} cx={geom.fundX[path.start]} cy={geom.yOf(geom.fundPct[path.start]!)} r="3" fill="currentColor" />
+                : <polygon key={path.start} points={path.area} fill="currentColor" opacity="0.1" />)}
               {geom.benchLine ? <polyline points={geom.benchLine} fill="none" stroke="var(--text-faint)" strokeWidth="1.5" strokeDasharray="5 4" /> : null}
-              <polyline points={geom.fundLine} fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
-              {hover != null && geom.fundPct[hover] != null ? (
+              {geom.paths.map(path => <polyline key={path.start} points={path.line} fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />)}
+              {hover != null && geom.fundX[hover] != null ? (
                 <>
                   <line x1={geom.fundX[hover]} y1={PAD} x2={geom.fundX[hover]} y2={VB_H} stroke="var(--text-faint)" strokeWidth="1" />
-                  <circle cx={geom.fundX[hover]} cy={geom.yOf(geom.fundPct[hover])} r="3" fill="currentColor" />
+                  {geom.fundPct[hover] != null && <circle cx={geom.fundX[hover]} cy={geom.yOf(geom.fundPct[hover])} r="3" fill="currentColor" />}
                 </>
               ) : null}
             </svg>

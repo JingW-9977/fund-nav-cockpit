@@ -558,7 +558,8 @@ def get_nav_chart_payload(
         )
     else:
         data = FETCHER.get_nav_chart_data(code, days=days)
-    if data.get("nav_only"):
+    # 互认走势可包含多个独立基数的片段。任何一段的末值都不能代表整个所选区间。
+    if data.get("nav_only") or (hk_mutual.is_mutual(code) and not data.get("period_complete")):
         return {"code": code, **data, "summary": None, "benchmark": None}
     nav_list = list(data.get("nav_list") or [])
     benchmark = None
@@ -578,7 +579,7 @@ def get_nav_chart_payload(
             price_reference = not registered
             if price_reference:
                 index = reference_history(FETCHER.mutual_session, code, nav_list[0]["date"], nav_list[-1]["date"])
-            elif index and index["effective_from"] > nav_list[-1]["date"]:
+            elif index and index["effective_from"] > nav_list[0]["date"]:
                 index = None
         else:
             index = FETCHER.resolve_csi_total_return_index(resolved.get("anchor"))
@@ -599,9 +600,9 @@ def get_nav_chart_payload(
             fund_dates = {point["date"] for point in nav_list}
             index_dates = {point["date"] for point in raw_points}
             common_dates = sorted(fund_dates & index_dates)
-            # 价格参照是可选的对照线，端点不齐就隐藏，不改变已核实的基金区间和区间收益。
+            # 互认的价格参照和正式基准均不可反向裁剪基金历史。端点缺失或日期重复时不比较。
             covers_fund = nav_list[0]["date"] in index_dates and nav_list[-1]["date"] in index_dates
-            if len(common_dates) >= 2 and (not price_reference or covers_fund):
+            if len(common_dates) >= 2 and (not mutual or (covers_fund and len(index_dates) == len(raw_points))):
                 start_date, end_date = common_dates[0], common_dates[-1]
                 common_range_complete = (
                     start_date == nav_list[0]["date"] and end_date == nav_list[-1]["date"]

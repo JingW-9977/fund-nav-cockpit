@@ -397,24 +397,87 @@ it('单独核实的正式业绩基准显示生效日及超额收益', async () =
   expect(screen.queryByText(/原币价格走势/)).toBeNull()
 })
 
-it('互认业绩图按已核区间展示，切回单位净值保留缺证日且不冒充业绩基准', async () => {
+it('互认整段有断点时独立绘制和填充，完整单价与分段收益共用日期，不比较短区间', async () => {
+  const points = [
+    ...samplePayload.nav_list,
+    { date: '2026-06-02', nav: 1.04, daily_return_pct: null, return_pct: 0, segment_start: '2026-06-02' },
+    { date: '2026-06-03', nav: 1.05, daily_return_pct: 0.96, return_pct: 0.96, segment_start: '2026-06-02' },
+    { date: '2026-06-04', nav: 1.07, daily_return_pct: null, return_pct: null, segment_start: '2026-06-04' },
+  ]
   apiGet.mockResolvedValue({
-    ...comparedPayload, code: '968998',
-    raw_nav_list: [...samplePayload.nav_list, { date: '2026-06-02', nav: 1.04, daily_return_pct: null }],
-    unverified_count: 1,
+    ...comparedPayload, code: '968998', nav_list: points, raw_nav_list: points,
+    date_range: '2026-05-01 ~ 2026-06-04', unverified_count: 2, period_complete: false,
+  })
+  const { container } = render(<NavChart code="968998" showTable />)
+  expect(await screen.findByText(/2 个净值日的收益待核/)).toBeTruthy()
+  expect(container.querySelectorAll('polyline')).toHaveLength(2)
+  expect(container.querySelectorAll('polygon')).toHaveLength(2)
+  expect(container.querySelector('.navchart-summary')).toBeNull()
+  expect(screen.queryByText(/中证1000/)).toBeNull()
+  const plot = screen.getByRole('slider')
+  expect(plot.getAttribute('aria-valuetext')).toContain('该日收益待核')
+  fireEvent.keyDown(plot, { key: 'ArrowLeft' })
+  expect(plot.getAttribute('aria-valuetext')).toContain('本段自 2026-06-02')
+  fireEvent.click(screen.getByRole('button', { name: '单位净值' }))
+  expect(container.querySelectorAll('polyline')).toHaveLength(1)
+  expect(screen.getByText('2026-06-02').closest('tr')?.lastChild?.textContent).toBe('—')
+  expect(plot.getAttribute('aria-valuetext')).toContain('1.0700 元')
+  fireEvent.click(screen.getByRole('button', { name: '含分红收益' }))
+  expect(apiGet).toHaveBeenCalledTimes(1)
+})
+
+it('互认价格参照只对照同日，悬停缺日时不拿前一日冒充', async () => {
+  apiGet.mockResolvedValue({
+    ...comparedPayload, raw_nav_list: samplePayload.nav_list,
     benchmark: { ...comparedPayload.benchmark, total_return: false, kind: 'price_reference', name: '示例指数' },
     summary: { ...comparedPayload.summary, excess_return_pp: null, reference_difference_pp: 3 },
   })
   render(<NavChart code="968998" showTable />)
-  expect(await screen.findByText(/1 个净值日的收益待核/)).toBeTruthy()
+  const plot = await screen.findByRole('slider')
   expect(screen.getByText(/与参照相差/)).toBeTruthy()
   expect(screen.queryByText(/超额/)).toBeNull()
   expect(screen.getByText(/原币价格走势/)).toBeTruthy()
+  expect(plot.getAttribute('aria-label')).toContain('价格参照')
+  fireEvent.keyDown(plot, { key: 'ArrowLeft' })
+  expect(plot.getAttribute('aria-valuetext')).toContain('示例指数 —')
+  expect(screen.queryByText(/截至 2026-05-01/)).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: '单位净值' }))
-  expect(screen.getByText('2026-06-02').closest('tr')?.lastChild?.textContent).toBe('—')
-  expect(screen.queryByText(/与参照相差/)).toBeNull()
   expect(screen.queryByText(/示例指数/)).toBeNull()
-  fireEvent.click(screen.getByRole('button', { name: '含分红收益' }))
-  expect(screen.getByRole('slider').getAttribute('aria-label')).toContain('价格参照')
-  expect(apiGet).toHaveBeenCalledTimes(1)
+  expect(screen.queryByText(/与参照相差/)).toBeNull()
+})
+
+it('补证没有进展时停止自动请求，允许手动重试', async () => {
+  const timers = vi.spyOn(window, 'setTimeout')
+  try {
+    const data = { ...samplePayload, raw_nav_list: samplePayload.nav_list, pending_batches: 3, period_complete: false }
+    apiGet.mockResolvedValue(data)
+    render(<NavChart code="968998" />)
+    await screen.findByText(/正在分批核对/)
+    const next = timers.mock.calls.filter(call => call[1] === 1500).at(-1)?.[0]
+    await act(async () => { (next as () => void)() })
+    expect(screen.getByText(/暂未取得新数据/)).toBeTruthy()
+    expect(timers.mock.calls.filter(call => call[1] === 1500)).toHaveLength(1)
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重新核对历史' })) })
+    expect(apiGet).toHaveBeenCalledTimes(3)
+  } finally {
+    timers.mockRestore()
+  }
+})
+
+it('互认分批补证只在当前可见区间续取，完成后保留用户的单位净值选择', async () => {
+  const timers = vi.spyOn(window, 'setTimeout')
+  const data = { ...samplePayload, raw_nav_list: samplePayload.nav_list }
+  apiGet.mockResolvedValueOnce({ ...data, pending_batches: 2 }).mockResolvedValueOnce(data)
+  const { rerender } = render(<NavChart code="968998" />)
+  await screen.findByText(/正在分批核对/)
+  fireEvent.click(screen.getByRole('button', { name: '单位净值' }))
+  const next = timers.mock.calls.filter(call => call[1] === 1500).at(-1)?.[0]
+  await act(async () => { (next as () => void)() })
+  expect(apiGet).toHaveBeenCalledTimes(2)
+  expect(screen.queryByText(/正在分批核对/)).toBeNull()
+  expect(screen.getByRole('button', { name: '单位净值' }).getAttribute('aria-pressed')).toBe('true')
+  rerender(<NavChart code="968998" active={false} />)
+  rerender(<NavChart code="968998" />)
+  expect(apiGet).toHaveBeenCalledTimes(2)
+  timers.mockRestore()
 })
