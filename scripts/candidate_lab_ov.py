@@ -260,7 +260,10 @@ def cmd_capture(args, *, clock=base._utc_now, session=None) -> int:
         if valid < ov.MIN_VALID_COVERAGE * len(codes):
             raise base.InputError(f"合格的收盘事实只有 {valid} / {len(codes)}")
         prev_day = universe.trading_days_before(target, 1)[0]
-        cfets, safe = fetch_mid(http, date.fromisoformat(prev_day), target)
+        if all(prof.get("fx_hedged") is True for prof in profiles.values()):
+            cfets, safe = {}, None
+        else:
+            cfets, safe = fetch_mid(http, date.fromisoformat(prev_day), target)
         fx_leg = fx_mid.leg(cfets, safe, prev_day, target_iso)
         snapshot, note = store.load_snapshot()
         known = {code: set(days) for code, days in evidence_ledger.known_official_dates(cache).items()}
@@ -409,7 +412,7 @@ def _history_inputs(session, codes, count: int, *, parsed=None, recorded=None) -
 
 
 def _fill_factor_history(session, lab, history: dict, codes, last_due: date, nav_days: int, today: date, *,
-                         parsed=None, recorded=None, mid=None) -> dict:
+                         parsed=None, recorded=None, mid=None, include_local=False) -> dict:
     """按与采样相同的口径,用日线和中间价算这些因子最近 ``nav_days`` 个净值日的历史。
 
     → ``{"failed": {代码: 原因}, "partial": {代码: 原因}, "written": 写入或改动的格数, "removed": 拿掉的格数,
@@ -427,7 +430,8 @@ def _fill_factor_history(session, lab, history: dict, codes, last_due: date, nav
             mid, _safe = fetch_mid(session, date.fromisoformat(span[0]), last_due, with_safe=False)
     inputs = _history_inputs(session, codes, _kline_count(span, today), parsed=parsed, recorded=recorded)
     written = removed = 0
-    for code, rows in ov.backfill_factor_history(lab, inputs["local"], inputs["cn"], mid, span).items():
+    for code, rows in ov.backfill_factor_history(lab, inputs["local"], inputs["cn"], mid, span,
+                                                  include_local=include_local).items():
         target = history.setdefault(code, {})
         foreign = ov.market_of(code) != "cn"
         for day, rate in rows.items():
@@ -450,7 +454,7 @@ def _fill_factor_history(session, lab, history: dict, codes, last_due: date, nav
 
 
 def _repair_factor_history(session, lab, history: dict, codes, last_due: date, today: date, parsed: dict,
-                           recorded) -> dict:
+                           recorded, *, include_local=False) -> dict:
     """每晚更新因子历史(就地改 ``history``)→ 汇总里的 ``factor_history``:
 
     ``{"codes": 处理的因子个数, "failed_codes": {整条没用上的代码: 原因}, "partial_codes": {个别分红日没核上的代码: 原因},
@@ -465,7 +469,9 @@ def _repair_factor_history(session, lab, history: dict, codes, last_due: date, t
     但日线已经说明不能用的日子照样拿掉。
     """
     recent = _recent_single_days(lab, last_due, REPAIR_LOOKBACK_DAYS)
-    short = [code for code in codes if len(history.get(code) or {}) < contract.TRAIN_MIN_ROWS]
+    short = [code for code in codes if len(history.get(code) or {}) < contract.TRAIN_MIN_ROWS
+             or (include_local and ov.market_of(code) != "cn"
+                 and len(history.get("local:" + code) or {}) < contract.TRAIN_MIN_ROWS)]
     foreign = [code for code in codes if code not in short and ov.market_of(code) != "cn"]
     gaps = [code for code in codes if code not in short and ov.market_of(code) == "cn"
             and any(day not in (history.get(code) or {}) for day in recent)]
@@ -484,7 +490,7 @@ def _repair_factor_history(session, lab, history: dict, codes, last_due: date, t
         if not group:
             continue
         done = _fill_factor_history(session, lab, history, group, last_due, nav_days, today, parsed=reuse,
-                                    recorded=recorded, mid=mid)
+                                    recorded=recorded, mid=mid, include_local=include_local)
         report["failed_codes"].update(done["failed"])
         report["partial_codes"].update(done["partial"])
         report["reference_requests"] += done["reference_requests"]
@@ -730,12 +736,14 @@ def cmd_nightly(args, *, clock=base._utc_now, session=None) -> int:
         if network and profiles:
             # 日线或中间价今晚取不到的,都记在这份汇总里(failed_codes / fx_error),不挡配对、登记与观察。
             summary["factor_history"] = _repair_factor_history(
-                http, lab, factor_history, codes, last_due, today, parsed, RecordedCloses(ledger))
+                http, lab, factor_history, codes, last_due, today, parsed, RecordedCloses(ledger),
+                include_local=any(p.get("fx_hedged") is True for p in profiles.values()))
         else:
             summary["factor_history"] = {"codes": 0, "failed_codes": {}, "partial_codes": {}, "written": 0, "removed": 0,
                                          "reference_requests": 0, "skipped": True}
         summary["topped_up_funds"] = (
-            base._top_up_new_funds(http, nav_history, profiles, state.pending) if network and profiles else [])
+            base._top_up_new_funds(http, nav_history, profiles, state.pending, data_dir=args.data_dir)
+            if network and profiles else [])
         # 第二来源交叉核对(开关打开才做,与境内记账台同一个开关):对不上的净值日记进状态;训练用的历史把这些
         # 日子遮掉,落盘的历史不改。不开时不联网、不读写状态,训练输入与之前相同。
         cross_state = None
@@ -806,11 +814,12 @@ def cmd_backfill(args, *, clock=base._utc_now, session=None) -> int:
         cross_state = store.load_second_source() if base._second_source_on() else None
         floor = base._pending_floor(state.pending)
         filled = _fill_factor_history(http, lab, factor_history, codes, last_due, BACKFILL_DAYS, local.date(),
-                                      recorded=RecordedCloses(ledger))
+                                      recorded=RecordedCloses(ledger),
+                                      include_local=any(p.get("fx_hedged") is True for p in profiles.values()))
         failed_codes = sorted(filled["failed"])
         failed_funds = []
         for code in sorted(profiles):
-            merged = base._nav_pages(http, code, args.pages)
+            merged = base._nav_pages(http, code, args.pages, data_dir=args.data_dir)
             if merged is None:
                 failed_funds.append(code)
                 continue

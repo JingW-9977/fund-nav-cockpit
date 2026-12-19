@@ -19,6 +19,7 @@ CN-ETF 代理锚基金一旦改掉展示名关键字就只能当白天市场照�
 """
 from __future__ import annotations
 
+from core.mutual_identity import is_mutual
 from core.valuation import nav_alignment, regions
 
 OVERNIGHT = "overnight"
@@ -32,6 +33,12 @@ def classify(name, anchor=None, code=None) -> str:
     """返回 OVERNIGHT / UNVERIFIED / DAYTIME。任一入参缺失或脏值都只会让证据变少,不会抛。"""
     if regions.is_real_us_anchor(anchor):
         return OVERNIGHT
+    if is_mutual(code):
+        from core.config import is_domestic_qt
+        from core.valuation.mutual_sessions import MEAN
+        # 参照市场由管理页面明示，名称不能让某账户改动全局学习资格。
+        if regions.is_real_hk_anchor(anchor) or is_domestic_qt(anchor) or anchor == MEAN:
+            return DAYTIME
     if nav_alignment.has_explicit_us_nav_day_config(code):
         return OVERNIGHT
     # 005125 名称中的「标普」也是指数编制商；目标 562060 是境内 A 股 ETF。

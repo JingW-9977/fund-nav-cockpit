@@ -392,11 +392,13 @@ def _refresh(args, *, clock, session, sleep) -> int:
     path = data_dir / "valuation_profile.json"
     payload = profile_store.read_payload(path)
     cache = base._load_cache(data_dir)
-    names = universe.fund_names(data_dir)
+    names = {code: name for code, name in universe.fund_names(data_dir).items()
+             if universe.mutual_ready(code, cache.get(code))}
     histories = _nav_histories(data_dir)
     funds = {code: dict(row) for code, row in payload["funds"].items() if code in names}
     limit = max(0, args.max)
-    due, stats = _refresh_plan(names, funds, now, limit)
+    # 互认份额不查境内产品档案，只有管理员对该份额登记过的候选类别才能晋升。
+    due, stats = _refresh_plan({c: n for c, n in names.items() if not is_mutual(c)}, funds, now, limit)
     picked = due[:limit]
     summary = {"command": "refresh", "execute": bool(args.execute), "funds": len(names), "due": len(due),
                "picked": len(picked), "deferred": len(due) - len(picked), **stats}
@@ -444,6 +446,26 @@ def _refresh(args, *, clock, session, sleep) -> int:
     from core import disclosure_timing
     lag_tables = disclosure_timing.offline_tables(data_dir, today)
     for code in sorted(names):
+        if is_mutual(code):
+            entry = cache[code]
+            strategy = entry["strategy"]
+            act = entry["actual"]
+            last = base.pairing.iso_day(act.get("date"))
+            facts = {**local_facts(code, names[code], entry, histories.get(code), today),
+                     "latest_nav_date": last, "mutual_family": strategy.get("mutual_family"),
+                     "mutual_anchor": strategy.get("anchor"), "fx_hedged": strategy.get("fx_hedged")}
+            decision = facts["mutual_family"]
+            if (decision not in profile.CANDIDATE_FAMILIES or not last
+                    or not 0 <= (today - date.fromisoformat(last)).days <= profile.STALE_NAV_DAYS
+                    or facts["daily_disclosure"] is not True):
+                decision = profile.DECISION_PENDING
+            dims = {**profile.dimensions(facts, today), "currency": "CNY", "fx_hedged": facts["fx_hedged"]}
+            result = {"decision": decision, "step": 2, "reasons": ["mutual_registration"],
+                      "dims": dims, "rules": profile.RULES_VERSION}
+            funds[code] = {"name": names[code], "facts": facts, "result": result, "classified_on": today.isoformat(),
+                           "fetched_at": "", "allocation_fetched_at": ""}
+            decisions[decision] = decisions.get(decision, 0) + 1
+            continue
         row = funds.get(code)
         if row is None:
             continue                                        # 还没取过正式资料的基金不进文件,读的时候就是待核
@@ -471,7 +493,7 @@ def _refresh(args, *, clock, session, sleep) -> int:
         return EXIT_OK
     try:
         # 仅单价份额不参与刷新或统计，已累积的资料保留原样。
-        funds.update({k: v for k, v in payload["funds"].items() if is_mutual(k)})
+        funds.update({k: v for k, v in payload["funds"].items() if is_mutual(k) and k not in funds})
         profile_store.write_payload({"schema": profile_store.SCHEMA, "updated_at": format_ts(now),
                                      "rules": profile.RULES_VERSION, "funds": funds}, path)
     except OSError as exc:

@@ -15,6 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core import anchor_overrides, config, cost_order, dca_plan, dca_records, hk_mutual, purchase_fee, quant_cache_store  # noqa: E402
+from core import mutual_trades  # noqa: E402
 from core.config import DEFAULT_BUY_FEE_RATE  # noqa: E402
 from core.migrate_multi_user import ensure_multi_user_layout  # noqa: E402
 from core.user_store import iter_user_stores  # noqa: E402
@@ -330,6 +331,39 @@ def _plan_overnight_pending(item, segments, last, today_str, taken) -> dict:
             "calendar_missing": sorted(unknown_years)}
 
 
+def _mutual_legacy(item):
+    """仅对新签明费率且已核过人民币身份的互认计划启用自动记账。"""
+    return hk_mutual.is_mutual(canonical_code(item)) and bool(item.get("dca")) and not mutual_trades.valid_terms(item["dca"])
+
+
+def _plan_mutual(item, segments, last, today, taken):
+    """扣款日由两地交易日历算出，仅入待核队列；按渠道核对后才能影响份额与成本。"""
+    if not last:
+        return {"anchor_only": True, "planned": [], "pending": [], "new_last": today, "need_opening": False,
+                "gap": False, "prev_done": None}
+
+    def shift(day, _until):
+        return mutual_trades.dealing_day(date.fromisoformat(day), 0).isoformat()
+
+    fires, prev_done, hold = _segment_fires(segments, last, today, shift)
+    limit, prev_done = _held_back(today, prev_done, hold, last)
+    pending = []
+    # 只能按生效段取费率和身份。旧版本未授权的计划段不补造扣款。
+    terms = [*(item.get("dca_prev") or []), item.get("dca")]
+    for day, amount in fires:
+        if day in taken:
+            continue
+        segment = next(i for i, (_, until) in enumerate(segments) if until is None or day <= until)
+        plan = terms[segment]
+        if not mutual_trades.valid_terms(plan):
+            raise ValueError("旧计划缺少互认费率或份额身份，需核对")
+        pending.append({"date": day, "amount": amount, "fee_rate": D(plan["fee_rate"]),
+                        "mutual_hk": plan["mutual_hk"]})
+    return {"anchor_only": False, "planned": [], "pending": pending, "new_last": limit,
+            "need_opening": bool(pending and not _has_buy_history(item) and D(item.get("shares")) > 0
+                                 and item.get("created")), "gap": False, "prev_done": prev_done}
+
+
 def _segment_fires(segments, last, upper, shift):
     """逐段算出要执行的 [(执行日, 金额)](按执行日升序、同一天只留一笔)→ (fires, prev_done, hold_before)。
 
@@ -468,8 +502,8 @@ def compute_planned(item, nav_records, fee_rate=_FEE, today_str=None, anchor=Non
         return {"anchor_only": False, "planned": [], "pending": [], "new_last": last, "need_opening": False,
                 "gap": False, "invalid": why}
 
-    if hk_mutual.is_mutual(item.get("code")):
-        return _invalid("香港互认基金暂未接入定投记账，保留原计划和进度")
+    if _mutual_legacy(item):
+        return _invalid("互认旧定投缺少人民币份额和渠道费率依据，保留计划与进度")
     if cost_order.review_invalid(item):
         return _invalid("成本核对记录异常，保留原记录和定投进度")
     prev, prev_bad = _prev_segments(item)
@@ -500,6 +534,13 @@ def compute_planned(item, nav_records, fee_rate=_FEE, today_str=None, anchor=Non
                 "prev_done": None, "drop_prev": stale_prev}
 
 
+    if hk_mutual.is_mutual(canonical_code(item)):
+        try:
+            result = _plan_mutual(item, segments, last, effective_today, taken)
+        except (ValueError, OverflowError) as exc:
+            return _invalid(str(exc))
+        result["drop_prev"] = stale_prev
+        return result
     if _is_overnight_fund(item, anchor):
         result = _plan_overnight_pending(item, segments, last, effective_today, taken)
         result["drop_prev"] = stale_prev
@@ -669,8 +710,8 @@ def _process_user(store, args) -> int:
     # v1.14.3:计划已清除但还有旧计划段(dca_prev)没补完的行也要处理
     dca_items = [item for item in addressable_rows(fund_list)
                  if (item.get("dca") or item.get("dca_prev")) and (not args.code or canonical_code(item) == args.code)]
-    unsupported = [canonical_code(item) for item in dca_items if hk_mutual.is_mutual(canonical_code(item))]
-    dca_items = [item for item in dca_items if not hk_mutual.is_mutual(canonical_code(item))]
+    unsupported = [canonical_code(item) for item in dca_items if _mutual_legacy(item)]
+    dca_items = [item for item in dca_items if not _mutual_legacy(item)]
     anchors = _effective_anchors(dca_items) if dca_items else {}
     plans = {}   # code -> (item_snapshot_for_report, nav_records, report_result)
 
@@ -706,7 +747,7 @@ def _process_user(store, args) -> int:
             # 上游故障会让这道 forward-only 修复无法落盘,无谓地继续悬空。
             unknown_market_first_run = (
                 item.get("dca_last") is None and _usable_fund_name(item) is None)
-            if _is_overnight_fund(item, anchor) or unknown_market_first_run:
+            if hk_mutual.is_mutual(code) or _is_overnight_fund(item, anchor) or unknown_market_first_run:
                 nav_records = []
             else:
                 # 抓取窗口同样走归一化游标 —— legacy/带空白串会让 start 口径不可预期。
@@ -716,9 +757,10 @@ def _process_user(store, args) -> int:
             logger.warning("基金 %s 取净值失败,跳过本轮: %s", code, e)
             _fail(code, "取净值失败")
             continue
-        fees[code] = purchase_fee.default_buy_fee(code)
+        if not hk_mutual.is_mutual(code):
+            fees[code] = purchase_fee.default_buy_fee(code)
         try:
-            result = compute_planned(item, nav_records, fee_rate=D(str(fees[code]["fee_rate"])),
+            result = compute_planned(item, nav_records, fee_rate=D(str(fees[code]["fee_rate"])) if code in fees else _FEE,
                                      today_str=today_str, anchor=anchor)
         except Exception as e:
             # 计划字段本身畸形(dca 不是 dict / amount 不可解析 / shares 非数值…)只该废掉
@@ -735,7 +777,7 @@ def _process_user(store, args) -> int:
     print("=" * 70)
     # 脏数据跳过必须**可见**:静默跳过 = 用户某天发现定投没记上却查不到原因。
     for code in unsupported:
-        print(f"[{code}] 香港互认基金暂未接入定投记账，已跳过，保留计划与进度。")
+        print(f"[{code}] 互认旧定投缺少人民币份额或渠道费率依据，已跳过，保留计划与进度。")
     for bad_code, why in skipped_dirty:
         print(f"[{bad_code}] ⚠ {why} —— 跳过本轮(不生成 / 不推进游标;修好该行后下次自动补上)")
     for code, why in failed.items():
@@ -800,7 +842,12 @@ def _process_user(store, args) -> int:
                 # 金额按这一期所属的计划(v1.14.3:改动当天及之前的按旧计划)
                 print(f"    {b['date']}  {_money(b['amount'], b['dwjz'], b['shares'])}")
             total_buys += len(planned)
-        if pending:
+        if pending and hk_mutual.is_mutual(code):
+            print(f"[{code} {name}] 互认定投待核对 {len(pending)} 笔{opening_note}，扣款核对后按当日官净结算")
+            for b in pending:
+                print(f"    {b['date']}  {b['amount']} 元，锁定费率 {b['fee_rate']}")
+            total_pending += len(pending)
+        elif pending:
             # v1.9.28:海外 QDII 走在途 —— 此刻只锁金额,份额待官净公布由 monitor 折算。
             print(f"[{code} {name}] 待入在途 {len(pending)} 笔{opening_note}(QDII,按 buy_date 当日官净结算)"
                   f" · 申购费率 {_fee_text(fees, code)}:")
@@ -956,9 +1003,11 @@ def _process_user(store, args) -> int:
                         # _enqueue_pending_buy 是 web 层函数,校验失败抛 HTTPException;
                         # 单只失败不该打挂整轮,记 error 后跳过(与上面取净值失败同处理)。
                         try:
-                            _enqueue_pending_buy(item, amount=b["amount"], fee_rate=fee_rate,
-                                                 buy_date=b["date"],
-                                                 src=BUY_ORIGIN_DCA_PREDICTION)
+                            locked_rate = b.get("fee_rate", fee_rate)
+                            entry = _enqueue_pending_buy(item, amount=b["amount"], fee_rate=locked_rate,
+                                                         buy_date=b["date"], src=BUY_ORIGIN_DCA_PREDICTION)
+                            if hk_mutual.is_mutual(code):
+                                entry["mutual_hk"] = b["mutual_hk"]
                         except Exception as e:
                             logger.error("%s 定投在途入队失败 %s: %s", code, b["date"], e)
                             # ★ codex review P1:失败必须**保留游标** —— 否则队列没进去、
@@ -968,7 +1017,7 @@ def _process_user(store, args) -> int:
                             had_enqueue_failure = True
                             continue
                         logger.info("%s 定投在途入队 %s ≈%s 元 申购费率 %s", code, b["date"], b["amount"],
-                                    _fee_text(fees, code))
+                                    locked_rate if hk_mutual.is_mutual(code) else _fee_text(fees, code))
                         # 入队本身就是要落盘的状态变更,不能只靠游标推进来置 changed。
                         changed = True
                         pending_total += 1

@@ -79,6 +79,53 @@ def world(tmp_path, monkeypatch):
     timing._reset_memo()
 
 
+# 香港互认份额不共用境内交易日和类型起步档。
+def test_mutual_disclosure_learns_only_common_sessions_and_survives_restart(world):
+    code = "968999"
+    day = date(2026, 7, 2)
+    # 香港 7 月 1 日休市，7 月 2 日 T+1 回到 6 月 30 日。
+    assert timing.target_day(day, 1, mutual=True) == "2026-06-30"
+    assert timing.target_day(day, 1) == "2026-07-01"
+    assert timing.target_day(date(2026, 7, 1), 0, mutual=True) is None
+    assert timing.next_trading_day(date(2026, 6, 30), mutual=True) == day
+    assert timing.ledger_lags([("2026-06-30", "2026-07-02"), ("2026-07-01", "2026-07-02")],
+                              mutual=True) == [1]
+    assert timing.read_profiles([code], day)[code]["status"] == "learning"
+    assert timing.offline_lag(timing.offline_tables(world.root, day), code, ftype="股票型") is None
+    assert not look(code, [row(date(2026, 7, 1))], at(day, 23))
+    assert look(code, [row(date(2026, 6, 30))], at(day, 23))
+    world.new_process()
+    state = timing.capture_profiles([code], day)
+    assert state["profiles"][code]["lag"] == 1
+    assert state["identity"][0][0] == code
+    with pytest.raises(NotImplementedError):
+        timing.target_day(date(2039, 3, 10), 1, mutual=True)
+
+
+def test_mutual_disclosure_remembers_ledger_without_using_catchup(world):
+    code = "968998"
+    events = booked_events(MON, 6, 2)
+    events.append(dict(events[-1], nav_date=FRI.isoformat(), catchup=True))
+    world.ledger({code: events})
+    assert look(code, [row(FRI)], at(TUE, 9))
+    assert world.state()["funds"][code]["ledger"]["sample_count"] == 6
+    world.ledger({})
+    world.new_process()
+    profile = timing.read_profiles([code], TUE)[code]
+    assert (profile["source"], profile["lag"]) == ("ledger_saved", 2)
+
+
+def test_mutual_fetch_observes_only_main_results(monkeypatch):
+    from core.data import FETCHER
+    code = "968997"
+    calls = []
+    monkeypatch.setattr("core.hk_mutual.latest", lambda *_: [row(FRI)])
+    monkeypatch.setattr(timing, "observe", lambda code, rows, _ts: calls.append((code, rows)))
+    assert FETCHER.get_nav_raw(code) == [row(FRI)]
+    FETCHER.get_nav_raw(code, on_request=lambda: True)
+    assert calls == [(code, [row(FRI)])]
+
+
 # ── 看一眼 ───────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("latest,lag", [(MON, 0), (FRI, 1), (THU, 2)])

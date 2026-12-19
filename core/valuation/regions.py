@@ -166,6 +166,16 @@ def is_active_qdii(region, name) -> bool:
     return (is_qdii_region(region) or region == MUTUAL_REGION) and not is_index_fund_name(name)
 
 
+def index_approximation_risk(region, name, source, anchor=None):
+    """主动跨境风险只针对指数估法，不把互认的均值与固收候选说成跟踪指数。"""
+    if region == MUTUAL_REGION:
+        from core.valuation import champion_model
+        from core.valuation.mutual_sessions import MEAN
+        if anchor == MEAN or source in ("均值", "官方", champion_model.LABEL_BY_FAMILY["fixed_income"]):
+            return False
+    return is_active_qdii(region, name)
+
+
 MARKET_GROUPS = ("A股", "海外")
 
 

@@ -28,7 +28,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Mapping, Sequence
 
-from core import config as core_config, hk_mutual
+from core import config as core_config, hk_mutual, mutual_history
 from core.data import FETCHER, NavHistoryPolicy
 from core.funds_schema import FundViews
 from core.portfolio_returns import (
@@ -447,7 +447,12 @@ def fetch_official_nav_records(
         def fetch_one(fund):
             code = fund["code"]
             if hk_mutual.is_mutual(code):
-                return code, [], None, False  # 旧缓存也不能作为互认份额的复权收益
+                # 互认只走带份额身份和逐日分红判据的历史。不能混用境内分页缓存。
+                data = mutual_history.records(
+                    FETCHER.mutual_session, code, start=_holding_start([fund]),
+                    deadline=getattr(policy, "deadline", None),
+                )
+                return code, data, None, False
             cached = disk_cache.get(code)
             cache_covers = cached is not None and cached["max_pages"] >= max_pages
             cache_age = now - cached["refreshed_at"] if cached is not None else None
@@ -558,10 +563,15 @@ def _fetch_nav_records(
     return fetched.records_by_code, fetched.unavailable
 
 
+def _history_series(code, records, *, start, end):
+    window = _slice_nav_records(records, start=start, end=end)
+    rows = (mutual_history.total_return_series(window, code) if hk_mutual.is_mutual(code)
+            else FETCHER._build_total_return_series(window))
+    return nav_series_from_total_return_rows(rows)
+
+
 def _nav_series_from_records_window(records_by_code, *, start: date | None, end: date):
     return {
-        code: nav_series_from_total_return_rows(
-            FETCHER._build_total_return_series(_slice_nav_records(records, start=start, end=end))
-        )
+        code: _history_series(code, records, start=start, end=end)
         for code, records in records_by_code.items()
     }

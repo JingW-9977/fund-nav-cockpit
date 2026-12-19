@@ -1097,7 +1097,7 @@ def test_bootstrap_route_maps_unreadable_identity_to_503(monkeypatch):
     assert exc_info.value.status_code == 503
 
 
-def test_nav_only_count_by_scope_preserves_returns_including_bootstrap(monkeypatch):
+def test_missing_mutual_history_degrades_only_affected_scopes_including_bootstrap(monkeypatch):
     nav = _nav((DAY_1, 1, {}), (DAY_2, D("1.10"), {}))
     funds = [_fund(market_group="海外")]
     positions = {"positions": [_position()], "total_rate": 10.0}
@@ -1110,15 +1110,18 @@ def test_nav_only_count_by_scope_preserves_returns_including_bootstrap(monkeypat
     records = [{"FSRQ": point.day.isoformat(), "DWJZ": str(point.nav)} for point in nav.points]
 
     def fetch_records(selected, *args, **kwargs):
-        assert [f["code"] for f in selected] == ["000001"]
+        assert [f["code"] for f in selected] == ["000001", "968998"]
         return {"000001": records}, []
 
     monkeypatch.setattr(service, "_fetch_nav_records", fetch_records)
     boot = service.get_portfolio_returns_bootstrap(store=STORE, positions_data=positions)
     for scope in (SCOPE_ALL, SCOPE_A_SHARE, SCOPE_OVERSEAS):
-        count = int(scope != SCOPE_A_SHARE)
-        assert batch[scope]["nav_only_excluded_count"] == count
-        assert batch[scope]["points"] == expected[scope]["points"]
-        assert batch[scope]["preview"] == expected[scope]["preview"]
-        assert batch[scope]["summary"]["period_return"] == expected[scope]["summary"]["period_return"]
-        assert all(scoped[scope]["nav_only_excluded_count"] == count for scoped in boot["ranges"].values())
+        assert batch[scope]["nav_only_excluded_count"] == 0
+        if scope == SCOPE_A_SHARE:
+            assert batch[scope]["points"] == expected[scope]["points"]
+        else:
+            assert "968998" in batch[scope]["quality"]["degraded_codes"]
+            assert batch[scope]["summary"]["period_return"] is None
+        for scoped in boot["ranges"].values():
+            assert scoped[scope]["nav_only_excluded_count"] == 0
+            assert ("968998" in scoped[scope]["quality"]["degraded_codes"]) == (scope != SCOPE_A_SHARE)

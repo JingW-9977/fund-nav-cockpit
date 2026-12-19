@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from fastapi import HTTPException
 
 from core import cache_schema, config, dividend_events, hk_mutual, mutual_identity, redeem_fee
-from core import user_cache_guard
+from core import mutual_trades, user_cache_guard
 from core.config import CACHE_LOCK, load_cache, save_cache
 from core.user_store import extract_user_fields, overlay_user_cache, require_store
 from core.data import FETCHER, GLOBAL_FETCH_POOL, NavHistoryPolicy
@@ -159,11 +159,12 @@ def _cash_dividend_fields(item, holding) -> dict:
     `cash_dividend_counted_date` = 这个合计覆盖到的日期(官方记录已核到当前官净日时为官净日，否则仍是填写
     的截至日);只在 recorded_dividend 时有值。"""
     recorded = recorded_cash_dividend(item)
+    details = {"mutual_cash": holding.mutual_cash} if holding.mutual_cash is not None else {}
     if isinstance(recorded, RecordedCashDividend):
-        return {CASH_DIVIDEND_FIELD: recorded.amount, CASH_DIVIDEND_DATE_FIELD: recorded.as_of,
+        return {**details, CASH_DIVIDEND_FIELD: recorded.amount, CASH_DIVIDEND_DATE_FIELD: recorded.as_of,
                 "cash_dividend_counted": holding.dividend_counted,
                 "cash_dividend_counted_date": holding.dividend_counted_date}
-    return {CASH_DIVIDEND_FIELD: None, CASH_DIVIDEND_DATE_FIELD: None,
+    return {**details, CASH_DIVIDEND_FIELD: None, CASH_DIVIDEND_DATE_FIELD: None,
             "cash_dividend_counted": None, "cash_dividend_counted_date": None}
 
 
@@ -181,6 +182,7 @@ class HoldingPnl:
     # 上面合计覆盖到的日期:截至日后的官方记录已核到当前官净日时为官净日，否则为填写的截至日。弹窗自动合并
     # 时沿用它作新截至日 —— 用北京今天会把官净日之后才公布的分红排除在外(Review R2 P1)。
     dividend_counted_date: str | None = None
+    mutual_cash: dict | None = None
 
 
 def _get_buy_ljjz(code, date_str, cache, fetched=None):
@@ -916,10 +918,7 @@ def _calc_holding_pnl(nav, cost, act, item, cache, weighted_navs=None):
     if recorded is CASH_DIVIDEND_INVALID:
         return HoldingPnl(0.0, PNL_METHOD_UNAVAILABLE, PNL_REASON_CASH_DIVIDEND_INVALID)
     if hk_mutual.is_mutual(item.get("code")):
-        # 不推算派息，也不把累计净值缺失当作无分红。仅采纳与净值日对齐的实收合计。
-        if (recorded is None or recorded.as_of != act.get("date")
-                or hk_mutual.verified_actual(item.get("code"), act) is None):
-            return HoldingPnl(0.0, PNL_METHOD_UNAVAILABLE, PNL_REASON_DIVIDEND_RECORDS_MISSING)
+        return _mutual_holding_pnl(nav_d, cost_d, act, item, recorded)
     if recorded is not None:
         return _recorded_dividend_pnl(nav_d, cost_d, act, item, cache, recorded)
     ljjz_now_raw = act.get("ljjz")
@@ -961,6 +960,68 @@ def _calc_holding_pnl(nav, cost, act, item, cache, weighted_navs=None):
         PNL_METHOD_DIVIDEND_ADJUSTED,
         None,
     )
+
+
+def _mutual_holding_pnl(nav, cost, act, item, recorded):
+    """官方含息涨跌与持有收益分开。核实无派息才延续实收本金，遇到新派息等账户核对。"""
+    from core.mutual_cash import amounts_since, announcement
+
+    code = item["code"]
+    shares = strict_decimal(item.get("shares"))
+    actual = hk_mutual.verified_actual(code, act)
+    if not actual or not shares or shares <= 0 or strict_decimal(actual.get("nav")) != nav:
+        return HoldingPnl(0.0, PNL_METHOD_UNAVAILABLE, PNL_REASON_DIVIDEND_RECORDS_MISSING)
+    day = actual["date"]
+    timeline = _share_timeline(item)
+    lots = _dividend_lots(item) if timeline and timeline.consistent else []
+    # 期初份额无法分批时，不估整段应派；显式确认过的实收仍可按核对日续接。
+    lots = [(start, left) for start, left in lots if left > 0]
+    if abs(sum((left for _, left in lots), _D_ZERO) - shares) > SHARES_EPSILON:
+        lots = []
+    first = min((start for start, _ in lots), default=None)
+    since = recorded.as_of if recorded else first
+    cash = recorded.amount if recorded else _D_ZERO
+    # 只有两处事实都已核实的分红才列出参考金额，税费差额永远不填入实收。
+    values = amounts_since(code, actual, first) if first else None
+    details = {"checked_through": recorded.as_of if recorded else None, "nav_date": day,
+               "gross": None, "difference": None, "last_ex_date": None, "status": "missing"}
+    if values is not None:
+        gross = sum((amount * left for when, amount in values.items() if amount > 0
+                     for start, left in lots if start < when), _D_ZERO)
+        details["gross"] = gross
+        details["last_ex_date"] = max((k for k, v in values.items() if v > 0), default=None)
+    ex = details["last_ex_date"]
+    if ex:
+        details["announcement"] = announcement(code, ex, values[ex])
+    if recorded and since == day:
+        details["status"] = "confirmed"
+    else:
+        if since == first:
+            period = values
+        elif since and first and first < since and values is not None and since in values:
+            period = {d: v for d, v in values.items() if d > since}
+        else:
+            period = amounts_since(code, actual, since)
+        if period is None or any(period.values()):
+            if period is not None:
+                details["status"] = "receipt_pending"
+                when = max(d for d, v in period.items() if v > 0)
+                details["last_ex_date"] = when
+                if ex != when:
+                    details["announcement"] = announcement(code, when, period[when])
+            return HoldingPnl(0.0, PNL_METHOD_UNAVAILABLE, PNL_REASON_DIVIDEND_RECORDS_MISSING,
+                              mutual_cash=details)
+        details["status"] = "verified_no_payout"
+    details["checked_through"] = day
+    if recorded and details["gross"] is not None:
+        details["difference"] = cash - details["gross"]
+    rate = safe_finite((nav + cash / shares - cost) / cost * _D_HUNDRED)
+    if rate is None:
+        return HoldingPnl(0.0, PNL_METHOD_UNAVAILABLE, PNL_REASON_COST_INVALID)
+    if recorded is None:
+        return HoldingPnl(rate, PNL_METHOD_COST_BASED, mutual_cash=details)
+    return HoldingPnl(rate, PNL_METHOD_RECORDED_DIVIDEND, dividend_counted=cash,
+                      dividend_counted_date=day, mutual_cash=details)
 
 
 def _recorded_dividend_pnl(nav_d, cost_d, act, item, cache, recorded):
@@ -1360,7 +1421,8 @@ def buy_fund(item, shares, nav, fee_rate=None, buy_date=None, src=None, *, sched
     shares, why = contract_decimal(shares, "shares")
     if shares is None:
         raise HTTPException(status_code=400, detail=f"买入份额{why}")
-    nav, why = contract_decimal(nav, "nav")
+    check_nav = stored_decimal if hk_mutual.is_mutual(item.get("code")) else contract_decimal
+    nav, why = check_nav(nav, "nav")
     if nav is None:
         raise HTTPException(status_code=400, detail=f"买入净值{why}")
     fee_rate = D(DEFAULT_BUY_FEE_RATE) if fee_rate is None else D(fee_rate)
@@ -1409,6 +1471,8 @@ def buy_fund(item, shares, nav, fee_rate=None, buy_date=None, src=None, *, sched
     item["cost"] = new_cost_q
     entry = {"type": "buy", "date": buy_date, "shares": shares, "nav": nav, "fee_rate": fee_rate,
              "cost_seq": cost_order.next_sequence(item)}
+    if hk_mutual.is_mutual(item.get("code")):
+        entry["amount"] = new_total_cost_q - old_total_cost
     if src is not None:
         entry["src"] = src
     append_history(item, entry)
@@ -1555,6 +1619,30 @@ def _resolve_redeem_fee(item, payload, sell_date_str, sell_shares, schedule):
         sell_day = date.fromisoformat(str(sell_date_str))
     except (TypeError, ValueError):
         sell_day = None
+    if hk_mutual.is_mutual(item.get("code")) and explicit is None:
+        from core.valuation.regions import is_mutual_dealing_day
+
+        def confirmed_session(day):
+            value = is_mutual_dealing_day(day)
+            if value is None:
+                raise HTTPException(status_code=409, detail="两地日历未覆盖买入确认日，可改填渠道综合费率")
+            return value
+
+        def reject_fallback():
+            raise HTTPException(status_code=409, detail="互认赎回批次无法核对，可改填渠道综合费率")
+
+        # 费率表和确认日来自本次渠道输入。批次不全、日历未知时不回退到境内默认阶梯。
+        if not schedule or not schedule.tiers or schedule.confirm_days is None:
+            raise HTTPException(status_code=400, detail="互认基金赎回需填写综合费率或渠道阶梯")
+        if not lots or lots.quality != redeem_fee.LOTS_EXACT:
+            reject_fallback()
+        result = redeem_fee.resolve_redeem_fee(
+            explicit=None, schedule=schedule, lots=lots, sell_shares=sell_shares, sell_date=sell_day,
+            first_buy_rate=reject_fallback, is_trading_day=confirmed_session,
+        )
+        if any(part.confirm_day is None or part.confirm_day > sell_day for part in result.parts):
+            raise HTTPException(status_code=409, detail="赎回日早于这批份额的确认日，请核对确认周期")
+        return result
     return redeem_fee.resolve_redeem_fee(
         explicit=None if explicit is None else D(explicit),
         schedule=schedule, lots=lots, sell_shares=sell_shares, sell_date=sell_day,
@@ -1562,7 +1650,7 @@ def _resolve_redeem_fee(item, payload, sell_date_str, sell_shares, schedule):
     )
 
 
-def _validate_sell_date(payload, sell_date_str, today=None):
+def _validate_sell_date(payload, sell_date_str, today=None, *, mutual=False):
     """复核卖出成交日的未来语义。
 
     即时(nav 非空)只能落今天或过去；pending(nav 为空)允许未来，但未来只能是
@@ -1586,7 +1674,7 @@ def _validate_sell_date(payload, sell_date_str, today=None):
     mode = getattr(payload, "cutoff_mode", None)
     deltas = [0, 1] if mode is None else ([0] if mode == "before15" else [1])
     targets = {
-        find_workday_payload(str(today), delta)["date"]
+        (find_workday_payload(str(today), delta, mutual=True) if mutual else find_workday_payload(str(today), delta))["date"]
         for delta in deltas
     }
     if str(sell_date) not in targets:
@@ -1630,13 +1718,19 @@ def sell_fund(item, payload, *, schedule=None, submitted=None):
         if remaining_value is None:
             raise HTTPException(status_code=400, detail=f"卖出后持仓份额{why}({remain_shares}),已拒绝")
     remaining_dividend = _remaining_cash_dividend(item, old_shares, remaining_value, cleared_now)
+    allocated_cash = {}
+    if hk_mutual.is_mutual(item.get("code")):
+        recorded = recorded_cash_dividend(item)
+        if isinstance(recorded, RecordedCashDividend):
+            allocated_cash = {"allocated_dividend": recorded.amount - (remaining_dividend or _D_ZERO),
+                              "allocated_dividend_date": recorded.as_of}
     # v1.6.51:原 v1.6.35 三层「全清必填 nav」守门已拆除 —— 全清 + 留空净值现入 pending_sells
     # (is_clear=True)等净值公布后由 monitor 自动结算,与部分卖出同路径。根因(结算无条件抹
     # cost 误伤后续加仓)已在 core/engine/monitor.py _settle_pending_sells 治本:仅当结算时
     # 当前 shares≈0 才抹 cost。cleared_now 仍用于下方即时清仓分支与 pending_entry 的 is_clear。
     today = submitted.date() if submitted is not None else today_bjt()
     sell_date = (payload.date or str(today)) if hasattr(payload, 'date') else str(today)
-    _validate_sell_date(payload, sell_date, today=today)
+    _validate_sell_date(payload, sell_date, today=today, mutual=hk_mutual.is_mutual(item.get("code")))
     if cost_order.crosses_cost(item, sell_date, selling=True):
         raise HTTPException(status_code=409, detail="这笔卖出早于已计入成本的买入，无法按当前均价补录，请核对持仓")
     cost_seq = cost_order.next_sequence(item)
@@ -1661,7 +1755,9 @@ def sell_fund(item, payload, *, schedule=None, submitted=None):
         if legacy_pending:
             item.setdefault("pending_sells", []).insert(0, legacy_pending)
         append_history(item, {"type": "sell", "cost_seq": cost_seq, "date": sell_date, "shares": sell_shares, "nav": nav, "pnl": pnl,
-                              "fee_rate": fee_rate, "fee_basis": fee.basis})
+                              "fee_rate": fee_rate, "fee_basis": fee.basis,
+                              **allocated_cash,
+                              **({"allocated_cost": allocated_cost} if hk_mutual.is_mutual(item.get("code")) else {})})
         return {"pending": False, "pnl": pnl, "fee": fee}
     # pending sell:把卖出时的 fee_rate / fee_basis 存进 entry,_settle_pending_sells 直接读用并把依据带进 history。
     # old_shares 仅作创建时刻快照(诊断用),settlement 不读;多次 pending 时各 entry 的
@@ -1672,6 +1768,7 @@ def sell_fund(item, payload, *, schedule=None, submitted=None):
         "old_shares": old_shares,
         "old_cost": old_cost,
         "allocated_cost": allocated_cost,
+        **allocated_cash,
         "sell_date": sell_date,
         "submitted_at": (submitted or now_bjt()).isoformat(timespec="seconds"),
         "is_clear": cleared_now,
@@ -1806,6 +1903,15 @@ def _compute_pending_count(fund_list) -> int:
     return sum(len(active_sell_entries(item)) for item in fund_list)
 
 
+def _debited_buys(item):
+    """互认定投尚未核对的计划保留在交易明细，不能把计划金额当已扣款计入在途。"""
+    entries = active_buy_entries(item)
+    if not entries or not hk_mutual.is_mutual(item.get("code")):
+        return entries, 0
+    debited = [pair for pair in entries if not mutual_trades.needs_debit_check(pair[0])]
+    return debited, len(entries) - len(debited)
+
+
 def _compute_pending_buy_market(fund_list):
     """v1.8.5:申购在途总额 = Σ pending_buys.buy_amount(含申购费的扣款总额)。
 
@@ -1818,7 +1924,7 @@ def _compute_pending_buy_market(fund_list):
     for item in fund_list:
         # v1.9.23:容器非 list 时裸迭代会抛(dict → 迭代出 key 字符串;int → TypeError)
         # v1.9.44 第三批:逐笔算式收口到 `core.pending_projection.project_buy_amount`。
-        for entry, _source_field in active_buy_entries(item):
+        for entry, _source_field in _debited_buys(item)[0]:
             amount, _basis, _invalid = project_buy_amount(entry)
             if amount is not None:
                 total += amount
@@ -1853,7 +1959,7 @@ def _compute_failed_pending(fund_list, cache) -> dict:
 def _compute_pending_buy_count(fund_list) -> int:
     """v1.8.5:申购在途笔数(口径同 _compute_pending_buy_market,逐条目计)。"""
     # v1.9.23:与 _compute_pending_buy_market 同一原语,口径必然一致。
-    return sum(len(active_buy_entries(item)) for item in fund_list)
+    return sum(len(_debited_buys(item)[0]) for item in fund_list)
 
 
 def _row_pending_fields(item) -> dict:
@@ -1868,7 +1974,7 @@ def _row_pending_fields(item) -> dict:
     不造零份额虚拟持仓行:零份额基金仍以 /api/funds 行(自选)可见,前端按这些字段挂「申购在途」。
     """
     sell_rows = pending_sell_rows(item)
-    buy_entries = active_buy_entries(item)
+    buy_entries, unchecked = _debited_buys(item)
     amount = _D_ZERO
     for entry, _source_field in buy_entries:
         parsed, _basis, _invalid = project_buy_amount(entry)
@@ -1878,6 +1984,7 @@ def _row_pending_fields(item) -> dict:
         "pending": bool(sell_rows) or bool(buy_entries),
         "pending_sell_count": len(sell_rows),
         "pending_buy_count": len(buy_entries),
+        **({"mutual_unchecked_count": unchecked} if unchecked else {}),
         "pending_buy_amount": amount,
         # v1.15.3(Review R1):结算失败、等人工处理的在途笔数(不进 pending,删除基金确认框要写明)
         "failed_pending_count": len(failed_sell_entries(item)) + len(failed_buy_entries(item)),
@@ -1958,7 +2065,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
         _build_cleared_today_virtual_position,
         _compute_position_daily_pnl,
         _with_partial_sell_adjustments,
-        compute_booked_daily_pnl,
+        compute_booked_daily_pnl, echo_valuation_override,
     )
     results = monitor_data.get("results", [])
     # v1.9.15:整个 portfolio payload 只取一次时钟。同一个 aware datetime 同时
@@ -2021,6 +2128,18 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
         # 否则「缺 rate」又被 0 顶回去。
         rate_fallback = _official_display_rate(act)
         est_rate_val = est_rate_map.get(item["code"], rate_fallback)
+        if hk_mutual.is_mutual(code):
+            # 持仓导出和估值列使用同一场次与截止时刻，休市占位不能盖住最新估算。
+            if hk_mutual.daily_excluded(cache.get(code), code):
+                est_rate_val = rate_fallback
+                real_map[code] = False
+            elif code in row_map:
+                echo = echo_valuation_override(cache.get(code), row_map[code], today_ymd, code=code,
+                                               closed_session=closed_us_session,
+                                               inflight_session=inflight_us_session)
+                if echo and (not row_map[code].get("official_rate_unusable") or echo.get("est_source") != "官方"):
+                    est_rate_val = echo.get("est_rate")
+                    real_map[code] = False
         est_rate = optional_finite_float(est_rate_val)
         # R27-P2#1:entry 已守门但 strategy 本身仍可能非 dict → 一路传到
         # core.tags.classify_fund 的 `strategy.get("algo_id")` 抛 AttributeError。

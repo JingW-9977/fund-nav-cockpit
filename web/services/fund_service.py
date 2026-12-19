@@ -7,7 +7,7 @@ from decimal import Decimal
 
 from fastapi import HTTPException
 
-from core import anchor_overrides, hk_mutual
+from core import anchor_overrides, hk_mutual, mutual_benchmark, mutual_trades
 from core import config as _core_config
 from core import cost_order, dca_plan, dca_records, funds_schema, purchase_fee, redeem_fee, user_cache_guard
 from core.user_store import require_store
@@ -94,6 +94,11 @@ def get_fund_detail(code, store):
     # 单独透出按名派生值 —— FundMetaModal 的「自动(当前:X)」选项标签用,前端无派生函数。
     # v1.16.0:与列表、收益曲线、市场快照同一个入口(带官方市场证据),不再只按名称。
     fund["market_group_auto"] = resolve_market_group(item.get("name"), None, code)
+    if hk_mutual.is_mutual(code):
+        try:
+            fund["mutual_benchmark"] = mutual_benchmark.read(code)
+        except (ValueError, OSError, RecursionError):
+            fund["mutual_benchmark"] = None
     return {"fund": fund}
 
 
@@ -111,6 +116,8 @@ def _manual_retry_ids(store, item):
     for index, entry in enumerate(failed):
         if entry.get("src") is not None or "original_type" in entry or "raw" in entry:
             continue
+        if hk_mutual.is_mutual(item["code"]) and not mutual_trades.valid_terms(entry):
+            continue
         day = parse_ymd(entry.get("buy_date"))
         if day is None or day > now_bjt().date() or stored_decimal(entry.get("buy_amount"), "amount")[0] is None:
             continue
@@ -125,7 +132,7 @@ def _manual_retry_ids(store, item):
 def retry_failed_buy_entry(code, payload, store):
     """只把原单移回在途。金额、成交日和费率不可由请求改写，份额仍等官方净值结算。"""
     code = _normalize_code(code)
-    _require_trade_support(code)
+    mutual_key = _mutual_identity(code) if hk_mutual.is_mutual(code) else None
     with _funds_lock(store):
         funds = _load(store)
         _, item = get_fund_or_404(funds, code)
@@ -135,7 +142,7 @@ def retry_failed_buy_entry(code, payload, store):
         ids = _manual_retry_ids(store, item)
         failed = rows_of(item, "failed_pending_buys")
         entry = next((row for row in failed if ids.get(id(row)) == payload.retry_id), None)
-        if entry is None:
+        if entry is None or (mutual_key and entry.get("mutual_hk") != mutual_key):
             raise HTTPException(status_code=409, detail="失败记录已变化或无法重试，刷新后重新核对")
         new_entry = {**entry, "last_error": None, "retry_count": 0}
         try:
@@ -190,7 +197,18 @@ def get_fund_history_payload(code, store):
     today = now_bjt().date()     # v1.14.3:等净值超过 PENDING_OVERDUE_DAYS 天的在途条目提示「等得比平常久」
 
     def pending_meta(entry, target_date, *, failed=False):
-        return pending_stage_meta(entry, target_date, failed=failed, today=today)
+        meta = pending_stage_meta(entry, target_date, failed=failed, today=today)
+        if hk_mutual.is_mutual(code):
+            if not mutual_trades.valid_terms(entry):
+                meta.update(stage_label="旧记录待核", mutual_legacy=True,
+                            next_action="保留原记录，缺少份额或费率依据，暂不自动结算")
+            elif mutual_trades.needs_debit_check(entry):
+                meta.update(stage_label="等待核对扣款", next_action="按渠道回单核对日期、费率与扣款，未扣款可撤销")
+            elif not failed and meta.get("stage") == "waiting_nav":
+                meta.update(next_action="按指定互认成交日官方净值结算，不借用其他日期")
+            if mutual_trades.valid_terms(entry):
+                meta["fee_rate"] = entry["fee_rate"]
+        return meta
 
     for ps in _iter_pending_sells(item):
         sell_date = ps.get("sell_date", "")
@@ -320,18 +338,36 @@ def get_nav_chart_payload(
     nav_list = list(data.get("nav_list") or [])
     benchmark = None
 
-    resolved = peek_resolved_anchor(code)
-    if len(nav_list) >= 2 and resolved and resolved.get("anchor_source") == "f10":
-        index = FETCHER.resolve_csi_total_return_index(resolved.get("anchor"))
+    mutual = hk_mutual.is_mutual(code)
+    resolved = None if mutual else peek_resolved_anchor(code)
+    price_reference = False
+    if len(nav_list) >= 2 and (mutual or (resolved and resolved.get("anchor_source") == "f10")):
+        if mutual:
+            from core.mutual_history import reference_history
+            # 手动登记仅能用于行情参照，绝不把价格指数标成基金的正式全收益基准。
+            try:
+                registered, index = mutual_benchmark.resolve(code, FETCHER)
+            except (ValueError, OSError, RecursionError):
+                logger.warning("互认基准记录不可用 %s", code)
+                registered, index = True, None
+            price_reference = not registered
+            if price_reference:
+                index = reference_history(FETCHER.mutual_session, code, nav_list[0]["date"], nav_list[-1]["date"])
+            elif index and index["effective_from"] > nav_list[-1]["date"]:
+                index = None
+        else:
+            index = FETCHER.resolve_csi_total_return_index(resolved.get("anchor"))
         if index is not None:
-            history = FETCHER.get_csi_index_history(
-                index["code"], nav_list[0]["date"], nav_list[-1]["date"],
+            start = max(nav_list[0]["date"], index.get("effective_from", ""))
+            history = index if price_reference else FETCHER.get_csi_index_history(
+                index["code"], start, nav_list[-1]["date"],
             )
             raw_points = history.get("points") or []
             raw_points = sorted(
                 (
                     point for point in raw_points
                     if isinstance(point, dict) and isinstance(point.get("date"), str)
+                    and start <= point["date"] <= nav_list[-1]["date"]
                 ),
                 key=lambda point: point["date"],
             )
@@ -397,7 +433,9 @@ def get_nav_chart_payload(
                     benchmark = {
                         "code": index["code"],
                         "name": official_name if isinstance(official_name, str) and official_name else index["name"],
-                        "total_return": True,
+                        "total_return": not price_reference,
+                        **({"kind": "price_reference"} if price_reference else {}),
+                        **({"effective_from": index["effective_from"]} if mutual and not price_reference else {}),
                         "points": bench_points,
                     }
 
@@ -413,7 +451,9 @@ def get_nav_chart_payload(
             "end_date": end_date,
             "fund_return_pct": round(fund_return, 6),
             "benchmark_return_pct": round(benchmark_return, 6) if benchmark_return is not None else None,
-            "excess_return_pp": round(fund_return - benchmark_return, 6) if benchmark_return is not None else None,
+            "excess_return_pp": round(fund_return - benchmark_return, 6) if benchmark_return is not None and not price_reference else None,
+            **({"reference_difference_pp": round(fund_return - benchmark_return, 6)}
+               if price_reference and benchmark_return is not None else {}),
             "total_return": True,
             "period_complete": bool(data.get("period_complete", True)),
         }
@@ -423,7 +463,7 @@ def get_nav_chart_payload(
 
 
 def _mutual_anchor_fields(code, anchor, fx_hedge) -> dict:
-    """互认份额登记参照指数时附带的对冲方式。普通基金、境内参照指数返回空。
+    """互认份额登记参照指数时附带的对冲方式。普通基金返回空，境内参照与均值标记两地共同交易日。
 
     参照指数是外币口径（美股、港股指数）时，对冲份额不叠加汇率、非对冲份额叠加，
     两者每天的估值相差一整段汇率变动。目录名称没有写明、请求里也没说明时拒绝登记，
@@ -433,8 +473,15 @@ def _mutual_anchor_fields(code, anchor, fx_hedge) -> dict:
 
     if not hk_mutual.is_mutual(code):
         return {}
+    from core.config import is_domestic_qt
+    from core.valuation.mutual_sessions import JOINT, MEAN
+
+    if is_domestic_qt(anchor) or anchor == MEAN:
+        if fx_hedge is not None:
+            raise HTTPException(status_code=400, detail="人民币参照和均值不叠加汇率，无需选择对冲方式")
+        return {"mutual_alignment": JOINT}
     if anchor not in _ANCHOR_CURRENCY:
-        raise HTTPException(status_code=400, detail="香港互认基金暂只支持登记美股或港股指数作参照")
+        raise HTTPException(status_code=400, detail="香港互认基金参照代码不可用")
     if fx_hedge is not None:
         return {"fx_hedge": fx_hedge}
     if (hk_mutual.local_profile(code) or {}).get("hedge") not in ("hedged", "unhedged"):
@@ -583,9 +630,46 @@ def _mutual_name(code):
     return match["name"]
 
 
-def _require_trade_support(code):
-    if hk_mutual.is_mutual(code):
-        raise HTTPException(status_code=400, detail="香港互认基金暂支持录入和调整持仓，尚未接入买卖与在途结算")
+def _mutual_identity(code):
+    """锁外核实当前代码对应的香港人民币份额；持仓、在途、定投只保存核验过的编号。"""
+    row = hk_mutual.catalog(FETCHER.mutual_session).get(code)
+    if not hk_mutual.search_item(row):
+        raise HTTPException(status_code=400, detail="当前无法核实这只互认基金的人民币份额")
+    return row["HKFCODE"]
+
+
+def _mutual_trade(code, payload, fee_rate, submitted, store):
+    """成交日、费率按渠道回单明确填写。即时买卖另对照同日官方单价。"""
+    if not hk_mutual.is_mutual(code):
+        return None
+    from core.valuation.regions import is_mutual_dealing_day
+    from web.services.calendar_service import find_workday_payload
+
+    day = parse_ymd(payload.date)
+    if not day or (fee_rate is None and getattr(payload, "mutual_fee_schedule", None) is None):
+        raise HTTPException(status_code=400, detail="互认基金按渠道回单填写成交日期及费率，免手续费填 0")
+    calendar = is_mutual_dealing_day(day)
+    # 历史回填时日历可能没覆盖，只有即时填写且能核对到同日官方净值时才接受。
+    if calendar is False or (calendar is None and payload.nav is None):
+        raise HTTPException(status_code=400, detail="当天不是已核实的内地与香港共同交易日")
+    if day > submitted.date():
+        mode = payload.cutoff_mode
+        deltas = (0, 1) if not mode else ((0,) if mode == "before15" else (1,))
+        if payload.nav is not None or not any(
+            find_workday_payload(str(submitted.date()), d, mutual=True)["date"] == payload.date for d in deltas
+        ):
+            raise HTTPException(status_code=400, detail="未来成交日只可填本次渠道时段对应的互认交易日")
+    get_fund_or_404(_load(store), code)  # 无此基金时不发起目录或历史请求
+    key = _mutual_identity(code)
+    if payload.nav is not None:
+        exact = FETCHER.get_settle_nav(code, payload.date)
+        if not exact or exact[0] != payload.date:
+            raise HTTPException(status_code=409, detail="成交日官方净值尚未核实，可先记在途")
+        if exact[1] != payload.nav:
+            raise HTTPException(status_code=409, detail="成交净值与该份额当日官方净值不符")
+        if (hk_mutual.local_profile(code) or {}).get("hk_code") != key:
+            raise HTTPException(status_code=409, detail="互认份额身份已变化，重新核对后再记录")
+    return key
 
 
 def create_fund_entry(payload, store):
@@ -776,6 +860,8 @@ def _same_dca_basis(actual, expected):
         return actual is None or actual == {}
     if not isinstance(actual, dict):
         return False
+    if any(actual.get(k) != expected.get(k) for k in ("fee_rate", "mutual_hk")):
+        return False
     key = _dca_plan_key(expected)
     if key is not None:
         return _dca_plan_key(actual) == key
@@ -789,16 +875,52 @@ def _same_dca_basis(actual, expected):
     return original(actual) == original(expected)
 
 
+def _write_mutual_benchmark(code, payload, store):
+    if not hk_mutual.is_mutual(code) or payload.model_fields_set != {"mutual_benchmark"}:
+        raise HTTPException(status_code=400, detail="互认业绩基准只能按份额单独提交")
+    change = payload.mutual_benchmark
+    get_fund_or_404(_load(store), code)
+    hk_code = _mutual_identity(code)
+    if change.total_code:
+        index = FETCHER.resolve_csi_total_return_index(change.price_anchor)
+        if not index or change.total_code != index["code"]:
+            raise HTTPException(status_code=400, detail="未核实到这组中证人民币全收益指数对应关系")
+    with _funds_lock(store):
+        get_fund_or_404(_load(store), code)
+        if (hk_mutual.local_profile(code) or {}).get("hk_code") != hk_code:
+            raise HTTPException(status_code=409, detail="互认份额已变化，请重新核对")
+        try:
+            saved = mutual_benchmark.save(
+                code, hk_code, price_anchor=change.price_anchor, total_code=change.total_code,
+                effective_from=change.effective_from, expected=change.expected,
+            )
+        except mutual_benchmark.BenchmarkChanged as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (OSError, ValueError, RecursionError) as exc:
+            raise HTTPException(status_code=503, detail="互认业绩基准存储异常，请核对原件") from exc
+    return {"ok": True, "mutual_benchmark": saved}
+
+
 def update_fund_entry(code, payload, allow_anchor=False, *, store):
     """allow_anchor:手动锚是系统级设置(全局 anchor_overrides,影响所有用户的估值口径),
     仅 admin 角色可改 —— 路由层按 session 角色算好传入,默认 False 拒绝(漏传 = 安全侧)。"""
     # 权限先于读取或修改持仓；混合请求被拒绝时，普通字段也不能留下半修改。
-    if payload.anchor is not None and not allow_anchor:
+    if getattr(payload, "mutual_benchmark", None) is not None:
+        if not allow_anchor:
+            raise HTTPException(status_code=403, detail="互认业绩基准仅管理员可登记")
+        return _write_mutual_benchmark(_normalize_code(code), payload, store)
+    if (payload.anchor is not None or getattr(payload, "anchor_family", None) is not None) and not allow_anchor:
         raise HTTPException(status_code=403, detail="手动锚为系统级设置,仅 admin 账号可修改")
     code = _normalize_code(code)
+    new_dca = payload.dca
+    family = getattr(payload, "anchor_family", None)
+    if family is not None and (not hk_mutual.is_mutual(code) or not (payload.anchor or "").strip()):
+        raise HTTPException(status_code=400, detail="互认模型类别需与该份额参照一起登记")
     if hk_mutual.is_mutual(code):
         if payload.dca:
-            raise HTTPException(status_code=400, detail="香港互认基金暂未接入定投")
+            if "fee_rate" not in payload.dca:
+                raise HTTPException(status_code=400, detail="互认定投需填写渠道申购费率，免手续费填 0")
+            new_dca = {**payload.dca, "mutual_hk": _mutual_identity(code)}
         if payload.shares is not None and payload.shares > 0:
             _mutual_name(code)
     with _funds_lock(store):
@@ -944,7 +1066,9 @@ def update_fund_entry(code, payload, allow_anchor=False, *, store):
             else:
                 item.pop("market_group", None)
         if payload.dca is not None:
-            _apply_dca_change(item, payload.dca, now_bjt().date().isoformat())
+            if new_dca and "fee_rate" in new_dca and not hk_mutual.is_mutual(code):
+                raise HTTPException(status_code=400, detail="普通定投使用基金申购费率")
+            _apply_dca_change(item, new_dca, now_bjt().date().isoformat())
         # v1.7.4:手动锚覆盖(高级纠正入口)。非空=显式覆盖(优先级高于自动,_init_strategies 保证、
         # 永不被自动刷新盖掉);空串=恢复自动适配(清手动锚 + 锁内 fire-and-forget 单只重解析,
         # submit 立即返回不占 FUNDS_LOCK)。
@@ -954,10 +1078,15 @@ def update_fund_entry(code, payload, allow_anchor=False, *, store):
             _a = payload.anchor.strip()
             try:
                 if _a:
-                    if not _valid_anchor(_a):
+                    from core.valuation.mutual_sessions import MEAN
+                    if not _valid_anchor(_a) and not (hk_mutual.is_mutual(code) and _a == MEAN):
                         raise HTTPException(status_code=400, detail=f"锚 {_a} 非法(需 A股 sh/sz/bj 六位代码 或已登记的海外锚)")
-                    anchor_overrides.set_override(
-                        code, {"anchor": _a, **_mutual_anchor_fields(code, _a, payload.anchor_fx_hedge)})
+                    if family and (family == "fixed_income") != (_a == MEAN):
+                        raise HTTPException(status_code=400, detail="固收候选配合均值使用，指数参照可选跟踪或组合")
+                    options = _mutual_anchor_fields(code, _a, payload.anchor_fx_hedge)
+                    if family:
+                        options["family"] = family
+                    anchor_overrides.set_override(code, {"anchor": _a, **options})
                 elif hk_mutual.is_mutual(code):
                     # 互认份额没有自动来源可恢复：撤销登记后只显示官方净值，不触发名称或 F10 解析。
                     anchor_overrides.set_override(code, {
@@ -1025,7 +1154,7 @@ def update_fund_entry(code, payload, allow_anchor=False, *, store):
     return resp
 
 
-_DCA_PLAN_KEYS = ("amount", "freq", "day")
+_DCA_PLAN_KEYS = ("amount", "freq", "day", "fee_rate", "mutual_hk")
 
 
 def _dca_plan_key(plan):
@@ -1050,8 +1179,15 @@ def _apply_dca_change(item, new_plan, today):
     had_plan = bool(item.get("dca"))
     old_plan = item.get("dca") if isinstance(item.get("dca"), dict) else None
     old_key = _dca_plan_key(old_plan) if old_plan else None
-    if old_key is not None and new_plan and old_key == _dca_plan_key(new_plan):
+    if old_key is not None and new_plan and _same_dca_basis(old_plan, new_plan):
         return
+    mutual = hk_mutual.is_mutual(item.get("code"))
+    if mutual and had_plan and not mutual_trades.valid_terms(old_plan):
+        # 老计划没有记账依据，关闭或重新启用都不可追补其历史扣款。
+        old_key = None
+        if not new_plan:
+            item.pop("dca", None)
+            return
     cursor = parse_ymd(item.get("dca_last"))
     raw_prev = item.get("dca_prev")
     prev = [seg for seg in raw_prev if isinstance(seg, dict)] if isinstance(raw_prev, list) else []
@@ -1066,6 +1202,8 @@ def _apply_dca_change(item, new_plan, today):
         if not had_plan or not new_plan:
             item.pop("dca_last", None)
     if new_plan:
+        if mutual and old_key is None and not item.get("dca_prev"):
+            item["dca_last"] = today
         item["dca"] = new_plan
     else:
         item.pop("dca", None)
@@ -1117,10 +1255,15 @@ def delete_fund_entry(code, store):
 def _dca_record_write(code, day, store, action, *, purge_user_cache=False):
     """定投记录核对 / 撤销的共用写路径(持用户锁读改写,硬资金写入登记首页资金事件)。"""
     code = _normalize_code(code)
-    _require_trade_support(code)
     with _funds_lock(store):
         fund_list = _load(store)
         _idx, item = get_fund_or_404(fund_list, code)
+        if hk_mutual.is_mutual(code):
+            matches = dca_records._matches(item, day)
+            if len(matches) != 1 or not mutual_trades.valid_terms(matches[0][1]):
+                raise HTTPException(status_code=409, detail="未找到唯一且有互认份额依据的定投记录")
+            if not purge_user_cache and day > now_bjt().date().isoformat():
+                raise HTTPException(status_code=409, detail="未来定投无法标记为已扣款")
         funds_before = _funds_event_before_token(store)
         try:
             result = action(item, day)
@@ -1366,7 +1509,15 @@ def _fee_rate_text(value) -> str:
 def get_buy_fee_payload(code, store):
     '买入弹窗的默认申购费率。'
     code = _normalize_code(code)
-    get_fund_or_404(_load(store), code)
+    _, item = get_fund_or_404(_load(store), code)
+    if hk_mutual.is_mutual(code):
+        # 仅供用户核对。跨渠道、跨份额不套用境内折扣或历史默认费率。
+        key = (hk_mutual.local_profile(code) or {}).get("hk_code")
+        previous = next((r["fee_rate"] for r in reversed(history_rows(item))
+                         if key and r.get("mutual_hk") == key and r.get("type") == "buy"
+                         and mutual_trades.valid_terms(r)), None)
+        return {"code": code, "fee_rate": _fee_rate_text(previous) if previous is not None else None,
+                "source_rate": None, "discount": None, "basis": "previous_trade" if previous is not None else "channel"}
     info = purchase_fee.default_buy_fee(code)
     return {
         "code": code,
@@ -1435,7 +1586,8 @@ def buy_fund_entry(code, payload, store, request_key=None, request_retry=False):
     返回体带 `replayed: True`(顺序与各状态的处理见 web/services/write_requests.py)。`request_retry`
     (请求头 `Idempotency-Retry: 1`)= 客户端标明这个标识此前已经发过、结果未知。"""
     code = _normalize_code(code)
-    _require_trade_support(code)
+    if hk_mutual.is_mutual(code):
+        payload = payload.for_fund(code)
     request = write_requests.WriteRequest(store, request_key, action="buy", code=code, payload=payload,
                                           retry=request_retry)
     # v1.12.26 Review R1 P2:提交时刻在任何出网之前锁定 —— 待结算的 15:00 截止判定与 submitted_at、即时买入的
@@ -1447,7 +1599,10 @@ def buy_fund_entry(code, payload, store, request_key=None, request_retry=False):
 
 
     fee_rate = payload.fee_rate
-    if fee_rate is None:
+    mutual_key = _mutual_trade(code, payload, fee_rate, submitted, store)
+    if mutual_key:
+        fee_basis = "explicit"
+    elif fee_rate is None:
         get_fund_or_404(_load(store), code)     # 列表里没有这只就不出网取费率(锁内仍会再核)
         fee_info = purchase_fee.default_buy_fee(code)
         fee_rate, fee_basis = fee_info["fee_rate"], fee_info["basis"]
@@ -1463,15 +1618,22 @@ def buy_fund_entry(code, payload, store, request_key=None, request_retry=False):
             # v1.8.5:双模式分流 —— payload.amount 非空走 pending(入队等官净自动结算,不动 shares/cost);
             #   否则即时买入(BuyPayload.check_buy_mode 已保证此时 shares+nav 都齐)。
             if payload.amount is not None:
-                buy_date, cutoff_mode = _resolve_pending_buy_date(payload, submitted)
-                _enqueue_pending_buy(
+                if mutual_key:
+                    buy_date, cutoff_mode = payload.date, payload.cutoff_mode
+                else:
+                    buy_date, cutoff_mode = _resolve_pending_buy_date(payload, submitted)
+                entry = _enqueue_pending_buy(
                     item, payload.amount, fee_rate, buy_date,
                     cutoff_mode=cutoff_mode, submitted_at=submitted,
                 )
+                if mutual_key:
+                    entry["mutual_hk"] = mutual_key
                 pending = True
             else:
                 buy_fund(item, payload.shares, payload.nav, fee_rate=fee_rate,
                          buy_date=payload.date or submitted.date().isoformat())
+                if mutual_key:
+                    item["history"][-1]["mutual_hk"] = mutual_key
                 pending = False
             # v1.13.x 阶段 B:买入(金额模式 / 即时)是硬资金写入,登记首页资金事件
             funds_before = _funds_event_before_token(store)
@@ -1545,6 +1707,15 @@ def _sell_redeem_schedule(code, payload, store):
     当前无持仓时不取。取不到返回 None(卖出逐批按通用档估算，不因此失败)。"""
     if getattr(payload, "redeem_fee_rate", None) is not None:
         return None
+    channel = getattr(payload, "mutual_fee_schedule", None)
+    if channel is not None:
+        if not hk_mutual.is_mutual(code):
+            raise HTTPException(status_code=400, detail="互认费率表只适用于互认基金")
+        steps = channel.tiers
+        tiers = tuple(redeem_fee.RedeemTier(
+            tier.start_days, steps[i+1].start_days if i+1 < len(steps) else None, tier.rate,
+        ) for i, tier in enumerate(steps))
+        return redeem_fee.RedeemSchedule(tiers, confirm_days=channel.confirm_days)
     _, item = get_fund_or_404(_load(store), code)     # 锁内仍会再核
     if usable_decimal(item.get("shares"), positive=True) is None:
         return None
@@ -1555,7 +1726,8 @@ def sell_fund_entry(code, payload, store, request_key=None, request_retry=False)
     """卖出。返回体额外带 `fee_lots`(审计用的先进先出批次明细，路由写审计后从响应里移除，不入 funds.json)。
     `request_key` / `request_retry`(v1.14.3)同买入;重试的返回体带 `replayed: True`、不带 `fee_lots`。"""
     code = _normalize_code(code)
-    _require_trade_support(code)
+    if hk_mutual.is_mutual(code):
+        payload = payload.for_fund(code)
     request = write_requests.WriteRequest(store, request_key, action="sell", code=code, payload=payload,
                                           retry=request_retry)
     # 提交时刻在任何出网之前锁定(同买入 v1.12.26 Review R1 P2):默认成交日、未来日校验的「今天」与 submitted_at
@@ -1564,6 +1736,7 @@ def sell_fund_entry(code, payload, store, request_key=None, request_retry=False)
     early = _early_replay(request, store, code)
     if early is not None:
         return early
+    mutual_key = _mutual_trade(code, payload, getattr(payload, "redeem_fee_rate", None), submitted, store)
     schedule = _sell_redeem_schedule(code, payload, store)
     with _funds_lock(store):
         replay = request.replayed()
@@ -1573,6 +1746,11 @@ def sell_fund_entry(code, payload, store, request_key=None, request_retry=False)
             _require_still_recorded(item, replay)
         else:
             result = sell_fund(item, payload, schedule=schedule, submitted=submitted)
+            if mutual_key:
+                entry = item["pending_sells" if result["pending"] else "history"][-1]
+                entry["mutual_hk"] = mutual_key
+                if schedule is not None:
+                    entry["mutual_fee_schedule"] = payload.mutual_fee_schedule.model_dump(mode="json")
             fee = result["fee"]
             # v1.13.x 阶段 B:卖出是硬资金写入,登记首页资金事件
             funds_before = _funds_event_before_token(store)

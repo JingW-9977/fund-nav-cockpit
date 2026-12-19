@@ -189,11 +189,21 @@ def nav_rates(rows) -> dict:
     return out
 
 
-def _nav_pages(session, fund_code: str, pages: int):
+def _nav_pages(session, fund_code: str, pages: int, *, data_dir=None):
     """取一只基金最近若干页历史净值 → ``{净值日: 涨跌幅}``;任何一页取不到返回 None。
 
     各页的行先合在一起再过准入规则,跨页的同日冲突同样整天不要。
     """
+    from core.mutual_identity import is_mutual
+    if is_mutual(fund_code):
+        from core import config, mutual_history
+        # 互认只用核过币种、份额和分红的历史，不能把旧单价日差补进训练集。
+        # 指向临时目录的演练不可借用应用实例的历史和缓存。
+        if data_dir is None or Path(data_dir).resolve() != Path(config.DATA_DIR).resolve():
+            return None
+        records = mutual_history.records(session, fund_code, start=_beijing(_utc_now()).date() - timedelta(days=pages * 35))
+        return nav_rates([r for r in records[:pages * 20] if r.get("_mutual_code") == fund_code
+                          and not r.get("PENDING") and "FHFCZ" in r]) or None
     collected = []
     for page in range(1, pages + 1):
         time.sleep(REQUEST_INTERVAL_SECONDS)
@@ -575,7 +585,7 @@ def _merge_history(rows: dict, incoming: dict, floor) -> None:
             rows.setdefault(day, rate)
 
 
-def _top_up_new_funds(session, nav_history: dict, profiles: dict, pending) -> list[str]:
+def _top_up_new_funds(session, nav_history: dict, profiles: dict, pending, *, data_dir=None) -> list[str]:
     """回填之后才出现的基金补历史净值(每晚最多 NEW_FUND_TOPUP_MAX 只,从没有任何历史的开始)。
 
     不补的话,新加进来的老基金要等 60 个交易日才有参数、才过准入。已有的日期不覆盖;
@@ -586,7 +596,7 @@ def _top_up_new_funds(session, nav_history: dict, profiles: dict, pending) -> li
     short.sort(key=lambda code: len(nav_history.get(code) or {}))
     done = []
     for code in short[:NEW_FUND_TOPUP_MAX]:
-        merged = _nav_pages(session, code, BACKFILL_NAV_PAGES)
+        merged = _nav_pages(session, code, BACKFILL_NAV_PAGES, data_dir=data_dir)
         if merged is None:
             continue
         _merge_history(nav_history.setdefault(code, {}), merged, floor.get(code))
@@ -655,7 +665,8 @@ def cmd_nightly(args, *, clock=_utc_now, session=None) -> int:
                 summary["second_source"] = {"skipped": True, "excluded_days": sum(
                     len(days) for days in cross_state["excluded"].values())}
         summary["topped_up_funds"] = (
-            _top_up_new_funds(http, nav_history, profiles, state.pending) if network and profiles else [])
+            _top_up_new_funds(http, nav_history, profiles, state.pending, data_dir=args.data_dir)
+            if network and profiles else [])
         training_factors = second_source.masked(factor_history, cross_state) if cross_state else factor_history
         training_nav, training_previous, summary["build_up"] = train_inputs(Path(args.data_dir), nav_history, previous)
         body = nightly.train(profiles, training_nav, training_factors, training_previous)
@@ -727,7 +738,7 @@ def cmd_backfill(args, *, clock=_utc_now, session=None) -> int:
             if not any(rate is not None for day, rate in rates.items() if day <= final):
                 failed_codes.append(code)
         for code in sorted(profiles):
-            merged = _nav_pages(http, code, args.pages)
+            merged = _nav_pages(http, code, args.pages, data_dir=args.data_dir)
             if merged is None:
                 failed_funds.append(code)
                 continue

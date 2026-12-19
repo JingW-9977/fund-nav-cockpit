@@ -22,7 +22,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Mapping, Sequence
 
-from core import funds_schema
+from core import funds_schema, mutual_history
 from core.mutual_identity import is_mutual
 from core.funds_schema import FundViews
 from core.data import FETCHER
@@ -44,7 +44,6 @@ from core.portfolio_returns import (
     OfficialNavSeries,
     build_portfolio_return_series,
     build_share_timeline,
-    nav_series_from_total_return_rows,
 )
 from core.monthly_earnings import timeline_is_approximate
 from core.timeutil import parse_ymd, today_bjt
@@ -59,7 +58,8 @@ from web.services.official_nav_history import (
     _nav_max_pages,
     _nav_series_from_records_window,
     _relevant_funds,
-    _slice_nav_records,
+    _history_series,
+    _slice_nav_records as _slice_nav_records,
     _stat_identity,
     history_policy,
 )
@@ -168,7 +168,7 @@ def get_portfolio_returns_cache_token(*, user: str, store) -> dict:
     codes = dashboard_identity.fund_codes(resolved)
     sources = {
         "business_date": today_bjt().isoformat(),
-        "exclude_nav_only": True,
+        "mutual_history": "verified_dividend_v1",
         "funds": _file_content_token(resolved.funds_file),
         "history": _file_content_token(resolved.history_file),
         # 账户相关分片的 actual、买入累计净值与入账账本共同构成官方金额依据；
@@ -213,8 +213,6 @@ def _position_official_navs(positions_data: Mapping) -> dict[str, Decimal]:
         if not isinstance(position, Mapping):
             continue
         code = position.get("code")
-        if is_mutual(code):
-            continue
         nav = strict_decimal(position.get("nav"))
         if isinstance(code, str) and code and nav is not None and nav > 0:
             result[code] = nav
@@ -308,6 +306,7 @@ def _nav_fingerprint(
                 _decimal_fingerprint_token(point.nav),
                 _decimal_fingerprint_token(point.wealth),
                 point.event or "",
+                str(point.segment),
                 _decimal_fingerprint_token(point.cash_dividend),
                 _decimal_fingerprint_token(point.share_multiplier),
             ))
@@ -347,15 +346,15 @@ def _fetch_nav_series(
             code = fund["code"]
             # 历史官净走专用超时 / 重试 / 总预算；未传策略的旧调用形状保持不变。
             extra = {} if policy is None else {"policy": policy}
-            records = FETCHER.get_nav_full(
-                code,
-                max_pages=max_pages,
-                require_complete=require_complete,
-                **extra,
-            )
-            window_records = _slice_nav_records(records or (), start=start, end=end)
-            rows = FETCHER._build_total_return_series(window_records)
-            return code, nav_series_from_total_return_rows(rows)
+            if is_mutual(code):
+                records = mutual_history.records(
+                    FETCHER.mutual_session, code, start=start, deadline=getattr(policy, "deadline", None),
+                )
+            else:
+                records = FETCHER.get_nav_full(
+                    code, max_pages=max_pages, require_complete=require_complete, **extra,
+                )
+            return code, _history_series(code, records or (), start=start, end=end)
 
         with ThreadPoolExecutor(
             max_workers=min(4, len(funds)),
@@ -736,6 +735,8 @@ def _preview_payload(
     today: date,
 ) -> dict | None:
     codes = _scope_codes(funds, scope_by_code, scope)
+    if "mutual_return_unverified" in (official_result.get("degraded_reasons") or {}).values():
+        return None  # 复权链中断时，不能把今日预估拼到旧的累计起点。
     base_point = _preview_base(official_result)
     base_date = base_point.get("date") if base_point is not None else None
     base_day = parse_ymd(base_date)
@@ -990,7 +991,7 @@ def _project_returns_payloads(
         results[scope] = {
             "formula_version": FORMULA_VERSION,
             "as_of": serialized["official_as_of"],
-            "nav_only_excluded_count": sum(is_mutual(code) for code in all_codes),
+            "nav_only_excluded_count": 0,
             "scope": scope,
             "range": {
                 "period": period,
@@ -1032,8 +1033,6 @@ def get_portfolio_returns_payloads(days=30, period=PERIOD_DAYS, *, store) -> dic
     positions_data = get_positions_result(store=store)
     funds = _relevant_funds(_funds_view(store))
     scope_by_code = {fund["code"]: _fund_scope(fund) for fund in funds}
-    # 范围映射保留所有相关份额，用于持有收益和未纳入说明。取数、时间网格与预览只看可核算部分。
-    funds = [fund for fund in funds if not is_mutual(fund.get("code"))]
     # positions 的 nav 是最近已确认官方单位净值；同时服务 NAV 全段失败时的 coverage
     # 分母与下方 holding/preview，避免第二套抓取或重复 monitor。
     fallback_nav_by_code = _position_official_navs(positions_data)
@@ -1094,8 +1093,6 @@ def get_portfolio_returns_bootstrap(*, store, positions_data=None) -> dict:
         positions_data = get_positions_result(store=store)
     funds = _relevant_funds(_funds_view(store))
     scope_by_code = {fund["code"]: _fund_scope(fund) for fund in funds}
-    # 范围映射保留所有相关份额，用于持有收益和未纳入说明。取数、时间网格与预览只看可核算部分。
-    funds = [fund for fund in funds if not is_mutual(fund.get("code"))]
     fallback_nav_by_code = _position_official_navs(positions_data)
     transaction_fingerprint = _transaction_fingerprint(funds, scope_by_code)
     specs = [

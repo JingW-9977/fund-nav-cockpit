@@ -85,7 +85,7 @@ def _find_exchange_session(from_date: date, delta: int) -> date:
     return cur
 
 
-def find_workday_payload(from_date_str: str, delta: int = 0) -> dict:
+def find_workday_payload(from_date_str: str, delta: int = 0, *, mutual: bool = False) -> dict:
     """返回 from_date 偏移 delta 天后的第 1 个 A 股【交易所】交易日(排除调休补班周末)。
 
     参数:
@@ -110,6 +110,14 @@ def find_workday_payload(from_date_str: str, delta: int = 0) -> dict:
             status_code=400,
             detail=f"from 日期格式应为 YYYY-MM-DD: {e}",
         ) from e
+
+    if mutual:
+        from core.mutual_trades import dealing_day
+        try:
+            target = dealing_day(from_date, delta)
+        except (ValueError, OverflowError) as exc:
+            raise HTTPException(status_code=400, detail="无法核实该日期对应的互认交易日") from exc
+        return {"from": from_date_str, "delta": delta, "date": target.isoformat(), "fallback": False}
 
     fallback = False
     try:

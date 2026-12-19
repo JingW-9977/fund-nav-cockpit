@@ -949,6 +949,25 @@ class TestHoldings:
         assert with_holdings["dims"]["holdings_fingerprint"] == holdings["fingerprint"]
 
 
+def test_mutual_ready_profile_only_uses_admin_classification(tmp_path, capsys):
+    code = "968997"
+    _seed(tmp_path, [(code, "示例人民币", "usNDX", "INDEX")])
+    cache_path = tmp_path / "quant_engine_cache.json"
+    cache = json.loads(cache_path.read_text())
+    cache[code]["strategy"].update(anchor_source="manual", fx_hedged=True)
+    cache[code]["actual"] = {"date": "2026-11-11", "official_source": "hk_mutual", "nav": "1.12"}
+    path = tmp_path / "valuation_profile.json"
+    for family in (None, "combination"):
+        cache[code]["strategy"]["mutual_family"] = family
+        cache_path.write_text(json.dumps(cache))
+        vp.cmd_refresh(_args(tmp_path), clock=lambda: NOW, session=FakeSession({}, {}), sleep=lambda s: None)
+        summary = json.loads(capsys.readouterr().out)
+        assert summary["classified"] == 1 and not summary["picked"]
+        row = profile_store.read_payload(path)["funds"][code]
+        assert row["result"]["decision"] == (family or profile.DECISION_PENDING)
+        assert row["result"]["dims"]["fx_hedged"] is True
+
+
 def test_nav_only_excluded_from_refresh_without_erasing_old_profile(tmp_path, capsys):
     code = "968998"
     _seed(tmp_path, [*FUNDS, (code, "示例分派", "", "")])

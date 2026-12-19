@@ -104,7 +104,7 @@ def _is_overnight(name, row=None, cache_entry=None, code=None):
     return overnight_identity.is_overnight_target(name, _overnight_anchor(row, cache_entry), code)
 
 
-def _official_lag_overdue(act, today_ymd) -> bool:
+def _official_lag_overdue(act, today_ymd, *, code=None) -> bool:
     """v1.9.19 慢披露闸(单一真源):act.date 的下一 A 股交易日仍早于今日 → 官净落后 ≥2 交易日(FOF T+2 类)。
 
     复用 next_china_workday_yyyymmdd(节假日感知,未覆盖年份降级 weekend-only);日期串非法时 helper
@@ -113,6 +113,11 @@ def _official_lag_overdue(act, today_ymd) -> bool:
     if not (isinstance(act, dict) and isinstance(act.get("date"), str) and isinstance(today_ymd, str)):
         return False
     act_ymd = act["date"].replace("-", "")
+    from core.mutual_identity import is_mutual
+    if is_mutual(code):
+        from core.valuation.mutual_sessions import preceding_joint
+        previous = preceding_joint(today_ymd)
+        return previous is None or act_ymd != previous.strftime("%Y%m%d")
     return bool(len(act_ymd) == 8 and regions.next_china_workday_yyyymmdd(act_ymd) < today_ymd)
 
 
@@ -124,7 +129,8 @@ def _day_mean_estimate_rate(row, today_ymd, act, *, name=None, cache_entry=None,
         return None
     if regions.same_or_next_china_workday_yyyymmdd(today_ymd) != today_ymd:
         return None
-    if _official_lag_overdue(act, today_ymd) or _is_overnight(name or row.get("name"), row, cache_entry, code=code):
+    if (_official_lag_overdue(act, today_ymd, code=code or row.get("code"))
+            or _is_overnight(name or row.get("name"), row, cache_entry, code=code)):
         return None
     rate = strict_finite(row.get("est_rate"))
     return D(rate) if rate is not None else None
@@ -146,7 +152,7 @@ def _should_echo_yesterday(act, row, snapshot_is_today, today_dash, name=None, a
         or _day_mean_estimate_rate(row, today_ymd, act, name=name, code=code) is not None
     )
     # v1.9.19 慢披露闸:act.date 下一 A 股交易日仍早于今日 → 官净慢 ≥2 交易日(FOF T+2 类)。
-    lag_overdue = _official_lag_overdue(act, today_ymd)
+    lag_overdue = _official_lag_overdue(act, today_ymd, code=code or row.get("code"))
     return is_overnight or lag_overdue or not has_today_live
 
 
@@ -781,7 +787,9 @@ def _classify_pnl_confidence(row, snapshot_is_today, est_pnl, name=None):
         else row.get("fit_mae")
     )
     # v1.12.17 #13:只对主动管理型跨境基金判(US 区域同属跨境;指数基金不套主动风险)。
-    if regions.is_active_qdii(row.get("region"), name or row.get("name")) and (
+    if regions.index_approximation_risk(
+        row.get("region"), name or row.get("name"), row.get("est_source"), row.get("anchor_code"),
+    ) and (
         (_mae_for_risk or 0) > 0.5
         or (row.get("est_rate_band") or 0) > 0.8
     ):

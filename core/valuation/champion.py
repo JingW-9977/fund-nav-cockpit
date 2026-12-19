@@ -46,7 +46,7 @@ def empty_fund(lab: str) -> dict:
             "retired": {}, "tries": {}}
 
 
-def samples_from_records(records, *, before_ts: str) -> dict[str, list[Sample]]:
+def samples_from_records(records, *, before_ts: str, mutual_registrations=None) -> dict[str, list[Sample]]:
     """记账台记录 → ``{代码: [合格配对样本,按净值日升序]}``。
 
     只收评价日之前记下的配对(``ts < before_ts``)。按协议排除:诊断样本、标签被修订过的样本
@@ -60,6 +60,12 @@ def samples_from_records(records, *, before_ts: str) -> dict[str, list[Sample]]:
         if kind == "fund_pair":
             key = (body["code"], body["date"])
             baseline = body.get("baseline")
+            if mutual_registrations is not None:
+                from core.mutual_identity import is_mutual
+                if is_mutual(body["code"]):
+                    current = mutual_registrations.get(body["code"])
+                    if not current or not isinstance(baseline, dict) or baseline.get("mutual_registration") != current:
+                        continue
             value = _finite(baseline.get("diff_display")) if isinstance(baseline, dict) else None
             if body.get("status") != "eligible" or value is None:
                 pairs.pop(key, None)

@@ -192,6 +192,7 @@ def get_buy_fee(code: str, user: str = Depends(verify_session), store: UserStore
 def buy_position(code: str, payload: BuyPayload, request: Request, user: str = Depends(verify_session),
                  store: UserStore = Depends(current_user_store), _: None = Depends(verify_csrf)):
     # v1.8.5:amount 进审计(pending 买入模式 shares/nav 为 None,金额是该笔唯一可追溯入参)。
+    payload = payload.for_fund(code)
     details = {"code": code, "shares": payload.shares, "nav": payload.nav, "amount": payload.amount}
     try:
         result = buy_fund_entry(code, payload, store=store, request_key=_request_key(request),
@@ -213,6 +214,7 @@ def buy_position(code: str, payload: BuyPayload, request: Request, user: str = D
 @router.post("/api/funds/{code}/sell")
 def sell_position(code: str, payload: SellPayload, request: Request, user: str = Depends(verify_session),
                   store: UserStore = Depends(current_user_store), _: None = Depends(verify_csrf)):
+    payload = payload.for_fund(code)
     details = {"code": code, "shares": payload.shares, "percent": payload.percent, "all": payload.all, "nav": payload.nav}
     try:
         result = sell_fund_entry(code, payload, store=store, request_key=_request_key(request),

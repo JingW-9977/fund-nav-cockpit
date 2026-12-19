@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from core.candidate_lab import contract, models
+from core.candidate_lab import contract, models, universe
 from core.mutual_identity import actual_of, is_mutual
 from core.valuation import champion_model, official_sanity, official_window
 
@@ -42,8 +42,12 @@ def iso_day(value) -> str:
 
 def _entries(cache):
     for code, entry in (cache or {}).items():
-        if not is_mutual(code) and not str(code).startswith("_") and isinstance(entry, dict):
-            yield str(code), entry
+        if str(code).startswith("_") or not isinstance(entry, dict):
+            continue
+        if is_mutual(code):
+            if not universe.mutual_ready(code, entry) or not official_window.daily_conclusions(actual_of(entry, code)):
+                continue
+        yield str(code), entry
 
 
 def paired_labels(cache: dict) -> dict:
@@ -51,6 +55,7 @@ def paired_labels(cache: dict) -> dict:
     out = {}
     for code, entry in _entries(cache):
         per, conflicts = {}, set()
+        facts = official_window.daily_conclusions(actual_of(entry, code)) if is_mutual(code) else None
         history = entry.get("error_history")
         for row in history if isinstance(history, list) else ():
             if not isinstance(row, dict):
@@ -58,6 +63,10 @@ def paired_labels(cache: dict) -> dict:
             day, rate = iso_day(row.get("date")), models.finite(row.get("official"))
             if not day or rate is None or day in conflicts:
                 continue
+            if facts is not None:
+                verified = (facts.get(day.replace("-", "")) or {}).get("rate")
+                if verified is None or abs(verified - rate) > _EQ_TOL:
+                    continue  # 存疑日继续等主链重核，旧标签不得抢先封口
             if day in per and abs(per[day] - rate) > _EQ_TOL:
                 per.pop(day)
                 conflicts.add(day)
@@ -86,7 +95,13 @@ def latest_official(cache: dict) -> dict:
             if isinstance(row, dict) and isinstance(row.get("date"), str)
             and row.get("rule") in (official_sanity.RULE_NAV_INCONSISTENT,)
         }
+        facts = official_window.daily_conclusions(actual) if is_mutual(code) else None
         for compact, rate in official_window.window_from_actual(actual).items():
+            if facts is not None:
+                detail = actual["mutual_days"].get(iso_day(compact))
+                if isinstance(detail, dict) and detail.get("state") == "boundary":
+                    continue  # 最早日因前值滚出窗口而不能重算，不代表已配过的标签被撤回
+                rate = (facts.get(compact) or {}).get("rate")
             if compact == latest:
                 if official_sanity.check_label(actual, compact, rate) in official_sanity.PROVABLY_INVALID:
                     rate = None
@@ -144,7 +159,7 @@ def baselines(cache: dict) -> dict:
                 per.pop(day)
                 dropped.add(day)
                 continue
-            per[day] = _baseline_row(row)
+            per[day] = {**_baseline_row(row), **universe.registration(code, entry)}
         if per:
             out[code] = per
     return out
@@ -172,6 +187,14 @@ def observe(latest: dict, nav_history: dict, codes, observed: dict) -> tuple[lis
     rows = []
     for code in sorted(set(codes) & set(latest)):
         series = updated.setdefault(code, {})
+        if is_mutual(code) and latest[code]:
+            # 只对已观察过且落在当前窗口内部的撤回日期作废，窗口外保持原样。
+            days = latest[code]
+            first, last = min(days), max(days)
+            for missing in sorted(set(series).difference(days)):
+                if first < missing < last:
+                    series.pop(missing)
+                    rows.append([code, missing, None, LABEL_WINDOW, (observed.get((code, missing)) or (None,))[0]])
         for day in sorted(latest[code]):
             rate, source = latest[code][day]
             last = observed.get((code, day))
@@ -227,6 +250,10 @@ def build_pair(prediction: dict, *, official: float, label_source: str, current,
     base = None
     if isinstance(baseline, dict) and models.finite(baseline.get("diff_display")) is not None:
         base = dict(baseline)
+        if is_mutual(body["code"]):
+            registration = (body.get("facts") or {}).get("mutual_registration")
+            if not registration or registration != base.get("mutual_registration"):
+                reasons.append("mutual_registration_changed")
     else:
         reasons.append("no_baseline")
     if not first_seen:

@@ -163,6 +163,7 @@ def test_decimal_field_inventory():
         "FundUpdatePayload.shares", "FundUpdatePayload.cost", "FundUpdatePayload.total_cost",
         "BuyPayload.shares", "BuyPayload.nav", "BuyPayload.amount", "BuyPayload.fee_rate",
         "SellPayload.shares", "SellPayload.percent", "SellPayload.nav", "SellPayload.redeem_fee_rate",
+        "MutualRedeemTier.rate",
     }
 
 

@@ -134,8 +134,6 @@ def _unsettled_buy_starts(funds: FundViews) -> dict[str, date]:
     仍读不出按最早日期处理：宁可多标待确认，不让日子带着缺口固化。"""
     starts: dict[str, date] = {}
     for fund in funds or ():
-        if is_mutual(fund.get("code")):
-            continue
         # 整批延迟的定投可能尚无任何持仓。在全部基金上取最早待核日，
         # 与在途申购走同一条「次日起未完整」路径，并让它参加缓存指纹。
         if "cost_review" in fund:
@@ -162,6 +160,8 @@ def ledger_fingerprint(funds: FundViews, unsettled_buys: Mapping[str, date] | No
     ]
     facts: dict = {"algorithm": ALGORITHM_VERSION, "rows": rows,
                    "closure_modes": {row["code"]: single_us_market_mode(row["code"]) for row in rows}}
+    if any(is_mutual(row["code"]) for row in rows):
+        facts["mutual_history"] = "verified_dividend_v1"
     if unsettled_buys:
         facts["unsettled_buys"] = {code: day.isoformat() for code, day in sorted(unsettled_buys.items())}
     payload = json.dumps(
@@ -346,9 +346,6 @@ def compute_monthly_earnings(store, funds: FundViews, fingerprint: str, *,
 
     `unsettled_buys` 与 `fingerprint` 须出自同一次 `earnings_snapshot`。"""
     today = today_bjt()
-    # 指纹仍覆盖完整资金视图，防止计算期间范围发生变化。仅过滤参与取数与计算的集合。
-    excluded_count = sum(is_mutual(fund.get("code")) for fund in funds)
-    funds = [fund for fund in funds if not is_mutual(fund.get("code"))]
     start = _holding_start(funds)
     stale_codes: list[str] = []
     nav_by_code: dict[str, OfficialNavSeries] = {}
@@ -377,7 +374,7 @@ def compute_monthly_earnings(store, funds: FundViews, fingerprint: str, *,
     ledger = _freeze_days(store, raw, fingerprint, ledger)
     computed_at = time.time()
     payload = _project(raw, funds, stale_codes=stale, ledger=ledger, computed_at=computed_at)
-    payload["nav_only_excluded_count"] = excluded_count
+    payload["nav_only_excluded_count"] = 0
     excluded = set(raw["unavailable_codes"]) | stale
     gap_codes = frozenset(
         code

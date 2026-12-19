@@ -187,6 +187,20 @@ def _load_samples(data_dir: Path, before_ts: str, stack: ExitStack | None):
 
     ``stack`` 不为空时逐个拿实例的任务锁再读(与采样、每晚任务互斥);试运行不拿锁、不建任何文件。
     """
+    from core.candidate_lab import universe
+    from core.mutual_identity import is_mutual
+    from core.quant_cache_store import read_cache_at
+
+    # 不在不同锚、对冲方式或上一次登记的误差上做晋升判断。
+    registrations = {}
+    codes = [code for code in universe.fund_names(data_dir) if is_mutual(code)]
+    if codes:
+        for root in (data_dir / "quant_cache", data_dir / "quant_engine_cache.json"):
+            if root.exists():
+                cache = read_cache_at(root, codes)
+                registrations = {code: universe.registration(code, cache.get(code)).get("mutual_registration")
+                                 for code in codes}
+                break
     samples_by_lab, info = {}, {}
     for lab in registry.LAB_NAMES:
         store = _lab_store(data_dir, lab)
@@ -197,7 +211,8 @@ def _load_samples(data_dir: Path, before_ts: str, stack: ExitStack | None):
         ledger = store.ledger()
         head = ledger.verify()
         samples = champion.samples_from_records(
-            ledger.iter_records(kinds=("fund_pair", "pair_revision")), before_ts=before_ts)
+            ledger.iter_records(kinds=("fund_pair", "pair_revision")), before_ts=before_ts,
+            mutual_registrations=registrations)
         samples_by_lab[lab] = samples
         info[lab] = {"funds": len(samples), "samples": sum(len(rows) for rows in samples.values()),
                      "head_seq": head["seq"], "head_hash": head["hash"]}

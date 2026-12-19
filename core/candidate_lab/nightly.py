@@ -5,6 +5,7 @@ from collections import OrderedDict
 from datetime import date, timedelta
 
 from core import trading_calendar
+from core.mutual_identity import is_mutual
 from core.candidate_lab import capture, contract, factors, pairing, training, universe
 
 RECENT_BATCHES = 30
@@ -218,6 +219,10 @@ def plan(state: LedgerState, *, paired: dict, latest: dict, baselines: dict, new
     for key in sorted(state.paired_official):
         code, day = key
         current = (latest.get(code) or {}).get(day)
+        if current is None and is_mutual(code):
+            observations = latest.get(code) or {}
+            if observations and min(observations) < day < max(observations):
+                current = (None, pairing.LABEL_WINDOW)
         if current is None:
             continue                                            # 此刻没有这一天的观察,无从比较
         old, new = state.paired_official[key], current[0]
@@ -245,7 +250,7 @@ def train(profiles: dict, nav_history: dict, factor_history: dict, previous) -> 
     funds, rejected, cutoff = {}, {}, ""
     for code in sorted(profiles):
         prof = profiles[code]
-        nav = nav_history.get(code) or {}
+        nav = universe.training_nav(prof, nav_history.get(code) or {})
         if nav:
             cutoff = max(cutoff, max(nav))
         prior = training.tracking_prior(prof["name"])

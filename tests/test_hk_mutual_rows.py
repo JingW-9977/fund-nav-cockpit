@@ -113,6 +113,21 @@ def test_valuation_row_marks_active_mutual_share():
     assert projected[0]["active_qdii"] is True
 
 
+@pytest.mark.parametrize("source", ["均值", "记账台·固收"])
+def test_mutual_fixed_income_has_no_index_risk_warning(source):
+    act = actual([("2025-01-06", "0.0100")])
+    cache = cache_for(act)
+    cache[CNY]["strategy"] = {"algo_id": "BOND", "anchor": "mutual_mean", "anchor_source": "manual",
+                              "mutual_alignment": "joint"}
+    row = {"code": CNY, "name": "示例环球债券分派", "effective_date": "20250108", "est_rate": 0.5,
+           "est_nav": 1.2, "est_source": source, "region": "MRF", "actual": act,
+           "fit_mae": 0.6, "error_history_n": 30}
+    funds = [{"code": CNY, "name": row["name"], "shares": "0", "cost": "0"}]
+    projected, *_ = api_service.project_valuation({"results": [row]}, cache, funds)
+    assert projected[0]["daily_ready"] and not projected[0]["active_qdii"]
+    assert "指数近似" not in daily_pnl_service._classify_pnl_confidence(row, True, 1.0)[1]
+
+
 def test_mutual_share_without_estimate_is_not_flagged_as_index_approximation():
     act = actual([("2025-01-06", "0.0100")])
     row = {"code": CNY, "name": "示例环球股票人民币对冲分派", "effective_date": "20250108", "est_rate": 0.3411,

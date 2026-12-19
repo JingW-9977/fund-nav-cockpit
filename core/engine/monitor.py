@@ -69,7 +69,7 @@ from core.money import (
     stored_decimal, subscription_shares, usable_decimal,
 )
 from core.pending_projection import BUY_ORIGIN_DCA_PREDICTION, buy_origin
-from core import cost_order, dca_records
+from core import cost_order, dca_records, mutual_trades
 from core.safe_num import finite_mean, safe_finite, strict_finite
 # now_bjt 取别名:本模块多处函数内已有同名**局部变量**(_anchor_traded_today /
 # _is_overnight_carry_window / _compute_market_times 的钟快照),直接同名导入会被遮蔽。
@@ -79,7 +79,7 @@ from core.timeutil import parse_ymd, today_bjt
 from core.valuation import anchor_adapt
 from core.valuation import product_names
 from core.valuation import anchor_iopv
-from core.valuation import candidates
+from core.valuation import candidates, mutual_sessions
 from core.valuation import convertible_mix
 from core.valuation import domestic_candidates
 from core.valuation import ensemble
@@ -212,7 +212,7 @@ _ANCHOR_DERIVED_FIELDS = (
 #  - intraday_carry:当日海外估值冻结快照,estimate_one 傍晚 replay,不清则换 anchor 当天「像没换」(codex P2 轮1)
 # v1.12.7 起不再迁移旧单槽 last_est,残留键原样忽略(既不迁回 pending_estimates,也不参与此处判据)。
 #  - label_voided:互认份额因官方标签被推翻而暂时移出误差表的样本，换锚后不能再放回新锚的表(普通基金不会有这个键)
-_ANCHOR_DERIVED_UNREGISTERED = ("intraday_carry", evaluation.LABEL_VOIDED_KEY)
+_ANCHOR_DERIVED_UNREGISTERED = ("intraday_carry", evaluation.LABEL_VOIDED_KEY, mutual_sessions.QUOTES_KEY)
 # 「有没有旧锚估值累积」的**触发判据**:只认上面两组(误差表 / pending / 当日快照)。
 # ★ 故意**不含 actual / deviation**:`actual` 是官方已公布净值 —— 锚无关的事实,一条
 # 「只有 actual、还没 strategy」的 entry 是完全正常的状态(净值先抓到、策略还没推出来)。
@@ -1264,6 +1264,20 @@ class LiveMonitorEngine:
         **不得**把这份净值记在 sell_date 名下。exact_navs 的值为 `(净值日, dwjz)`;裸净值(调用方保证
         是 sell_date 当天的)按当天处理。
         """
+        if hk_mutual.is_mutual(code):
+            # 互认在途只用精确对应日的同份额历史净值。主流程、影子共用，不按下一日顺延。
+            if not hk_mutual.verified_actual(code, act):
+                return None
+            exact = (exact_navs or {}).get((code, sell_date))
+            if not isinstance(exact, tuple) or len(exact) != 2 or exact[0] != sell_date:
+                return None
+            nav = _stored(exact[1], "nav", "互认成交净值")
+            if nav_date == sell_date and D(act.get("nav")) != nav:
+                return None
+            base = parse_ymd(act.get("base_date"))
+            if base and base.strftime("%Y%m%d") == sell_date and D(act.get("base_nav")) != nav:
+                return None
+            return nav, sell_date
         if nav_date == sell_date:
             return D(act["nav"]), sell_date
         # R26-P1#3:base_date 同走真日历,解析不出按"无匹配"(继续走 exact_navs/None)
@@ -1290,8 +1304,7 @@ class LiveMonitorEngine:
         # 先扫出 gap 情形需要精确取价的 (code, sd_digits, sd_dash) 去重列表(纯判断、不抓网络)
         need = {}  # (code, sd) -> 规范 YYYY-MM-DD,去重
         for item in fund_list:
-            if hk_mutual.is_mutual(item.get("code")) or cost_order.review_invalid(item):
-                # 互认份额只读单价。旧在途与待核对记录原样保留，不消耗重试次数。
+            if cost_order.review_invalid(item):
                 continue
             # v1.9.23 R5 codex R3:pending 容器在磁盘上可以是任意 JSON 类型(行级 sanitizer
             #   只管到 dict + code/name,管不到子容器)。旧写法 `item.get("pending_sells") or [...]`
@@ -1342,7 +1355,11 @@ class LiveMonitorEngine:
                     if _sd is None:
                         continue          # R26:非法 pending 日期不预取(结算侧同判拒)
                     sd = _sd.strftime("%Y%m%d")
-                    if settle_wait_reason(today_settle, sd, nav_date) or sd in (nav_date, base_date):
+                    if settle_wait_reason(today_settle, sd, nav_date):
+                        continue
+                    if not mutual_trades.can_settle(code, pe):
+                        continue
+                    if not hk_mutual.is_mutual(code) and sd in (nav_date, base_date):
                         continue
                     # get_ljjz_at_date 的 30 天 fallback 明确按 %Y-%m-%d 解析；
                     # legacy YYYYMMDD / 带空白日期虽通过 parse_ymd，原样下传会让
@@ -1408,8 +1425,7 @@ class LiveMonitorEngine:
         dirty = False
         today_settle = re.sub(r"\D", "", str(today_bjt()))[:8]
         for item in fund_list:
-            if hk_mutual.is_mutual(item.get("code")) or cost_order.review_invalid(item):
-                # 互认份额只读单价。旧在途与待核对记录原样保留，不消耗重试次数。
+            if cost_order.review_invalid(item):
                 continue
             # ☠ v1.9.23 R5 codex R3(本轮唯一**数据损坏**风险,不只是 500):
             #   pending 容器在磁盘上可以是任意 JSON 类型。旧写法 `item.get("pending_sells", [])`
@@ -1428,7 +1444,8 @@ class LiveMonitorEngine:
             # legacy 单值仍按原口径判 truthy(**不**换 legacy_pending_sell_row):非 dict 的
             # legacy 值迁进队列后会被下面「条目非 dict」分支带 original_type/raw 归档,那是
             # v0.5.54 起既定的**可见**处置;只认 dict 会让它永远静默留在盘上、没人看得见。
-            legacy = item.get("pending_sell")
+            # 旧互认在途没有身份和费率依据，既不转换为新格式也不消耗重试次数。
+            legacy = None if hk_mutual.is_mutual(item.get("code")) else item.get("pending_sell")
             if not pending_list and not legacy:
                 continue
             # 结算路径会向 failed_pending / history 追加。这两个容器非 list 时 `.append` 抛
@@ -1473,6 +1490,9 @@ class LiveMonitorEngine:
             remaining = []
             any_clear = False
             for ps in pending_list:
+                if not mutual_trades.can_settle(code, ps):
+                    remaining.append(ps)
+                    continue
                 # v0.5.54:非 dict 条目(磁盘脏数据 / 跨版本写错)在原版 except 分支里
                 # ps["retry_count"] = ... 会再抛 TypeError,把整只基金的结算搞崩。
                 # 这里前置归档,带 original_type / raw 信息便于在 funds.json 里定位。
@@ -1517,7 +1537,8 @@ class LiveMonitorEngine:
                                        else f"{nav_day[:4]}-{nav_day[4:6]}-{nav_day[6:]}")
 
 
-                    sell_nav = _contract(sell_nav, "nav", "结算净值")
+                    if not hk_mutual.is_mutual(code):  # 互认精确官净在 _resolve_settle_nav 已严格核验并保留原精度
+                        sell_nav = _contract(sell_nav, "nav", "结算净值")
                     # (v0.5.54 严格解析 → R22 业务域 → R24 收编 core 契约)
                     # ★ R24-P1#2:金额全部走 core 单一契约(_contract)—— 上下界/量化
                     # 非零与 schema、CRUD、health 同一张表(sell_shares=1e16 越过
@@ -1561,6 +1582,13 @@ class LiveMonitorEngine:
                     # (ValueError 子类)进下面的 retry / 归档,且必须早于 any_clear、消息与落账。
                     history_row = {"type": "sell", "date": trade_date_dash, "shares": sell_shares_d,
                                    "nav": sell_nav, "pnl": pnl, "fee_rate": fee_rate}
+                    if hk_mutual.is_mutual(code):
+                        history_row.update(mutual_hk=ps["mutual_hk"], allocated_cost=allocated_cost)
+                        if "mutual_fee_schedule" in ps:
+                            history_row["mutual_fee_schedule"] = ps["mutual_fee_schedule"]
+                        if "allocated_dividend" in ps:
+                            history_row.update(allocated_dividend=_stored(ps["allocated_dividend"], "cash_dividend", "已分摊分红"),
+                                               allocated_dividend_date=ps.get("allocated_dividend_date"))
                     if cost_order.sequence(ps):
                         history_row["cost_seq"] = ps["cost_seq"]
                     if trade_date_dash != sell_date_dash:
@@ -1708,8 +1736,7 @@ class LiveMonitorEngine:
         dirty = False
         today_settle = re.sub(r"\D", "", str(today_bjt()))[:8]
         for item in fund_list:
-            if hk_mutual.is_mutual(item.get("code")) or cost_order.review_invalid(item):
-                # 互认份额只读单价。旧在途与待核对记录原样保留，不消耗重试次数。
+            if cost_order.review_invalid(item):
                 continue
             # ☠ 同 _settle_pending_sells 的 fail-closed 口径(见那里的长注释):容器非 list
             #   一律跳过该基金结算、原样保留字段、不归档其内容。
@@ -1751,6 +1778,9 @@ class LiveMonitorEngine:
             excluded, exclusions_valid = dca_records.excluded_days(item)
             landing = self._buy_landing_days(pending_list, act, nav_date, code, exact_navs, today_settle)
             for pb in pending_list:
+                if not mutual_trades.can_settle(code, pb):
+                    remaining.append(pb)
+                    continue
                 if not isinstance(pb, dict):
                     archived.append({
                         "original_type": type(pb).__name__,
@@ -1820,7 +1850,8 @@ class LiveMonitorEngine:
                     buy_amount = _stored(pb["buy_amount"], "amount", "buy_amount")
                     # R25-P1#1:结算价走完整 nav 契约(同 sell 侧;nav=0.00001 此前
                     # 量化成 0.0000 落 history 且份额虚增 1000 万)。用量化后值计算。
-                    settle_nav = _contract(settle_nav, "nav", "结算净值")
+                    if not hk_mutual.is_mutual(code):
+                        settle_nav = _contract(settle_nav, "nav", "结算净值")
 
 
                     _fee, _net, buy_shares = subscription_shares(
@@ -1875,7 +1906,8 @@ class LiveMonitorEngine:
                          **({"applied_date": buy_date_dash} if trade_date_dash != buy_date_dash else {}),
                          # v1.15.3(Review R1):定投预判结算时记下实际扣款总额(撤销时按它精确减回成本),
                          # 在途时已做的「核对无误」标记随之带进流水,不因结算丢失。
-                         **({"amount": buy_amount} if history_src == BUY_ORIGIN_DCA_PREDICTION else {}),
+                         **({"amount": buy_amount} if history_src == BUY_ORIGIN_DCA_PREDICTION or hk_mutual.is_mutual(code) else {}),
+                         **({"mutual_hk": pb["mutual_hk"]} if hk_mutual.is_mutual(code) else {}),
                          **({dca_records.CHECKED_KEY: pb[dca_records.CHECKED_KEY]}
                             if isinstance(pb.get(dca_records.CHECKED_KEY), str) and pb[dca_records.CHECKED_KEY]
                             else {})},
@@ -2120,6 +2152,14 @@ class LiveMonitorEngine:
         bond_avg = {}
         if not bond_codes:
             return bond_avg
+        # 互认均值每轮从本次官净证据重算，避免二次取数或复用更正前的均值。
+        for code in bond_codes:
+            if hk_mutual.is_mutual(code):
+                act = hk_mutual.verified_actual(code, cache.get(code, {}).get("actual"))
+                value = mutual_sessions.latest_mean(act)
+                if value is not None:
+                    bond_avg[code] = value
+        bond_codes = [code for code in bond_codes if not hk_mutual.is_mutual(code)]
         cached_codes = {code for code in bond_codes if cache.get(code, {}).get("bond_avg_rate") is not None}
         for code in cached_codes:
             # 推导式已按 `is not None` 过滤,这里直接下标取值 —— 旧写法的 `.get(..., 0.0)`
@@ -2504,12 +2544,18 @@ class LiveMonitorEngine:
         if not self._has_explicit_anchor(override):
             return None, False                    # 没有登记（或登记表读不出）：保持现状
         anchor = override["anchor"]
+        if override.get("mutual_alignment") == mutual_sessions.JOINT and "fx_hedge" not in override:
+            if anchor == mutual_sessions.MEAN or _core_config.is_domestic_qt(anchor):
+                return {
+                    "anchor": anchor, "anchor_source": "manual", "mutual_alignment": mutual_sessions.JOINT,
+                    "algo_id": "BOND" if anchor == mutual_sessions.MEAN else "INDEX",
+                    "desc": "近五期已核实涨幅均值" if anchor == mutual_sessions.MEAN else self._pick_desc(None, anchor),
+                }, True
         if not self._is_valid_anchor(anchor):
             logger.warning("互认基金 %s 登记的参照指数 %s 不在行情池,保持现状", code, anchor)
             return None, False
         if anchor not in _ANCHOR_CURRENCY:
-            # 境内指数在香港放假、内地开市那天照常有行情，会估到一个不会有净值的日子，暂不支持。
-            logger.warning("互认基金 %s 登记的参照指数 %s 不是美股或港股指数,暂不支持,保持现状", code, anchor)
+            logger.warning("互认基金 %s 参照 %s 未证明对应互认交易日,保持现状", code, anchor)
             return None, False
         strategy = {"algo_id": "INDEX", "anchor": anchor,
                     "desc": self._pick_desc(override.get("desc"), anchor), "anchor_source": "manual"}
@@ -2541,6 +2587,12 @@ class LiveMonitorEngine:
         target, decided = self._mutual_strategy(code, override, existing)
         if not decided:
             return
+        if target and isinstance(override, dict):
+            family = override.get("family")
+            if family in (("fixed_income",) if target["algo_id"] == "BOND" else ("tracking", "combination")):
+                target["mutual_family"] = family
+            else:
+                target.pop("mutual_family", None)
         if target is None:
             if existing is not None:
                 # 官方净值与参照指数无关：清旧累积后原样放回，本轮照常出行。
@@ -2551,10 +2603,16 @@ class LiveMonitorEngine:
                 logger.info("互认基金 %s 的参照指数登记已撤销,已摘除策略并清旧误差累积", code)
             return
         if (isinstance(existing, dict) and existing.get("anchor") == target["anchor"]
-                and existing.get("algo_id") == "INDEX"
-                and existing.get("fx_hedged") == target.get("fx_hedged")):
+                and existing.get("algo_id") == target["algo_id"]
+                and existing.get("mutual_alignment") == target.get("mutual_alignment")
+                and existing.get("fx_hedged") is target.get("fx_hedged")
+                and hk_mutual.strategy_ready({**existing, "anchor_source": "manual"})):
             if existing.get("anchor_source") != "manual":
                 existing["anchor_source"] = "manual"
+            if "mutual_family" in target:
+                existing["mutual_family"] = target["mutual_family"]
+            else:
+                existing.pop("mutual_family", None)
             self._heal_anchor_desc(existing, code, (override or {}).get("desc"))
             return
         if existing is None:
@@ -3832,6 +3890,20 @@ class LiveMonitorEngine:
         """
 
 
+        result = self._single_market_inputs(strat, prices, fx_rates, is_overseas, nav_date, code=code, entry=entry)
+        anchor = strat.get("anchor")
+        if (hk_mutual.is_mutual(code) and hk_mutual.strategy_ready(strat)
+                and (regions.is_real_hk_anchor(anchor) or _core_config.is_domestic_qt(anchor))):
+            rate, fx, pair, mode = result
+            rate, fx = mutual_sessions.daytime_rate(entry, strat, prices.get(anchor), rate, fx, _now_bjt(),
+                                                    valuation_day=today_bjt())
+            if rate is None:
+                return None, 0.0, None, None
+            return rate, fx, pair, mode
+        return result
+
+    def _single_market_inputs(self, strat, prices, fx_rates, is_overseas, nav_date, *, code=None, entry=None):
+        """单场原始估值。互认白天市场的跨假日合并在上层统一进行。"""
         fit_rate = self._calc_fit_rate(strat, nav_date, prices)
         if fit_rate is not None:
             fit_rate = safe_finite(fit_rate)
@@ -4608,6 +4680,12 @@ class LiveMonitorEngine:
         `overseas_sessions.hk_multi_session_gate`。CN 上市港股 ETF 代理锚不受影响。"""
         # v1.15.3(11-10 审查 P2):学习闸管的是全体账户共享的误差样本,身份按权威产品名判,
         # 不跟着某个账户改过的展示名走(没有正式资料时退回展示名,与旧行为相同)。
+        if hk_mutual.is_mutual(code):
+            market = ("hk" if regions.is_real_hk_anchor(anchor) else
+                      "cn" if _core_config.is_domestic_qt(anchor) or anchor == mutual_sessions.MEAN else None)
+            if market:
+                reason = mutual_sessions.learning_gate(target_nav_date, market)
+                return (reason,) if reason else ()
         identity = overnight_identity.classify(product_names.identity_name(code, name), anchor, code)
         if identity == overnight_identity.DAYTIME:
             if regions.is_real_hk_anchor(anchor):
@@ -5527,6 +5605,13 @@ class LiveMonitorEngine:
         holding_amp_provenance = {}
 
         is_overseas = self._detect_overseas({"name": name, "code": code}, strat, is_overseas_keys)
+        if mutual and strat.get("mutual_alignment") == mutual_sessions.JOINT:
+            is_overseas = False
+            if strat.get("algo_id") == "BOND":
+                today = today_bjt()
+                max_price_date = today.strftime("%Y%m%d")
+                if regions.is_mutual_dealing_day(today) is not True:
+                    bond_avg = {}
         est_rate, est_source, published_date = self._resolve_official_rate(act, nav_date, is_overseas, max_price_date)
 
 
@@ -5934,6 +6019,8 @@ class LiveMonitorEngine:
                         slot=(_champion_slots.get(_champion_target)
                               if isinstance(_champion_slots, dict) else None),
                         policy_version=_DISPLAY_POLICY_VERSION, batches=self._cycle_frozen_batches,
+                        **({"mutual_strategy": {**strat, "started": str(entry.get("strategy_ts", ""))}}
+                           if mutual else {}),
                     )
                     self._note_champion_state(code, _champion_reason, active=_champion_rate is not None)
                     if champion_display.ledger_unreadable(_champion_reason):

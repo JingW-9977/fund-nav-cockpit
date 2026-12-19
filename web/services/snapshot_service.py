@@ -8,7 +8,7 @@ from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from pathlib import Path
 from threading import Lock
 
-from core import funds_schema, hk_mutual
+from core import funds_schema, hk_mutual, mutual_history
 from core.config import private_opener
 from core.funds_schema import FundViews
 from core.money import holding_total_cost, strict_decimal, usable_decimal
@@ -17,7 +17,7 @@ from core.safe_num import safe_finite
 from core.timeutil import parse_ymd, today_bjt, ymd_sort_key
 from web.fund_sanitizer import (
     FIELD_FAILED_PENDING, FIELD_FAILED_PENDING_BUYS, FIELD_PENDING_BUYS, FIELD_PENDING_SELLS,
-    legacy_pending_sell_row, rows_of,
+    history_rows, legacy_pending_sell_row, rows_of,
 )
 
 _SNAP_LOCK = Lock()
@@ -167,6 +167,8 @@ def _funds_fingerprint(fund_list, evidence=None) -> frozenset:
         # container_entries 原样透出条目 + 容器合法性 —— repr 二元组保真捕捉任何
         # 变化(含容器从 list 变垃圾、非 dict 条目增删),且走真源入口不另造判据
         entries, ok = container_entries(f, "history")
+        if hk_mutual.is_mutual(f.get("code")):
+            return repr((entries, ok, list(_iter_pending_sells(f)), list(_iter_pending_buys(f)), f.get("cost_review")))
         return repr((entries, ok)) if (entries or not ok) else ""
 
     # v1.16.0:by_market 分桶还取决于正式资料里的官方市场证据(resolve_market_group 带基金代码裁决)。
@@ -244,6 +246,13 @@ def _inherit_persisted_earnings_fact(previous: dict, replacement: dict) -> dict:
     return merged
 
 
+def _snapshot_funds(store):
+    # 已清仓的互认份额仍可能持有于要补的日期；纯自选不参与。
+    return [f for f in _load_funds_for(store) if _to_float(f.get("shares")) > 0
+            or (hk_mutual.is_mutual(f.get("code"))
+                and (history_rows(f) or any(_iter_pending_sells(f))))]
+
+
 def _repair_nav_only(held, stale):
     """先核对互认单价，再决定哪些日期值得抓取普通基金完整历史。"""
     from core.data import FETCHER
@@ -259,11 +268,20 @@ def _repair_nav_only(held, stale):
         if not needed:
             continue
         if (not created or holding_total_cost(fund)[0] is None
-                or usable_decimal(fund.get("shares"), positive=True) is None):
+                or usable_decimal(fund.get("shares"), lo=Decimal(0)) is None):
             eligible.difference_update(needed)
+            continue
+        from core.portfolio_returns import build_share_timeline
+        timeline = build_share_timeline(fund)
+        needed = {d for d in needed if timeline.shares_at(parse_ymd(d)) > 0}
+        if not needed:
             continue
         prices = hk_mutual.snapshot_prices(FETCHER.mutual_session, code.strip(), max(needed))
         days = sorted(prices)
+        if len(days) >= 3:
+            # 在账户锁外准备补算所需的分红证据，区间内缺证仍只能补回市值。
+            mutual_history.records(FETCHER.mutual_session, code, start=min(needed),
+                                   expected_date=days[-1], expected_nav=prices[days[-1]])
         # 和普通份额一样在历史区间内找不晚于目标日的官净。不向尚未覆盖的未来外推。
         covered = {}
         for day in needed:
@@ -299,7 +317,7 @@ def _maybe_repair_stale_partials(store, scope: str, today: str) -> None:
                         and day < today})
         if not stale:
             return
-        held = [f for f in _load_funds_for(store) if _to_float(f.get("shares")) > 0]
+        held = _snapshot_funds(store)
         if not held:
             return
         # 持仓已移除或建仓日晚于残缺点时，重建覆盖数可能永远达不到原要求。
@@ -329,7 +347,7 @@ def _maybe_repair_stale_partials(store, scope: str, today: str) -> None:
             # ★ R22-P1#4:应用前在锁内复核持仓 —— 网络抓取窗口里 CRUD 可能已改
             # funds,旧 held 反推出的点会以过时持仓覆盖 partial。指纹不一致就放弃
             # 本次应用(标记已置,明日按新持仓重建)。锁序同 record:SNAP → funds。
-            held_now = [f for f in _load_funds_for(store) if _to_float(f.get("shares")) > 0]
+            held_now = _snapshot_funds(store)
             if _funds_fingerprint(held_now) != _funds_fingerprint(held):
                 logger.warning("partial 快照修复:重建期间持仓已变化,放弃本次应用(明日再试)")
                 return
@@ -841,6 +859,61 @@ def _has_share_conversion(records) -> bool:
     return False
 
 
+def _mutual_ledger_at(fund, day, timeline, cash_days):
+    """按当日收盘后余额回算。只恢复有明确凭据的成本、份额和实收现金，不猜到账。"""
+    from core.portfolio_returns import PRECISION_UNAVAILABLE
+    from web.fund_ops import CASH_DIVIDEND_INVALID, recorded_cash_dividend
+
+    point = parse_ymd(day)
+    if (point is None or timeline.precision == PRECISION_UNAVAILABLE or timeline.residual_shares is not None
+            or fund.get("cost_review")):
+        return None
+    shares = timeline.shares_at(point)
+    cost, _ = holding_total_cost(fund)
+    if shares <= 0 or cost is None:
+        return None
+    for buy in _iter_pending_buys(fund):
+        on = parse_ymd(buy.get("buy_date"))
+        if on is None or on <= point:
+            return None  # 到期的在途申购尚无份额，不能补成完整快照
+    recorded = recorded_cash_dividend(fund)
+    cash_valid = recorded is not CASH_DIVIDEND_INVALID
+    amount = recorded.amount if cash_valid and recorded else Decimal(0)
+    as_of = recorded.as_of if cash_valid and recorded else None
+    trades = [(entry, entry.get("date"), entry.get("type")) for entry in history_rows(fund)]
+    trades.extend((entry, entry.get("sell_date"), "sell") for entry in _iter_pending_sells(fund))
+    for entry, raw_day, kind in trades:
+        on = parse_ymd(raw_day)
+        if not on or kind not in ("buy", "sell"):
+            return None
+        if on <= point:
+            continue
+        # 卖出在入队时已扣份额和成本，结算后同一事实只在 history 中出现。
+        delta = usable_decimal(entry.get("amount" if kind == "buy" else "allocated_cost"), lo=Decimal(0))
+        if delta is None:
+            return None
+        cost += delta if kind == "sell" else -delta
+        if kind == "sell" and "allocated_dividend" in entry:
+            paid = usable_decimal(entry.get("allocated_dividend"), lo=Decimal(0))
+            paid_through = parse_ymd(entry.get("allocated_dividend_date"))
+            if paid is None or not paid_through or (as_of and paid_through.isoformat() != as_of):
+                cash_valid = False
+            else:
+                as_of = paid_through.isoformat()
+                amount += paid
+    if cost <= 0:
+        return None
+    created = parse_ymd(fund.get("created"))
+    since = as_of or (created.isoformat() if created else None)
+    if not cash_valid or not since or day < since:
+        return shares, cost, None
+    if day != since:
+        if (day not in cash_days or since not in cash_days
+                or any(v != 0 for d, v in cash_days.items() if since < d <= day)):
+            return shares, cost, None
+    return shares, cost, amount
+
+
 def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) -> list:
     """组合走势重建（含分红修正）：
 
@@ -865,8 +938,8 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
     截至日之前收到多少无从还原，该基金当日跳过(点保持残缺、不被修复);字段坏则整段跳过。截至日后按官方
     记录加回的分红与分红修正基金一样不在回补里体现(既有近似)。
 
-    互认基金同样按当前持仓回算资产。只用已核验的单位净值补市值、市场桶和资产成本；
-    历史实收分红无从确认，不把价差、填写的分红或这部分成本计入历史持有收益。
+    互认份额按真实流水恢复每日份额和成本，只有既有核对起点及逐日无新分红的证据完整时，
+    才把官净市值、对应成本与实收分红计入历史持有收益。
 
     早期 NAV(d) << cost_today 时曲线为负（"今日成本视角下那时还没回本"）；
     加仓日 cost_d 扩张但市值未跟涨 → 下台阶，反映"新成本稀释"的真实事件。"""
@@ -892,7 +965,23 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
     market_map = {f["code"]: resolve_market_group(f.get("name"), f.get("market_group"), f.get("code"))
                   for f in sorted_funds}
     recorded_map = {f["code"]: recorded_cash_dividend(f) for f in sorted_funds}
-    nav_only = {code for code in shares_map if hk_mutual.is_mutual(code)}
+    from core.portfolio_returns import build_share_timeline
+    timelines, mutual_cash = {}, {}
+    for fund in sorted_funds:
+        code = fund["code"]
+        if not hk_mutual.is_mutual(code):
+            continue
+        timelines[code] = build_share_timeline(fund)
+        facts = mutual_history.records(None, code, start=created_map[code], cache_only=True)
+        prices = all_nav.get(code, {})
+        # 回算期间官净发生修订时，不把旧净值与新分红合用。
+        if any(d in prices and strict_decimal(prices[d]) != Decimal(r["DWJZ"])
+               for r in facts for d in [r["FSRQ"]]):
+            facts = []
+        mutual_cash[code] = {
+            r["FSRQ"]: Decimal(r["FHFCZ"] or "0") if "FHFCZ" in r and not r.get("PENDING") else None
+            for r in facts
+        }
 
     # 各基金"今日"基准：序列最后一条；与监控接口的实时 NAV 可能差 1 天，
     # 由 record_daily_snapshot 的实时估值覆盖回填占位。
@@ -944,12 +1033,18 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
             code = f["code"]
             if created_map[code] > d:
                 continue
-            if code in nav_only:
+            point_cost = cost_map[code]
+            if code in timelines:
                 price = usable_decimal(all_nav.get(code, {}).get(d), positive=True)
-                shares = shares_map[code]
-                if price is None or shares is None or cost_map[code] is None:
+                balance = _mutual_ledger_at(f, d, timelines[code], mutual_cash[code])
+                if price is None or balance is None:
                     continue
+                shares, point_cost, paid = balance
                 mv = shares * price
+                if paid is not None:
+                    pnl_market += mv
+                    pnl_cost += point_cost
+                    div_d += paid
             else:
                 recorded = recorded_map[code]
                 if recorded is CASH_DIVIDEND_INVALID or (recorded is not None and d < recorded.as_of):
@@ -962,7 +1057,7 @@ def _build_daily_snapshots(held_funds, all_nav, all_ljjz, all_dwjz, earliest) ->
                 if recorded is not None:
                     div_d += recorded.amount
             mv_d += mv
-            cost_d += cost_map[code]
+            cost_d += point_cost
             active_count += 1
             mg = market_map[code]
             mv_by_market[mg] = mv_by_market.get(mg, Decimal(0)) + mv

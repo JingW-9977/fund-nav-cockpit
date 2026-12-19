@@ -85,6 +85,8 @@ class OfficialNavPoint:
     event: str | None = None
     cash_dividend: Decimal = ZERO
     share_multiplier: Decimal | None = None
+    # 互认份额每遇一笔未核实的日收益就重置复权起点，不跨段计算比值。
+    segment: int = 0
 
 
 @dataclass(frozen=True)
@@ -191,6 +193,7 @@ def nav_series_from_total_return_rows(rows: Sequence[Mapping]) -> OfficialNavSer
             event,
             cash_dividend,
             share_multiplier,
+            row.get("_segment", 0),
         )
     points = tuple(by_day[d] for d in sorted(by_day))
     return OfficialNavSeries(points, tuple(p.day.toordinal() for p in points))
@@ -523,7 +526,8 @@ def build_share_timeline(
         reinvest_cash_dividends=True,
     )
     reinvest_candidate = None
-    if reinvest_multipliers != cash_multipliers:
+    # 互认账面没有红利转份额的确认记录，不能用份额残差猜成再投资。
+    if reinvest_multipliers != cash_multipliers and not is_mutual(fund.get("code")):
         reinvest_candidate = _reconstruct_timeline(
             current=current,
             anchor=anchor,
@@ -729,9 +733,7 @@ def build_portfolio_return_series(
         code = fund.get("code")
         if not isinstance(code, str) or not code:
             continue
-        if is_mutual(code):
-            continue  # 仅单价份额没有复权序列，不能以市值稀释收益率或降低覆盖率。
-        fund_scope = scope_by_code.get(code, SCOPE_A_SHARE)
+        fund_scope = scope_by_code.get(code, SCOPE_OVERSEAS if is_mutual(code) else SCOPE_A_SHARE)
         if not _scope_matches(fund_scope, requested_scope):
             continue
         nav = nav_by_code.get(code, OfficialNavSeries((), ()))
@@ -906,6 +908,11 @@ def build_portfolio_return_series(
             # 必须有 current_day 的精确官方 NAV；内部缺日与尾部未披露一律不当成 0 收益。
             if current_nav is None or previous_nav is None:
                 continue
+            if current_nav.segment != previous_nav.segment:
+                degraded[state.code] = "mutual_return_unverified"
+                # 日收益仍展示已有部分。跨段无法补回缺口，不能把后段直接续到旧累计值上。
+                chain_valid = False
+                continue
             factor = _safe_ratio(current_nav.wealth, previous_nav.wealth)
             if factor is None or factor <= 0:
                 continue
@@ -1021,7 +1028,8 @@ def build_portfolio_return_series(
         "formula_version": FORMULA_VERSION,
         "scope": requested_scope,
         "period_start": baseline_day.isoformat(),
-        "period_complete": requested_start is None or baseline_day <= requested_start,
+        "period_complete": (requested_start is None or baseline_day <= requested_start)
+                           and "mutual_return_unverified" not in degraded.values(),
         "official_as_of": official_as_of,
         "summary": {
             "period_return": official_period_return,

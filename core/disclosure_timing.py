@@ -107,12 +107,23 @@ def instant(value) -> datetime:
         raise ValueError("时间戳超出范围") from exc
 
 
-def trading_lag(nav_day: str, observed_day: str) -> int:
-    """中国交易所交易日间隔:净值日之后到观察日(含)有几个交易日。"""
+def _open_day(day: date, mutual: bool) -> bool:
+    """互认份额的学习、回溯和预测使用同一共同交易日日历，缺年份不猜。"""
+    if not mutual:
+        return trading_calendar.is_trading_day(day)
+    from core.valuation.regions import is_mutual_dealing_day
+    result = is_mutual_dealing_day(day)
+    if result is None:
+        raise NotImplementedError(day.year)
+    return result
+
+
+def trading_lag(nav_day: str, observed_day: str, *, mutual=False) -> int:
+    """交易日间隔:净值日之后到观察日(含)有几个交易日。"""
     start, end = date.fromisoformat(nav_day), date.fromisoformat(observed_day)
     if end < start or (end - start).days > 800:
         raise ValueError("净值日期范围非法")
-    return sum(trading_calendar.is_trading_day(start + timedelta(days=i))
+    return sum(_open_day(start + timedelta(days=i), mutual)
                for i in range(1, (end - start).days + 1))
 
 
@@ -122,41 +133,41 @@ def warn_calendar_unavailable(year: int) -> None:
     logger.warning("更新档位所需交易日历未覆盖 %s 年附近,暂停相关日期推算", year)
 
 
-def next_trading_day(day: date) -> date:
+def next_trading_day(day: date, *, mutual=False) -> date:
     """使用完整交易日历,未覆盖年份拒绝推算。"""
     for offset in range(1, 40):
         candidate = day + timedelta(days=offset)
-        if trading_calendar.is_trading_day(candidate):
+        if _open_day(candidate, mutual):
             return candidate
     raise ValueError("找不到下一交易日")
 
 
-def previous_trading_day(day: date) -> date:
+def previous_trading_day(day: date, *, mutual=False) -> date:
     """``day`` 之前(不含)最近的交易日;未覆盖年份拒绝推算。"""
     for offset in range(1, 40):
         candidate = day - timedelta(days=offset)
-        if trading_calendar.is_trading_day(candidate):
+        if _open_day(candidate, mutual):
             return candidate
     raise ValueError("找不到上一交易日")
 
 
-def target_day(day: date, lag: int) -> str | None:
+def target_day(day: date, lag: int, *, mutual=False) -> str | None:
     """更新滞后从北京业务日推算一次,不改行情场次的净值日映射。"""
     if type(lag) is not int or lag not in LAGS:
         return None
-    if not trading_calendar.is_trading_day(day):
+    if not _open_day(day, mutual):
         return None
     candidate = day
     while lag:
         candidate -= timedelta(days=1)
-        if trading_calendar.is_trading_day(candidate):
+        if _open_day(candidate, mutual):
             lag -= 1
     return candidate.isoformat()
 
 
 # ── 三个来源各自的纯计算 ──────────────────────────────────────────────────────
 
-def snapshot_lag(nav_day: str, at) -> dict | None:
+def snapshot_lag(nav_day: str, at, *, mutual=False) -> dict | None:
     """看一眼:``at`` 时刻官方最新净值日期是 ``nav_day``,能不能当场定档。
 
     稳定时段(交易日 22:30 以后;交易日 13:30 以前;非交易日)返回
@@ -170,7 +181,9 @@ def snapshot_lag(nav_day: str, at) -> dict | None:
     if latest > today:
         return None
     minutes = moment.hour * 60 + moment.minute
-    trading = trading_calendar.is_trading_day(today)
+    if mutual and not _open_day(latest, True):
+        return None
+    trading = _open_day(today, mutual)
     if trading and PUBLISH_FROM <= minutes < STABLE_FROM:
         if latest == today:
             return {"lag": 0, "window": "same_day", "ref_day": today.isoformat()}
@@ -178,18 +191,18 @@ def snapshot_lag(nav_day: str, at) -> dict | None:
     if trading and minutes >= STABLE_FROM:
         ref, window = today, "night"
     else:
-        ref, window = previous_trading_day(today), "morning" if trading else "closed_day"
+        ref, window = previous_trading_day(today, mutual=mutual), "morning" if trading else "closed_day"
         if (today - ref).days > MAX_GAP_DAYS:
             return None
     if latest > ref:
         return None
-    lag = trading_lag(nav_day, ref.isoformat())
+    lag = trading_lag(nav_day, ref.isoformat(), mutual=mutual)
     if lag not in LAGS:
         return None
     return {"lag": lag, "window": window, "ref_day": ref.isoformat()}
 
 
-def ledger_lags(pairs) -> list:
+def ledger_lags(pairs, *, mutual=False) -> list:
     """入账账本的 ``(净值日, 入账日)`` 序列 → 交易日间隔序列(保持入账先后,最多 ``LEDGER_WINDOW`` 条)。
 
     非交易日入账的、净值日晚于入账日的、日历没覆盖的不计。
@@ -197,9 +210,11 @@ def ledger_lags(pairs) -> list:
     lags = []
     for nav_day, booked in pairs or ():
         try:
-            if nav_day > booked or not trading_calendar.is_trading_day(date.fromisoformat(booked)):
+            if nav_day > booked or not _open_day(date.fromisoformat(booked), mutual):
                 continue
-            lags.append(trading_lag(nav_day, booked))
+            if mutual and not _open_day(date.fromisoformat(nav_day), True):
+                continue
+            lags.append(trading_lag(nav_day, booked, mutual=mutual))
         except (NotImplementedError, TypeError, ValueError):
             continue
     return lags[-LEDGER_WINDOW:]
@@ -443,7 +458,7 @@ def _ledger_verdict(code: str, day: date, state: dict, facts: dict):
     from core import nav_confirm_log
     pairs, _identity = nav_confirm_log.booking_pairs(day.isoformat())
     row = state["funds"].get(code) or {}
-    found = resolve(ledger_lags(pairs.get(code)), row.get("snapshot"), _prior_for(code, state, facts),
+    found = resolve(ledger_lags(pairs.get(code), mutual=is_mutual(code)), row.get("snapshot"), _prior_for(code, state, facts),
                     row.get("ledger"))
     if found["status"] == "identified" and found["source"] == "ledger":
         return found["lag"], found["sample_count"]
@@ -513,8 +528,8 @@ def observe(code, rows, started, finished=None) -> bool:
             return _remember_ledger(code)
         if row.get("snapshot"):
             return False
-        verdict = snapshot_lag(latest, end)
-        if verdict is None or verdict != snapshot_lag(latest, started):
+        verdict = snapshot_lag(latest, end, mutual=is_mutual(code))
+        if verdict is None or verdict != snapshot_lag(latest, started, mutual=is_mutual(code)):
             return False
         record = {**verdict, "nav_date": latest, "observed_at": moment.isoformat(timespec="seconds")}
         wrote = _update_state(code, "snapshot", record, keep_existing=True)
@@ -612,6 +627,8 @@ def _official_facts() -> tuple:
 
 def _prior_for(code: str, state: dict, facts: dict) -> int | None:
     """起步档:先用加基金时记下的正式类型,没有再用正式分类资料。"""
+    if is_mutual(code):
+        return None  # 名称与注册地不能确定互认披露节奏
     official = (state["funds"].get(code) or {}).get("official")
     if isinstance(official, dict):
         prior = official_prior(official.get("ftype"), official.get("names"))
@@ -646,7 +663,7 @@ def _profiles_for(codes, day: date) -> dict:
         if found is None:
             _check_code(code)
             row = state["funds"].get(code) or {}
-            found = resolve(ledger_lags(pairs.get(code)), row.get("snapshot"), _prior_for(code, state, facts),
+            found = resolve(ledger_lags(pairs.get(code), mutual=is_mutual(code)), row.get("snapshot"), _prior_for(code, state, facts),
                             row.get("ledger"))
             with _LOCK:
                 found = table.setdefault(code, found)
@@ -660,7 +677,7 @@ _UNAVAILABLE = {"lag": None, "status": "unavailable", "source": None, "sample_co
 
 def read_profiles(codes, day: date) -> dict:
     """各基金当天的档位;读取失败保守为不可用,不影响原有持仓和入账计算。"""
-    codes = tuple(code for code in codes if not is_mutual(code))
+    codes = tuple(codes)
     try:
         found = _profiles_for(codes, day)
         return {code: copy.deepcopy(found[code]) for code in codes}
@@ -675,7 +692,7 @@ def file_identities(codes) -> tuple:
     身份只在档位结论变化时变化:入账账本当天新增事件、别的基金被看一眼,都不让它变。
     """
     from core.timeutil import today_bjt
-    ordered = tuple(sorted(code for code in set(codes) if not is_mutual(code)))
+    ordered = tuple(sorted(set(codes)))
     profiles = read_profiles(ordered, today_bjt())
     return tuple((code, (profiles[code].get("lag"), profiles[code].get("status"), profiles[code].get("source")))
                  for code in ordered)
@@ -719,5 +736,8 @@ def offline_lag(tables: dict, code: str, *, ftype="", names="") -> int | None:
     prior = official_prior(official.get("ftype"), official.get("names"))
     if prior is None:
         prior = official_prior(ftype, names)
-    found = resolve(ledger_lags(tables["pairs"].get(code)), row.get("snapshot"), prior, row.get("ledger"))
+    if is_mutual(code):
+        prior = None
+    found = resolve(ledger_lags(tables["pairs"].get(code), mutual=is_mutual(code)),
+                    row.get("snapshot"), prior, row.get("ledger"))
     return found["lag"] if found["status"] == "identified" else None

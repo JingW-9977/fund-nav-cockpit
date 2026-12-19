@@ -50,7 +50,7 @@ from core.portfolio_returns import (
     ShareTimeline,
 )
 from core.trading_calendar import is_trading_day
-from core.valuation import nav_alignment, session_schedule
+from core.valuation import nav_alignment, regions, session_schedule
 
 
 ALGORITHM_VERSION = "monthly_official_earnings_v1"
@@ -174,9 +174,12 @@ def _gap_is_confirmed_closure(fund: EarningsFund, last_nav_day: date, target: da
             if cn_open is None:
                 return False
             if cn_open:
-                if fund.us_nav_day_mode is None:
+                if is_mutual(getattr(fund, "code", None)):
+                    if regions.is_mutual_dealing_day(day) is not False:
+                        return False
+                elif fund.us_nav_day_mode is None:
                     return False
-                if us_sessions_closed_for_nav_day(day, fund.us_nav_day_mode) is not True:
+                elif us_sessions_closed_for_nav_day(day, fund.us_nav_day_mode) is not True:
                     return False
         day += timedelta(days=1)
     return True
@@ -202,7 +205,7 @@ def _confirmed_point(fund: EarningsFund, day: date) -> tuple[OfficialNavPoint | 
 
 
 def _interval_pnl(shares: Decimal, start: OfficialNavPoint, end: OfficialNavPoint) -> Decimal | None:
-    if start.wealth <= 0 or start.nav <= 0:
+    if start.wealth <= 0 or start.nav <= 0 or start.segment != end.segment:
         return None
     try:
         with localcontext() as ctx:
@@ -291,9 +294,7 @@ def build_monthly_earnings(
     返回值仍含 Decimal 与 ``date``；日收益已量化到 0.01 元，序列化交给服务层。
     """
 
-    # 只对参与收益核算的份额判完整性。既有固化日仍按原金额投影。
-    funds = [fund for fund in funds if not is_mutual(fund.code)]
-    unsettled_buys = {code: day for code, day in (unsettled_buys or {}).items() if not is_mutual(code)}
+    # 互认份额的未核实日和未结算申购同样挡住固化，原来已固化的日子照旧投影。
     frozen_days = {
         day: quantize_pnl(amount)
         for day, amount in (frozen or {}).items()

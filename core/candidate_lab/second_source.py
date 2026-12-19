@@ -149,9 +149,10 @@ def masked(history: dict, state: dict) -> dict:
         return history
     out = dict(history)
     for code, days in excluded.items():
-        rows = history.get(code)
-        if isinstance(rows, dict) and any(day in rows for day in days):
-            out[code] = {day: (None if day in days else rate) for day, rate in rows.items()}
+        for series in (code, "local:" + code):
+            rows = history.get(series)
+            if isinstance(rows, dict) and any(day in rows for day in days):
+                out[series] = {day: (None if day in days else rate) for day, rate in rows.items()}
     return out
 
 
