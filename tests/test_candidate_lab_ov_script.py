@@ -276,6 +276,35 @@ def test_explicit_backfill_restarts_stopped_local_factors_but_keeps_daily_usage(
     assert len(store.load_factor_history()["local:usNDX"]) >= 60
 
 
+def test_corrupt_local_quota_keeps_nightly_pair_observation_and_recent_history(lab, monkeypatch, capsys):
+    _backfill(lab, "us")
+    assert _capture_us(lab) == 0
+    _write_cache(lab.data_dir, paired={FUND_US: T}, window_days=("2026-11-10",))
+    lab.state["nav_last"] = T
+    lab.clock.set(2026, 11, 12, 23, 58)
+    store = LabStore(lab.data_dir, "candidate_lab_us")
+    original = ovs._load_profiles
+
+    def hedged(*args):
+        profiles = original(*args)
+        profiles[FUND_US]["fx_hedged"] = True
+        return profiles
+
+    monkeypatch.setattr(ovs, "_load_profiles", hedged)
+    store.local_backfill_path.write_bytes(b'{"schema":')
+    capsys.readouterr()
+    for _ in range(2):
+        assert ovs.cmd_nightly(_args(lab.data_dir, "us", execute=True), clock=lab.clock) == 0
+        report = json.loads(capsys.readouterr().out)["factor_history"]
+        assert report["local_backfill_error"] == "quota_unreadable" and not report["local_backfill"]
+        assert "usNDX" in report["local_deferred"]
+        assert store.local_backfill_path.read_bytes() == b'{"schema":'
+    kinds = [row["kind"] for row in _records(lab.data_dir, "us")]
+    assert kinds.count("fund_pair") == kinds.count("nav_obs") == 1
+    assert T in store.load_factor_history()["local:usNDX"]
+    assert store.load_nav_history()[FUND_US][T] == _fund_rate(FUND_US, T)
+
+
 def test_backfill_respects_existing_exclusions_without_changing_history(lab, monkeypatch):
     _backfill(lab, "us")
     store = LabStore(lab.data_dir, ov.LABS["us"].store_name)

@@ -161,7 +161,7 @@ class LabStore:
             state = json.loads(self.local_backfill_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise StoreError(f"本币回填记录读不出: {exc}") from exc
         if not local_backfill.valid(state):
             raise StoreError("本币回填记录结构不对")

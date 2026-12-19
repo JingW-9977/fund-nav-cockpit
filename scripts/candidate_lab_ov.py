@@ -456,8 +456,41 @@ def _fill_factor_history(session, lab, history: dict, codes, last_due: date, nav
             "reference_requests": inputs["references"]}
 
 
+def _extend_local_history(store, history, foreign, today, fill):
+    """只隔离额外长请求的额度异常。额度不明时不再取，不影响近期重算、观察与配对。"""
+    waiting = {code: days for code in foreign
+               if len(days := local_backfill.usable_days(history, code)) < contract.TRAIN_MIN_ROWS}
+    try:
+        previous = store.load_local_backfill()
+    except StoreError:
+        return {"local_backfill_error": "quota_unreadable", "local_backfill": [], "local_deferred": sorted(waiting)}
+
+    selected, state = local_backfill.reserve(previous, waiting, today, LOCAL_BACKFILL_LIMIT)
+    if selected or (previous and previous["stopped"] != state["stopped"]):
+        try:
+            store.save_local_backfill(state)  # 实例任务锁内先记额度，进程退出后也不能多取
+        except (OSError, StoreError, ValueError):
+            return {"local_backfill_error": "quota_reserve_failed", "local_backfill": [],
+                    "local_deferred": sorted(waiting)}
+
+    fill(selected, BACKFILL_DAYS, local_only=True)
+    report = {"local_backfill": selected, "local_used": state["used"]}
+    if state["day"] == today.isoformat() and local_backfill.settle(state, history, waiting, selected):
+        try:
+            store.save_local_backfill(state)
+        except (OSError, StoreError, ValueError):
+            # 预占已写入，保留实际取过的名单和历史，不把未确认落盘的重试进度报成事实。
+            return {**report, "local_backfill_error": "quota_settle_failed",
+                    "local_deferred": sorted(set(waiting) - set(selected))}
+    stopped = set(state["stopped"]) & set(waiting)
+    return {**report, "local_deferred": sorted(set(waiting) - set(selected) - stopped),
+            "local_stopped": sorted(stopped), "local_retry_after": {
+                code: row["after"] for code, row in state["retry"].items()
+                if code in waiting and row["after"] > today.isoformat()}}
+
+
 def _repair_factor_history(session, lab, history: dict, codes, last_due: date, today: date, parsed: dict,
-                           recorded, *, include_local=False, store=None) -> dict:
+                           recorded, *, store, include_local=False) -> dict:
     """每晚更新因子历史(就地改 ``history``)→ 汇总里的 ``factor_history``:
 
     ``{"codes": 处理的因子个数, "failed_codes": {整条没用上的代码: 原因}, "partial_codes": {个别分红日没核上的代码: 原因},
@@ -504,21 +537,7 @@ def _repair_factor_history(session, lab, history: dict, codes, last_due: date, t
     fill(foreign, REPAIR_NAV_DAYS, parsed)
     fill(gaps, REPAIR_NAV_DAYS)
     if include_local:
-        waiting = {code: days for code in foreign
-                   if len(days := local_backfill.usable_days(history, code)) < contract.TRAIN_MIN_ROWS}
-        previous = store.load_local_backfill() if store is not None else None
-        selected, state = local_backfill.reserve(previous, waiting, today, LOCAL_BACKFILL_LIMIT)
-        if store is not None and (selected or (previous and previous["stopped"] != state["stopped"])):
-            store.save_local_backfill(state)  # 实例任务锁内先记额度，进程退出后也不能多取
-        fill(selected, BACKFILL_DAYS, local_only=True)
-        if state["day"] == today.isoformat() and local_backfill.settle(state, history, waiting, selected):
-            if store is not None:
-                store.save_local_backfill(state)
-        stopped = set(state["stopped"]) & set(waiting)
-        report.update(local_backfill=selected, local_deferred=sorted(set(waiting) - set(selected) - stopped),
-                      local_stopped=sorted(stopped), local_used=state["used"], local_retry_after={
-                          code: row["after"] for code, row in state["retry"].items()
-                          if code in waiting and row["after"] > today.isoformat()})
+        report.update(_extend_local_history(store, history, foreign, today, fill))
     return report
 
 
