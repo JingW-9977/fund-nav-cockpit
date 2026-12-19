@@ -232,6 +232,7 @@ export default function EarningsCalendar({ onClose, embedded = false }: {
       <span className="cal-spinner" aria-hidden="true" />
       <span className="cal-load-copy">
         <b>{slow ? '真实份额校准较慢，仍在进行…' : '正在按真实历史份额校准…'}</b>
+        <small>正在逐日核对持仓份额和官方净值，完成后自动显示结果，无需刷新。</small>
       </span>
     </div>
   ) : result && failed ? (

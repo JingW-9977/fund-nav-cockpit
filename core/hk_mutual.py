@@ -529,7 +529,7 @@ def _reading_unit(total):
     return Decimal(1).scaleb(min(total.as_tuple().exponent, -4))
 
 
-def _dividend_judgement(days, gap, bonus, *, table=True):
+def _dividend_judgement(days, gap, bonus, *, table=True, registrations=None):
     """对照两处来源 → (两边对得上的除息净值日集合, 存疑的净值日集合)。
 
     ``gap`` 为 {净值日: (副源累计净值 − 单价, 读数最小单位)}。
@@ -567,7 +567,10 @@ def _dividend_judgement(days, gap, bonus, *, table=True):
         def fits(day, step):
             target = days.index(day)
             later, size, earlier, _limit = step
-            return (later >= target - 1 and earlier < target + _DIVIDEND_MATCH_AFTER
+            # 走势图有逐笔登记日期时，允许副源恰好记在更早的登记日。绝不改变现金归属日。
+            registered = (registrations or {}).get(day)
+            return ((later >= target - 1 or days[later] == registered)
+                    and earlier < target + _DIVIDEND_MATCH_AFTER
                     and abs(size - bonus[day]) <= _DIVIDEND_MATCH)
 
         free_days, free_steps = set(bonus), set(range(len(rises)))
@@ -600,7 +603,7 @@ def _dividend_judgement(days, gap, bonus, *, table=True):
     return matched, doubtful
 
 
-def _judge(prices, events, secondary):
+def _judge(prices, events, secondary, *, registrations=None, inception=False, confirmed=()):
     """本次取到的证据逐日给出的新鲜结论 → (净值日升序, 主源每日分红, {净值日: 状态})。纯函数。
 
     状态按优先级：同日单价两处不一致（当天或前一天）或落在存疑范围 → dividend；主源分红表不可用或
@@ -623,7 +626,8 @@ def _judge(prices, events, secondary):
             conflict.add(day)
         elif total is not None:
             gap[day] = (total - other, _reading_unit(total))
-    matched, doubtful = _dividend_judgement(days, gap, bonus, table=events is not None)
+    matched, doubtful = _dividend_judgement(days, gap, bonus, table=events is not None,
+                                             registrations=registrations)
     states = {days[0]: "boundary"}
     for index in range(1, len(days)):
         day, previous = days[index], days[index - 1]
@@ -632,10 +636,11 @@ def _judge(prices, events, secondary):
         elif events is None or day not in gap or previous not in gap:
             # 副源这天或前一天没有读数时，主源分红配不上台阶也不算矛盾：台阶可能就藏在缺数里。
             states[day] = "coverage"
-        elif day in bonus and day not in matched:
+        elif day in bonus and day not in matched and day not in confirmed:
             states[day] = "boundary" if index <= 1 else "dividend"
         else:
-            states[day] = "boundary" if index <= 1 else "verified"
+            # 完整成立历史的首对单价没有更早台阶，双方齐备、分红已匹配才可用。
+            states[day] = "boundary" if index <= 1 and not inception else "verified"
     return days, bonus, states
 
 
@@ -651,7 +656,7 @@ def _same_fact(saved, fact, events) -> bool:
     return saved[:3] == fact[:3] and (events is None or Decimal(saved[3]) == Decimal(fact[3]))
 
 
-def official_rows(prices, events, secondary, known=None):
+def official_rows(prices, events, secondary, known=None, *, registrations=None, inception=False, confirmed=()):
     """把核过身份的单位净值整理成与普通基金净值接口同形的记录（新 → 旧）。纯函数。
 
     ``prices`` 为 {净值日: 单位净值}；``events`` 为主源分红 [(除息日, 每份金额)]，无法判断时传
@@ -671,7 +676,7 @@ def official_rows(prices, events, secondary, known=None):
     days = sorted(prices)
     if len(days) < 2:
         return [{"FSRQ": day, "DWJZ": prices[day]} for day in reversed(days)]
-    days, bonus, states = _judge(prices, events, secondary)
+    days, bonus, states = _judge(prices, events, secondary, registrations=registrations, inception=inception, confirmed=confirmed)
     rows = []
     for index in range(len(days) - 1, -1, -1):
         day, state = days[index], states[days[index]]

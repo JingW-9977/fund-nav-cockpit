@@ -662,8 +662,9 @@ export interface NavPoint {
   nav: number
   /** 现金分红/份额折算已复权的单日收益；窗口首点无前值为 null。 */
   daily_return_pct: number | null
-  /** 以当前窗口共同起点归零的累计总收益。 */
-  return_pct: number
+  /** 互认缺口后另起一段，孤立点没有收益。 */
+  segment_start?: string
+  return_pct: number | null
 }
 
 export interface BenchmarkPoint {
@@ -689,6 +690,9 @@ export interface NavHistoryPayload {
   nav_only?: boolean
   raw_nav_list?: { date: string; nav: number; daily_return_pct: number | null; return_pct?: never }[]
   unverified_count?: number
+  /** 待补总数和其中的月份数，新补月份可能揭示更多待核年报。 */
+  pending_batches?: number
+  pending_months?: number
   nav_list: (NavPoint | { date: string; nav: number; daily_return_pct?: never; return_pct?: never })[]
   date_range: string
   count?: number

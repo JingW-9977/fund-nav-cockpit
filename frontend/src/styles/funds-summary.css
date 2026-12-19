@@ -1,7 +1,7 @@
 /* 市场指数条 ticker 样式见文件下方「市场指数条」块(codex P0 #2 全量重做)。 */
 
 /* 齿轮设置入口(市场条右侧)。默认弱化,hover/focus 才提亮(移动端 mobile.css 固定可见 + 放大热区)。 */
-.mkt-cfg-btn { flex: 0 0 auto; font-size: 15px; line-height: 1; color: var(--text-dim); background: none; border: none; cursor: pointer; padding: 4px var(--space-1); border-radius: var(--radius-sm); opacity: 0.5; transition: color 0.15s, background 0.15s, opacity 0.15s; }
+.mkt-cfg-btn { min-width: 30px; min-height: 30px; flex: 0 0 auto; font-size: 15px; line-height: 1; color: var(--text-dim); background: none; border: none; cursor: pointer; padding: 4px var(--space-1); border-radius: var(--radius-sm); opacity: 0.5; transition: color 0.15s, background 0.15s, opacity 0.15s; }
 .mkt-bar:hover .mkt-cfg-btn, .mkt-cfg-btn:hover, .mkt-cfg-btn:focus-visible { color: var(--text); opacity: 1; }
 .mkt-cfg-btn:hover { background: var(--bg-elev-2); }
 
@@ -27,7 +27,7 @@
 .mkt-set-price { font-size: var(--fs-sm); color: var(--text-dim); }
 .mkt-set-chg { font-size: var(--fs-sm); font-weight: 600; }
 .mkt-set-move { display: inline-flex; gap: 2px; flex: 0 0 auto; }
-.mkt-set-move button { width: 26px; height: 26px; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-elev); color: var(--text-dim); cursor: pointer; font-size: 10px; line-height: 1; }
+.mkt-set-move button { width: 26px; height: 26px; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-elev); color: var(--text-dim); cursor: pointer; font-size: var(--fs-sm); line-height: 1; }
 .mkt-set-move button:hover:not(:disabled) { color: var(--text); border-color: var(--accent); }
 .mkt-set-move button:disabled { opacity: 0.35; cursor: not-allowed; }
 
@@ -44,7 +44,7 @@
 }
 .mkt-viewport { position: relative; min-width: 0; flex: 1 1 auto; }
 .mkt-scroll {
-  position: absolute; inset-block: 0; width: 24px; padding: 0; border: 0;
+  position: absolute; inset-block: 0; width: 36px; min-height: 36px; margin-block: auto; padding: 0; border: 0;
   background: linear-gradient(to right, transparent, var(--bg-elev) 42%); color: var(--accent-text);
   font-size: 20px; line-height: 1; cursor: pointer; text-align: right;
 }
@@ -90,7 +90,7 @@
 /* v1.13.3 按设计稿：点位与涨跌幅同色常显，涨跌幅后一个小三角。 */
 .mkt-item-price { font-size: var(--fs-md); font-weight: 500; font-variant-numeric: tabular-nums; }
 .mkt-item-chg { font-size: var(--fs-md); font-weight: 600; }
-.mkt-item-arrow { margin-left: -2px; font-size: 10px; }
+.mkt-item-arrow { margin-left: -2px; font-size: var(--fs-sm); }
 .mkt-ctrl { flex: 0 0 auto; display: flex; align-items: center; gap: var(--space-1); }
 .mkt-meta { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; }
 .mkt-alert { font-size: var(--fs-sm); color: var(--state-wait); white-space: nowrap; }
@@ -102,10 +102,10 @@
 .mkt-bar-placeholder .skeleton { display: inline-block; vertical-align: middle; }
 
 @media (max-width: 900px) {
-  .mkt-bar, .mkt-bar-placeholder { display: grid; grid-template-columns: minmax(0, 1fr) 34px; gap: 2px 8px; padding: 5px 10px; }
+  .mkt-bar, .mkt-bar-placeholder { display: grid; grid-template-columns: minmax(0, 1fr) 36px; gap: 2px 8px; padding: 5px 10px; }
   .mkt-viewport, .mkt-bar-placeholder > .mkt-groups { grid-column: 1; grid-row: 1; }
   .mkt-ctrl { display: contents; }
-  .mkt-cfg-btn { grid-column: 2; grid-row: 1 / span 2; }
+  .mkt-bar .mkt-cfg-btn { min-width: 36px; min-height: 36px; grid-column: 2; grid-row: 1 / span 2; }
   .mkt-meta { grid-column: 1; grid-row: 2; overflow: hidden; }
   /* 下一行放不下时先截断告警和缺日期提示（全文在悬停提示里），「截至」时间始终完整。 */
   .mkt-alert, .mkt-date-missing { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -223,7 +223,7 @@ button.asset-status:hover { border-color: currentColor; }
 .returns-overview-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; min-width: 0; }
 .returns-overview-top.has-refresh-status { display: grid; grid-template-columns: minmax(0, 1fr) auto; row-gap: 4px; }
 .returns-overview-top > .returns-page-status { grid-column: 1 / -1; }
-.returns-page-status { color: var(--text-dim); font-size: 11px; line-height: 1.5; min-height: 16.5px; }
+.returns-page-status { color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.5; min-height: 1.5em; }
 .returns-page-status { display: block; }
 .returns-overview-metrics { display: flex; align-items: baseline; gap: 24px; min-width: 0; font-variant-numeric: tabular-nums; }
 .returns-overview-metrics > div { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
@@ -251,11 +251,11 @@ button.asset-status:hover { border-color: currentColor; }
 .returns-overview-preview-dot { fill: #22d3ee; stroke: var(--bg-solid); stroke-width: 1.25; vector-effect: non-scaling-stroke; }
 .returns-overview-dates {
   position: absolute; left: 0; right: 0; bottom: 0; display: flex; justify-content: space-between;
-  color: var(--returns-date); font-size: 11px; line-height: 1; font-variant-numeric: tabular-nums;
+  color: var(--returns-date); font-size: var(--fs-sm); line-height: 1; font-variant-numeric: tabular-nums;
 }
 .returns-overview-empty-plot {
   flex: 1 1 auto; display: flex; align-items: center; justify-content: center; min-height: 50px;
-  border-radius: var(--radius-sm); color: var(--text-faint); font-size: 11px;
+  border-radius: var(--radius-sm); color: var(--text-faint); font-size: var(--fs-sm);
 }
 .returns-overview-empty-plot.is-error { gap: 8px; color: var(--state-risk); }
 .returns-overview-empty-plot.is-error button {
@@ -307,7 +307,7 @@ button.asset-status:hover { border-color: currentColor; }
 .returns-toggle { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
 .returns-toggle button, .returns-ranges button {
   min-height: 26px; padding: 2px 10px; border: 0; border-right: 1px solid var(--border);
-  background: transparent; color: var(--text-dim); font-family: inherit; font-size: 11px; cursor: pointer; white-space: nowrap;
+  background: transparent; color: var(--text-dim); font-family: inherit; font-size: var(--fs-sm); cursor: pointer; white-space: nowrap;
 }
 .returns-toggle button:last-child { border-right: 0; }
 .returns-toggle button.on, .returns-ranges button.on { background: var(--accent); color: #fff; }
@@ -327,10 +327,10 @@ button.asset-status:hover { border-color: currentColor; }
 .returns-chart.is-expanded .returns-plot-wrap svg { height: 147px; }
 .returns-plot-wrap svg:focus-visible { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 60%, transparent); border-radius: var(--radius-sm); }
 .returns-zero { stroke: var(--text-faint); stroke-width: 1; stroke-dasharray: 4 4; vector-effect: non-scaling-stroke; opacity: 0.72; }
-.returns-axis-overlay { position: absolute; inset: 0; color: var(--text-faint); pointer-events: none; font-size: 10px; font-variant-numeric: tabular-nums; }
+.returns-axis-overlay { position: absolute; inset: 0; color: var(--text-faint); pointer-events: none; font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
 .returns-axis-label, .returns-x-label, .returns-preview-label { position: absolute; line-height: 1; white-space: nowrap; }
 .returns-axis-label { transform: translate(-100%, -50%); }
-.returns-x-label { bottom: 6px; color: var(--returns-date); font-size: 11px; }
+.returns-x-label { bottom: 6px; color: var(--returns-date); font-size: var(--fs-sm); }
 .returns-x-label.is-start { transform: none; }
 .returns-x-label.is-middle { transform: translateX(-50%); }
 .returns-x-label.is-end { transform: translateX(-100%); }
@@ -349,7 +349,7 @@ button.asset-status:hover { border-color: currentColor; }
   position: absolute; z-index: var(--z-popover); right: auto; bottom: 32px; transform: translateX(-50%); width: 220px; max-width: calc(100% - 8px);
   padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm);
   background: var(--bg-solid); box-shadow: none;
-  pointer-events: none; font-size: 11px; font-variant-numeric: tabular-nums;
+  pointer-events: none; font-size: var(--fs-sm); font-variant-numeric: tabular-nums;
 }
 .returns-tooltip > div { display: flex; justify-content: space-between; gap: var(--space-2); margin-bottom: 5px; }
 .returns-tooltip > div span { color: var(--text-faint); text-align: right; }
@@ -358,7 +358,7 @@ button.asset-status:hover { border-color: currentColor; }
 .returns-tooltip dd { margin: 0; text-align: right; }
 .returns-tooltip p { margin: 5px 0 0; color: var(--state-wait); }
 .returns-chart.is-expanded .returns-tooltip {
-  width: 360px; padding: 6px 8px;
+  width: 360px; padding: 6px 8px; line-height: 1.35;
 }
 .returns-chart.is-expanded .returns-tooltip > div { margin-bottom: 3px; }
 .returns-chart.is-expanded .returns-tooltip dl {
@@ -374,7 +374,7 @@ button.asset-status:hover { border-color: currentColor; }
 .returns-legend {
   position: absolute; top: 2px; right: 5px; display: flex; justify-content: flex-end; gap: 9px;
   padding: 2px 4px; border-radius: var(--radius-control); background: color-mix(in srgb, var(--bg-elev) 58%, transparent);
-  color: var(--text-faint); font-size: 10px; pointer-events: none;
+  color: var(--text-faint); font-size: var(--fs-sm); pointer-events: none;
 }
 .returns-legend span { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .returns-legend i { display: inline-block; width: 14px; height: 0; border-top: 2px solid var(--accent); }
@@ -402,7 +402,7 @@ button.asset-status:hover { border-color: currentColor; }
 }
 .returns-footer button {
   min-height: 26px; padding: 2px 9px; border: 1px solid var(--border-soft); border-radius: var(--radius-control);
-  background: var(--bg-elev-2); color: var(--text-dim); font: inherit; font-size: 11px; cursor: pointer; white-space: nowrap;
+  background: var(--bg-elev-2); color: var(--text-dim); font: inherit; font-size: var(--fs-sm); cursor: pointer; white-space: nowrap;
 }
 .returns-footer button:hover { border-color: currentColor; }
 .returns-footer .returns-info.has-notes { color: var(--state-wait); border-color: color-mix(in srgb, var(--state-wait) 35%, var(--border)); }
@@ -419,7 +419,7 @@ button.asset-status:hover { border-color: currentColor; }
 .returns-notes p { margin: 5px 0 0; color: var(--text-dim); }
 .returns-notes ul { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 14px; margin: 6px 0 0; padding: 0; list-style: none; }
 .returns-notes li { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
-.returns-notes li b { flex: 0 0 auto; color: var(--state-wait); }
+.returns-notes li b { flex: 0 0 auto; color: var(--text); }
 .returns-notes li span { color: var(--text-dim); }
 .returns-data-status {
   align-self: stretch; display: flex; flex-direction: column; align-items: flex-end; justify-content: center;

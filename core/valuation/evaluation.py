@@ -1735,7 +1735,7 @@ def classify_confidence(
         else None
     )
     if residual_mae is not None and residual_mae >= _CONFIDENCE_FIT_MAE_LOW:
-        return "low", f"中选源校正后 MAE={residual_mae:.2f}pp,实测误差偏大"
+        return "low", f"中选源校正后 MAE={residual_mae:.2f}pp，实测误差偏大"
     # v1.9.27:「拟合·校准」在**已有合格校准残差**(residual_mae 非 None,即 fit_amp_n 已满
     # 门槛)时跳过这条 raw fit_mae 判定 —— 它命中 startswith("拟合"),而 raw fit_mae 度量的是
     # **未校准**模型;校准后残差已在上面第 4 条(residual_mae >= 0.5 → low)判过一次,再用 raw
@@ -1754,7 +1754,7 @@ def classify_confidence(
         and fit_mae is not None
         and fit_mae >= _CONFIDENCE_FIT_MAE_LOW
     ):
-        return "low", f"近窗拟合 MAE={fit_mae:.2f}pp,纯拟合误差偏大"
+        return "low", f"近窗拟合 MAE={fit_mae:.2f}pp，纯拟合误差偏大"
     if est_source == "均值":
         return "medium", "债券近期均值兜底"
     # v1.15.2:展示值来自候选记账台的候选。它自己的展示误差偏大已在上面判过(residual_mae ≥ 阈值 → low);
@@ -1812,7 +1812,7 @@ def apply_volatility_range_guard(confidence, reason, est_rate, error_history,
     peak = max(abs(o) for o in officials)
     if peak > 0 and est_abs > peak:
         note = (f"当日估值幅度 {est_abs:.2f}pp 超近{len(officials)}期官方最大 "
-                f"{peak:.2f}pp,区间外保守展示")
+                f"{peak:.2f}pp，区间外保守展示")
         return "low", f"{reason};{note}" if reason else note
     return confidence, reason
 

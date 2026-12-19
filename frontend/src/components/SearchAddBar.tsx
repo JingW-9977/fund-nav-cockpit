@@ -175,7 +175,7 @@ export default function SearchAddBar({
           ref={inputRef}
           className="input"
           aria-label="搜索基金"
-          placeholder={canWrite ? '搜索已有基金,或输入代码 / 名称添加新基金' : '搜索基金'}
+          placeholder={canWrite ? '输入代码或名称搜索、添加' : '搜索基金'}
           value={query}
           onChange={(e) => { setFocused(true); editQuery(e.target.value) }}
           onFocus={() => setFocused(true)}

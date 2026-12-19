@@ -75,9 +75,12 @@ def test_missing_day_is_not_a_zero_or_a_price_return(feed):
     assert mutual_history.verified_dividends(None, CNY, START.isoformat(), END.isoformat()) is None
     assert mutual_history.verified_dividends(None, CNY, "2025-01-07", END.isoformat()) == {"2025-01-08": 0}
     chart = fund_service.get_nav_chart_payload(CNY)
-    assert chart["unverified_count"] == 3
-    assert chart["summary"]["start_date"] == "2025-01-07"
-    assert chart["summary"]["period_complete"] is False
+    assert chart["unverified_count"] == 2
+    assert chart["summary"] is chart["benchmark"] is None
+    assert chart["period_complete"] is False
+    assert [p["date"] for p in chart["nav_list"]] == list(PRICES)
+    assert chart["nav_list"][2]["return_pct"] is None
+    assert chart["nav_list"][-1]["segment_start"] == "2025-01-07"
     assert chart["raw_nav_list"][2]["daily_return_pct"] is None
 
 
@@ -118,7 +121,7 @@ def test_revision_does_not_reuse_old_cash_or_wealth(feed, monkeypatch):
 
 @pytest.mark.parametrize("first,last", [
     ("2025-01-06", "2025-01-07"), ("2025-01-06", "2025-01-08"),
-    ("2025-01-03", "2025-01-07"), ("2025-01-03", "2025-01-08"),
+    ("2025-01-02", "2025-01-07"), ("2025-01-03", "2025-01-08"), ("2025-01-02", "2025-01-08"),
 ])
 def test_price_reference_never_shortens_verified_fund_history(feed, monkeypatch, first, last):
     monkeypatch.setattr(anchor_overrides, "get_override", lambda _: {"anchor": "usNDX", "fx_hedge": "hedged"})
@@ -135,14 +138,14 @@ def test_price_reference_never_shortens_verified_fund_history(feed, monkeypatch,
         return original(url, params=params, **kw)
 
     monkeypatch.setattr(FETCHER.mutual_session, "get", get)
-    chart = fund_service.get_nav_chart_payload(CNY)
+    chart = fund_service.get_nav_chart_payload(CNY, days=0)
     assert not chart["nav_only"]
-    assert chart["date_range"] == "2025-01-03 ~ 2025-01-08"
-    assert [p["date"] for p in chart["nav_list"]] == list(PRICES)[1:]
+    assert chart["date_range"] == "2025-01-02 ~ 2025-01-08"
+    assert [p["date"] for p in chart["nav_list"]] == list(PRICES)
     assert chart["raw_nav_list"][-1]["date"] == END.isoformat()
     assert chart["summary"]["fund_return_pct"] == 1.344538
     assert chart["summary"]["excess_return_pp"] is None
-    if first != START.isoformat() or last != END.isoformat():
+    if first != min(PRICES) or last != END.isoformat():
         assert chart["benchmark"] is None
         assert chart["summary"]["benchmark_return_pct"] is None
         assert "reference_difference_pp" not in chart["summary"]
@@ -237,7 +240,8 @@ def test_missing_history_cost_is_not_guessed(feed, queue):
     assert [r["date"] for r in result] == [END.isoformat()]
 
 
-def test_domestic_uses_only_explicit_joint_reference_and_no_mean_line(monkeypatch):
+def test_domestic_uses_only_explicit_joint_reference_and_no_mean_line(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     from core.valuation.mutual_sessions import JOINT, MEAN
 
     response = Mock(status_code=200, content=b"{}")
@@ -254,6 +258,7 @@ def test_domestic_uses_only_explicit_joint_reference_and_no_mean_line(monkeypatc
     session.get.assert_not_called()
     override["mutual_alignment"] = JOINT
     assert mutual_history.reference_history(session, CNY, START.isoformat(), END.isoformat())["points"][1]["close"] == D("3.2")
+    assert mutual_history.reference_history(None, CNY, "2025-01-06", "2025-01-07")["points"][0]["close"] == D("3.1")
     assert session.get.call_count == 1
 
 

@@ -67,7 +67,7 @@
 .conf-medium { color: var(--state-wait); border-color: var(--state-wait); }
 .conf-low { color: var(--state-risk); border-color: var(--state-risk); }
 /* v1.7.4 inline 改锚控件(详情抽屉跟踪锚块旁) */
-.anchor-edit-btn { font-size: 11px; color: var(--text-faint); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0 6px; background: none; cursor: pointer; }
+.anchor-edit-btn { font-size: var(--fs-sm); color: var(--text-faint); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0 6px; background: none; cursor: pointer; }
 .anchor-edit-btn:hover { color: var(--text); }
 .anchor-edit { display: inline-flex; gap: 4px; align-items: center; flex-wrap: wrap; }
 .anchor-edit-input { width: 110px; }
@@ -169,7 +169,7 @@ button.tag-btn:focus-visible { outline: 2px solid var(--accent); outline-offset:
 }
 .user-pop-head { padding: 10px 12px 12px; border-bottom: 1px solid var(--border-soft); }
 .user-pop-email { font-size: 13px; font-weight: 600; word-break: break-all; }
-.user-pop-sub { font-size: 12px; color: var(--text-faint); margin-top: 3px; }
+.user-pop-sub, .user-pop-version { font-size: 12px; color: var(--text-faint); margin-top: 3px; }
 .menu-item {
   display: flex; align-items: center; gap: 8px; width: 100%;
   padding: 9px 12px; margin-top: 4px; font-size: 13px; text-align: left;

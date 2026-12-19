@@ -1769,15 +1769,21 @@ class DataFetcher:
             if target:
                 idx = max((i for i, p in enumerate(points) if p["date"] <= target.isoformat()), default=0)
                 points = points[idx:]
-            if not stale and len(prices) >= 3 and len(points) >= 2:
+            progress = {"months": 0, "reports": 0, "remaining": 0, "pending_months": 0}
+            if not stale and len(points) >= 2:
                 rows = mutual_history.records(
                     self.mutual_session, fund_code.strip(), start=points[0]["date"],
-                    expected_date=day, expected_nav=nav,
+                    expected_date=day, expected_nav=nav, chart_progress=progress,
+                    deadline=time.monotonic() + 5,
                 )
                 view = mutual_history.chart_view(rows, fund_code.strip(), points, target)
                 if view:
-                    return view
+                    return {**view, "pending_batches": progress["remaining"],
+                            "pending_months": progress["pending_months"]}
             return {
+                "period_complete": False, "pending_batches": progress["remaining"],
+                "pending_months": progress["pending_months"],
+                "target_date": target.isoformat() if target else None,
                 "nav_only": True, "nav_list": points, "count": len(points),
                 "date_range": f"{points[0]['date']} ~ {points[-1]['date']}" if points else "",
                 "history_refresh_failed": stale,

@@ -1,4 +1,6 @@
 :root {
+  color-scheme: dark;
+  accent-color: var(--accent);
   /* Demo2：蓝灰页面底与实体面板，层级主要靠边框和留白。 */
   --bg: #0b1220;
   --bg-elev: #151e2e;
@@ -116,6 +118,7 @@
 
 /* —— 亮色主题：跟随系统或手动切换时 <html data-theme=light> —— */
 :root[data-theme="light"] {
+  color-scheme: light;
   --bg: #f3f6fb;
   --bg-elev: #ffffff;
   --bg-elev-2: #f6f8fc;

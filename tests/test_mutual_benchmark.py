@@ -69,11 +69,20 @@ def test_verified_total_index_strict_scope_dates_and_stale_forms(store, monkeypa
     ]})
     monkeypatch.setattr(FETCHER, "get_csi_index_history", index)
     monkeypatch.setattr(anchor_overrides, "get_override", Mock(side_effect=AssertionError("独立于估值锚")))
-    chart = fund_service.get_nav_chart_payload(CNY)
-    index.assert_called_once_with("H00300", "2025-01-06", "2025-01-08")
-    assert chart["benchmark"]["effective_from"] == "2025-01-06"
+    chart = fund_service.get_nav_chart_payload(CNY, days=0)
+    index.assert_not_called()
+    assert chart["benchmark"] is None
+    assert chart["summary"]["start_date"] == "2025-01-02"
+    assert chart["summary"]["excess_return_pp"] is None
+    saved = register(store, effective_from="2025-01-02", expected=saved["revision"])
+    # 即使生效日已覆盖，缺少基准起点也不能删掉基金前面的历史。
+    assert fund_service.get_nav_chart_payload(CNY, days=0)["benchmark"] is None
+    index.return_value["points"].insert(0, {"date": "2025-01-02", "close": 100})
+    chart = fund_service.get_nav_chart_payload(CNY, days=0)
+    index.assert_called_with("H00300", "2025-01-02", "2025-01-08")
+    assert chart["benchmark"]["effective_from"] == "2025-01-02"
     assert chart["benchmark"]["total_return"] is True
-    assert chart["summary"]["start_date"] == "2025-01-06"
+    assert chart["summary"]["start_date"] == "2025-01-02"
     assert chart["summary"]["excess_return_pp"] == pytest.approx(-0.655462)
     assert chart["raw_nav_list"][0]["date"] == "2025-01-02"
     assert "reference_difference_pp" not in chart["summary"]

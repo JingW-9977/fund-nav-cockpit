@@ -1,8 +1,8 @@
 import type { Position } from '../../api/types'
-import { isDailyExcluded, dirClass, estimateDateTime, fmtMD, fmtMoney, fmtNav, fmtNum, fmtPct } from '../../format'
+import { isDailyExcluded, dirClass, estimateDateTime, fmtMD, fmtMoney, fmtNav, fmtPct } from '../../format'
 import { maskMoney, useMask } from '../MaskContext'
 import {
-  dailyPnlBigLabel, dailyPnlTagClass, dailyPnlTooltip, disclosureBasisText, displayDailyPnl, explainDailyPnl,
+  dailyPnlBigLabel, dailyPnlTagClass, dailyPnlTooltip, disclosureTimingText, displayDailyPnl, explainDailyPnl,
   holdingPnlMethodHint,
   holdingPnlRate, pnlAmount, signed,
 } from '../../pages/funds/utils'
@@ -116,10 +116,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
           const b = position.booking_preview
           return <div className="myret-explain">
             <Row label="对应净值日">{b.nav_dates.length ? b.nav_dates.map(fmtMD).join('、') : b.kind === 'closed' ? meta.label : b.target_nav_date ? fmtMD(b.target_nav_date) : '待确定'}</Row>
-            <Row label="更新节奏">{b.policy.status === 'identified'
-              ? b.policy.lag === 0 ? '通常当天更新' : '通常 T+' + b.policy.lag + ' 更新'
-              : b.policy.status === 'unstable' ? '更新时间不稳定' : '自动识别中'}
-              {disclosureBasisText(b.policy) ? ' · ' + disclosureBasisText(b.policy) : ''}</Row>
+            <Row label="更新节奏">{disclosureTimingText(b.policy, position.code)}</Row>
             {!b.complete ? <Row label="状态">{b.reason === 'official_pending' ? '官方涨跌待核实' :
               b.reason === 'target_estimate_missing' ? '对应净值日缺少完整估值' :
               b.reason === 'calendar_unavailable' ? '交易日历未覆盖' : '待确认，金额仅含已有部分'}</Row> : null}
@@ -156,7 +153,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
       ) : null}
 
       <Row label="持仓金额">{mm(fmtMoney(position.market_val))}</Row>
-      <Row label="持仓份额">{fmtNum(position.shares, 2)}</Row>
+      <Row label="持仓份额">{fmtMoney(position.shares)}</Row>
       <DetailGroup title="持仓明细">
         <Row label="持有天数">{position.holding_days == null ? '—' : `${position.holding_days} 天`}</Row>
         {hasDividend ? <Row label="原始投入">{mm(fmtMoney(position.total_cost))}</Row> : null}

@@ -14,7 +14,7 @@ import { useMediaQuery } from '../useMediaQuery'
 // 请求由 ChangePasswordModal 发送到后端改密接口。
 // v1.9.4 #3:身份改走 AuthContext 单一真源(此前这里自拉 status 且把 role 丢了);
 // read_only 隐藏「修改密码」(后端 403,入口留着是死路)。
-export default function UserMenu() {
+export default function UserMenu({ version }: { version?: string }) {
   const { user, role, canWrite, expiresAt } = useAuth()
   const isMobile = useMediaQuery('(max-width: 640px)')
   const [open, setOpen] = useState(false)
@@ -121,6 +121,7 @@ export default function UserMenu() {
           <div className="user-pop-head">
             <div className="user-pop-email">{user ?? '未登录'}</div>
             <div className="user-pop-sub">{accountRole}</div>
+            {version && <div className="user-pop-version">当前版本 {version}</div>}
           </div>
           {sessionExpiring ? (
             <div className="session-warn">⏳ 会话将于约 {remainMin} 分钟后过期,届时需重新登录</div>

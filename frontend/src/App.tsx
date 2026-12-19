@@ -12,7 +12,7 @@ import { shouldPromptUpdate } from './version'
 // 顶栏右侧工具区:身份(/api/auth/status)落定前整体不可见但占位 —— 用户名从占位「账户」换成实名会改变
 // 用户菜单宽度,右对齐的刷新钮 / 主题钮随之横移几像素;落定后一次性显示,页面上没有任何东西动。
 // AuthContext 成功与失败都会置 ready,不会长期隐藏。
-function HeaderTools() {
+function HeaderTools({ version }: { version: string }) {
   const { ready } = useAuth()
   return (
     <div className={`header-tools${ready ? '' : ' is-pending'}`}>
@@ -20,7 +20,7 @@ function HeaderTools() {
           (useFundsData),这里只放插槽,Funds 用 createPortal 注入 —— 避免把估值数据态提升到壳层。 */}
       <div id="fc-header-refresh" className="header-refresh-slot" />
       <ThemeToggle />
-      <UserMenu />
+      <UserMenu version={version} />
     </div>
   )
 }
@@ -73,7 +73,7 @@ export default function App() {
           <span className="brand-name">Fund Cockpit</span>
           <span className="brand-tag">基金估值与持仓{version ? ` · ${version}` : ''}</span>
         </div>
-        <HeaderTools />
+        <HeaderTools version={version} />
       </header>
       {updateReady ? (
         <button className="update-banner" onClick={() => window.location.reload()}>

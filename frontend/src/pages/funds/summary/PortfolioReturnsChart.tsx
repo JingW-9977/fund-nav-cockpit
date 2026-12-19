@@ -1408,7 +1408,7 @@ export default function PortfolioReturnsChart({
               <div className={overviewGeom?.hasOfficial ? 'is-official has-line' : 'is-official'}>
                 <span className="returns-overview-metric-label">
                   <span>近30日收益<span className="official-suffix">（官方）</span></span>
-                  <InfoTip label="近30日收益" text={'资金流调整后的时间加权收益率与累计收益金额，只用官方净值。' + (overviewGeom?.lineGuide ?? '')} />
+                  <InfoTip label="近30日收益" text={'资金流调整后的时间加权收益率与累计收益金额，只用官方净值。「含预估」还包括未计入曲线的预估收益，可能来自更早的净值日。' + (overviewGeom?.lineGuide ?? '')} />
                 </span>
                 {overviewPayload?.as_of && (overviewOfficialPnl != null || overviewOfficialReturn != null) && (
                   <small className="metric-asof">截至 {md(overviewPayload.as_of)}</small>
@@ -1739,6 +1739,7 @@ export default function PortfolioReturnsChart({
               <div className="returns-notes" id="returns-data-notes">
                 <div>
                   <strong>收益数据说明</strong>
+                  <p>「含预估」在区间累计收益上加计尚未计入曲线的预估收益。「今日预估（按入账日）」只看今天预计入账的部分，两者可能对应不同净值日。</p>
                   {notes.length > 0 ? (
                     <ul>{notes.map((note) => <li key={note.key}><b>{note.label}</b><span>{note.detail}</span></li>)}</ul>
                   ) : <p>{visiblePayload ? '暂无说明' : (error ? '收益数据加载失败，重试后可查看说明。' : '正在读取收益数据…')}</p>}

@@ -32,7 +32,7 @@
   border: 1px solid var(--border); border-radius: var(--radius-card);
 }
 .hero-rate { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
-.hero-meta { font-size: 13px; color: var(--text-dim); }   /* round9:估值净值/区间压成一行,给 tab 让空间 */
+.hero-meta { min-width: 0; overflow-wrap: anywhere; font-size: 13px; color: var(--text-dim); }   /* round9:估值净值/区间压成一行,给 tab 让空间 */
 .hero-meta b { color: var(--text); }
 .drawer-section { margin-bottom: 18px; }
 .drawer-section h4 {
@@ -123,6 +123,10 @@
 
 /* 常规窗口保留固定操作区，矮屏把标题以外的内容放进同一个滚动区。 */
 .drawer-content { display: contents; }
+@media (min-height: 521px) {
+  .fund-detail-drawer .drawer-scroll { scroll-padding-top: 56px; }
+  .drawer-scroll .dt-tabs { position: sticky; top: 0; z-index: var(--z-header); }
+}
 @media (max-height: 520px) {
   .fund-detail-drawer > .drawer-head { flex: none; margin-bottom: 8px; }
   .drawer .drawer-content {

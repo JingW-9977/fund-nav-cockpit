@@ -12,7 +12,7 @@ from core.valuation import display_evidence
 from core.timeutil import BJT
 from core.valuation.constants import _DISPLAY_POLICY_VERSION
 from web.services.api_service import get_valuation_payload
-from web.services import system_fund_scope
+from web.services import api_service, system_fund_scope
 from web.services.error_history_service import build_error_history_payload
 from tests.store_helpers import FakeStore
 
@@ -73,6 +73,63 @@ def test_last_pre_official_display_replaces_market_close_snapshot(tmp_path, monk
     assert rows[0]["close_estimate"] == 0.2
     assert rows[0]["official_base_nav"] == "2.0"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_closed_placeholder_preserves_friday_display_across_restart(tmp_path, monkeypatch):
+    """周六页面归零，迟到的官净仍配周五最后一笔，保留独立的首次收盘快照。"""
+    path = tmp_path / "display_evidence.json"
+    monkeypatch.setattr(display_evidence, "DISPLAY_EVIDENCE_FILE", path)
+    code = "990777"
+    cache = {code: {"pending_estimates": {"20260904": {"rate": 0.4}}}}
+    row = {
+        "code": code, "name": "示例港股指数", "anchor_code": "hkHSI",
+        "effective_date": "20260904", "est_source": "拟合(海外)",
+        "actual": {"date": "2026-09-03", "rate": 0.0},
+    }
+
+    def visit(moment, **changes):
+        _at(monkeypatch, moment)
+        monkeypatch.setattr(api_service, "today_bjt", lambda: datetime.fromisoformat(moment).date())
+        funds, captures, blocked = api_service.project_valuation(
+            {"results": [{**row, **changes}]}, cache, [row],
+        )
+        assert api_service.record_valuation_evidence(captures, blocked, scope="test")["persisted"]
+        return funds[0]["est_rate"]
+
+    visit("2026-09-04T16:20", est_rate=0.2)
+    visit("2026-09-04T23:05", est_rate=0.4)
+    previous = path.read_bytes()
+    display_evidence._MEM.update(stamp=None, data=None)
+    display_evidence._LAST_SEEN.clear()
+    closed = {"est_rate": 0.0, "market_closed_today": "港股", "is_today_real": False}
+    assert visit("2026-09-05T03:05", **closed) == 0.0
+    assert path.read_bytes() == previous
+    cache[code]["pending_estimates"].clear()
+    visit("2026-09-05T10:00", **closed, actual={"date": "2026-09-04", "rate": 0.1})
+    history = _history_for(code, display_policy_version=_DISPLAY_POLICY_VERSION)
+    assert len(history) == 1
+    assert (history[0]["estimate"], history[0]["close_estimate"], history[0]["diff"]) == (0.4, 0.2, 0.3)
+
+
+@pytest.mark.parametrize(("closed", "override", "expected"), [
+    ("港股", None, False),  # 周末首次访问也不能补造样本
+    (None, None, True),    # 真实的零涨幅
+    ("美股", {"est_rate": 0.0, "est_source": "拟合(海外)"}, True),  # 回显接管后的有效零值
+])
+def test_only_market_closed_placeholder_is_excluded(tmp_path, monkeypatch, closed, override, expected):
+    monkeypatch.setattr(display_evidence, "DISPLAY_EVIDENCE_FILE", tmp_path / "evidence.json")
+    monkeypatch.setattr(api_service, "echo_valuation_override", lambda *a, **kw: override)
+    _at(monkeypatch, "2026-09-05T08:00")
+    code = "990778"
+    row = {
+        "code": code, "name": "示例指数", "effective_date": "20260904",
+        "market_closed_today": closed, "est_rate": 0.0, "est_source": "拟合(海外)",
+    }
+    cache = {code: {"pending_estimates": {"20260904": {"rate": 0.0}}}}
+    funds, captures, blocked = api_service.project_valuation({"results": [row]}, cache, [row])
+    assert funds[0]["est_rate"] == 0.0
+    assert api_service.record_valuation_evidence(captures, blocked, scope="test")["persisted"]
+    assert (code in display_evidence.load_display_evidence()["pending"]) is expected
 
 
 def test_hk_anchor_intraday_display_is_not_paired_with_official(tmp_path, monkeypatch):

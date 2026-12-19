@@ -6,6 +6,10 @@
 /* 全列或字体放大导致实际超宽时才横滚；正常视图继续使用页面级 sticky。 */
 .table-wrap.is-overflowing { overflow-x: auto; }
 .table-wrap.is-overflowing .fund-table th { top: 0; }
+.table-wrap.is-overflowing[data-more-right] .col-act::before {
+  content: ""; position: absolute; inset: 0 100% 0 auto; width: 12px; pointer-events: none;
+  background: linear-gradient(to right, transparent, color-mix(in srgb, var(--text) 18%, transparent));
+}
 .fund-table {
   --number-market: 9ch; --number-cost: 9ch; --number-pnl: 9ch;
   --number-today: 0ch; --number-today-label: 0em; --number-today-pad: 0px;
@@ -92,6 +96,8 @@
 /* 窄桌面优先保留金额列，选择了持仓成本时将数据来源并入名称下方，不改变用户勾选。 */
 .cell-inline-source { display: none; }
 @media (min-width: 769px) and (max-width: 1050px) {
+  /* 长名称按剩余宽度省略，给涨跌幅、当日收益和两列金额留足空间。 */
+  .fund-table.is-roomy .col-name { max-width: clamp(110px, 100vw - 620px, 360px); }
   .fund-table:has(.col-total_cost) .col-est_source { display: none; }
   .cell-inline-source { display: inline; overflow-wrap: anywhere; }
   .fund-table:has(.col-total_cost) .col-name { max-width: clamp(110px, 100vw - 670px, 220px); }
@@ -100,8 +106,9 @@
 /* —— 可排序表头 —— */
 /* #7:可排序表头把 padding 从 th 移到内层 button,让按钮(=点击热区)铺满整格,
    不留 th 的 padding 死区(否则点 7×12px 内边距环不触发排序)。 */
-.fund-table th.sortable { cursor: pointer; user-select: none; padding: 0; }
-.fund-table th.sortable:hover { color: var(--text); }
+.fund-table th.sortable { user-select: none; padding: 0; }
+.fund-table th.sortable:has(.sortable-btn:disabled) { cursor: not-allowed; }
+.fund-table th.sortable:hover:has(.sortable-btn:enabled) { color: var(--text); }
 /* #7 a11y:可点元素改用原生 <button>(键盘可聚焦 + Enter/Space)。
    重置浏览器默认样式 → 视觉与原 <th> 文本一致:透明底/无边框/继承字体颜色;
    display:block + width:100% + 承接 th 的 7×12px padding,让热区铺满整格
@@ -121,11 +128,14 @@
 
 /* v1.0.3:当前排序列表头高亮(底色 + 文本转亮),配合 ▲▼ 强化反馈 */
 .fund-table th.sortable[aria-sort="ascending"], .fund-table th.sortable[aria-sort="descending"] { color: var(--text); background: var(--bg-elev-2); }
-.sort-ind { color: var(--accent); margin-left: 3px; font-size: 10px; }
+.sort-ind { color: var(--accent); margin-left: 3px; font-size: var(--fs-sm); }
 
 /* —— 净值走势图 —— */
 .navchart-head { display: flex; flex-direction: column; align-items: stretch; gap: var(--space-2); margin-bottom: var(--space-2); }
-.navchart-head-state { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); min-width: 0; }
+.navchart-mode { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); margin-bottom: 6px; }
+.navchart-mode .seg button, .navchart-mode .acc-chip { min-height: var(--tap-sm); }
+.navchart-mode + .navchart-note { margin: 0 0 var(--space-2); }
+.navchart-head-state { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); min-width: 0; }
 .navchart-loading { font-size: var(--fs-sm); color: var(--accent-2-text); white-space: nowrap; }
 /* 固定最小宽 + 右对齐:hover 时日期/区间文本长度变化不挤动左侧时段切换(#3) */
 .navchart-range { width: 100%; font-size: var(--fs-sm); color: var(--text-faint); text-align: right; }
@@ -520,7 +530,7 @@ a.settings-row { text-decoration: none; }
 /* v1.6.10 P1:桌面行操作 ⋯ 按钮(替代 v1.6.2 的 3 个文本按钮)。
    只显示 ⋯ 让估值列保持干净。 */
 .row-more {
-  min-width: 28px; height: 24px; padding: 0 var(--space-2);
+  min-width: 32px; height: 30px; padding: 0 var(--space-2);
   border: 1px solid var(--border); border-radius: var(--radius-sm);
   background: var(--bg-elev); color: var(--text-dim);
   font-size: 16px; line-height: 1; cursor: pointer;
@@ -528,7 +538,15 @@ a.settings-row { text-decoration: none; }
 .row-more:hover { background: var(--bg-elev-2); color: var(--text); }
 /* 移动行的交互与文字基础样式；Demo2 网格、密度与分隔线由 cockpit.css 统一覆盖。 */
 .mrow { padding: 6px var(--space-4); line-height: 1.4; border-radius: var(--radius-sm); background: var(--bg-elev); border: 1px solid var(--border-soft); cursor: pointer; outline: none; }
-.mrow:focus-visible { border-color: var(--accent); }
+.fund-table button.riskbadge, .fund-table button.tag-btn { min-height: 28px; justify-content: center; }
+/* 名称按钮聚焦时标出整行，焦点框不截获标签和持有收益的悬停事件。 */
+button.mrow-name {
+  border: 0; padding: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+button.mrow-name:focus-visible::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
 .mrow-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; font-size: var(--fs-base); }
 .mrow-rate { flex: 0 0 auto; font-variant-numeric: tabular-nums; font-weight: 600; font-size: var(--fs-base); }
 .mrow-src { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -238,6 +238,9 @@ def _capture_intent(row, *, scope, now, official_day):
     目标日已出官净的非官方展示(``on_official_day``)只供「官净早于收盘到达、仍在等收盘后
     展示」的样本补采，不会新建待配对，也不接收盘前值，见 `_capture_action`。
     """
+    # 休市占位零仍可能带上个交易日的日期。只跳过采集，迟到的官方净值仍要配对。
+    if row.get("market_closed_today"):
+        return None
     estimate = safe_finite(row.get("est_rate"))
     target = _day(row.get("effective_date"))
     source = row.get("est_source")
