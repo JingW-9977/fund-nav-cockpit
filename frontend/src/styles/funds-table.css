@@ -539,13 +539,14 @@ a.settings-row { text-decoration: none; }
 /* 移动行的交互与文字基础样式；Demo2 网格、密度与分隔线由 cockpit.css 统一覆盖。 */
 .mrow { padding: 6px var(--space-4); line-height: 1.4; border-radius: var(--radius-sm); background: var(--bg-elev); border: 1px solid var(--border-soft); cursor: pointer; outline: none; }
 .fund-table button.riskbadge, .fund-table button.tag-btn { min-height: 28px; justify-content: center; }
-/* 名称按钮的点击区域铺满行，收益与操作仍是独立的原生按钮。 */
+/* 名称按钮聚焦时标出整行，焦点框不截获标签和持有收益的悬停事件。 */
 button.mrow-name {
   border: 0; padding: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer;
 }
-button.mrow-name::after { content: ""; position: absolute; inset: 0; }
-button.mrow-name:focus-visible::after { outline: 2px solid var(--accent); outline-offset: -2px; }
-.mrow .mrow-error-hint, .mrow button.mrow-estimate { position: relative; }
+button.mrow-name:focus-visible::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
 .mrow-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; font-size: var(--fs-base); }
 .mrow-rate { flex: 0 0 auto; font-variant-numeric: tabular-nums; font-weight: 600; font-size: var(--fs-base); }
 .mrow-src { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

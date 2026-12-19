@@ -2,6 +2,57 @@ import { expect, test } from '@playwright/test'
 import { dashboardPayload, fund, mockApi, position } from './fixtures/funds'
 import { gotoTab, isMobileProject } from './fixtures/nav'
 
+test('互认资料保持展开时，滚到刚打开的误差或交易记录', async ({ page }, info) => {
+  const code = '968998', name = '示例分派份额'
+  await mockApi(page)
+  await page.route('**/api/dashboard*', route => route.fulfill({ json: {
+    ...dashboardPayload,
+    valuation: { ...dashboardPayload.valuation, funds: [fund(code, name, { region: 'MRF', daily_ready: true })] },
+    portfolio: { ...dashboardPayload.portfolio, positions: [position(code, name, { daily_ready: true })] },
+    watchlist: { funds: [{ code, name, has_position: true, market_group: '海外', region: 'MRF', daily_ready: true }] },
+  } }))
+  await page.route('**/api/funds/*/history', route => route.fulfill({ json: { code, history: [] } }))
+  await page.goto('/')
+  if (isMobileProject(info)) await page.locator('.mrow-name').tap()
+  else await page.getByRole('button', { name: name + ' 详情' }).click()
+  const drawer = page.getByRole('dialog', { name: '基金估值详情' })
+  const facts = drawer.getByText('份额资料与估值依据')
+  await facts.click()
+  for (const [section, body] of [['估值误差', '误差概览'], ['交易记录', '暂无交易记录']]) {
+    await drawer.getByText(section, { exact: true }).click()
+    await expect(drawer.getByText(body, { exact: true })).toBeInViewport()
+    await expect(facts.locator('..')).toHaveAttribute('open', '')
+    await expect(facts).not.toBeInViewport()
+  }
+})
+
+test('紧凑列表可悬停查看标签和持有收益，点击这些区域仍进详情', async ({ page }, info) => {
+  test.skip(isMobileProject(info), '带鼠标的窄桌面')
+  await mockApi(page)
+  const payload = structuredClone(dashboardPayload)
+  Object.assign(payload.valuation.funds[0], { model_confidence: 'low', model_confidence_reason: '示例偏差' })
+  await page.route('**/api/dashboard*', route => route.fulfill({ json: payload }))
+  await page.setViewportSize({ width: 720, height: 820 })
+  await page.goto('/')
+  await page.getByLabel('列表视图').click()
+  const row = page.locator('.mrow').filter({ has: page.locator('.tag-low') }).first()
+  const drawer = page.getByRole('dialog', { name: '基金估值详情' })
+  for (const [selector, hint] of [['.tag-low', '示例偏差'], ['.mrow-holding', '仅使用官方净值']]) {
+    const target = row.locator(selector)
+    await target.scrollIntoViewIfNeeded()
+    const hit = await target.evaluate(el => {
+      const r = el.getBoundingClientRect()
+      return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest('[title]')?.getAttribute('title')
+    })
+    expect(hit).toContain(hint)
+    await target.hover()
+    await target.click()
+    await expect(drawer).toBeVisible()
+    await drawer.locator('.drawer-close').click()
+    await expect(drawer).toBeHidden()
+  }
+})
+
 test('长名称、五位金额和分红缺口在持仓与市场卡内完整可读', async ({ page }, info) => {
   const mobile = isMobileProject(info)
   const name = '示例全球成长精选产业升级优质企业股票型发起式证券投资基金'

@@ -77,7 +77,13 @@ export default function FundsMobileList({ sorted, posMap, mask, onSelect, onOpen
         const badge = abnormalRowBadge(f, pos)
         const waveBadge = deriveRowStatus(f, pos).all.find((b) => b.kind === 'anomaly') ?? null
         return (
-          <div key={f.code} className={`mrow cockpit-mrow${!pos ? ' cockpit-mrow-watch' : ''}`}>
+          <div key={f.code} className={`mrow cockpit-mrow${!pos ? ' cockpit-mrow-watch' : ''}`}
+            onClick={(event) => {
+              // 原生按钮各自处理点击。其余区域保留各自的悬停说明，点击仍可从名称按钮进详情。
+              if (event.target instanceof Element && event.target.closest('button')) return
+              event.currentTarget.querySelector<HTMLButtonElement>('button.mrow-name')?.focus({ preventScroll: true })
+              onSelect(f)
+            }}>
             <div className="mrow-identity">
               <button type="button" className="mrow-name" title={f.name} aria-label={`${f.name} ${f.code} 详情`}
                 onClick={() => onSelect(f)}><span>{f.name}</span></button>

@@ -96,9 +96,13 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
   }
 
   const drawerRef = useRef<HTMLElement>(null)
-  // 展开时把标题和正文开头一起带进视野，避免只看见贴在滚动区底边的标题。
+  const estimateRef = useRef<HTMLDetailsElement>(null)
+  const historyRef = useRef<HTMLDetailsElement>(null)
+  // 份额资料可同时展开。只定位本次切换的栏目，避免把正文滚出视野。
   useEffect(() => {
-    if (openSection) drawerRef.current?.querySelector('.dt-explain[open]')?.scrollIntoView?.({ block: 'start' })
+    if (!openSection) return
+    const section = openSection === 'estimate' ? estimateRef.current : historyRef.current
+    if (section?.open) section.scrollIntoView?.({ block: 'start' })
   }, [openSection])
   useEscapeStack(onClose)
   useBodyScrollLock()
@@ -214,7 +218,7 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
         </div>
 
         {/* "估值误差"(误差概况 / 最近记录 / 风险提示)默认折叠 */}
-        {!unestimated && <details className="dt-explain" open={openSection === 'estimate'} onToggle={toggleSection('estimate')}>
+        {!unestimated && <details ref={estimateRef} className="dt-explain" open={openSection === 'estimate'} onToggle={toggleSection('estimate')}>
           <summary className="dt-explain-sum">估值误差</summary>
           <ErrorBoundary label="估值误差">
             {openSection === 'estimate' ? <EstimateDecisionSection key={fund.code} fund={fund} refreshVersion={refreshVersion} visiblePnlTime={visiblePnlTime} /> : null}
@@ -223,7 +227,7 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
 
         {/* v1.6.37:本基金交易流水(buy / sell / ⏳ 待结算赎回),默认折叠;
             首次展开才挂载，之后保留缓存；仅本基金交易变动触发重拉。 */}
-        <details className="dt-explain" open={openSection === 'history'} onToggle={toggleSection('history')}>
+        <details ref={historyRef} className="dt-explain" open={openSection === 'history'} onToggle={toggleSection('history')}>
           <summary className="dt-explain-sum">交易记录</summary>
           <ErrorBoundary label="交易记录">
             {historyMounted ? <HistoryList code={fund.code} hasHoldingDays={position?.holding_days != null} refreshVersion={historyVersion} fundsRevision={fundsRevision} active={openSection === 'history'} onChanged={handleChanged} /> : null}
