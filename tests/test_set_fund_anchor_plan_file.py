@@ -176,6 +176,21 @@ def test_invalid_plan_file_is_rejected_before_any_write(monkeypatch, tmp_path, d
     assert not list(tmp_path.rglob("*.verified-anchor-bak-*"))
 
 
+def test_mutual_share_is_refused_with_a_pointer_to_the_page(monkeypatch, tmp_path, caplog):
+    """互认份额的登记要带对冲方式、撤销另有标记：脚本明说不支持，不落到「旧 strategy 偏离」上。"""
+    doc = _doc(entries=[_entry(), _entry("968998", "usNDX", "示例环球人民币对冲", old_anchor="", old_desc="无",
+                                         quote_names=["示例指数"], desc="示例参照")])
+    override, plan_path = _setup(monkeypatch, tmp_path, doc)
+    before = _snapshot(tmp_path)
+    with caplog.at_level(logging.ERROR):
+        assert sfa.main(["--plan-file", str(plan_path), "--execute"]) == 1
+    assert "968998 是香港互认份额" in caplog.text and "页面" in caplog.text
+    # 同一份计划里的普通基金也不写：整份拒绝。
+    assert _snapshot(tmp_path) == before
+    with pytest.raises(sfa.PlanFileError, match="互认份额"):
+        sfa.load_plan_file(plan_path)
+
+
 def test_symlink_or_missing_plan_file_is_rejected(monkeypatch, tmp_path):
     override, plan_path = _setup(monkeypatch, tmp_path, _doc())
     link = tmp_path / "link.json"

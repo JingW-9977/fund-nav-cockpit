@@ -8,7 +8,7 @@ import DrawerActions from './detail-drawer/DrawerActions'
 import HistoryList from './detail-drawer/HistoryList'
 import ErrorBoundary from './ErrorBoundary'
 import { useDialogA11y, useEscapeStack, useBodyScrollLock } from './useDialog'
-import { dirClass, fmtNav, fmtPct, isMutualFund, quotePresentation, toNum } from '../format'
+import { dirClass, fmtNav, fmtPct, isDailyExcluded, isMutualFund, MUTUAL_GAP_TEXT, mutualGap, mutualRateMissing, quotePresentation, toNum } from '../format'
 import { displayDailyPnl, officialNavOf } from '../pages/funds/utils'
 
 type DrawerTab = 'chart' | 'hold' | 'mine'
@@ -50,6 +50,8 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
   // v1.6.14 P0 #5 / codex P0 #1:默认 tab 持仓→「我的收益」、自选→「业绩走势」= 'auto'(详情入口缺省)。
   //   卡片「走势」显式传 'chart' → 即便持仓也直达业绩走势(不被 auto 改写);「重仓」传 'hold' 同理。
   const mutual = !!fund && isMutualFund(fund.code)
+  // 只有单位净值、或参照指数尚未核实的互认份额没有盘中估值；其余互认份额的估值与误差和普通基金同样展示。
+  const unestimated = !!fund && isDailyExcluded(fund)
   const preferredTab = mutual && initialTab === 'hold' ? 'chart' : initialTab
   const [dtab, setDtab] = useState<DrawerTab>(() => (preferredTab === 'auto' ? (position ? 'mine' : 'chart') : preferredTab))
   // v1.6.37-C4:lazy mount + 保留 —— 已点过的 tab 不 unmount,只 display 切换,
@@ -99,6 +101,9 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
 
   const quote = quotePresentation(fund)
   const navAvailable = toNum(fund.est_nav) !== null
+  // 互认份额缺官方涨跌幅或不出估值的原因：分红待核 / 证据不足 / 只有单位净值 / 参照指数待核。
+  const gap = mutualGap(fund)
+  const gapText = gap ? MUTUAL_GAP_TEXT[gap] : null
   // 入账日预览和历史回显展示的是净值日，不占用行情估值时间的位置。
   const visiblePnlTime = dtab === 'mine' && position && !position.booking_preview && !displayDailyPnl(position).echo
     ? position.estimated_daily_pnl_time : null
@@ -121,13 +126,19 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
             <p role="alert">持仓数据暂时无法获取，当前持仓状态未知。</p>
             <button type="button" className="btn" onClick={onRetry}>重新加载持仓</button>
           </div>
-        ) : mutual ? (
+        ) : unestimated ? (
           <div className="drawer-hero">
             <div>
               <div className="hero-label">人民币单位净值 · {fund.actual?.date ?? '待公布'}</div>
               <div className="hero-rate">{fmtNav(fund.actual?.nav)}</div>
             </div>
-            <div className="hero-meta">香港互认基金 · 无盘中估值</div>
+            <div className="hero-meta">
+              {gap === 'nav_only'
+                ? '香港互认基金 · 目前只有单位净值，涨跌幅待核实'
+                : mutualRateMissing(fund) && gapText
+                ? <>香港互认基金 · {gapText.label}：{gapText.detail}{gap === 'dividend' || gap === 'coverage' ? ' · 参照指数待核实，暂无盘中估值' : ''}</>
+                : <>香港互认基金 · 官方涨跌幅 <span className={dirClass(fund.est_rate)}>{fmtPct(fund.est_rate)}</span> · 参照指数待核实，暂无盘中估值</>}
+            </div>
           </div>
         ) : (
         <div className="drawer-hero">
@@ -137,6 +148,9 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
           </div>
           {navAvailable ? (
             <div className="hero-meta">{quote.navLabel} <b>{fmtNav(fund.est_nav)}</b></div>
+          ) : null}
+          {gapText && (gap === 'dividend' || gap === 'coverage') ? (
+            <div className="hero-meta">最新净值日 {fund.actual?.date ?? '未知'} · {gapText.label}：{gapText.detail}</div>
           ) : null}
         </div>
 
@@ -187,7 +201,7 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
         </div>
 
         {/* "估值误差"(误差概况 / 最近记录 / 风险提示)默认折叠 */}
-        {!mutual && <details className="dt-explain" open={openSection === 'estimate'} onToggle={toggleSection('estimate')}>
+        {!unestimated && <details className="dt-explain" open={openSection === 'estimate'} onToggle={toggleSection('estimate')}>
           <summary className="dt-explain-sum">估值误差</summary>
           <ErrorBoundary label="估值误差">
             {openSection === 'estimate' ? <EstimateDecisionSection key={fund.code} fund={fund} refreshVersion={refreshVersion} visiblePnlTime={visiblePnlTime} /> : null}

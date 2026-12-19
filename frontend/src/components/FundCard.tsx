@@ -1,5 +1,5 @@
 import type { Position, ValuationFund } from '../api/types'
-import { confidenceLabel, dirClass, estUpdatedStamp, fmtMD, fmtMoney, fmtNav, fmtPct, quotePresentation, srcShort, toNum } from '../format'
+import { confidenceLabel, dirClass, estUpdatedStamp, fmtMD, fmtMoney, fmtNav, fmtPct, MUTUAL_GAP_TEXT, mutualGap, mutualRateMissing, quotePresentation, srcShort, toNum } from '../format'
 import { deriveRowStatus } from '../pages/funds/rowStatus'
 import { clearedPreviewNote, clearedPreviewText, clearedPreviewTitle, clearedTodayTitle, dailyPnlTagClass, dailyPnlTooltip, displayDailyPnl, echoNavDate, holdingPnlRate, pnlAmount, signed } from '../pages/funds/utils'
 import { maskMoney } from './MaskContext'
@@ -45,6 +45,13 @@ export default function FundCard({ fund, hasPosition, tags, hasDca, position, ma
   const updated = quote.official ? '' : estUpdatedStamp(fund.est_time, fund.est_accumulation)
   const updatedText = navDay && updated.startsWith(navDay) ? updated.slice(navDay.length).trim() : updated
   const isCleared = !!position?.cleared_today
+  // 互认份额与桌面表格同口径：涨跌幅位置只放带正负号的官方涨跌幅；没有可用涨幅时放「—」与原因，
+  // 单位净值另起一项，不再顶替涨跌幅。普通基金 gap 恒为 null，展示不变。
+  const gap = mutualGap(fund)
+  const gapText = gap ? MUTUAL_GAP_TEXT[gap] : null
+  const rateMissing = mutualRateMissing(fund)
+  const srcText = gapText && (rateMissing || quote.official) ? gapText.label : srcShort(fund.est_source) || '—'
+  const mutualDay = rateMissing ? fmtMD(fund.actual?.date) || navDay : navDay
 
   return (
     <div className="fund-card">
@@ -78,12 +85,13 @@ export default function FundCard({ fund, hasPosition, tags, hasDca, position, ma
       {/* —— P1 主视区:估值涨跌(大字)+ 区间 + 来源 / 时间 —— */}
       <div className="fc-est">
         <div className="fc-est-main">
-          <span className={`fc-est-rate ${dirClass(fund.est_rate)}`}>{fund.actual?.nav_only ? `${fmtNav(fund.actual.nav)} 元` : fmtPct(fund.est_rate)}</span>
+          <span className={`fc-est-rate ${rateMissing ? 'flat' : dirClass(fund.est_rate)}`}>{rateMissing ? '—' : fmtPct(fund.est_rate)}</span>
           {bandText ? <span className="fc-est-band">区间 {bandText}</span> : null}
         </div>
         <div className="fc-est-meta">
-          <span className="fc-est-src" title={fund.est_source ?? ''}>{fund.actual?.nav_only ? '官方单位净值' : srcShort(fund.est_source) || '—'}</span>
-          <span className="fc-est-date">· {navDay ? `净值日 ${navDay}` : '净值日未知'}</span>
+          <span className="fc-est-src" title={gapText && srcText === gapText.label ? gapText.detail : fund.est_source ?? ''}>{srcText}</span>
+          <span className="fc-est-date">· {mutualDay ? `净值日 ${mutualDay}` : '净值日未知'}</span>
+          {rateMissing && toNum(fund.actual?.nav) !== null ? <span className="fc-est-date">· 单位净值 {fmtNav(fund.actual?.nav)}</span> : null}
           {updatedText ? <span className="fc-est-time" title="估值更新时间">更新 {updatedText}</span> : null}
         </div>
       </div>

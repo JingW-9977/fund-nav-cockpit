@@ -15,10 +15,14 @@
 """
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 
 from core import dividend_events
+from core.mutual_identity import (
+    MUTUAL_ASOF_KEY, MUTUAL_DAYS_KEY, OFFICIAL_DIVIDEND_KEY, OFFICIAL_SOURCE, OFFICIAL_SOURCE_KEY,
+)
 from core.timeutil import today_bjt
 from core.money import D, usable_decimal
 from core.valuation import official_sanity, official_window
@@ -89,18 +93,24 @@ def _event_evidence(record) -> bool | None:
     return dividend_events.record_has_event(record)
 
 
-def parse_official_records(records, *, today=None, nav_only=False) -> tuple[dict | None, dict]:
-    """原始净值记录 → `(result, win_diag)`；仅单价模式只需 1 条，普通基金至少 2 条。
+def parse_official_records(records, *, today=None, mutual=False) -> tuple[dict | None, dict]:
+    """原始净值记录 → `(result, win_diag)`；普通基金至少 2 条。
+
+    ``mutual`` 为香港互认份额：记录带涨幅字段（`core.hk_mutual.official_rows` 已核身份、单价与分红判据）
+    时走与普通基金相同的整理，结果另带来源标记、累计净值留空；只有单价的记录（新份额只有一个净值日，
+    或旧取数路径）退回仅单价模式，1 条即可。
 
     分红字段缺失时不写无事件标志；内部前日判据与最新行同源。其余字段沿用原缓存格式
     (v1.15.3 起单位 / 累计净值非法的记录整份拒绝,见模块说明);
     `win_diag` 是 `official_window.build_official_window` 的诊断(含 `unusable` 日期列表),
     供调用方决定要不要打「不可配对日期」日志。
     """
-    if nav_only:
+    full_mutual = (mutual and isinstance(records, (list, tuple)) and len(records) >= 2
+                   and all(isinstance(row, Mapping) and "JZZZL" in row for row in records))
+    if mutual and not full_mutual:
         if not records or not isinstance(records[0], Mapping):
             return None, {}
-        # 互认份额没有可靠的含息涨幅或累计净值。缺前值时也能展示单价；
+        # 只有单价时没有可靠的含息涨幅。缺前值时也能展示单价；
         # 不给出 base_nav，以免入账链把除息日价差当作日收益。
         latest = records[0]
         day = official_window.compact_ymd(latest.get("FSRQ"))
@@ -110,6 +120,7 @@ def parse_official_records(records, *, today=None, nav_only=False) -> tuple[dict
                 "rate": None, "ljjz": None, "nav_only": True}, {"unusable": []}
     if len(records) < 2:
         return None, {}
+    mutual_days = _mutual_days(records) if full_mutual else None
     # 日期缺失不能当作跳过该净值日的证据，否则会错误清理待配槽。
     limit = (today or today_bjt()).strftime("%Y%m%d")
     days = [official_window.compact_ymd(row.get("FSRQ")) if isinstance(row, Mapping) else ""
@@ -187,4 +198,71 @@ def parse_official_records(records, *, today=None, nav_only=False) -> tuple[dict
     # 内部键下随 NAV 缓存 / 全局 cache 回退 / TTL 一起走;不为 pending 另发请求。
     # 公开 payload 在 result row 处经 official_window.public_actual 剥离。
     result[official_window.OFFICIAL_WINDOW_KEY] = window
+    if full_mutual:
+        # 上游没有可靠的累计净值：留空，不让单位净值冒充（分派份额两者不同）。
+        result["ljjz"] = None
+        result.pop("prev_ljjz", None)
+        result[OFFICIAL_SOURCE_KEY] = OFFICIAL_SOURCE
+        result[MUTUAL_DAYS_KEY] = mutual_days
+        result[MUTUAL_ASOF_KEY] = round(time.time(), 3)
+        latest_fact = mutual_days.get(result["date"], {})
+        if result["rate"] is not None and latest_fact.get("state") == "verified":
+            result[OFFICIAL_DIVIDEND_KEY] = latest_fact["dividend"]
+        if result["rate"] is None:
+            # 最新一天有没有分红还没核实：净值照常给，但不给前值。
+            # 入账账本和官方当日收益因此都等核实后再算，不拿可能漏了分红的净值差充数；
+            # 逐日事实仍在 mutual_days 里，供账本判断旧账要不要动。
+            for key in ("base_nav", "base_date", "prev_rate", official_window.PREV_EVENT_KEY):
+                result.pop(key, None)
+            pending = records[0].get("PENDING")
+            result["rate_pending"] = pending if pending in _MUTUAL_PENDING else "coverage"
     return result, win_diag
+
+
+# dividend = 两处来源对不上；coverage = 证据没取全；boundary = 只是被窗口边界挡住。
+_MUTUAL_PENDING = ("dividend", "coverage", "boundary")
+# 只保留到期标记的记录（官净流影子重启后还原的那一份）没有逐日事实，用这个键续接「窗口里还有待核的日子」。
+DAYS_PENDING_KEY = "days_pending"
+
+
+def days_pending(act) -> bool:
+    """互认份额官方记录里，除最新一天外是否还有净值日的涨跌幅在等核实。
+
+    最早两天不算：它们的分红台阶可能落在窗口以外，本次取到的证据不可能再把它们核实出来，等下去没有意义。
+    最新一天由 ``rate`` 是否为空单独判断。记录里没有逐日事实时读 ``DAYS_PENDING_KEY``。
+    """
+    if not isinstance(act, Mapping):
+        return False
+    days = act.get(MUTUAL_DAYS_KEY)
+    if not isinstance(days, Mapping):
+        return act.get(DAYS_PENDING_KEY) is True
+    return any(not (isinstance(days[day], Mapping) and days[day].get("state") == "verified")
+               for day in sorted(days)[2:-1])
+
+
+def _mutual_days(records) -> dict:
+    """互认份额官方记录（新 → 旧，净值日连续）→ 逐日事实 {净值日: {...}}，全部是字符串。
+
+    某行的前值就是下一行；最早一行没有前值，恒为 boundary。只有已核实的日子带每份分红
+    （核实过没有分红为 "0"），未核实的日子照实给出净值与前值，供账本判断旧账是否还成立。
+    """
+    days = {}
+    for index, row in enumerate(records):
+        fact = {"nav": str(row.get("DWJZ"))}
+        if index + 1 < len(records):
+            base = records[index + 1]
+            fact.update(base_date=str(base.get("FSRQ")), base_nav=str(base.get("DWJZ")))
+            pending = row.get("PENDING")
+            if pending in _MUTUAL_PENDING:
+                fact["state"] = pending
+                if row.get("PENDING_BONUS"):
+                    fact["reported_dividend"] = str(row["PENDING_BONUS"])
+            elif official_window._rate(row.get("JZZZL")) is not None:
+                fact["state"] = "verified"
+                fact["dividend"] = str(row.get("FHFCZ") or "0")
+            else:
+                fact["state"] = "coverage"
+        else:
+            fact["state"] = "boundary"
+        days[str(row.get("FSRQ"))] = fact
+    return days

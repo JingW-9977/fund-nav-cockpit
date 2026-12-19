@@ -1,4 +1,4 @@
-import { isMutualFund, fmtDate, fmtMoney, srcShort, toNum } from '../../format'
+import { isDailyExcluded, fmtDate, fmtMoney, srcShort, toNum } from '../../format'
 import type { DisclosurePolicy, FundActual, PortfolioSummary, Position, ValuationFund } from '../../api/types'
 import type { MergedFields } from './types'
 import { PREVIEW_STATUS } from '../../previewStatus'
@@ -128,7 +128,7 @@ const EMPTY_DAILY_PNL: DailyPnlDisplay = {
 }
 
 export function displayDailyPnl(p: Position | undefined): DailyPnlDisplay {
-  if (!p || isMutualFund(p.code)) return EMPTY_DAILY_PNL
+  if (!p || isDailyExcluded(p)) return EMPTY_DAILY_PNL
   const booking = p.booking_preview
   if (booking) {
     const official = booking.kind === 'official'
@@ -232,7 +232,7 @@ export function displayPreviewPnl(p: Position | undefined): {
   kind: NonNullable<Position['preview_kind']>
   navDate: string | null
 } | null {
-  if (isMutualFund(p?.code)) return null
+  if (isDailyExcluded(p)) return null
   if (p?.booking_preview) {
     const b = p.booking_preview
     return { value: b.amount, kind: b.kind, navDate: b.nav_dates.length === 1 ? b.nav_dates[0] : null }
@@ -339,7 +339,7 @@ export function disclosureBasisText(policy: DisclosurePolicy): string {
 }
 
 export function dailyPnlTooltip(p: Position | undefined): string {
-  if (isMutualFund(p?.code)) return '互认基金暂不计算今日收益'
+  if (isDailyExcluded(p)) return '这只互认基金暂未纳入今日收益：只有单位净值，或参照指数尚未核实'
   if (p?.booking_preview) {
     const b = p.booking_preview
     const label = b.policy.status === 'identified'

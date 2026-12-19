@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import timedelta
+from core.mutual_identity import MUTUAL_ASOF_KEY, MUTUAL_DAYS_KEY
 from core.safe_num import safe_finite
 from core.timeutil import parse_ymd
 from core.valuation import nav_alignment, session_schedule
@@ -220,8 +221,31 @@ def known_dates(act) -> frozenset[str]:
     return frozenset(dates)
 
 
+def daily_conclusions(act):
+    """互认份额官方记录里每个净值日的结论 → {YYYYMMDD: {"rate": 涨跌幅或 None, "base_nav": 前值或 None}}。
+
+    ``rate`` 只在这一天已核实时给出；None 表示净值已出、涨跌幅还在核实。记录里没有逐日事实（普通基金、
+    只有单价的份额）返回 None。展示账本据此逐日留样、补配，共享证据闸据此核对调用方带来的是不是盘上这一份。
+    """
+    facts = act.get(MUTUAL_DAYS_KEY) if isinstance(act, Mapping) else None
+    if not isinstance(facts, Mapping):
+        return None
+    window = {}
+    for day, rate in window_from_actual(act).items():
+        fact = facts.get(f"{day[:4]}-{day[4:6]}-{day[6:]}")
+        if not isinstance(fact, Mapping):
+            continue
+        base_nav = fact.get("base_nav")
+        window[day] = {"rate": rate if fact.get("state") == "verified" else None,
+                       "base_nav": base_nav if isinstance(base_nav, str) else None}
+    return window
+
+
+_INTERNAL_KEYS = (OFFICIAL_WINDOW_KEY, PREV_EVENT_KEY, MUTUAL_DAYS_KEY, MUTUAL_ASOF_KEY)
+
+
 def public_actual(act):
-    """公开 payload 用的 actual:剥离内部窗口和前日事件判据;无内部字段时原对象返回(形状逐字不变)。"""
-    if not isinstance(act, Mapping) or (OFFICIAL_WINDOW_KEY not in act and PREV_EVENT_KEY not in act):
+    """公开 payload 用的 actual:剥离内部窗口、前日事件判据和互认份额逐日证据;无内部字段时原对象返回(形状逐字不变)。"""
+    if not isinstance(act, Mapping) or not any(key in act for key in _INTERNAL_KEYS):
         return act
-    return {key: value for key, value in act.items() if key not in (OFFICIAL_WINDOW_KEY, PREV_EVENT_KEY)}
+    return {key: value for key, value in act.items() if key not in _INTERNAL_KEYS}

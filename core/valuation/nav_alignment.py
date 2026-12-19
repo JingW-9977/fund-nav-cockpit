@@ -5,14 +5,18 @@ import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 
+from core.mutual_identity import is_mutual
 from core.valuation import regions, session_schedule
 
 # 美股 session(美东日历日 s)计入哪天的官净:
 #   us_next_day:官净 next_china_workday(s) ← session s(v0.5.67「账面日 +1」兼容模式);
 #   us_same_day:官净 s(s 非 A 股交易日则顺延)← session s(2026-07-06 对表实证的口径)。
+#   mutual_same_day:香港互认份额。口径同 us_same_day,但净值日只落在「沪深与香港都开市」的
+#     日子(regions.is_mutual_dealing_day);香港放假、内地开市那天的场次顺延累进下一个净值日。
 NAV_DAY_MODE_US_NEXT = "us_next_day"
 NAV_DAY_MODE_US_SAME = "us_same_day"
-NAV_DAY_MODES = frozenset({NAV_DAY_MODE_US_NEXT, NAV_DAY_MODE_US_SAME})
+NAV_DAY_MODE_MUTUAL_SAME = "mutual_same_day"
+NAV_DAY_MODES = frozenset({NAV_DAY_MODE_US_NEXT, NAV_DAY_MODE_US_SAME, NAV_DAY_MODE_MUTUAL_SAME})
 NAV_DAY_MODE_CONTRACT_VERSION = "us_nav_day_mode_contract_v1"
 
 # mode 与生效时间放在同一配置真源。preflight 从这里自动取最新 watermark，并把整表稳定
@@ -103,7 +107,13 @@ def _us_nav_day_mode_contract_payload() -> dict:
 
 
 def us_nav_day_mode(fund_code) -> str:
-    """某基金的美股净值适用日模式；未显式配置返回默认 us_same_day。"""
+    """某基金的美股净值适用日模式；未显式配置返回默认 us_same_day。
+
+    香港互认份额没有逐只配置时走 mutual_same_day：它们此前没有任何估值状态，
+    不涉及存量迁移，所以不进逐基金表和契约指纹。
+    """
+    if fund_code not in _FUND_US_NAV_DAY_CONFIG and is_mutual(fund_code):
+        return NAV_DAY_MODE_MUTUAL_SAME
     config = _FUND_US_NAV_DAY_CONFIG.get(fund_code, _DEFAULT_US_NAV_DAY_CONFIG)
     if not isinstance(config, dict) or config.get("mode") not in NAV_DAY_MODES:
         raise RuntimeError("US NAV-day mode 配置非法")
@@ -214,6 +224,8 @@ def us_session_nav_date(session_date: str, mode: str) -> str:
     未知 mode 按 us_next_day 处理(热路径保守默认,绝不抛异常);非法日期原样返回
     (与 regions.next_china_workday_yyyymmdd 的守门语义一致,交上层处理)。
     """
+    if mode == NAV_DAY_MODE_MUTUAL_SAME:
+        return regions.same_or_next_mutual_dealing_day_yyyymmdd(session_date)
     if mode == NAV_DAY_MODE_US_SAME:
         return regions.same_or_next_china_workday_yyyymmdd(session_date)
     return regions.next_china_workday_yyyymmdd(session_date)

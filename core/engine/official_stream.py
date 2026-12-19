@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from core import cache_schema, config, fund_sanitizer, hk_mutual, nav_confirm_log, quant_cache_store
+from core import cache_schema, config, fund_sanitizer, hk_mutual, mutual_identity, nav_confirm_log, quant_cache_store
 from core.data import FETCHER, is_simple_fund_code
 from core.engine import official_fetch
 from core.engine.monitor import LiveMonitorEngine, settle_wait_reason
@@ -85,7 +85,8 @@ _SOFT_COUNTERS = frozenset({
     "lag_fetches", "regress_ignored",
 })
 # 配对一个净值日后,盘上会留下痕迹的四张表(`evaluation.record_error_history` / `prune_orphaned_pending`)。
-_PAIR_TRACE_TABLES = ("error_history", "multi_session_diag", "official_rate_rejected", "pending_orphan_diag")
+_PAIR_TRACE_TABLES = ("error_history", "multi_session_diag", "official_rate_rejected", "pending_orphan_diag",
+                      evaluation.LABEL_VOIDED_KEY)
 
 _write_mode_warned = False
 _warn_lock = threading.Lock()
@@ -229,6 +230,34 @@ def _mirror_wm(mirror):
         return None
     return {"d": mirror.get("last_seen_date"), "n": mirror.get("last_seen_nav"), "r": mirror.get("last_seen_rate"),
             "basis": mirror.get("last_seen_basis")}
+
+
+# 互认份额账本项的首见日：与 core.nav_confirm_log 账本项里的键同名。哪些日子可以入账由它决定，
+# 影子一律取盘上主流程写下的那一个(见 `_decide_ledger`)，不另存自己的。
+_MUTUAL_FLOOR_KEY = "mutual_floor"
+# 决定重取间隔(`LiveMonitorEngine._official_ttl`)要看的 act 字段，随轮询节奏落盘。
+_TTL_FLAG_KEYS = (mutual_identity.OFFICIAL_SOURCE_KEY, "nav_only", "rate", "rate_pending")
+
+
+def _ttl_flags(raw, code) -> dict:
+    """落盘的到期标记 → act 字段。旧文件没有这一项时，互认份额按「来源互认、涨幅待核」短周期处理：
+    宁可多取一次，不能在待核期间按长周期睡一整天。普通基金照旧只还原净值日。"""
+    if code is None or not hk_mutual.is_mutual(code):
+        return {}
+    if not isinstance(raw, Mapping):
+        return {mutual_identity.OFFICIAL_SOURCE_KEY: mutual_identity.OFFICIAL_SOURCE, "rate": None}
+    out = {}
+    if raw.get(mutual_identity.OFFICIAL_SOURCE_KEY) == mutual_identity.OFFICIAL_SOURCE:
+        out[mutual_identity.OFFICIAL_SOURCE_KEY] = mutual_identity.OFFICIAL_SOURCE
+    if raw.get("nav_only") is True:
+        out["nav_only"] = True
+    if "rate" in raw:
+        out["rate"] = official_window._rate(raw.get("rate"))
+    if isinstance(raw.get("rate_pending"), str):
+        out["rate_pending"] = raw["rate_pending"]
+    if raw.get(official_fetch.DAYS_PENDING_KEY) is True:
+        out[official_fetch.DAYS_PENDING_KEY] = True
+    return out
 
 
 def _dated(rows, day: str) -> bool:
@@ -524,7 +553,7 @@ class _Generation:
 class _CodeState:
     """单只基金的调度与对账状态(只在 `OfficialStream._lock` 内读写)。"""
 
-    act: dict | None = None                  # 最近一次抓到的 act(只用来算下次到期;重启后只还原它的净值日)
+    act: dict | None = None                  # 最近一次抓到的 act(只用来算下次到期;重启后还原净值日与到期标记)
     rate_reference: dict | None = None       # 已确认涨幅的完整净值身份；重启后需与盘上数据核对
     fetched_m: float | None = None
     retry_m: float | None = None
@@ -558,6 +587,9 @@ class _CodeState:
     # 以下对账基线与「已看到 / 已判定」登记 v1.15.5 起全部落盘:重启后不再把盘上现状当成新基线照单全收,
     # 重启前看到、还没判定的差异重启后接着判(见 `_state_extra` / `_install_extra`)。
     baseline_done: bool = False
+    # 互认份额：影子上次做账本干跑时盘上还没有主流程写下的首见日(落盘)。扫描看到首见日出现时立即重取一次，
+    # 不等长周期到期：主流程建基线用的可能是比影子手里更早的净值日，同一天稍后它就会记下影子已经见过的那一天。
+    baseline_wait: bool = False
     base_actual_dates: set = field(default_factory=set)
     base_ledger_sigs: set = field(default_factory=set)
     base_history_dates: set = field(default_factory=set)
@@ -814,7 +846,7 @@ class OfficialStream:
             return st.retry_m
         if st.act is None or st.fetched_m is None:
             return float("-inf")
-        return st.fetched_m + self._engine()._nav_cache_ttl(st.act.get("date"))
+        return st.fetched_m + self._engine()._official_ttl(st.act)
 
     def _tick(self, gen: _Generation) -> float:
         """一拍:旁路维护 → 派发到期抓取 → 返回睡多久(1~60 s)。全程无文件 / 网络 IO。"""
@@ -1036,7 +1068,7 @@ class OfficialStream:
         try:
             try:
                 act, _diag = official_fetch.parse_official_records(
-                    self._fetch_raw(code, gen), today=self._today_date(), nav_only=hk_mutual.is_mutual(code),
+                    self._fetch_raw(code, gen), today=self._today_date(), mutual=hk_mutual.is_mutual(code),
                 )
             except Exception as exc:  # noqa: BLE001 — 上游任何异常都按失败退避
                 logger.debug("官净流影子抓取失败 %s: %s", code, exc)
@@ -1176,6 +1208,7 @@ class OfficialStream:
                     st.mirror_ready = True
                     st.ledger_mirror = ledger["mirror"]
                     st.mirror_wm = _mirror_wm(st.ledger_mirror)
+                    st.baseline_wait = hk_mutual.is_mutual(code) and not self._has_baseline(disk)
                     # 已登记过的事件不再出第二条决定(镜像按盘上重新对齐、或重启后从盘上还原时,会把还没被正式流程写下的
                     # 那条预测再算出来一遍;它的决定还在等对账)。
                     fresh = [event for event in ledger["events"] if _sig(event) not in st.handled_ledger]
@@ -1307,15 +1340,45 @@ class OfficialStream:
         mirror = dict(base or {})
         mirror.update({"last_seen_date": wm.get("d"), "last_seen_nav": wm.get("n"),
                        "last_seen_rate": wm.get("r"), "events": events})
+        # 盘上的证据整理时间属于主流程写下的最新结论，不属于退回水位后的镜像。留着的话，影子这次拿到的记录只要
+        # 整理得比它早一点(锁外先抓、锁内后读盘，或时钟轻微回拨)就会被当成旧证据整笔跳过，停机期间主流程写下的
+        # 事件再也预测不出来。镜像从这次干跑起记影子自己的。
+        mirror.pop(mutual_identity.MUTUAL_ASOF_KEY, None)
         if wm.get("basis"):
             mirror["last_seen_basis"] = wm["basis"]
         else:
             mirror.pop("last_seen_basis", None)
         return mirror
 
+    @staticmethod
+    def _has_baseline(disk: _DiskView) -> bool:
+        """盘上的账本项有没有主流程写下的互认份额首见日。"""
+        floor = disk.ledger.get(_MUTUAL_FLOOR_KEY) if isinstance(disk.ledger, Mapping) else None
+        return isinstance(floor, str) and bool(_ymd(floor))
+
+    def _wake_on_baseline(self, st: _CodeState, disk: _DiskView) -> None:
+        """调用方持 `_lock`:影子在等主流程的首见日、这次读盘看到它出现了 → 立即重取一次。
+
+        影子比主流程先看到这只份额时不出预测，手里的净值又已是最新，按长周期要睡一整天。主流程建基线用的若是更早的
+        净值日，同一天稍后就会把影子已经见过的那一天记下；影子隔天才重取，同一笔的入账日就对不上。
+        盘上一直没有首见日的份额不受影响，不会因此多取。"""
+        # 扫描只安排重取。干跑读到基线并成功后才清等待标记，避免在途失败或重启吞掉唤醒。
+        if st.baseline_wait and self._has_baseline(disk) and not st.inflight and st.retry_m is None:
+            st.retry_m = self._mono()
+            self._dirty = True
+
     def _decide_ledger(self, code, act, disk: _DiskView, st: _CodeState):
         """影子私有账本镜像上调 `plan_events`(只读 `st`);还没有镜像时先由 `_rebuild_mirror` 给出前态。"""
         mirror = copy.deepcopy(st.ledger_mirror) if st.mirror_ready else self._rebuild_mirror(code, disk.ledger, st)
+        if hk_mutual.is_mutual(code) and isinstance(mirror, dict):
+            # 互认份额哪些日子可以入账，由主流程首次看到它那天(首见日)决定。影子比主流程先看到、或升级后两边各自
+            # 首次建基线时，两个首见日可能不同，影子就会预测出主流程永远不会记的日子。首见日因此一律取盘上的：
+            # 盘上还没有时镜像也不留，这一次按首见只记基线、不出预测；互认份额是逐日对账，晚一次不会丢事件。
+            floor = disk.ledger.get(_MUTUAL_FLOOR_KEY) if isinstance(disk.ledger, Mapping) else None
+            if isinstance(floor, str) and _ymd(floor):
+                mirror[_MUTUAL_FLOOR_KEY] = floor
+            else:
+                mirror.pop(_MUTUAL_FLOOR_KEY, None)
         today = self._today()
         funds_view = {code: mirror} if isinstance(mirror, dict) else {}
         plan = nav_confirm_log.plan_events(funds_view, {code: act}, today)
@@ -1767,6 +1830,8 @@ class OfficialStream:
         act_copy = copy.deepcopy(act)
         name = next((row.get("name") for row in disk.rows.values() if row.get("name")), None)
         evaluation.prune_orphaned_pending(entry_copy, act_copy)
+        # 与周期同一顺序：互认份额先按本次证据让被推翻的旧标签退出，再配对。
+        _ShadowEngine._relabel_mutual_samples(entry_copy, act_copy, code, name)
         if act_day:
             _ShadowEngine._record_error_history(entry_copy, act_day, act_copy.get("rate"), "official_stream",
                                                 code=code, name=name, act=act_copy)
@@ -1980,6 +2045,9 @@ class OfficialStream:
         st.accepted_ledger = {k: t for k, t in st.accepted_ledger.items() if t >= floor or k in on_disk}
         st.missed_days = {k: t for k, t in st.missed_days.items() if t >= floor}
         days = {_ymd(r.get("date")) for r in history}
+        # 互认份额被作废的样本只是暂时移出学习表，那几天仍算盘上有配对痕迹：标识不剪，之后重配放回不当成未预测。
+        voided = (disk.entry or {}).get(evaluation.LABEL_VOIDED_KEY) if disk is not None else None
+        days |= {_ymd(v.get("date")) for v in voided if isinstance(v, Mapping)} if isinstance(voided, list) else set()
         st.pair_decided = {k: t for k, t in st.pair_decided.items() if t >= floor or k in days}
         # 对账基线与「已看到 / 已判定」登记 v1.15.5 起落盘,只留盘上还在的那部分(否则只增不减)。盘上视图这次没读到
         # (账本项 / 缓存 entry 为 None)时一律不剪:读不到不等于没有,剪掉会把仍在盘上的旧写入当成没预测过。
@@ -2219,9 +2287,36 @@ class OfficialStream:
                       and same_qty(x["entries"][0]) for x in self._decisions)
         return None if waiting else extra
 
+    @staticmethod
+    def _relabeled_from(row, disk_row, voided) -> bool:
+        """互认份额：盘上这一天的标签是不是影子预测的那一笔之后才被更正或作废的。
+
+        影子按当时已核实的涨幅预测了配对，对账之前主流程又因为分红证据迟到把同一行改成了新标签(旧标签记在
+        ``label_history``)，或整行移进了 ``label_voided``。预测的那一笔确实写过，只是后来被更正：算对上。"""
+        want = {k: row.get(k) for k in ("est_raw", "official")}
+        if isinstance(disk_row, Mapping):
+            trail = disk_row.get("label_history")
+            return any(isinstance(old, Mapping)
+                       and _same({"est_raw": disk_row.get("est_raw"), "official": old.get("official")}, want)
+                       for old in (trail if isinstance(trail, list) else ()))
+        day = _ymd(row.get("date"))
+        for item in voided:
+            old = item.get("row") if isinstance(item, Mapping) else None
+            if not isinstance(old, Mapping) or item.get("table") != "error_history" or _ymd(old.get("date")) != day:
+                continue
+            trail = old.get("label_history")
+            labels = [old.get("official"), *(h.get("official") for h in (trail if isinstance(trail, list) else ())
+                                             if isinstance(h, Mapping))]
+            if any(_same({"est_raw": old.get("est_raw"), "official": label}, want) for label in labels):
+                return True
+        return False
+
     def _reconcile_pair(self, d, entry, history, now_wall) -> None:
         by_date = {_ymd(r.get("date")): r for r in history}
         pending = entry.get("pending_estimates") if isinstance(entry.get("pending_estimates"), dict) else {}
+        mutual = hk_mutual.is_mutual(d.get("code"))
+        voided = entry.get(evaluation.LABEL_VOIDED_KEY) if mutual else None
+        voided = voided if isinstance(voided, list) else []
         matched = mismatched = waiting = 0
         row_dates = set()
         for row in d.get("rows") or []:
@@ -2229,17 +2324,26 @@ class OfficialStream:
             row_dates.add(day)
             disk_row = by_date.get(day)
             if disk_row is None:
-                waiting += 1
+                if mutual and self._relabeled_from(row, None, voided):
+                    matched += 1
+                else:
+                    waiting += 1
             elif _same({k: disk_row.get(k) for k in ("est_raw", "official")},
                        {k: row.get(k) for k in ("est_raw", "official")}):
                 matched += 1
+            elif mutual and self._relabeled_from(row, disk_row, voided):
+                matched += 1
             else:
                 mismatched += 1
+        # 互认份额：主流程写过标签、之后因分红存疑把整行移进了作废记录的日子。表里看不到这一行，但它确实写过。
+        voided_days = {_ymd(item["row"].get("date")) for item in voided
+                       if isinstance(item, Mapping) and item.get("table") == "error_history"
+                       and isinstance(item.get("row"), Mapping)}
         for day in d.get("popped") or []:
             if day in row_dates:
                 continue
-            if day in by_date:
-                mismatched += 1          # 影子判「弹槽不入表」,周期却写了标签
+            if day in by_date or day in voided_days:
+                mismatched += 1          # 影子判「弹槽不入表」,周期却写了标签(含写过之后又作废的)
             elif day in pending:
                 waiting += 1
             else:
@@ -2382,6 +2486,7 @@ class OfficialStream:
                     self._pass_seq += 1
                     seq = self._pass_seq      # 本 code 这一轮对账的轮次号(基线 / 认领的同轮判定用)
                     self._discard_early_removals(st, disk)
+                    self._wake_on_baseline(st, disk)
                     self._reconcile_code(code, st, disk, self._wall(), seq=seq)
         with self._lock:
             if self._live(gen):
@@ -2462,6 +2567,14 @@ class OfficialStream:
         if st.last_fetch_wall and isinstance(st.act, Mapping) and isinstance(st.act.get("date"), str):
             out["fetched_wall"] = st.last_fetch_wall
             out["act_date"] = st.act.get("date")
+            # 下次到期还取决于来源与涨幅是否待核（互认份额待核时按短周期），只记净值日的话重启后会拉长到长周期。
+            # 普通基金的间隔只看净值日，不落这一项，落盘内容与原先逐字相同。
+            if (st.act.get(mutual_identity.OFFICIAL_SOURCE_KEY) == mutual_identity.OFFICIAL_SOURCE
+                    or st.act.get("nav_only") is True):
+                out["act_flags"] = {key: st.act[key] for key in _TTL_FLAG_KEYS if key in st.act}
+                if official_fetch.days_pending(st.act):
+                    # 逐日事实不落盘，只留「窗口里还有待核的日子」这一个结论，重启后照样按短周期取。
+                    out["act_flags"][official_fetch.DAYS_PENDING_KEY] = True
         dates = sorted(st.seen_dates)
         kept = dates[-SEEN_DATES_MAX:]
         if kept:
@@ -2474,6 +2587,8 @@ class OfficialStream:
             known_from = max(known_from, kept[0])
         if kept or known_from:
             out["seen_from"] = known_from
+        if st.baseline_wait:
+            out["baseline_wait"] = True
         if st.baseline_done:
             out["baseline"] = {"actual": sorted(st.base_actual_dates), "ledger": sorted(st.base_ledger_sigs),
                                "history": sorted(st.base_history_dates)}
@@ -2670,7 +2785,7 @@ class OfficialStream:
                 if isinstance(backoff, (int, float)) and not isinstance(backoff, bool) and backoff >= 0:
                     st.backoff_s = min(float(backoff), BACKOFF_MAX_SECONDS)
                 try:
-                    self._install_extra(st, raw, now_wall, now_m)
+                    self._install_extra(st, raw, now_wall, now_m, code)
                 except Exception as exc:  # noqa: BLE001 — 单只基金的续接状态读不回来:只它按新基金从头建基线,不连累其它基金
                     logger.warning("官净流影子 %s 的续接状态无法装回,按首次看到处理: %s", code, exc)
                     fresh = _CodeState()
@@ -2691,7 +2806,7 @@ class OfficialStream:
                 st.seen_known_from = min(st.seen_dates) if st.seen_dates else ""
 
     @staticmethod
-    def _install_extra(st: _CodeState, raw: dict, now_wall: float, now_m: float) -> None:
+    def _install_extra(st: _CodeState, raw: dict, now_wall: float, now_m: float, code: str | None = None) -> None:
         """把 `_state_extra` 落盘的那部分装回(见该函数说明)。金额字段按资金表加载的同一套规则还原成 Decimal。"""
         def num(value) -> bool:
             return isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -2709,7 +2824,7 @@ class OfficialStream:
         # 原先重启后全部基金立即重抓一遍。失败退避中的基金沿用落盘的下次重试时刻。
         fetched_wall, act_date = raw.get("fetched_wall"), raw.get("act_date")
         if num(fetched_wall) and isinstance(act_date, str) and _ymd(act_date):
-            st.act = {"date": act_date}
+            st.act = {"date": act_date, **_ttl_flags(raw.get("act_flags"), code)}
             st.last_fetch_wall = float(fetched_wall)
             st.fetched_m = now_m - max(0.0, now_wall - float(fetched_wall))
             next_due = raw.get("next_due_wall")
@@ -2721,6 +2836,10 @@ class OfficialStream:
         known_from = raw.get("seen_from")
         st.seen_known_from = known_from if isinstance(known_from, str) and (not known_from or _ymd(known_from) == known_from) \
             else None                        # None = 文件里没有(或读不懂):由 `_install` 收尾时按旧文件处理
+        st.baseline_wait = hk_mutual.is_mutual(code) and raw.get("baseline_wait") is True
+        if (st.baseline_wait and st.retry_m is None and num(raw.get("next_due_wall"))
+                and raw["next_due_wall"] <= now_wall):
+            st.retry_m = now_m
         base = raw.get("baseline")
         if isinstance(base, dict):
             st.baseline_done = True

@@ -1,5 +1,5 @@
 import type { Position, ValuationFund } from '../../../api/types'
-import { isMutualFund, toNum } from '../../../format'
+import { isDailyExcluded, isMutualFund, isNavOnly, toNum } from '../../../format'
 import type { WatchMeta } from '../types'
 import { displayPreviewPnl, formatDateSpan, summableHoldingPnl } from '../utils'
 
@@ -151,16 +151,16 @@ export function computeStat(
   // useBooked 在求和分支与 todayKind 保持同源。booked 字段只在账本有入账日时才挂(冷启动不挂)。
   const hasBookedField = funds.some((f) => {
     const p = posMap[f.code]
-    return !isMutualFund(f.code) && !!p && !p.cleared_today && p.booked_daily_pnl !== undefined
+    return !isDailyExcluded(p, f.code) && !!p && !p.cleared_today && p.booked_daily_pnl !== undefined
   })
   const useBooked = bookedIsToday && hasBookedField
   const hasBookingPreview = funds.some((f) => {
     const p = posMap[f.code]
-    return !isMutualFund(f.code) && !!p?.booking_preview && !p.cleared_today
+    return !isDailyExcluded(p, f.code) && !!p?.booking_preview && !p.cleared_today
   })
   // 百分比分母统一用参与今日收益的组合成本；卡片金额仍只含该卡已有值，因此该比率表达
   // “该市场/分组收益对参与组合成本的贡献”，可跨卡相加，不是卡内收益率。
-  let navOnlyCount = [...heldWithoutRow].filter((code) => isMutualFund(code)).length
+  let navOnlyCount = [...heldWithoutRow].filter((code) => isDailyExcluded(posMap[code], code)).length
   let mutualPendingCount = 0
   let todayAmt = 0, todayBase = 0, hasToday = false, todayMissingCount = 0
   let todayGain = 0, todayLoss = 0, todayGainCount = 0, todayLossCount = 0
@@ -171,7 +171,7 @@ export function computeStat(
     if (value > 0) { todayGain += value; todayGainCount++ } else if (value < 0) { todayLoss += value; todayLossCount++ }
   }
   for (const f of funds) {
-    const er = isMutualFund(f.code) ? null : toNum(f.est_rate)
+    const er = isNavOnly(f) ? null : toNum(f.est_rate)
     if (er !== null && er > 0) up++
     else if (er !== null && er < 0) down++
     const p = posMap[f.code]
@@ -195,7 +195,7 @@ export function computeStat(
         pnlCount++
       }
       if (holdingPnl !== null || !isMutualFund(f.code)) officialDates.push(p.official_nav_date)
-      if (isMutualFund(f.code)) {
+      if (isDailyExcluded(p, f.code)) {
         navOnlyCount++
         continue
       }
@@ -215,7 +215,7 @@ export function computeStat(
     }
   }
   pnlMissingCount += heldWithoutRow.size
-  todayMissingCount += [...heldWithoutRow].filter((code) => !isMutualFund(code)).length
+  todayMissingCount += [...heldWithoutRow].filter((code) => !isDailyExcluded(posMap[code], code)).length
   const pnlAmt = pnlCount > 0 || pnlMissingCount === 0 ? confirmedPnl : null
   const todayKind = useBooked ? 'booked' : 'preview'
   const copy = useBooked

@@ -35,6 +35,7 @@ def feed(monkeypatch, tmp_path):
     payloads = {
         "MethodFundList": reply([ENTRY, FOREIGN]),
         "MethodJZ": reply([PRICE, PRIOR]),
+        "dividends": reply([]),
         "secondary": {},
         1: {"Datas": [
             {"CATEGORY": 780, "CODE": USD, "NAME": "示例美元", "FundBaseInfo": {}},
@@ -45,7 +46,10 @@ def feed(monkeypatch, tmp_path):
 
     def get(url, *, params, **kwargs):
         result = Mock(status_code=200, content=b"{}")
-        result.json.return_value = payloads[params.get("m", "secondary")]
+        key = params.get("m", "secondary")
+        if key == "MethodJZ" and params.get("action") == 3:
+            key = "dividends"       # 同一接口按 action 区分净值与分红表
+        result.json.return_value = payloads[key]
         return result
 
     monkeypatch.setattr(FETCHER.session, "get", Mock(side_effect=get))
@@ -65,7 +69,9 @@ def test_search_and_create_verify_currency_even_with_manual_name(store):
     results = FETCHER.search_funds("示例")
     assert [r["code"] for r in results] == [CNY, "990001"]
     assert results[0] == {"code": CNY, "name": ENTRY["SHORTNAME"], "category": "香港互认基金 · 人民币",
-                          "nav": PRICE["NAV"], "nav_date": DAY}
+                          "nav": PRICE["NAV"], "nav_date": DAY,
+                          "share_class": {"hk_code": KEY, "currency": "CNY", "hedge": "unknown",
+                                          "payout": "distribution"}}
     assert FETCHER.search_funds(CNY) == [results[0]]
     assert not FETCHER.search_funds(USD)
     assert not FETCHER.get_nav_raw(USD)
@@ -104,7 +110,8 @@ def test_old_unverified_quotes_and_history_are_ignored(store, monkeypatch):
     assert fetched.unavailable == [CNY] and not fetched.records_by_code[CNY]
 
 
-def test_nav_only_end_to_end(store):
+def test_nav_only_end_to_end(store, feed):
+    feed["MethodJZ"] = reply([PRICE])       # 新份额只有一个净值日：没有前值，只能展示单价
     fund_service.create_fund_entry(FundCreatePayload(code=CNY, shares=100, cost=1, created=DAY), store)
     funds = store.load_funds()
     engine = LiveMonitorEngine()

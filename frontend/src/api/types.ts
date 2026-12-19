@@ -38,6 +38,10 @@ export type MarketGroup = 'A股' | '海外'
 /** /api/valuation 的单只基金(白名单 _VALUATION_FIELDS 投影,不含持仓字段)。 */
 export interface ValuationFund {
   code: string
+  /** 仅香港互认份额带：只有单位净值 / 是否参与今日预估与入账汇总 / 官方涨跌幅待核的原因。 */
+  nav_only?: boolean
+  daily_ready?: boolean
+  official_pending?: MutualOfficialPending | null
   name: string
   effective_date: string | null
   est_rate: Num
@@ -154,6 +158,10 @@ export interface EstAccumulation {
   fx_modes?: Record<string, string>
 }
 
+/** 互认份额最新净值日的官方涨跌幅为什么还空着(后端 `_mutual_row_fields.official_pending`):
+ *  dividend = 两处来源在分红上对不上；coverage = 净值已出、核对材料还没取全(含窗口边界)。 */
+export type MutualOfficialPending = 'dividend' | 'coverage'
+
 /** 官方结算口径(估值台 row 自带):单位净值 + 当日官方涨幅 + 净值日期。 */
 export interface FundActual {
   nav_only?: boolean
@@ -227,6 +235,10 @@ export interface WatchlistFund {
   code: string
   name: string
   region: string
+  /** 仅香港互认份额带：只有单位净值 / 是否参与今日预估与入账汇总 / 官方涨跌幅待核的原因。 */
+  nav_only?: boolean
+  daily_ready?: boolean
+  official_pending?: MutualOfficialPending | null
   // v1.8.3:市场分组视图系统桶 —— 全量自选清单口径,供估值缺失的持仓兜底落桶(不从市场视图消失)。
   market_group?: MarketGroup | null
   has_position: boolean
@@ -388,6 +400,10 @@ export interface BookingPreviewSummary {
 
 export interface Position extends Partial<DailyPnlFields> {
   booking_preview?: BookingPreview | null
+  /** 仅香港互认份额带：只有单位净值 / 是否参与今日预估与入账汇总 / 官方涨跌幅待核的原因。 */
+  nav_only?: boolean
+  daily_ready?: boolean
+  official_pending?: MutualOfficialPending | null
   code: string
   name: string
   shares: Num

@@ -7,7 +7,8 @@ from decimal import Decimal
 
 from core import disclosure_timing as timing
 from core.money import strict_decimal
-from core.mutual_identity import actual_of, is_mutual
+from core.hk_mutual import daily_excluded
+from core.mutual_identity import actual_of
 from core.fund_sanitizer import addressable_rows
 from core.valuation import champion_model, nav_alignment, overseas_sessions as osx
 from core.valuation.constants import _DISPLAY_POLICY_VERSION, _DISPLAY_STATUS_RECORDED
@@ -102,7 +103,7 @@ def build_preview(fund_list, positions, cache, row_map, booked, nav_log, profile
     counts = dict.fromkeys(("official", "live", "locked", "estimate", "pending", "closed", "missing"), 0)
     for item in addressable_rows(fund_list):
         code = item["code"]
-        if is_mutual(code):
+        if daily_excluded(cache.get(code), code):
             continue
         position = pos_map.get(code)
         fact = booked_today.get(code)

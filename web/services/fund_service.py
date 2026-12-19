@@ -422,6 +422,29 @@ def get_nav_chart_payload(
     return {"code": code, **data, "summary": summary, "benchmark": benchmark}
 
 
+def _mutual_anchor_fields(code, anchor, fx_hedge) -> dict:
+    """互认份额登记参照指数时附带的对冲方式。普通基金、境内参照指数返回空。
+
+    参照指数是外币口径（美股、港股指数）时，对冲份额不叠加汇率、非对冲份额叠加，
+    两者每天的估值相差一整段汇率变动。目录名称没有写明、请求里也没说明时拒绝登记，
+    不替管理员猜。
+    """
+    from core.valuation.constants import _ANCHOR_CURRENCY
+
+    if not hk_mutual.is_mutual(code):
+        return {}
+    if anchor not in _ANCHOR_CURRENCY:
+        raise HTTPException(status_code=400, detail="香港互认基金暂只支持登记美股或港股指数作参照")
+    if fx_hedge is not None:
+        return {"fx_hedge": fx_hedge}
+    if (hk_mutual.local_profile(code) or {}).get("hedge") not in ("hedged", "unhedged"):
+        raise HTTPException(
+            status_code=400,
+            detail="这只份额的名称没有写明是否人民币对冲，请同时说明对冲方式（对冲份额估值不叠加汇率）",
+        )
+    return {}
+
+
 def _valid_anchor(anchor):
     """手动锚合法性:A 股 domestic 六位码(sh/sz/bj)或已登记的海外锚(IDX_TO_QT 值)。
     与 monitor._is_valid_anchor 同口径 —— v1.9.25 起两者都调 `config.is_valid_anchor`,
@@ -774,8 +797,8 @@ def update_fund_entry(code, payload, allow_anchor=False, *, store):
         raise HTTPException(status_code=403, detail="手动锚为系统级设置,仅 admin 账号可修改")
     code = _normalize_code(code)
     if hk_mutual.is_mutual(code):
-        if payload.anchor is not None or payload.dca:
-            raise HTTPException(status_code=400, detail="香港互认基金暂未接入定投和跟踪基准")
+        if payload.dca:
+            raise HTTPException(status_code=400, detail="香港互认基金暂未接入定投")
         if payload.shares is not None and payload.shares > 0:
             _mutual_name(code)
     with _funds_lock(store):
@@ -933,7 +956,14 @@ def update_fund_entry(code, payload, allow_anchor=False, *, store):
                 if _a:
                     if not _valid_anchor(_a):
                         raise HTTPException(status_code=400, detail=f"锚 {_a} 非法(需 A股 sh/sz/bj 六位代码 或已登记的海外锚)")
-                    anchor_overrides.set_override(code, {"anchor": _a})
+                    anchor_overrides.set_override(
+                        code, {"anchor": _a, **_mutual_anchor_fields(code, _a, payload.anchor_fx_hedge)})
+                elif hk_mutual.is_mutual(code):
+                    # 互认份额没有自动来源可恢复：撤销登记后只显示官方净值，不触发名称或 F10 解析。
+                    anchor_overrides.set_override(code, {
+                        "anchor": "__restore_auto__", "restore_auto": True,
+                        "request_token": uuid.uuid4().hex,
+                    })
                 else:
                     # 持久化自动模式，避免仅凭“没有 override + cache 来源 manual”猜测用户意图，
                     # 也避免 monitor 的 cache CAS 提交失败时丢失恢复请求。后续解析可持续升级。

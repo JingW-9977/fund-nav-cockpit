@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from core import funds_schema
+from core import funds_schema, mutual_identity
 from core.cache_schema import normalized_date, text_field
 from core.config import cache_read_scope, load_cache_readonly
 from core.user_store import require_store
@@ -260,6 +260,42 @@ def _recent_display_unpaired(rows, entry, paired_dates) -> list[dict[str, Any]]:
     return result[-10:]
 
 
+def _mutual_display_labels(code, rows, entry) -> list[dict]:
+    """互认份额：展示误差的官方标签以学习表里现行的为准。普通基金原样返回。
+
+    展示证据在官方涨跌幅公布当时配对并固化。互认份额的含息涨幅可能被后到的分红证据改写：学习表
+    （`error_history`）那一天的标签已经更正或作废（`evaluation.relabel_paired_days`），展示证据里还是旧的。
+    只在读出时对齐，不改展示证据文件：标签变了的按现行标签重算这一行的误差；标签作废、还没有新结论的
+    那一天不计展示误差。学习表里没有那一天（例如多场日不进学习）的行不动。
+    """
+    if not mutual_identity.is_mutual(code) or not rows:
+        return rows
+    history = entry.get("error_history")
+    labels = {}
+    for row in history if isinstance(history, list) else ():
+        day = normalized_date(row.get("date")) if isinstance(row, dict) else None
+        label = safe_finite(row.get("official")) if day else None
+        if label is not None:
+            labels[day] = label
+    voided = entry.get(evaluation.LABEL_VOIDED_KEY)
+    disputed = {normalized_date(item.get("date")) for item in voided if isinstance(item, dict)} \
+        if isinstance(voided, list) else set()
+    out = []
+    for row in rows:
+        day = normalized_date(row.get("date"))
+        label = labels.get(day)
+        if label is None:
+            if day not in disputed:
+                out.append(row)
+            continue
+        official, estimate = safe_finite(row.get("official")), safe_finite(row.get("estimate"))
+        diff = safe_finite(estimate - label) if estimate is not None else None
+        if official is not None and diff is not None and abs(official - label) > 1e-9:
+            row = {**row, "official": round(label, 4), "diff": round(diff, 4)}
+        out.append(row)
+    return out
+
+
 def build_error_history_payload(store, *, viewer_role="user") -> dict[str, Any]:
     """组装 /api/error-history 响应。
 
@@ -329,8 +365,8 @@ def build_error_history_payload(store, *, viewer_role="user") -> dict[str, Any]:
         history = entry.get("error_history") or []
         display_history = [
             {**row, "est_raw": row.get("estimate"), "est_display": row.get("estimate")}
-            for row in (shared_display.get(code) or [])
-            if isinstance(row, dict)
+            for row in _mutual_display_labels(
+                code, [row for row in (shared_display.get(code) or []) if isinstance(row, dict)], entry)
         ]
         summary = _summarize_history(history if isinstance(history, list) else [])
         display_summary = _summarize_history(

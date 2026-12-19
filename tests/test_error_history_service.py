@@ -326,6 +326,54 @@ class TestBuildErrorHistoryPayload:
         assert item["latest_diff"] == 1.8
 
 
+class TestMutualDisplayLabels:
+    """互认份额的展示误差按学习表里现行的官方标签读出（评审 08 的展示一侧）；展示证据文件不改。"""
+
+    DISPLAY = [
+        {"date": "2026-12-08", "estimate": 0.1, "official": 0.3, "diff": -0.2, "source": "拟合(海外)"},
+        {"date": "2026-12-09", "estimate": 0.0, "official": -0.8333, "diff": 0.8333, "source": "拟合(海外)"},
+        {"date": "2026-12-10", "estimate": 0.2, "official": 0.5, "diff": -0.3, "source": "拟合(海外)"},
+    ]
+
+    def _payload(self, code, entry):
+        fund_list = [{"code": code, "name": "示例环球人民币对冲", "shares": "10"}]
+        with patch.object(STORE, "load_funds", return_value=fund_list), \
+             patch("web.services.error_history_service.load_cache_readonly", return_value={code: entry}), \
+             patch("web.services.error_history_service.display_evidence.display_histories",
+                   return_value={code: [dict(row) for row in self.DISPLAY]}), \
+             patch("web.services.error_history_service.display_evidence.display_diagnostics", return_value={}):
+            return build_error_history_payload(store=STORE)["items"][0]["display"]
+
+    def test_corrected_label_recomputes_display_error(self):
+        # 12-09 的含息涨幅后来核实为 0：学习表已更正，展示证据里还是 -0.8333。
+        entry = {"error_history": [
+            {"date": "2026-12-08", "est_raw": 0.1, "official": 0.3, "diff": -0.2},
+            {"date": "2026-12-09", "est_raw": 0.0, "official": 0.0, "diff": 0.0,
+             "label_history": [{"official": -0.8333, "diff": 0.8333}]},
+        ]}
+        display = self._payload("968998", entry)
+        by_day = {row["date"]: row for row in display["history_preview"]}
+        assert (by_day["2026-12-09"]["official"], by_day["2026-12-09"]["diff"]) == (0.0, 0.0)
+        # 没变的日子、学习表里没有的日子原样。
+        assert by_day["2026-12-08"]["diff"] == -0.2 and by_day["2026-12-10"]["diff"] == -0.3
+        assert display["samples"] == 3 and display["max_abs_diff"] == 0.3
+
+    def test_voided_label_leaves_a_gap_until_verified(self):
+        entry = {"error_history": [{"date": "2026-12-08", "est_raw": 0.1, "official": 0.3, "diff": -0.2}],
+                 "label_voided": [{"date": "2026-12-09", "table": "error_history", "key": None,
+                                   "row": {"date": "2026-12-09", "official": -0.8333}, "reason": "dividend_disputed"}]}
+        display = self._payload("968998", entry)
+        assert [row["date"] for row in display["history_preview"]] == ["2026-12-08", "2026-12-10"]
+        assert display["samples"] == 2
+
+    def test_ordinary_fund_display_rows_are_untouched(self):
+        entry = {"error_history": [{"date": "2026-12-09", "est_raw": 0.0, "official": 0.0, "diff": 0.0}],
+                 "label_voided": [{"date": "2026-12-10"}]}
+        display = self._payload("990001", entry)
+        by_day = {row["date"]: row for row in display["history_preview"]}
+        assert by_day["2026-12-09"]["diff"] == 0.8333 and display["samples"] == 3
+
+
 class TestDirtyFundRowsDoNotCrash:
     """v1.9.23 R5 P2#3(codex 第一轮):funds.json 脏行不得把 /api/error-history 打成 500。
 

@@ -2,7 +2,7 @@
 // 这是纯前端 UI 判定函数,不依赖 DOM,直接 Vitest node 环境跑。
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { bandSourceLabel, estStampShort, estUpdatedStamp, feeRateConversion, fmtPct, fmtQuote, fmtSignedNum, isQdiiAlphaRisk, isQdiiRegion, methodLabel, quoteDigits, quotePresentation, srcShort, toFixedHalfUp } from './format'
+import { bandSourceLabel, estStampShort, estUpdatedStamp, feeRateConversion, fmtPct, fmtQuote, fmtSignedNum, isDailyExcluded, isNavOnly, isQdiiAlphaRisk, isQdiiRegion, methodLabel, quoteDigits, quotePresentation, srcShort, toFixedHalfUp } from './format'
 
 // 1.005 是常见的二进制浮点舍入边界。
 describe('fmtPct / toFixedHalfUp 十进制四舍五入', () => {
@@ -434,5 +434,27 @@ describe('estUpdatedStamp', () => {
     expect(estUpdatedStamp('2026-10-08', { as_of: null })).toBe('')
     // 手机自选列表仍能显示净值日。
     expect(estStampShort('2026-10-16', null)).toBe('10-16')
+  })
+})
+
+describe('香港互认份额的行状态', () => {
+  it('普通基金不受影响，互认份额缺标记时按只有单价、不参与今日汇总处理', () => {
+    expect(isNavOnly({ code: '000001' })).toBe(false)
+    expect(isDailyExcluded({ code: '000001' })).toBe(false)
+    expect(isNavOnly({ code: '968998' })).toBe(true)
+    expect(isDailyExcluded({ code: '968998' })).toBe(true)
+    expect(isDailyExcluded(undefined, '968998')).toBe(true)
+  })
+
+  it('有官方涨跌幅但参照指数未核实：展示涨跌幅，仍不参与今日汇总', () => {
+    const row = { code: '968998', nav_only: false, daily_ready: false }
+    expect(isNavOnly(row)).toBe(false)
+    expect(isDailyExcluded(row)).toBe(true)
+  })
+
+  it('参与今日汇总的互认份额与普通基金同样处理', () => {
+    const row = { code: '968998', nav_only: false, daily_ready: true }
+    expect(isNavOnly(row)).toBe(false)
+    expect(isDailyExcluded(row)).toBe(false)
   })
 })

@@ -12,7 +12,9 @@ from pathlib import Path
 from threading import Lock
 
 from core import config
-from core.mutual_identity import is_mutual
+from core.mutual_identity import (
+    MUTUAL_ASOF_KEY, MUTUAL_DAYS_KEY, OFFICIAL_DIVIDEND_KEY, is_mutual, price_only,
+)
 from core.config import DATA_DIR, load_json_file, save_json_file
 from core.timeutil import today_bjt
 from core.valuation.official_sanity import official_per_share_delta, pnl_rate_basis
@@ -190,8 +192,9 @@ def booking_pairs_from(data, today: str) -> dict:
             continue
         pairs = []
         for event in events:
-            if not isinstance(event, dict) or "revision_of" in event or event.get("gap_from"):
-                continue
+            if (not isinstance(event, dict) or "revision_of" in event or event.get("gap_from")
+                    or event.get("catchup")):
+                continue        # 互认份额核实后补记的一笔反映的是核实时间，不是披露时间
             nav_date, booked = event.get("nav_date"), event.get("booked_date")
             if not (_valid_date(nav_date) and _valid_date(booked)):
                 continue
@@ -281,14 +284,23 @@ def plan_events(funds: dict, acts: dict, today: str) -> PlanResult:
         return result
     appended = 0
     for code, act in acts.items():
-        if is_mutual(code) or not isinstance(act, dict):
-            continue
+        if not isinstance(act, dict) or price_only(code, act):
+            continue        # 互认份额只有单价时没有可入账的日收益
         date = act.get("date")
         if not _valid_date(date):
             continue
         if date > today:
             continue  # round-4 P2 补闸:净值日不可能晚于观测日,未来日期=上游脏值
         original = funds.get(code)
+        if is_mutual(code):
+            ent, added = _plan_mutual(original, act, today)
+            if ent is not None:
+                result.baseline[code] = ent
+            if added:
+                result.events_by_code[code] = added
+                appended += len(added)
+            continue
+        stored_events = original.get("events") if isinstance(original, dict) else None
         basis = pnl_rate_basis(act)
         if (basis == "unknown" and isinstance(original, dict) and original.get("last_seen_date") == date
                 and not _nav_changed(original.get("last_seen_nav"), act.get("nav"))):
@@ -304,7 +316,7 @@ def plan_events(funds: dict, acts: dict, today: str) -> PlanResult:
             continue
         ent = dict(original)
         events = original.get("events")
-        before = len(events) if isinstance(events, list) else 0
+        before = len(stored_events) if isinstance(stored_events, list) else 0
         if isinstance(events, list):
             ent["events"] = list(events)
         added, dirty = _plan_existing(ent, act, today)
@@ -316,6 +328,206 @@ def plan_events(funds: dict, acts: dict, today: str) -> PlanResult:
         if isinstance(new_events, list) and len(new_events) > before:
             result.events_by_code[code] = list(new_events[before:])
     return PlanResult(result.events_by_code, result.baseline, appended)
+
+
+_MUTUAL_STATES = ("verified", "dividend", "coverage", "boundary")
+_RATE_PLACES = Decimal("0.0001")
+
+
+def _mutual_days(act) -> dict:
+    """互认份额官方记录里的逐日事实 {净值日: {nav, base_date, base_nav, state, dividend}}。
+
+    任何一项读不懂就整批不用：逐日对账会改已入账的金额，证据必须完整可信。
+    """
+    raw = act.get(MUTUAL_DAYS_KEY)
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    days = {}
+    for day, info in raw.items():
+        if not _valid_date(day) or not isinstance(info, dict) or info.get("state") not in _MUTUAL_STATES:
+            return {}
+        if _positive_decimal(info.get("nav")) is None:
+            return {}
+        base_date, base_nav = info.get("base_date"), info.get("base_nav")
+        if (base_date is None) != (base_nav is None):
+            return {}
+        if base_date is not None and not (_valid_date(base_date) and base_date < day
+                                          and _positive_decimal(base_nav) is not None):
+            return {}
+        if info["state"] == "verified":
+            cash = _finite_decimal(info.get("dividend"))
+            if base_date is None or cash is None or cash < 0:
+                return {}
+        days[day] = info
+    return days
+
+
+def _mutual_fact(info: dict) -> dict:
+    """已核实的一天 → 入账的一笔。金额只用净值、前值和核实过的每份分红；涨幅仅作留痕。"""
+    nav, base, cash = Decimal(str(info["nav"])), Decimal(str(info["base_nav"])), Decimal(str(info["dividend"]))
+    growth = ((nav + cash) / base - 1) * 100
+    return {"nav": info["nav"], "base_nav": info["base_nav"], "base_date": info["base_date"],
+            "rate": format(growth.quantize(_RATE_PLACES), "f"),
+            "rate_basis": "event" if cash > 0 else "nav", OFFICIAL_DIVIDEND_KEY: info["dividend"]}
+
+
+def _mutual_same(state: dict, info: dict) -> bool:
+    """账上的一笔与这天已核实的事实是否一致（净值、前值、每份分红按数值比）。"""
+    return (state.get("base_date", info["base_date"]) == info["base_date"]
+            and not _nav_changed(state.get("nav"), info["nav"])
+            and not _nav_changed(state.get("base_nav"), info["base_nav"])
+            and _finite_decimal(state.get(OFFICIAL_DIVIDEND_KEY)) == _finite_decimal(info["dividend"]))
+
+
+def _mutual_rechecks(original, booked, days, listed, today):
+    """撤日、补回或单价修订都可能影响相邻多笔。新段完整核实后才整体更正原有的完整段。
+
+    原链以事件中的前值日为准，重启后能沿原来的净值日逐笔回溯。没有原链、端点已变或已收到
+    与旧账矛盾的分红公告时不借旧账填缺口。待核标记只作追溯，决定只看当前证据与有效原账。
+    """
+    first = listed[0]
+    cutoff = (_dt.date.fromisoformat(today) - _dt.timedelta(days=_RETENTION_DAYS)).isoformat()
+    saved = original.get("mutual_rechecks")
+    pending = {end: item for end, item in (saved if isinstance(saved, dict) else {}).items()
+               if isinstance(item, dict) and _valid_date(item.get("observed")) and item["observed"] >= cutoff}
+    for end, item in list(pending.items()):
+        start = item.get("base_date")
+        if (end in days and _valid_date(start) and first <= start < end
+                and all(days[d]["state"] == "verified" for d in listed if start < d <= end)):
+            pending.pop(end)
+    held = set()
+    # 从后往前找终点。即使没有撤日，改价两侧的旧记录也要在同一段里，
+    # 不能先冲销其中一侧，等另一侧滚到窗口边界才发现无从补证。
+    for end in reversed(listed[1:]):
+        last = booked.get((end, None))
+        if end in held or not last or not _valid_date(last.get("base_date")):
+            continue
+        prior = last["base_date"]
+        if prior == days[end].get("base_date") and not _nav_changed(last["base_nav"], days[end].get("base_nav")):
+            continue
+        old = [end]
+        while prior >= first:
+            prev_price = booked[old[-1], None]["base_nav"]
+            if prior in days and not _nav_changed(prev_price, days[prior]["nav"]):
+                break
+            prev = booked.get((prior, None))
+            if (not prev or not _valid_date(prev.get("base_date")) or prev["base_date"] >= prior
+                    or _nav_changed(prev["nav"], prev_price)):
+                break
+            old.append(prior)
+            prior = prev["base_date"]
+        current = [day for day in listed if prior < day <= end]
+        if not current:
+            continue
+        if all(days[day]["state"] == "verified" for day in current):
+            continue
+        base = booked[old[-1], None]
+        complete = (prior < first or (prior in days and not _nav_changed(base["base_nav"], days[prior]["nav"])))
+        announced = sum((_finite_decimal(days[d].get("reported_dividend", days[d].get("dividend")))
+                         or Decimal(0) for d in current), Decimal(0))
+        booked_cash = sum((_finite_decimal(booked[d, None].get(OFFICIAL_DIVIDEND_KEY))
+                           or Decimal(0) for d in old), Decimal(0))
+        keep = (complete and not _nav_changed(last["nav"], days[end]["nav"])
+                and not (announced and announced != booked_cash))
+        if keep:
+            held.update(old)
+            held.update(current)
+        pending[end] = {"observed": today, "base_date": prior, "booked": sorted(old),
+                        "listed": current, "held": keep}
+    return held, pending
+
+
+def _plan_mutual(original, act: dict, today: str) -> tuple[dict | None, list]:
+    """互认份额逐日对账 → (新账本项；没有改动时为 None, 本次新增的事件)。
+
+    含息涨幅要主源分红表和副源累计净值两处对上才算核实，证据可能迟到、暂缺，也可能只是被窗口边界挡住。
+    所以不按「日期前进」记账，而是每次拿官方窗口里每个净值日的事实和账本逐日核对：
+
+    - 已入账、证据已核实且事实不同 → 更正（新旧两笔各带自己的净值、前值和每份分红，不从涨幅反推）；
+    - 纯改价暂未核实 → 留原账。改价影响前后两笔时，完整的原段先一起保留，避免其中一笔
+      先被冲销或更正，而另一笔滚到窗口边缘再也无法核实。核实后才记更正，不从新单价推算收益。
+    - 撤日与后继日、恢复日与原合并记录同样成组核对。缺完整原段或公告明确推翻旧分红时，
+      仍按原规则处理撤日及前值日改变的记录。待核关系记在 mutual_rechecks，随保留期剪枝。
+    - 未入账、晚于首见日、已核实 → 入账。不是作为最新一天入账的带 ``catchup``；
+    - 未入账、未核实 → 留缺口。
+
+    首见只记基线（``mutual_floor``）：不拿部署当天的存量净值补记历史。不再产生跨日桥接事件，
+    中间每个净值日各记各的，没核实的日子不会被净值差一笔带过。比账本处理过的证据更旧的记录
+    （另一个进程手里的旧缓存）整笔忽略，免得把新结论改回去。
+    """
+    date = act["date"]
+    days = _mutual_days(act)
+    if not days or date != max(days):
+        return None, []         # 没有逐日事实的旧记录不能作入账依据（仅单价的记录调用方已剔除）
+    asof = _finite_decimal(act.get(MUTUAL_ASOF_KEY)) or Decimal(0)
+    stored_events = original.get("events") if isinstance(original, dict) else None
+    events = list(stored_events) if isinstance(stored_events, list) else []
+    if not isinstance(original, dict) or not _valid_date(original.get("mutual_floor")):
+        ent = dict(original) if isinstance(original, dict) else {}
+        ent.pop("last_seen_basis", None)
+        ent.update(last_seen_date=date, last_seen_nav=act.get("nav"), last_seen_rate=act.get("rate"),
+                   mutual_floor=date, events=events)
+        ent[MUTUAL_ASOF_KEY] = format(asof, "f")
+        return ent, []
+    last = original.get("last_seen_date")
+    seen = _finite_decimal(original.get(MUTUAL_ASOF_KEY)) or Decimal(0)
+    if (_valid_date(last) and date < last) or asof < seen:
+        return None, []
+    floor = original["mutual_floor"]
+    listed = sorted(days)
+    first = listed[0]
+    edge = set(listed[:2])              # 最早两天：这次取到的证据不可能再把它们核实出来
+    added = []
+    booked = _booked_states(events)
+    held, rechecks = _mutual_rechecks(original, booked, days, listed, today)
+    for (day, gap_from), state in sorted(booked.items(), key=lambda item: item[0][0]):
+        if day in held:
+            continue
+        if gap_from is not None:
+            continue            # 旧版本留下的桥接记录不逐日对账
+        info = days.get(day)
+        if info is None:
+            # 撤日。后一天是列表里第二早的那天时两天的旧账一起留着（见上），否则冲销，后一天随后按新前值处理。
+            if first < day < date and not day < listed[1]:
+                added.append(_revision_event(day, today, None, state))
+            continue
+        if info["state"] == "verified":
+            if not _mutual_same(state, info):
+                added.append(_revision_event(day, today, _mutual_fact(info), state))
+        elif (day not in edge and state.get("base_date", info.get("base_date")) != info.get("base_date")
+              and (_nav_changed(state["nav"], info["nav"]) or _nav_changed(state["base_nav"], info.get("base_nav")))):
+            # 只有前值日已变、且没有完整原段可以保留时才撤销失效的旧笔。纯改价不在这里冲销。
+            added.append(_revision_event(day, today, None, state))
+    live = _booked_states([*events, *added])
+    for day in sorted(days):
+        info = days[day]
+        if day in held or info["state"] != "verified" or not floor < day <= today:
+            continue
+        if any(key[0] == day if key[1] is None else key[1] < day <= key[0] for key in live):
+            continue            # 已入账，或被旧版本的桥接记录覆盖
+        event = {"nav_date": day, "booked_date": today, **_mutual_fact(info)}
+        if day != date:
+            event["catchup"] = True
+        added.append(event)
+    seen_now = {"last_seen_date": date, "last_seen_nav": act.get("nav"), "last_seen_rate": act.get("rate")}
+    if (not added and rechecks == (original.get("mutual_rechecks") or {})
+            and all(_seen_equal(value, original.get(key)) for key, value in seen_now.items())):
+        return None, []         # 结论没变就不重写账本；证据时间只随结论一起推进
+    ent = dict(original)
+    ent.pop("last_seen_basis", None)
+    ent.update(seen_now, events=[*events, *added])
+    if rechecks:
+        ent["mutual_rechecks"] = rechecks
+    else:
+        ent.pop("mutual_rechecks", None)
+    ent[MUTUAL_ASOF_KEY] = format(max(asof, seen), "f")
+    return ent, added
+
+
+def _seen_equal(left, right) -> bool:
+    """水位字段写盘后 Decimal 变成字符串：按数值比，免得每轮都当成有改动重写账本。"""
+    a, b = _finite_decimal(left), _finite_decimal(right)
+    return a == b if a is not None and b is not None else left == right
 
 
 def _plan_existing(ent: dict, act: dict, today: str) -> tuple[int, bool]:
@@ -485,7 +697,7 @@ def observe_batch(acts: dict, today_iso: str | None = None) -> int:
 def _observe_batch_inner(acts: dict, today_iso: str | None) -> int:
     if not isinstance(acts, dict) or not acts:
         return 0
-    acts = {code: act for code, act in acts.items() if not is_mutual(code)}
+    acts = {code: act for code, act in acts.items() if not price_only(code, act)}
     if not acts:
         return 0
     # 快路径:全部 code 的 date 与进程内镜像一致 → 零磁盘 IO 直接返回。
@@ -527,8 +739,8 @@ def _observe_batch_inner(acts: dict, today_iso: str | None) -> int:
             # 缓存它会让快路径挡掉下轮补全观测的重试。被拒观测每轮走慢路径重新评估。
             # v1.12.44:镜像带净值(按数值)—— 同日净值变化必须走慢路径,才能补记修订事件。
             if (isinstance(act, dict) and _valid_date(act.get("date"))
-                    and act["date"] <= today
-                    and act.get("nav") is not None and act.get("base_nav") is not None):
+                    and act["date"] <= today and act.get("nav") is not None
+                    and (act.get("base_nav") is not None or isinstance(act.get(MUTUAL_DAYS_KEY), dict))):
                 _MEM_LAST_SEEN[code] = _mem_key(act)
     return appended
 
@@ -691,6 +903,12 @@ def _basis_field(state: dict) -> dict:
     return {"rate_basis": state["rate_basis"]} if state.get("rate_basis") in ("nav", "event") else {}
 
 
+def _dividend_field(state: dict) -> dict:
+    """互认份额的一笔带核实过的每份现金分红；普通基金没有这个键，结构逐字不变。"""
+    return ({OFFICIAL_DIVIDEND_KEY: state[OFFICIAL_DIVIDEND_KEY]}
+            if state.get(OFFICIAL_DIVIDEND_KEY) is not None else {})
+
+
 def _booked_states(events) -> dict:
     """按 (净值日, gap_from) 归并出当前仍有效的入账一笔 {nav, base_nav, rate, gap_from}:主事件(gap_from=None)、
     桥接事件,或修订后的完整一笔;纯冲销把对应一笔清掉。从未入账(首见基线)的日子不在其中。"""
@@ -707,8 +925,10 @@ def _booked_states(events) -> dict:
         states[key] = {
             "nav": event["nav"],
             "base_nav": event["base_nav"],
+            **({"base_date": event["base_date"]} if "base_date" in event else {}),
             "rate": event.get("rate"),
             **_basis_field(event),
+            **_dividend_field(event),
             "gap_from": gap_from,
         }
     return states
@@ -723,13 +943,15 @@ def _revision_event(nav_date, today, new, old) -> dict:
         "booked_date": today,
         "revision_of": nav_date,
         "replaces": {"nav": old["nav"], "base_nav": old["base_nav"], "rate": old.get("rate"),
-                     **_basis_field(old)},
+                     **({"base_date": old["base_date"]} if "base_date" in old else {}),
+                     **_basis_field(old), **_dividend_field(old)},
     }
     if old.get("gap_from"):
         event["gap_from"] = old["gap_from"]
     if new is not None:
         event.update({"nav": new["nav"], "base_nav": new["base_nav"], "rate": new.get("rate"),
-                      **_basis_field(new)})
+                      **({"base_date": new["base_date"]} if "base_date" in new else {}),
+                      **_basis_field(new), **_dividend_field(new)})
     return event
 
 
@@ -745,9 +967,12 @@ def _mem_key(act: dict) -> tuple:
     """快路径镜像键:(净值日, 净值数值, 涨幅数值, 前值数值);不可用的分量为 None(仍可与同形观测相等)。
     净值、涨幅或前值任一变化都必须走慢路径,修订事件才不会被快路径挡掉(v1.12.47 加前值:上游补出缺的
     一个净值日时,本日净值与涨幅都不变、只有前值变)。"""
+    days = act.get(MUTUAL_DAYS_KEY)
+    # 互认份额：窗口里任何一天的事实或核实状态变了都要走慢路径，哪怕最新两天没变（迟到的分红证据）。
+    evidence = json.dumps(days, sort_keys=True, default=str) if isinstance(days, dict) else None
     return (act.get("date"), _positive_decimal(act.get("nav")), _finite_decimal(act.get("rate")),
             _positive_decimal(act.get("base_nav")), pnl_rate_basis(act), act.get("base_date"),
-            _finite_decimal(act.get("prev_rate")), act.get(PREV_EVENT_KEY))
+            _finite_decimal(act.get("prev_rate")), act.get(PREV_EVENT_KEY), evidence)
 
 
 def _prune(funds: dict, today: str) -> bool:
@@ -764,6 +989,16 @@ def _prune(funds: dict, today: str) -> bool:
         events = ent.get("events")
         if not isinstance(events, list):
             continue
+        checks = ent.get("mutual_rechecks")
+        if isinstance(checks, dict):
+            live = {d: item for d, item in checks.items()
+                    if isinstance(item, dict) and str(item.get("observed") or "") >= floor}
+            if len(live) != len(checks):
+                if live:
+                    ent["mutual_rechecks"] = live
+                else:
+                    ent.pop("mutual_rechecks")
+                changed = True
         kept = [e for e in events if isinstance(e, dict) and str(e.get("booked_date") or "") >= floor]
         if len(kept) > _EVENTS_PER_FUND_MAX:
             kept = kept[-_EVENTS_PER_FUND_MAX:]

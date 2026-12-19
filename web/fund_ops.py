@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
-from core import cache_schema, config, dividend_events, hk_mutual, redeem_fee
+from core import cache_schema, config, dividend_events, hk_mutual, mutual_identity, redeem_fee
 from core import user_cache_guard
 from core.config import CACHE_LOCK, load_cache, save_cache
 from core.user_store import extract_user_fields, overlay_user_cache, require_store
@@ -917,7 +917,8 @@ def _calc_holding_pnl(nav, cost, act, item, cache, weighted_navs=None):
         return HoldingPnl(0.0, PNL_METHOD_UNAVAILABLE, PNL_REASON_CASH_DIVIDEND_INVALID)
     if hk_mutual.is_mutual(item.get("code")):
         # 不推算派息，也不把累计净值缺失当作无分红。仅采纳与净值日对齐的实收合计。
-        if recorded is None or recorded.as_of != act.get("date") or not act.get("nav_only"):
+        if (recorded is None or recorded.as_of != act.get("date")
+                or hk_mutual.verified_actual(item.get("code"), act) is None):
             return HoldingPnl(0.0, PNL_METHOD_UNAVAILABLE, PNL_REASON_DIVIDEND_RECORDS_MISSING)
     if recorded is not None:
         return _recorded_dividend_pnl(nav_d, cost_d, act, item, cache, recorded)
@@ -1191,6 +1192,37 @@ def _official_display_rate(act):
     return official_sanity.display_rate(act)
 
 
+def _mutual_row_fields(code, cache) -> dict:
+    """互认份额的行级标记（普通基金不带）。
+
+    ``nav_only`` 为真表示此刻只有单价，没有可展示的官方涨跌幅；``daily_ready`` 为真表示
+    参与今日预估与入账汇总。前端按它们分流，不再凭代码前缀一律跳过；缺键的旧快照按不参与处理。
+    ``official_pending`` 说明最新净值日的官方涨跌幅为什么还空着：``dividend`` 两处来源在分红上对不上，
+    ``coverage`` 核对材料还没取全（窗口边界同样归这里）；涨幅已核实或只有单价时为 None。
+    页面据此区分「分红待核」「证据不足」与「参照指数待核」，不必自己解析 actual。
+    """
+    if not hk_mutual.is_mutual(code):
+        return {}
+    entry = cache_schema.entry_of(cache, code)
+    return {"nav_only": mutual_identity.entry_price_only(entry, code),
+            "daily_ready": not hk_mutual.daily_excluded(entry, code),
+            "official_pending": _mutual_official_pending(code, entry)}
+
+
+def _mutual_official_pending(code, entry):
+    if mutual_identity.entry_price_only(entry, code):
+        return None
+    actual = mutual_identity.verified_actual(code, entry.get("actual"))
+    if not isinstance(actual, dict) or optional_finite_float(actual.get("rate")) is not None:
+        return None
+    pending = actual.get("rate_pending")
+    if pending == "dividend":
+        return "dividend"
+    # coverage、boundary 都是「净值已出、证据还没取全」；涨幅缺失却没写原因的也按证据不足说明，
+    # 不让页面只剩一道横线。
+    return "coverage"
+
+
 def normalize_fund(item, cache=None, weighted_navs=None, store=None):
     # v1.9.0:未传 cache 时按 store 取 overlay 视图(分红修正的 buy_ljjz 是用户私有字段);
     # T57:此时 store 必传(_overlaid_cache 守门),传了 cache 则不需要 store。判据是
@@ -1225,6 +1257,7 @@ def normalize_fund(item, cache=None, weighted_navs=None, store=None):
     # 前端 FundInfo 契约(name: string)当场破。展示域统一 display_name_or_code 兜底成 code;
     # 合法行返回的就是原 name,零行为变化。只修展示投影,不回写磁盘。
     out["name"] = display_name_or_code(item)
+    out.update(_mutual_row_fields(code, cache))
     # `{**item}` 会把 sanitizer 的**内存投影内部标记**(缺 name 兜底行,见
     # core/fund_sanitizer.NAME_REPAIRED_FLAG)一并透出到 /api/funds。它只服务于引擎侧
     # 「这个 name 不是真名、别拿去推锚」的判断,不是对外契约,出门前剥掉。
@@ -1998,6 +2031,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
         _, holding_days = _calc_holding_days(item)
         pos = {"code": item["code"], "name": item["name"], "shares": shares, "cost": cost_price, "nav": nav, "market_val": market_val, "total_cost": total_cost, "pnl_rate": pnl_rate, "pnl_method": holding.method, "pnl_fallback_reason": holding.fallback_reason, **_cash_dividend_fields(item, holding), "est_rate": est_rate, "holding_days": holding_days, "is_today_real": real_map.get(item["code"], True), **_row_pending_fields(item), **_holding_data_fields(item), "tags": tags}
         # v1.5.0:加 11 个 daily pnl 字段(estimated/official/error + meta + confidence/reason)
+        pos.update(_mutual_row_fields(code, cache))
         pos.update(_compute_position_daily_pnl(
             item["code"], cache, row_map.get(item["code"]), today_ymd,
             shares, nav, market_val, total_cost, name=item["name"],
@@ -2039,7 +2073,12 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
     # 在任何汇总前显式生成补齐部分卖出当日收益的持仓副本。两个聚合器随后只读同一批行，
     # 避免调用顺序决定是否双计，也让行、市场卡、legacy summary 与 preview summary 对平。
     # v1.12.34:payload_now 同一只钟穿透,当日快照 live/locked 在行与卖出补差两处一致。
-    daily_funds = [f for f in fund_list if not hk_mutual.is_mutual(f.get("code"))]
+    # 只有单价或参照指数未核实的互认份额不参与今日收益、入账和它们的成本分母；其余照常参与。
+    excluded_codes = {
+        f.get("code") for f in fund_list
+        if hk_mutual.daily_excluded(cache_schema.entry_of(cache, f.get("code")), f.get("code"))
+    }
+    daily_funds = [f for f in fund_list if f.get("code") not in excluded_codes]
     positions = _with_partial_sell_adjustments(
         positions, daily_funds, cache, today_ymd, row_map=row_map,
         closed_session=closed_us_session, inflight_session=inflight_us_session,
@@ -2048,7 +2087,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
     # v1.5.0:组合 summary 加 6 个 daily pnl 字段(estimated/official/error + 3 个 _pct);
     # 非 None 贡献求和(部分持仓缺估值时仍给出"已知部分"的小计,前端能识别 partial 状态)。
     # v1.6.56:fund_list 仍用于校验当前持仓覆盖完整性；卖出浮动已在上方逐行补齐。
-    daily_positions = [p for p in positions if not hk_mutual.is_mutual(p.get("code"))]
+    daily_positions = [p for p in positions if p.get("code") not in excluded_codes]
     daily_cost = sum((p["total_cost"] for p in daily_positions), _D_ZERO)
     pnl_summary = _aggregate_summary_daily_pnl(
         daily_positions, daily_cost,

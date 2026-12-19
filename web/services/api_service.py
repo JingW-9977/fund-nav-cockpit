@@ -10,7 +10,7 @@
 import logging
 import time
 
-from core import cache_schema, config, cost_order, funds_schema, hk_mutual
+from core import cache_schema, config, cost_order, funds_schema, hk_mutual, mutual_identity
 from core.funds_schema import FundViews
 from core.config import load_cache_readonly
 from core.user_store import require_store
@@ -18,13 +18,16 @@ from core.safe_num import finite_mean, safe_finite
 from core.tags import merged_tags
 from core.timeutil import today_bjt
 from core.valuation import nav_alignment, regions
-from core.valuation import champion_model, display_evidence, evidence_gate
+from core.valuation import champion_model, display_evidence, evidence_gate, official_window
 from core.valuation.constants import _DISPLAY_POLICY_VERSION
 from core.engine import quote_stream
 from web import dashboard_identity
 from web.projection_facts import record_projection_read, reject_projection_proof
 from web.decimal_utils import D
-from web.fund_ops import _row_pending_fields, dashboard_positions_copy, finish_positions_capture, resolve_market_group
+from web.fund_ops import (
+    _mutual_row_fields, _row_pending_fields, dashboard_positions_copy, finish_positions_capture,
+    resolve_market_group,
+)
 from web.observability import record_stage, stage, stage_elapsed_ms
 from web.services import build_jobs
 from web.services.daily_pnl_service import echo_valuation_override
@@ -268,6 +271,7 @@ def project_valuation(data, cache, fund_rows):
     # v1.15.2:每一行展示值的身份跟着值的来源走——引擎本轮的值用引擎给的身份;被海外回显改写成槽里那一笔的,
     # 用那个槽的章(且要与这一行的值、标签对得上)。{代码: (引擎身份, 是否被回显改写)}
     identity_inputs = {}
+    unusable_labels = set()
     for row in (data.get("results") or []):
         projected = {k: row.get(k) for k in _VALUATION_FIELDS}
         code = projected.get("code")
@@ -291,26 +295,39 @@ def project_valuation(data, cache, fund_rows):
         if override:
             projected.update(override)
         identity_inputs[code] = (row.get("display_identity"), bool(override))
+        # 回显接管成另一个净值日的估值后，页面上的数已不是引擎那笔官方涨跌幅：
+        # 那笔涨跌幅缺失或不可用，不能把接管后的估值也抹掉。
+        estimate_shown = bool(override) and override.get("est_source") != "官方"
 
 
-        if hk_mutual.is_mutual(code):
-            # 互认基金只展示单价，不是涨幅异常，也不形成模型证据。
+        price_only = mutual_identity.entry_price_only(cache.get(code), code)
+        # 前端据此分流：只有单价时不展示涨跌与估值；参与今日汇总的与普通基金同样处理；
+        # 涨幅待核时按 official_pending 说明原因。与持仓行、自选清单同一函数，三处口径不会分叉。
+        projected.update(_mutual_row_fields(code, cache))
+        if price_only:
+            # 只展示单价，不是涨幅异常，也不形成模型证据。
             projected.update(est_rate=None, est_rate_raw=None, est_nav=None, official_rate_unusable=False)
-        elif row.get("official_rate_unusable"):
+        elif row.get("official_rate_unusable") and not estimate_shown:
             projected["official_rate_unusable"] = True
             projected["est_rate"] = None
             # R6 P3-1:raw 同为引擎 0.0 占位,详情页「修正前估值」直接 fmtPct 会显 0.00% → 同样透 None(渲染「—」)
             projected["est_rate_raw"] = None
         else:
             projected["official_rate_unusable"] = False
+        if row.get("official_rate_unusable") and not price_only:
+            # 这笔官方涨跌幅能不能作展示误差的标签，只看引擎的判断，与页面此刻展示哪个数无关。
+            unusable_labels.add(code)
         hist = (cache.get(code) or {}).get("error_history") if code else None
         projected["accuracy"] = _compute_fund_accuracy(hist)
         # v1.8.3 市场分组视图:market_group(A股/美股/海外其他)投影后追加(与白名单字段独立)。
         # v1.8.12 #11:手动覆盖优先,否则按名派生(resolve_market_group)。
         projected["market_group"] = resolve_market_group(projected.get("name"), mg_overrides.get(code), code)
-        # v1.12.17 #13:主动管理型跨境基金(US / QDII 区域且非指数基金)。前端「QDII ⚠」与主动 QDII
-        # 风险筛选只对它判定,与持仓收益置信度的「QDII Alpha 风险」同一判据。
-        projected["active_qdii"] = regions.is_active_qdii(projected.get("region"), projected.get("name"))
+        # v1.12.17 #13:主动管理型跨境基金(US / QDII 区域,以及香港互认份额 MRF,且非指数基金)。前端
+        # 「QDII ⚠」与主动 QDII 风险筛选只对它判定,与持仓收益置信度的「QDII Alpha 风险」同一判据。
+        # 互认份额只有真在用参照指数估值时(参与今日汇总)才谈得上「指数近似」的风险;只有单价、
+        # 或参照指数未核实不出估值的份额不标,免得把「没有估值」说成「估值不准」。
+        projected["active_qdii"] = (regions.is_active_qdii(projected.get("region"), projected.get("name"))
+                                    and projected.get("daily_ready") is not False)
         funds.append(projected)
     # 最终展示证据必须在 echo / 官净不可用投影之后采集。一次请求整批合并、至多一次原子写，
     # 同代码由全局账本按「目标净值日 × 展示策略版本」去重；训练 error_history 完全不动。
@@ -335,8 +352,8 @@ def project_valuation(data, cache, fund_rows):
             for item in (entry.get("official_rate_rejected") or [])
             if isinstance(item, dict)
         })
-        if projected.get("official_rate_unusable"):
-            actual = projected.get("actual") if isinstance(projected.get("actual"), dict) else {}
+        actual = projected.get("actual") if isinstance(projected.get("actual"), dict) else {}
+        if code in unusable_labels and not _rate_awaiting_verification(code, actual):
             unusable_day = cache_schema.normalized_date(actual.get("date"))
             if unusable_day:
                 blocked[unusable_day.replace("-", "")] = "official_label_unusable"
@@ -356,7 +373,7 @@ def project_valuation(data, cache, fund_rows):
     capture_rows = []
     for row in funds:
         code = row.get("code")
-        if hk_mutual.is_mutual(code):
+        if hk_mutual.daily_excluded(cache.get(code) if code else None, code):
             continue
         target = cache_schema.normalized_date(row.get("effective_date"))
         entry = cache.get(code) if code else None
@@ -369,6 +386,12 @@ def project_valuation(data, cache, fund_rows):
             "_display_pending": bool(target and target in pending_days),
             "_display_revision": display_revision,
         }
+        if hk_mutual.is_mutual(code):
+            # 互认份额的涨跌幅逐日核实、可能迟到几天：把官方记录里每个净值日的结论带给展示账本，
+            # 待核的日子留着等核实，核实后按那一天的涨跌幅补配。普通基金不带，账本行为不变。
+            window = official_window.daily_conclusions(mutual_identity.actual_of(entry, code))
+            if window is not None:
+                capture["_official_window"] = window
         # v1.15.2:这只基金这一行的展示是候选记账台的候选给的 → 把那一段展示身份带给展示账本(逐代码的
         # 展示身份);其余行不带,账本按全局版本记。标签是候选的却定不出身份的行,账本不记(身份不明)。
         if champion_model.is_champion_source(row.get("est_source")):
@@ -381,6 +404,15 @@ def project_valuation(data, cache, fund_rows):
                 capture["_display_identity"] = identity
         capture_rows.append(capture)
     return funds, capture_rows, incomparable_dates
+
+
+def _rate_awaiting_verification(code, actual) -> bool:
+    """互认份额最新净值日的涨跌幅只是还没核实（分红待核、证据没取全）。
+
+    这不是上游给了一笔坏涨跌幅：净值已出，核实后会补上。展示样本要留着等，不能记成「官方涨跌幅不可用」。
+    """
+    return (hk_mutual.is_mutual(code) and isinstance(actual, dict) and actual.get("rate") is None
+            and isinstance(actual.get("rate_pending"), str) and bool(actual["rate_pending"]))
 
 
 def _slot_display_identity(pending, target, row):
@@ -547,6 +579,7 @@ def get_watchlist_payload(store, *, _snapshot=None):
             "code": code,
             "name": item["name"],
             "region": "MRF" if hk_mutual.is_mutual(code) else regions.classify_region(item["name"]),
+            **_mutual_row_fields(code, cache),
             # v1.8.3:市场分组视图系统桶 —— 与 region 同款「不依赖估值可用性」口径(自选/估值缺失
             # 基金也有桶,避免市场 tab/卡漏基金)。v1.8.12 #11:手动覆盖优先(resolve_market_group)。
             "market_group": resolve_market_group(item["name"], item.get("market_group"), item.get("code")),

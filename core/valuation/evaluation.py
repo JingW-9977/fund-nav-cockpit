@@ -294,6 +294,137 @@ def record_official_rate_rejected(entry, nav_date, official_rate, rule):
     entry["official_rate_rejected"] = diag[-_OFFICIAL_REJECTED_DIAG_MAX:]
 
 
+# 互认份额：已配对样本的官方含息涨幅被后到的分红证据改写时，旧标签失效（见 relabel_paired_days）。
+LABEL_VOIDED_KEY = "label_voided"
+_LABEL_VOIDED_MAX_DAYS = _ERROR_HISTORY_MAX
+_LABEL_TABLES = ("error_history", "candidate_errors", "shadow_errors", "model_shadow_errors")
+# 行里每个误差字段由哪个当时记下的预测值减去标签得到；预测值缺失的误差字段无法重配，整字段去掉。
+_LABEL_DIFF_SOURCES = (("diff", ("est_raw", "est")), ("diff_display", ("est_display",)),
+                       ("diff_display_base", ("est_display_base",)), ("diff_amp", ("est_amp",)))
+_LABEL_EPS = 1e-9
+
+
+def _label_rows(entry):
+    """四张误差表里的 `(表名, 子表键, 行列表)`；子表键为 None 表示 error_history 本身。"""
+    out = []
+    for table in _LABEL_TABLES:
+        value = entry.get(table)
+        if table == "error_history":
+            if isinstance(value, list):
+                out.append((table, None, value))
+        elif isinstance(value, dict):
+            out.extend((table, key, rows) for key, rows in value.items() if isinstance(rows, list))
+    return out
+
+
+def _relabeled(row, label, voided=None):
+    """用新标签重算一行：误差只由行里当时记下的预测值减新标签得出；主预测值缺失返回 None（只能作废）。"""
+    new = dict(row)
+    for diff_key, est_keys in _LABEL_DIFF_SOURCES:
+        if diff_key not in row:
+            continue
+        est = next((safe_finite(row.get(k)) for k in est_keys if safe_finite(row.get(k)) is not None), None)
+        diff = safe_finite(est - label) if est is not None else None
+        if diff is None:
+            if diff_key == "diff":
+                return None
+            new.pop(diff_key, None)
+            continue
+        new[diff_key] = round(diff, 4)
+    trail = row.get("label_history")
+    trail = list(trail) if isinstance(trail, list) else []
+    old = {key: row[key] for key in ("official", *(k for k, _ in _LABEL_DIFF_SOURCES)) if key in row}
+    if voided:
+        old["voided"] = voided
+    trail.append(old)
+    new["label_history"] = trail
+    new["official"] = round(label, 4)
+    return new
+
+
+def relabel_paired_days(entry, labels, voids):
+    """互认份额：已配对样本的官方标签被后到的证据改写时，让旧标签退出全部学习统计。
+
+    ``labels``：``{YYYYMMDD: 已核实的现行官方含息涨幅}``；``voids``：``{YYYYMMDD: 原因}``，这一天出现了推翻
+    旧标签的证据但还没有新的已核实涨幅。只动表里已有该净值日的行，不新增配对。
+
+    - 标签变了：每行按当时记下的预测值（``est_raw`` / ``est`` / ``est_display`` …）重算误差，旧标签与旧误差
+      追加进该行 ``label_history``；主预测值缺失的行只能作废。
+    - 作废：整行从学习表移入 ``entry["label_voided"]``（原样保留，附原因），留缺口；之后这一天有了已核实的涨幅，
+      再按同一规则用原预测值重配放回。表里已有同日新行时不放回，避免同日两条。
+    判定只看盘上状态与本次证据，重复调用不再变化，重启后结论一致。返回是否改动了学习表。
+    """
+    days = {d for d in (*labels, *voids) if isinstance(d, str) and len(d) == 8 and d.isdigit()}
+    voided = entry.get(LABEL_VOIDED_KEY)
+    voided = [v for v in voided if isinstance(v, dict)] if isinstance(voided, list) else []
+    if not days or not (voided or any(entry.get(t) for t in _LABEL_TABLES)):
+        return False
+    changed = False
+    kept_voided = list(voided)
+    for day in sorted(days):
+        iso = normalized_date(f"{day[:4]}-{day[4:6]}-{day[6:]}")
+        label = safe_finite(labels.get(day)) if day in labels else None
+        for table, key, rows in _label_rows(entry):
+            for idx, row in enumerate(rows):
+                if not (isinstance(row, dict) and normalized_date(row.get("date")) == iso):
+                    continue
+                if label is not None:
+                    old = safe_finite(row.get("official"))
+                    if old is not None and abs(old - round(label, 4)) <= _LABEL_EPS:
+                        continue
+                    new = _relabeled(row, label)
+                    if new is not None:
+                        rows[idx] = new
+                        changed = True
+                        continue
+                    reason = "prediction_missing"
+                else:
+                    reason = voids.get(day) or "label_disputed"
+                rows[idx] = None
+                kept_voided.append({"date": iso, "table": table, "key": key, "row": row, "reason": reason})
+                changed = True
+        if label is None:
+            continue
+        restored = []
+        for item in kept_voided:
+            if normalized_date(item.get("date")) != iso or not isinstance(item.get("row"), dict):
+                restored.append(item)
+                continue
+            new = _relabeled(item["row"], label, item.get("reason") or "label_disputed")
+            target = entry.get(item.get("table"))
+            if item.get("table") == "error_history":
+                rows = target if isinstance(target, list) else None
+            elif item.get("table") in _LABEL_TABLES and isinstance(target, dict) and isinstance(item.get("key"), str):
+                rows = target.setdefault(item["key"], [])
+            else:
+                rows = None
+            # 原预测缺失、原表已不在、已有同日新行或该表已换了公式版本：继续留在作废记录里。
+            # 版本不同的行放回去会让下一次配对把整张表当成旧版本清掉。
+            if (new is None or rows is None or _has_dated_row(rows, iso)
+                    or any(isinstance(r, dict) and r.get("formula_version") != new.get("formula_version")
+                           for r in rows)):
+                restored.append(item)
+                continue
+            rows.append(new)
+            changed = True
+        kept_voided = restored
+    if not changed:
+        return False
+    for table, key, rows in _label_rows(entry):
+        live = _retain_latest_window([r for r in rows if r is not None])
+        if key is None:
+            entry[table] = live
+        else:
+            entry[table][key] = live
+    recent = sorted({normalized_date(v.get("date")) or "" for v in kept_voided}, reverse=True)[:_LABEL_VOIDED_MAX_DAYS]
+    kept_voided = [v for v in kept_voided if (normalized_date(v.get("date")) or "") in recent]
+    if kept_voided:
+        entry[LABEL_VOIDED_KEY] = kept_voided
+    else:
+        entry.pop(LABEL_VOIDED_KEY, None)
+    return True
+
+
 def _band_number(value):
     """区间审计数值只认真数值(拒 bool / 字符串),且须有限。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -332,7 +463,7 @@ def record_error_history(entry, nav_date, official_rate, est_source_at_pair, *,
     if not nav_date:
         return False
     accounted = any(_has_dated_row(entry.get(key) or [], nav_date) for key in (
-        "error_history", "multi_session_diag", "official_rate_rejected",
+        "error_history", "multi_session_diag", "official_rate_rejected", LABEL_VOIDED_KEY,
     ))
     pending = entry.get("pending_estimates")
     if not isinstance(pending, dict) or not pending:

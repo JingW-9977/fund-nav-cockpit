@@ -50,17 +50,21 @@ test('人民币互认基金显示官方单价、持仓与未复权走势', async
     actual: { nav_only: true, date: day, nav: 1.2345, rate: null, ljjz: null },
     est_rate: null, est_nav: null, est_source: '官方', est_time: null,
     est_rate_high: null, est_rate_low: null, est_rate_band: null, candidates: [],
+    nav_only: true, daily_ready: false,
   })
+  // 与后端对只有单位净值的份额的真实返回一致：今日收益各状态都是「不适用」，不是缺数或等待。
   const holding = position(code, name, {
     shares: 100, nav: 1.2345, market_val: 123.45, total_cost: 100, cost: 1,
     pnl_rate: 0, pnl_method: 'unavailable', pnl_fallback_reason: 'dividend_records_missing',
-    estimated_daily_pnl: null, estimated_daily_pnl_status: 'missing',
-    official_nav_date: day, official_daily_pnl: null, official_daily_pnl_status: 'stale',
+    estimated_daily_pnl: null, estimated_daily_pnl_status: 'not_applicable',
+    official_nav_date: day, official_daily_pnl: null, official_daily_pnl_status: 'not_applicable',
+    data_status: 'not_applicable', nav_only: true, daily_ready: false,
   })
   await page.route('**/api/dashboard*', (route) => route.fulfill({ json: {
     ...dashboardPayload,
     valuation: { ...dashboardPayload.valuation, funds: [row] },
-    watchlist: { funds: [{ code, name, has_position: true, market_group: '海外', region: 'MRF', tags: [] }] },
+    watchlist: { funds: [{ code, name, has_position: true, market_group: '海外', region: 'MRF', tags: [],
+      nav_only: true, daily_ready: false }] },
     portfolio: { ...dashboardPayload.portfolio, positions: [holding] },
   } }))
   await page.route('**/api/funds/*/nav-history*', (route) => route.fulfill({ json: {
@@ -77,7 +81,7 @@ test('人民币互认基金显示官方单价、持仓与未复权走势', async
   const drawer = page.getByRole('dialog', { name: '基金估值详情' })
   await expect(drawer.getByText('人民币单位净值 · 2025-01-06')).toBeVisible()
   await expect(drawer.getByText(/实收分红待核对/)).toBeVisible()
-  await expect(drawer.getByText('暂不计算今日收益')).toBeVisible()
+  await expect(drawer.getByText('暂未纳入今日收益')).toBeVisible()
   await expect(drawer.getByRole('button', { name: '调整', exact: true })).toBeVisible()
   await expect(drawer.getByRole('button', { name: '买入' })).toHaveCount(0)
   await drawer.getByRole('button', { name: '净值走势' }).click()
@@ -89,6 +93,121 @@ test('人民币互认基金显示官方单价、持仓与未复权走势', async
   await expect(drawer.locator('.navtable').getByText('日收益')).toHaveCount(0)
   await expect(drawer.locator('.navtable').getByText('1.2345')).toBeVisible()
   expect(await drawer.locator('.navchart').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+})
+
+test('有完整官方记录的互认份额：涨跌幅列是带正负号的百分比，不重复显示净值', async ({ page }, info) => {
+  test.skip(info.project.name === 'mobile-chrome', '表格列只在桌面布局出现')
+  const day = '2025-01-06'
+  await mockApi(page)
+  const shares = [
+    { code: '968998', name: '示例环球对冲分派', rate: 1.2, ready: true },
+    { code: '968997', name: '示例亚洲债券累算', rate: -0.35, ready: false },
+  ]
+  const rows = shares.map(({ code, name, rate, ready }) => fund(code, name, {
+    market_group: '海外', region: 'MRF', effective_date: '20250106',
+    actual: { date: day, nav: 1.2345, rate, ljjz: null },
+    est_rate: rate, est_nav: ready ? 1.2493 : 1.2345, est_source: ready ? '拟合(海外)' : '官方',
+    is_today_real: ready, nav_only: false, daily_ready: ready,
+  }))
+  const holdings = shares.map(({ code, name, ready }) => position(code, name, {
+    shares: 10000, nav: 1.2345, market_val: 12345, total_cost: 10000, cost: 1, official_nav_date: day,
+    nav_only: false, daily_ready: ready,
+    ...(ready ? {} : { estimated_daily_pnl: null, estimated_daily_pnl_status: 'not_applicable',
+      official_daily_pnl: null, official_daily_pnl_status: 'not_applicable', data_status: 'not_applicable' }),
+  }))
+  await page.route('**/api/dashboard*', (route) => route.fulfill({ json: {
+    ...dashboardPayload,
+    valuation: { ...dashboardPayload.valuation, funds: rows },
+    watchlist: { funds: shares.map(({ code, name, ready }) => ({
+      code, name, has_position: true, market_group: '海外', region: 'MRF', tags: [], nav_only: false, daily_ready: ready })) },
+    portfolio: { ...dashboardPayload.portfolio, positions: holdings },
+  } }))
+  await page.goto('/')
+  // 卡片视图：主数字是涨跌幅，不再把单位净值写在涨跌幅的位置。
+  const card = (name: string) => page.locator('.fund-card').filter({ hasText: name }).locator('.fc-est-rate')
+  await expect(card('示例环球对冲分派')).toHaveText('+1.20%')
+  await expect(card('示例亚洲债券累算')).toHaveText('-0.35%')
+  await page.getByLabel('列表视图').click()
+  const cell = (name: string) => page.locator('tr').filter({ hasText: name }).locator('td.cell-rate')
+  await expect(cell('示例环球对冲分派')).toContainText('+1.20%')
+  await expect(cell('示例环球对冲分派')).toContainText('净值日')
+  await expect(cell('示例环球对冲分派')).not.toContainText('元')
+  // 参照指数未核实的份额同样显示官方涨跌幅，只是不出估值、不进今日汇总。
+  await expect(cell('示例亚洲债券累算')).toContainText('-0.35%')
+  await expect(cell('示例亚洲债券累算')).not.toContainText('1.2345')
+})
+
+test('互认份额官方涨跌幅缺失时写明原因：分红待核、证据不足、参照指数待核', async ({ page }, info) => {
+  const day = '2025-01-06'
+  await mockApi(page)
+  // 与后端真实返回同形：涨幅待核时 actual.rate 为 null、行上 nav_only=false 并带 official_pending；
+  // 官方记录完整但没登记参照指数时 official_pending 为 null、daily_ready=false，回显官方涨跌幅。
+  const shares = [
+    { code: '968998', name: '示例环球对冲分派', pending: 'dividend', rate: null },
+    { code: '968997', name: '示例亚洲债券累算', pending: 'coverage', rate: null },
+    { code: '968996', name: '示例欧洲股票累算', pending: null, rate: -0.35 },
+  ] as const
+  const rows = shares.map(({ code, name, pending, rate }) => fund(code, name, {
+    market_group: '海外', region: 'MRF', effective_date: '20250106', is_today_real: false,
+    actual: { date: day, nav: 1.21, rate, ljjz: null, official_source: 'hk_mutual', ...(pending ? { rate_pending: pending } : {}) },
+    est_rate: rate, est_nav: null, est_source: '官方', est_time: null,
+    est_rate_high: null, est_rate_low: null, est_rate_band: null, candidates: [],
+    nav_only: false, daily_ready: false, official_pending: pending, active_qdii: false,
+  }))
+  const holdings = shares.map(({ code, name, pending }) => position(code, name, {
+    shares: 10000, nav: 1.21, market_val: 12100, total_cost: 10000, cost: 1, official_nav_date: day,
+    estimated_daily_pnl: null, estimated_daily_pnl_status: 'not_applicable',
+    official_daily_pnl: null, official_daily_pnl_status: 'not_applicable', data_status: 'not_applicable',
+    nav_only: false, daily_ready: false, official_pending: pending,
+  }))
+  await page.route('**/api/dashboard*', (route) => route.fulfill({ json: {
+    ...dashboardPayload,
+    valuation: { ...dashboardPayload.valuation, funds: rows },
+    watchlist: { funds: shares.map(({ code, name, pending }) => ({
+      code, name, has_position: true, market_group: '海外', region: 'MRF', tags: [],
+      nav_only: false, daily_ready: false, official_pending: pending })) },
+    portfolio: { ...dashboardPayload.portfolio, positions: holdings },
+  } }))
+  await page.goto('/')
+  if (info.project.name === 'mobile-chrome') {
+    const estimate = (name: string) => page.locator('.mrow').filter({ hasText: name }).locator('.mrow-estimate')
+    await expect(estimate('示例环球对冲分派').locator('.mrow-caption-reason')).toHaveText('分红待核')
+    await expect(estimate('示例环球对冲分派').locator('.mrow-rate')).toHaveText('—')
+    await expect(estimate('示例环球对冲分派').locator('.mrow-time')).toHaveText(['净值日 01-06', '净值 1.2100'])
+    await expect(estimate('示例亚洲债券累算').locator('.mrow-caption-reason')).toHaveText('证据不足')
+    // 这一栏只有三分之一屏宽：原因、净值日和单位净值都要完整落在栏内，不被截断，也不压到右边的持有收益上。
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 844 })
+      for (const name of ['示例环球对冲分派', '示例亚洲债券累算']) {
+        const fits = await estimate(name).evaluate((column) => {
+          const outer = column.getBoundingClientRect()
+          return [...column.querySelectorAll('.mrow-caption-reason, .mrow-time')].every((node) => {
+            const box = node.getBoundingClientRect()
+            return box.width > 0 && box.left >= outer.left - 0.5 && box.right <= outer.right + 0.5
+          })
+        })
+        expect(fits, `${width}px ${name}`).toBe(true)
+      }
+    }
+    await page.locator('.mrow').filter({ hasText: '示例环球对冲分派' }).click()
+  } else {
+    // 卡片：涨跌幅位置是「—」，原因与单位净值写在下方；官方记录完整的照常显示涨跌幅。
+    const card = (name: string) => page.locator('.fund-card').filter({ hasText: name })
+    await expect(card('示例环球对冲分派').locator('.fc-est-rate')).toHaveText('—')
+    await expect(card('示例环球对冲分派').locator('.fc-est-meta')).toContainText('分红待核')
+    await expect(card('示例环球对冲分派').locator('.fc-est-meta')).toContainText('单位净值 1.2100')
+    await expect(card('示例亚洲债券累算').locator('.fc-est-meta')).toContainText('证据不足')
+    await expect(card('示例欧洲股票累算').locator('.fc-est-rate')).toHaveText('-0.35%')
+    await expect(card('示例欧洲股票累算').locator('.fc-est-meta')).toContainText('参照指数待核')
+    await page.getByLabel('列表视图').click()
+    const cell = (name: string) => page.locator('tr').filter({ hasText: name }).locator('td.cell-rate')
+    await expect(cell('示例环球对冲分派')).toHaveText(`—净值日 ${day} · 分红待核`)
+    await expect(cell('示例亚洲债券累算')).toHaveText(`—净值日 ${day} · 证据不足`)
+    await expect(cell('示例欧洲股票累算')).toHaveText(`-0.35%净值日 ${day} · 参照指数待核`)
+    await cell('示例环球对冲分派').click()
+  }
+  const drawer = page.getByRole('dialog', { name: '基金估值详情' })
+  await expect(drawer.getByText(/香港互认基金 · 分红待核：两处官方来源在分红上对不上/)).toBeVisible()
 })
 
 test('互认目录可继续加载并选择下一页份额', async ({ page }) => {

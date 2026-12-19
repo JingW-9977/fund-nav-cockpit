@@ -1,5 +1,5 @@
 import type { DataStatus, Position } from '../../api/types'
-import { isMutualFund, isQdiiAlphaRisk, isQdiiRegion } from '../../format'
+import { isDailyExcluded, isQdiiAlphaRisk, isQdiiRegion } from '../../format'
 
 /**
  * v1.9.40 UI-SEMANTICS:行级状态徽标的**单一真源**。
@@ -113,7 +113,7 @@ const PRIORITY: RowStatusKind[] = [
  * 只认后端 `data_status`(单一真源,valuation_semantics.derive_data_status;持仓行恒带)。
  */
 export function isDataMissing(_f: RowStatusInput, pos: Position | undefined): boolean {
-  if (!pos || pos.cleared_today || isMutualFund(pos.code ?? _f.code)) return false
+  if (!pos || pos.cleared_today || isDailyExcluded(pos, _f.code)) return false
   return pos.data_status === 'missing'
 }
 
@@ -146,7 +146,7 @@ const WAIT_LABELS: Partial<Record<DataStatus, { label: string; title: string }>>
 }
 
 export function deriveRowStatus(f: RowStatusInput, pos: Position | undefined): RowStatus {
-  if (isMutualFund(f.code ?? pos?.code)) return { primary: null, secondary: null, all: [] }
+  if (isDailyExcluded(pos ?? f, f.code ?? pos?.code)) return { primary: null, secondary: null, all: [] }
   const hits = new Map<RowStatusKind, RowStatusBadge>()
 
   if (isDataMissing(f, pos)) {
@@ -220,6 +220,12 @@ export function deriveRowStatus(f: RowStatusInput, pos: Position | undefined): R
         title: 'QDII 基金归属；主动 QDII 风险筛选仅含主动管理型海外基金',
       })
     }
+  } else if (f.region === 'MRF' && isQdiiAlphaRisk(f)) {
+    // 香港互认份额不是 QDII，不挂 QDII 归属标；主动管理的份额同样用外盘指数近似估值，挂同一档风险提示。
+    hits.set('qdii_alpha', {
+      kind: 'qdii_alpha', label: '互认 ⚠', tone: 'risk', cls: 'tag-qdii tag-qdii-alpha',
+      title: '主动管理型香港互认基金,用指数近似估值,白天估值仅供参考,可能与晚间 NAV 偏差较大', riskKey: 'qdii',
+    })
   }
   if (f.anomaly) {
     hits.set('anomaly', {

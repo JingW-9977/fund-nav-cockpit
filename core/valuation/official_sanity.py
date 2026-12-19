@@ -7,6 +7,7 @@ from datetime import date as _date, timedelta
 from decimal import Decimal, DecimalException
 
 from core.money import strict_decimal
+from core.mutual_identity import OFFICIAL_DIVIDEND_KEY
 from core.safe_num import safe_finite
 from core.valuation import official_window
 
@@ -120,6 +121,16 @@ def official_per_share_delta(act, *, nav_override=None):
     price = nav if nav_override is None else strict_decimal(nav_override)
     if nav is None or base is None or price is None or min(nav, base, price) <= 0:
         return None
+    if OFFICIAL_DIVIDEND_KEY in act:
+        # 互认份额的记录直接带两处来源核实过的每份现金分红：按金额加回，不从涨幅反推。
+        # 反推要过 0.05 个百分点的门槛，小额分红会被当成没有，补记时还可能对不上前值。
+        cash = strict_decimal(act.get(OFFICIAL_DIVIDEND_KEY))
+        if cash is None or cash < 0:
+            return None
+        try:
+            return price - base + cash
+        except DecimalException:
+            return None
     rate = strict_decimal(act.get("rate"))
     try:
         delta = nav - base
