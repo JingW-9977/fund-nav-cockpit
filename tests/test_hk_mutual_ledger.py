@@ -203,8 +203,8 @@ def test_revised_history_without_verification_leaves_gap_then_restores():
 
 
 def test_late_revision_at_window_edge_keeps_booking_instead_of_losing_the_day():
-    days = nav_days(26)
-    navs = [format(D("1.0000") + D("0.01") * i, "f") for i in range(26)]
+    days = nav_days(28)
+    navs = [format(D("1.0000") + D("0.01") * i, "f") for i in range(28)]
     ledger = Ledger()
     for upto in range(2, 24):
         ledger.see(record(window(days, navs, {}, upto), asof=upto), days[upto])
@@ -216,14 +216,18 @@ def test_late_revision_at_window_edge_keeps_booking_instead_of_losing_the_day():
     rows = window(days, late, {days[5]: "boundary"}, 24)
     assert [row[0] for row in rows[:2]] == [days[4], days[5]]
     added = ledger.see(record(rows, asof=24), days[24])
-    # 不冲销：账上这一天仍是 +100 元（实际 +105），第 7 天按新前值更正成 +95 元，两天合计不变。
+    # 不冲销：账上这一天仍是 +100 元（按改后的净值应是 +105），第 7 天按新前值更正成 +95 元。
+    # 两天合计 195 元，比改之前的 200 元少 5 元，就是修订的那一点；冲销的话少的是整整 100 元。
     assert [item["nav_date"] for item in added if "revision_of" in item] == [days[6]]
     assert ledger.day_total(days[5]) == D("100") and ledger.day_total(days[6]) == D("95")
-    # 再过一个净值日它成了窗口里最早的一天、随后滚出窗口：这一天的收益还在，不是永远少一整天。
-    for upto in (25,):
-        added = ledger.see(record(window(days, late, {}, upto), asof=upto), days[upto])
-        assert not any("revision_of" in item for item in added)
-    assert ledger.day_total(days[5]) == D("100") and ledger.total() == D("2295")
+    assert ledger.total() == D("2195")
+    # 再过三个净值日：它先成了窗口里最早的一天，随后滚出窗口。这一天的收益一直在，不是永远少一整天。
+    for upto in (25, 26, 27):
+        rows = window(days, late, {}, upto)
+        added = ledger.see(record(rows, asof=upto), days[upto])
+        assert [item["nav_date"] for item in added] == [days[upto]]
+    assert rows[0][0] > days[5]
+    assert ledger.day_total(days[5]) == D("100") and ledger.total() == D("2495")
 
 
 def test_unverified_revision_inside_window_is_still_reversed():

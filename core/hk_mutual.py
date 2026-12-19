@@ -701,7 +701,9 @@ def evidence_after(known, prices, events, secondary):
     verified 的日子写入或覆盖，dividend 的日子作废。其余（证据不足、窗口边界）的日子，落盘结论和本次取到的事实
     仍是同一笔就不动；已经对不上的（净值或前值被修订，或主源分红表这次给出了不同的金额）同样作废：
     这一轮它本来就不会被沿用，留着的话，以后分红表过期、没法再比金额时会被重新拿出来，给出一笔已被推翻的涨幅。
-    只留最近若干个净值日。
+    官方把某个净值日从列表里撤掉时（它晚于列表最早一天，却不在列表里），那一天的结论也作废：撤掉期间没法拿它和
+    新的证据比，日后它回到列表要由两处来源重新核实，不能凭撤掉之前的结论直接给涨幅。比列表最早一天更早的是
+    正常滚出去的历史，照旧保留。只留最近若干个净值日。
     """
     result = dict(known or {})
     if len(prices) >= 2:
@@ -713,6 +715,9 @@ def evidence_after(known, prices, events, secondary):
                 result.pop(day, None)
             elif index and day in result and not _same_fact(result[day], _fact(days, prices, bonus, index), events):
                 result.pop(day, None)
+        listed = set(days)
+        for day in [day for day in result if day > days[0] and day not in listed]:
+            result.pop(day)
     return dict(sorted(result.items())[-_EVIDENCE_DAYS:])
 
 
@@ -742,32 +747,43 @@ def _stored_evidence(row):
     return _checked_evidence(_snapshot(_evidence_path(row)), row)
 
 
-def _update_evidence(row, prices, events, secondary):
-    """主流程在文件锁下读改写，内容没变不写盘。返回更新前的落盘结论供本次沿用。"""
+def _update_evidence(row, prices, events, secondary, started):
+    """主流程在文件锁下读改写，返回更新前的落盘结论供本次沿用。
+
+    文件记着写它的那次取数的开始时刻，和副源快照、分红表同一个规矩：比它更早发出的取数晚到时整次作废（抛错，
+    调用方按这次没取到处理），不让旧的副源读数把已被推翻的结论写回来，也不让它算出的记录往下游走。
+    所以内容没变也要写一次，把时刻推进到这次取数。
+    """
     path = _evidence_path(row)
     with config.state_file_lock(path):
-        known = _checked_evidence(_snapshot(path), row)
+        snap = _snapshot(path)
+        if snap["ts"] > started:
+            raise ValueError("较晚发出的取数已经更新了已核实结论")
+        known = _checked_evidence(snap, row)
         days = evidence_after(known, prices, events, secondary)
-        if days != known:
-            try:
-                config.save_json_file(path, {"ts": time.time(), "code": row["FCODE"], "key": row["HKFCODE"],
-                                             "days": days}, mode=0o600)
-            except OSError as exc:
-                # 写不进去只影响以后的沿用，本次记录照常给出；下次主流程会重新写。
-                logger.warning("互认基金 %s 的已核实结论暂未落盘 (%s)", row["FCODE"], type(exc).__name__)
+        try:
+            config.save_json_file(path, {"ts": started, "code": row["FCODE"], "key": row["HKFCODE"],
+                                         "days": days}, mode=0o600)
+        except OSError as exc:
+            # 写不进去只影响以后的沿用，本次记录照常给出；下次主流程会重新写。
+            logger.warning("互认基金 %s 的已核实结论暂未落盘 (%s)", row["FCODE"], type(exc).__name__)
     return known
 
 
 def _official(session, row, on_request, *, shadow=False):
+    # 同一份额各次取数的先后以开始时刻为准：主源、副源、分红表都在它之后取。
+    started = time.time()
     prices = _prices(session, row, on_request=on_request, secondary=False)
     days = sorted(prices)
     if shadow:
         window = _stored_secondary(row, time.time())
     else:
-        started = time.time()
         window = _secondary_window(session, row["FCODE"], days[0], days[-1], on_request)
         if window is not None:
             _store_secondary(row, started, window)
+        if _snapshot(config.DATA_DIR / "hk_mutual" / f"{row['FCODE']}.secondary.json")["ts"] > started:
+            # 较晚发出的取数已经把副源读数落盘：这一次是迟到的旧响应，整次不用。
+            raise ValueError("较晚发出的取数已经落盘")
     latest_other = (window or {}).get(days[-1])
     if latest_other is not None and not _same_price(Decimal(prices[days[-1]]), latest_other[0]):
         logger.warning("香港基金同日单位净值不一致 %s %s", row["FCODE"], days[-1])
@@ -775,7 +791,7 @@ def _official(session, row, on_request, *, shadow=False):
     events = dividends(session, row, on_request, refresh=not shadow)
     events = None if events is None else [(item[1], item[3]) for item in events]
     # 只有主流程写已核实结论；影子只读，与主流程按同一规则沿用。
-    known = _stored_evidence(row) if shadow else _update_evidence(row, prices, events, window)
+    known = _stored_evidence(row) if shadow else _update_evidence(row, prices, events, window, started)
     return official_rows(prices, events, window, known)
 
 

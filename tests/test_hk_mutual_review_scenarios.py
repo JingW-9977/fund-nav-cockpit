@@ -29,8 +29,13 @@ class Chain:
 
     def __init__(self):
         self.funds = {}
+        self.known = {}
 
-    def see(self, prices, today, events=(), secondary="flat", known=None):
+    def see(self, prices, today, events=(), secondary="flat"):
+        """``events=None`` 表示主源分红表不可用；``secondary=None`` 表示副源这一轮没有读数。
+
+        已核实结论与主流程一样逐轮落盘再读回：本轮沿用的是上一轮落盘的结论。
+        """
         days = sorted(prices)[-21:]
         prices = {day: prices[day] for day in days}
         if secondary == "flat":
@@ -38,7 +43,10 @@ class Chain:
         window = None if secondary is None else {
             day: (D(nav), None if total is None else D(total)) for day, (nav, total) in secondary.items()
             if day in prices}
-        rows = hk_mutual.official_rows(prices, list(events), window)
+        events = None if events is None else list(events)
+        before = self.known
+        self.known = json.loads(json.dumps(hk_mutual.evidence_after(before, prices, events, window)))
+        rows = hk_mutual.official_rows(prices, events, window, before)
         act = official_fetch.parse_official_records(rows, today=date.fromisoformat(today), mutual=True)[0]
         plan = nav_confirm_log.plan_events(self.funds, {CNY: act}, today)
         self.funds = json.loads(json.dumps({**self.funds, **plan.baseline}, default=str))
@@ -102,3 +110,63 @@ def test_revised_history_with_same_first_and_last_price_nets_to_zero():
     by_day = {day: chain.amount([item for item in chain.funds[CNY]["events"] if item["nav_date"] == day])
               for day in days[6:8]}
     assert by_day == {days[6]: D("400"), days[7]: D("-400")}
+
+
+# ── 官方撤日：结论不复活，窗口边缘不少算一整天 ─────────────────────────────────
+
+def test_withdrawn_day_is_not_rebooked_from_the_conclusion_made_before_withdrawal():
+    days = nav_days(7)
+    prices = dict(zip(days, ["1.0000"] * 5 + ["0.9900"] * 2))
+    chain = Chain()
+    for upto in range(2, 7):
+        chain.see({day: prices[day] for day in days[:upto + 1]}, days[upto])
+    # 第 6 个净值日单价跌了 0.01，当时两处来源都没有分红：1 万份记 −100 元。
+    assert chain.amount() == D("-100") and chain.known[days[5]] == ["0.9900", days[4], "1.0000", "0"]
+    # 官方把这一天撤掉了，主源分红表补出每份 0.0100，副源这一轮没取到：冲销。
+    paid = [(days[5], "0.0100")]
+    chain.see({day: nav for day, nav in prices.items() if day != days[5]}, days[6], events=paid, secondary=None)
+    assert chain.amount() == D("0") and days[5] not in chain.known
+    # 这一天回到列表，分红表过期、副源仍不可用：撤掉之前的「没有分红」不能再拿出来入账。
+    added = chain.see(prices, days[6], events=None, secondary=None)
+    assert added == [] and chain.amount() == D("0")
+    # 两处来源重新核实出这笔分红：按含息涨幅入账，这一天实际没有涨跌。
+    stepped = {day: (nav, nav if day < days[5] else "1.0000") for day, nav in prices.items()}
+    added = chain.see(prices, days[6], events=paid, secondary=stepped)
+    booked = [item for item in added if item["nav_date"] == days[5]]
+    assert len(booked) == 1 and booked[0]["dividend"] == "0.0100" and booked[0]["catchup"] is True
+    assert chain.amount() == D("0")
+
+
+def test_withdrawal_at_window_edge_keeps_the_full_price_change():
+    days = nav_days(31)
+    prices = {day: format(D("1.0000") + D("0.01") * index, "f") for index, day in enumerate(days)}
+    chain = Chain()
+    for upto in range(2, 28):
+        chain.see({day: prices[day] for day in days[:upto + 1]}, days[upto])
+    assert chain.amount() == D("2500")
+    # 官方撤掉第 9 个净值日；它的后一天成了列表里第二早的，前值从 1.08 变成 1.07，而且再也核实不了。
+    left = {day: nav for day, nav in prices.items() if day != days[8]}
+    added = chain.see({day: left[day] for day in days[:29] if day in left}, days[28])
+    assert sorted(day for day in days[:29] if day in left)[-21:][:2] == [days[7], days[9]]
+    # 两天是一组：只冲销撤掉的那天、后一天照旧，合计会永久少 100 元。两天的旧账都留着，只多了当天的 +100 元。
+    assert [item["nav_date"] for item in added] == [days[28]] and chain.amount() == D("2600")
+    # 再过两个净值日，这两天都滚出列表：合计始终等于首见日以来的全部净值变化。
+    for upto in (29, 30):
+        added = chain.see({day: left[day] for day in days[:upto + 1] if day in left}, days[upto])
+        assert [item["nav_date"] for item in added] == [days[upto]]
+    assert sorted(left)[-21:][0] == days[10]
+    assert chain.amount() == (D(prices[days[30]]) - D(prices[days[2]])) * SHARES == D("2800")
+
+
+def test_withdrawal_inside_window_is_reversed_and_folded_into_the_next_day():
+    days = nav_days(12)
+    prices = {day: format(D("1.0000") + D("0.01") * index, "f") for index, day in enumerate(days)}
+    chain = Chain()
+    for upto in range(2, 11):
+        chain.see({day: prices[day] for day in days[:upto + 1]}, days[upto])
+    # 列表里面的撤日：后一天还能核实，冲销撤掉的那天、后一天按新前值更正，合计不变。
+    left = {day: nav for day, nav in prices.items() if day != days[6]}
+    added = chain.see({day: left[day] for day in days[:12] if day in left}, days[11])
+    assert sorted((item["nav_date"], "revision_of" in item, "nav" in item) for item in added) == [
+        (days[6], True, False), (days[7], True, True), (days[11], False, True)]
+    assert chain.amount() == (D(prices[days[11]]) - D(prices[days[2]])) * SHARES

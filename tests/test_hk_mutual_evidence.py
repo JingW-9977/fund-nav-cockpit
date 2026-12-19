@@ -262,6 +262,27 @@ def test_revised_nav_drops_saved_evidence_even_without_secondary():
     assert hk_mutual.evidence_after(known, prices, None, None) == known
 
 
+def test_withdrawn_day_loses_its_saved_evidence():
+    days = workdays(10)
+    prices, secondary = flat(days)
+    known = hk_mutual.evidence_after({}, prices, [], secondary)
+    assert sorted(known) == days[2:]
+    # 官方把列表中间的一天撤掉：那一天的结论作废；后一天的前值变了，也作废。
+    gone = {day: nav for day, nav in prices.items() if day != days[5]}
+    after = hk_mutual.evidence_after(known, gone, [], None)
+    assert days[5] not in after and days[6] not in after and sorted(after) == days[2:5] + days[7:]
+    # 这一天回到列表、两处来源都不可用：只算证据没取全，不凭撤掉之前的结论给涨幅。
+    back = states(hk_mutual.official_rows(prices, None, None, after))
+    assert back[days[5]] == "coverage" and back[days[6]] == "coverage" and back[days[7]] == "verified"
+    # 最新一天被撤掉也一样。
+    assert days[9] not in hk_mutual.evidence_after(known, {day: prices[day] for day in days[:9]}, [], None)
+    # 比列表最早一天更早的是正常滚出去的历史：照旧保留，滚动窗口的沿用不受影响。
+    rolled = hk_mutual.evidence_after(known, {day: prices[day] for day in days[4:]}, [], None)
+    assert days[2] in rolled and days[3] in rolled and sorted(rolled) == days[2:]
+    # 写盘再读回（重启）后结论不变。
+    assert hk_mutual.evidence_after(json.loads(json.dumps(after)), gone, [], None) == after
+
+
 def test_earliest_day_never_reused():
     days = workdays(10)
     prices, secondary = flat(days)
@@ -307,7 +328,7 @@ def test_evidence_survives_restart_and_secondary_outage(source, monkeypatch):
     source["secondary"] = None
     # 主流程副源中断：落盘结论沿用，涨幅与分红逐字相同（第二早那天本来就没核实过）。
     outage = hk_mutual._official(None, ROW, None)
-    assert outage[:-2] == fresh[:-2] and json.loads(source["path"].read_text()) == saved
+    assert outage[:-2] == fresh[:-2] and json.loads(source["path"].read_text())["days"] == saved["days"]
     # 影子读主轮此前落盘的副源快照，与首轮一致。
     restart(monkeypatch)
     assert hk_mutual._official(None, ROW, None, shadow=True) == fresh
@@ -325,9 +346,75 @@ def test_shadow_is_read_only_and_matches_main(source, monkeypatch):
     stamp = source["path"].stat().st_mtime_ns
     assert hk_mutual._official(None, ROW, None, shadow=True) == main
     assert source["path"].read_bytes() == before and source["path"].stat().st_mtime_ns == stamp
-    # 内容没变时主流程也不重写。
-    hk_mutual._official(None, ROW, None)
-    assert source["path"].stat().st_mtime_ns == stamp
+    # 主流程再取一次：结论内容不变，只把「哪一次取数写的」推进到这一次（迟到的旧响应据此作废）。
+    assert hk_mutual._official(None, ROW, None) == main
+    again = json.loads(source["path"].read_text())
+    assert again["days"] == json.loads(before)["days"] and again["ts"] >= json.loads(before)["ts"]
+
+
+def interleaved(source, monkeypatch, *, late_window, newer_secondary):
+    """先发出的取数（带 ``late_window``）在等副源时，后发出的取数（副源读数 ``newer_secondary``）先整个跑完。"""
+    real = hk_mutual._secondary_window
+    state = {"nested": None, "busy": False}
+
+    def slow(*args, **kwargs):
+        if state["busy"]:
+            return real(*args, **kwargs)
+        state["busy"] = True
+        source["secondary"] = newer_secondary
+        state["nested"] = hk_mutual._official(None, ROW, None)
+        return late_window
+
+    monkeypatch.setattr(hk_mutual, "_secondary_window", slow)
+    try:
+        with pytest.raises(ValueError):
+            hk_mutual._official(None, ROW, None)
+    finally:
+        monkeypatch.setattr(hk_mutual, "_secondary_window", real)
+    return state["nested"]
+
+
+def test_late_older_response_cannot_write_back_an_overturned_conclusion(source, monkeypatch):
+    days = source["days"]
+    source["events"] = []                                   # 主源没有这笔分红
+    flat_total = {day: (nav, nav + D("0.06")) for day, (nav, _total) in source["secondary"].items()}
+    source["secondary"] = dict(flat_total)                 # 副源起初也没有台阶：两处都说没有分红
+    first = hk_mutual._official(None, ROW, None)
+    assert rates(first)[days[5]] == "-1.0000"
+    assert json.loads(source["path"].read_text())["days"][days[5]][3] == "0"
+    # 后发出的取数先返回：副源补上了分红台阶，与主源对不上，这一天的结论作废。
+    stepped = {**flat_total, **{day: (D("0.9900"), D("1.0600")) for day in days[5:]}}
+    newer = interleaved(source, monkeypatch, late_window=dict(flat_total), newer_secondary=stepped)
+    assert states(newer)[days[5]] == "dividend"
+    # 先发出的取数带着旧的副源读数晚到：整次作废，结论和副源快照都还是后一次写下的。
+    saved = json.loads(source["path"].read_text())
+    assert days[5] not in saved["days"]
+    snapshot = json.loads(source["path"].with_name(f"{CNY}.secondary.json").read_text())
+    assert snapshot["rows"][days[5]] == ["0.9900", "1.0600"]
+    # 重启后副源中断：这一天只算证据没取全，不会回到「没有分红、跌 1%」。
+    restart(monkeypatch)
+    source["secondary"] = None
+    outage = hk_mutual._official(None, ROW, None)
+    assert states(outage)[days[5]] == "coverage" and rates(outage)[days[5]] == ""
+    # 影子读到的副源快照和结论与主流程是同一份，不分叉。
+    assert states(hk_mutual._official(None, ROW, None, shadow=True))[days[5]] == "dividend"
+    source["secondary"] = stepped
+    assert hk_mutual._official(None, ROW, None, shadow=True) == hk_mutual._official(None, ROW, None)
+
+
+def test_late_older_response_is_dropped_even_when_newer_one_had_no_secondary(source, monkeypatch):
+    days = source["days"]
+    first = hk_mutual._official(None, ROW, None)
+    before = json.loads(source["path"].read_text())
+    # 后发出的取数没取到副源、结论内容也没变，但它已经把时刻推进；先发出的那次晚到时照样作废。
+    newer = interleaved(source, monkeypatch, late_window=dict(source["secondary"]), newer_secondary=None)
+    assert newer[:-2] == first[:-2]
+    after = json.loads(source["path"].read_text())
+    assert after["days"] == before["days"] and after["ts"] > before["ts"]
+    # 作废的是迟到的那一次；之后正常发出的取数照常工作。
+    source["secondary"] = {day: (D(nav), D("1.0500")) for day, nav in source["prices"].items()}
+    assert hk_mutual._official(None, ROW, None) == first
+    assert days[5] in json.loads(source["path"].read_text())["days"]
 
 
 def test_corrupt_or_foreign_evidence_is_ignored(source):
