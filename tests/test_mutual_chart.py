@@ -176,6 +176,46 @@ def test_report_failure_preserves_verified_payments_and_age(tmp_path, monkeypatc
     assert hk._snapshot(path)["ts"] == now
 
 
+@pytest.mark.parametrize("empty_report", [None, "1234567"])
+def test_empty_report_refresh_has_own_retry_clock(tmp_path, monkeypatch, empty_report):
+    """目录无匹配或正文无可识别明细，都要记住空结果，但不能给旧分红续期。"""
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    start = now = time.time()
+    monkeypatch.setattr(reports.time, "time", lambda: now)
+    saved = {"2024-05-02": "0.00125"}
+    revised = {"2024-05-02": "0.00126"}
+    lookup = Mock(side_effect=[("1234567", saved), (empty_report, {}), (empty_report, {}),
+                               ("1234568", revised)])
+    monkeypatch.setattr(reports, "_fetch", lookup)
+    path = tmp_path / "hk_mutual" / f"{CNY}.chart-report.2024.json"
+
+    def retrieve(expected, requests):
+        progress = _progress()
+        before = lookup.call_count
+        assert reports.payments(None, ENTRY, 2024, time.monotonic() + 10, progress) == expected
+        assert lookup.call_count == requests
+        assert progress["reports"] == requests - before and not progress["remaining"]
+
+    retrieve(saved, 1)
+    original = hk._snapshot(path)
+    now += reports._TTL + 1
+    retrieve(saved, 2)
+    now += hk._RETRY_SECONDS + 1
+    retrieve(saved, 2)
+    # 再次查空后跨过旧记录的有效期，不能显示旧分红或重新占用本批额度。
+    now = start + 2 * reports._TTL - 30
+    retrieve(saved, 3)
+    now += 86400 - 1
+    retrieve({}, 3)
+    after = hk._snapshot(path)
+    assert (after["ts"], after["report"], after["payments"]) == (original["ts"], "1234567", saved)
+    now += 1
+    retrieve(revised, 4)
+    assert hk._snapshot(path)["ts"] == now
+    assert hk._snapshot(path)["payments"] == revised
+    assert "empty_ts" not in hk._snapshot(path)
+
+
 @pytest.mark.parametrize("kind", ["empty", "partial", "missing_total"])
 def test_archived_gaps_are_cached_but_new_dates_recheck(tmp_path, monkeypatch, kind):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)

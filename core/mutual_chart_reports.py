@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 _LIST = "https://stock.finance.sina.com.cn/fundInfo/api/openapi.php/CaihuiFundInfoService.getFinfo"
 _REPORT = "https://vip.stock.finance.sina.com.cn/fund/go.php/vAkFundInfo_JJGKXX/q/{}.phtml"
 _TTL = 7 * 86400
+_EMPTY_REFRESH_TTL = 86400  # 已有分派明细但重查为空，次日再核；网络异常仍走短退避。
 # 同一年度报告可能包含多种币种、对冲类别、同一类别的上年数据。只接受明确标出的整行。
 _PAYMENT = re.compile(
     r"-离岸人民币([0-9]{1,6}(?:\.[0-9]{1,10})?)/基金份额,计[0-9,.]+基金份额,于除息日"
@@ -132,6 +133,10 @@ def payments(session, row, year, deadline, progress):
             cached = _cached_payments(snap, identity, now)
             if cached is not None and now - snap["ts"] < _TTL:
                 return cached
+            empty_ts = snap.get("empty_ts")
+            if (same and isinstance(empty_ts, (int, float)) and snap["ts"] <= empty_ts
+                    and 0 <= now - empty_ts < _EMPTY_REFRESH_TTL):
+                return cached or {}
             attempt = snap.get("attempt_ts", snap["ts"] if snap.get("failed") else None)
             if same and isinstance(attempt, (int, float)) and 0 <= now - attempt < hk._RETRY_SECONDS:
                 return cached or {}
@@ -153,8 +158,11 @@ def payments(session, row, year, deadline, progress):
             if latest.get("attempt_ts") != now or not all(latest.get(k) == v for k, v in identity.items()):
                 return _cached_payments(latest, identity, time.time()) or {}
             if not values and latest.get("payments"):
-                # 未取得可识别的分派表，保留此前核过的明细。
-                return cached or {}
+                # 空响应只更新复查时间，不能冲掉旧明细，也不能延长旧证据的有效期。
+                checked_at = time.time()
+                latest.pop("attempt_ts")
+                config.save_json_file(path, {**latest, "empty_ts": checked_at}, mode=0o600)
+                return _cached_payments(latest, identity, checked_at) or {}
             config.save_json_file(path, {**identity, "ts": now, "report": report, "payments": values}, mode=0o600)
         return values
     except (OSError, ValueError, RuntimeError):
