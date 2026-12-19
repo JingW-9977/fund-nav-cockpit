@@ -95,7 +95,10 @@ def test_active_mutual_share_counts_as_active_cross_border():
 def test_active_mutual_share_gets_same_daily_pnl_hint_as_active_qdii():
     row = {"region": "MRF", "name": "示例环球股票人民币对冲分派", "fit_mae": 0.6, "error_history_n": 30,
            "est_source": "拟合(海外)"}
+    # 同一档风险；互认份额不是 QDII，文案不借用 QDII 的说法。
     assert daily_pnl_service._classify_pnl_confidence(row, True, 1.0) == (
+        "medium", "指数近似估值风险(白天估值仅供参考)")
+    assert daily_pnl_service._classify_pnl_confidence({**row, "region": "QDII"}, True, 1.0) == (
         "medium", "QDII Alpha 风险(白天估值仅供参考)")
     passive = {**row, "name": "示例恒生指数人民币累算"}
     assert daily_pnl_service._classify_pnl_confidence(passive, True, 1.0) == ("high", "有效盘中估值")

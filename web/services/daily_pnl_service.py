@@ -785,6 +785,9 @@ def _classify_pnl_confidence(row, snapshot_is_today, est_pnl, name=None):
         (_mae_for_risk or 0) > 0.5
         or (row.get("est_rate_band") or 0) > 0.8
     ):
+        # 香港互认份额不是 QDII：同一档风险，文案按它实际的估值方式说。
+        if row.get("region") == regions.MUTUAL_REGION:
+            return "medium", "指数近似估值风险(白天估值仅供参考)"
         return "medium", "QDII Alpha 风险(白天估值仅供参考)"
     if (row.get("error_history_n") or 0) < 5:
         return "medium", "估值样本不足(<5 条 offset 未激活)"
