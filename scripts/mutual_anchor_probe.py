@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from bisect import bisect_left
@@ -71,14 +72,12 @@ _STATUS_TEXT = {
     STATUS_NO_VERIFIED: "统计区间里没有一天两处来源对得上",
     STATUS_NO_CANDIDATES: "没有一个候选出得了数",
 }
-# 分段取行情时，比这更长的一段空着不可能只是恰好没有交易日（最长的假期也短于它）。
-_EMPTY_SEGMENT_DAYS = 12
+# 两种归属各自的单场样本少于这个数时不下「哪种更小」的结论。
+_ALIGN_MIN_SAMPLES = 20
 
 
 class ProbeDataError(ValueError):
     """接口给不出这一段数据；说明文字直接写进结果的「取不到」。"""
-# 两种归属各自的单场样本少于这个数时不下「哪种更小」的结论。
-_ALIGN_MIN_SAMPLES = 20
 
 
 def official_returns(prices: dict, events) -> dict:
@@ -161,6 +160,25 @@ def _gap_reason(family, have, start: str, end: str):
     return reason
 
 
+def _price(value):
+    """脏值保留其日期，避免删除后跨过坏行情计算下一日涨跌。"""
+    if isinstance(value, bool):
+        return None
+    try:
+        n = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return n if math.isfinite(n) and n > 0 else None
+
+
+def _change(previous, current):
+    base, value = _price(previous), _price(current)
+    if base is None or value is None:
+        return None
+    change = (value / base - 1) * 100
+    return change if math.isfinite(change) else None
+
+
 def session_changes(closes: dict, family: str | None = None) -> tuple[dict, dict]:
     """逐场涨跌 ({行情日: %}, {行情日: 不可用的原因})。
 
@@ -170,15 +188,15 @@ def session_changes(closes: dict, family: str | None = None) -> tuple[dict, dict
     ordered = sorted(closes)
     changes, broken = {}, {}
     for previous, day in zip(ordered, ordered[1:]):
-        base = closes[previous]
-        if not base or base <= 0:
+        change = _change(closes[previous], closes[day])
+        if change is None:
             broken[day] = MISSING_QUOTE
             continue
         reason = _gap_reason(family, closes, previous, day) if family else None
         if reason:
             broken[day] = reason
             continue
-        changes[day] = (closes[day] / base - 1) * 100
+        changes[day] = change
     if ordered:
         broken[ordered[0]] = NO_QUOTE
     return changes, broken
@@ -194,8 +212,9 @@ def fx_changes(fx: dict) -> dict:
     out = {}
     for previous, day in zip(ordered, ordered[1:]):
         skipped = any(date.fromisoformat(item).weekday() < 5 for item in _between(previous, day))
-        if fx[previous] and fx[previous] > 0 and not skipped:
-            out[day] = (fx[day] / fx[previous] - 1) * 100
+        change = _change(fx[previous], fx[day])
+        if change is not None and not skipped:
+            out[day] = change
     return out
 
 
@@ -240,7 +259,11 @@ def session_estimates(nav_days, closes: dict, fx: dict | None = None, *, family:
         if reason:
             problems[day] = reason
             continue
-        out[day] = ((growth - 1) * 100, len(rows))
+        estimate = (growth - 1) * 100
+        if not math.isfinite(estimate):
+            problems[day] = MISSING_QUOTE
+            continue
+        out[day] = (estimate, len(rows))
     return out
 
 
@@ -280,15 +303,16 @@ def nav_day_evidence(nav_days, since: str | None = None) -> dict:
 
 def summarize(pairs) -> dict | None:
     """pairs = [(净值日, 估算, 官方)] → 样本数、平均绝对误差、偏差、九成分位和最大误差。"""
-    if not pairs:
+    errors = [(day, estimate - official) for day, estimate, official in pairs
+              if math.isfinite(estimate) and math.isfinite(official) and math.isfinite(estimate - official)]
+    if not errors:
         return None
-    errors = [(day, estimate - official) for day, estimate, official in pairs]
     ordered = sorted(abs(diff) for _day, diff in errors)
     worst = sorted(errors, key=lambda item: -abs(item[1]))[:5]
     return {
         "n": len(errors), "first": errors[0][0], "last": errors[-1][0],
-        "mae": round(sum(ordered) / len(ordered), 4),
-        "bias": round(sum(diff for _day, diff in errors) / len(errors), 4),
+        "mae": round(math.fsum(x / len(ordered) for x in ordered), 4),
+        "bias": round(math.fsum(diff / len(errors) for _day, diff in errors), 4),
         "p90": round(ordered[min(len(ordered) - 1, int(round(0.9 * (len(ordered) - 1))))], 4),
         "max": round(ordered[-1], 4),
         "worst": [{"date": day, "error": round(diff, 4)} for day, diff in worst],
@@ -414,27 +438,53 @@ def _plain_session():
     return session
 
 
-def _fetch_kline(session, symbol, start, end):
-    """指数日线收盘价 {行情日: 收盘}。接口报错或整段没有数据都抛错，由调用方记成取不到。"""
+def _quote_range(days, since, family):
+    """从统计首日的前一净值日再往前取一场，供前一场归属对照和汇率计算。"""
+    index = bisect_left(days, since) if since else 0
+    previous = date.fromisoformat(days[max(0, index - 1)])
+    cursor = previous - timedelta(days=1)
+    while cursor.isoformat() > days[0] and (
+            cursor.weekday() >= 5 or session_open(family, cursor.isoformat()) is False):
+        cursor -= timedelta(days=1)
+    return max(days[0], cursor.isoformat()), days[-1]
+
+
+def _has_possible_session(family, lo, hi):
+    cursor, last = date.fromisoformat(lo), date.fromisoformat(hi)
+    while cursor <= last:
+        if cursor.weekday() < 5 and session_open(family, cursor.isoformat()) is not False:
+            return True
+        cursor += timedelta(days=1)
+    return False
+
+
+def _fetch_kline(session, symbol, start, end, *, gaps=None):
+    """分段取数。调用方收集缺段时继续后续请求，逐日计算会把受影响的场次排除。"""
     closes = {}
-    year = int(start[:4])
-    while year <= int(end[:4]):
+    family = anchor_family(symbol)
+    for year in range(int(start[:4]), int(end[:4]) + 1, 2):
         lo, hi = max(start, f"{year}-01-01"), min(end, f"{year + 1}-12-31")
+        if not _has_possible_session(family, lo, hi):
+            continue
         url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param="
                f"{symbol},day,{lo},{hi},640,qfq")
-        response = session.get(url, timeout=10)
-        response.raise_for_status()
-        data = (response.json().get("data") or {}).get(symbol) or {}
-        rows = data.get("day") or data.get("qfqday") or []
-        if not rows and (date.fromisoformat(hi) - date.fromisoformat(lo)).days > _EMPTY_SEGMENT_DAYS:
-            # 前面几段有数据也不能当成取到了：这一段的净值日都会缺行情。
-            raise ProbeDataError(f"{lo}～{hi} 没有数据")
-        for row in rows:
-            closes[row[0]] = float(row[2])
-        year += 2
-        time.sleep(0.4)
-    if not closes:
-        raise ProbeDataError(f"{start}～{end} 没有数据")
+        try:
+            response = session.get(url, timeout=10)
+            response.raise_for_status()
+            data = (response.json().get("data") or {}).get(symbol) or {}
+            rows = data.get("day") or data.get("qfqday") or []
+            segment = {row[0]: _price(row[2]) for row in rows if lo <= row[0] <= hi}
+            if not segment:
+                raise ProbeDataError(f"{lo}～{hi} 没有数据")
+            closes.update(segment)
+        except Exception as exc:  # noqa: BLE001 — 单个接口分段失败，其余分段仍可能覆盖有效样本
+            if gaps is None:
+                raise
+            gaps.append(str(exc) if isinstance(exc, ProbeDataError) else f"{lo}～{hi} {type(exc).__name__}")
+        finally:
+            time.sleep(0.4)
+    if not any(value is not None for value in closes.values()):
+        raise ProbeDataError("、".join(gaps or ()) or f"{start}～{end} 没有数据")
     return closes
 
 
@@ -448,7 +498,10 @@ def _fetch_fx(session, secid, start, end):
     rows = (response.json().get("data") or {}).get("klines") or []
     if not rows:
         raise ProbeDataError(f"{start}～{end} 没有数据")
-    return {line.split(",")[0]: float(line.split(",")[1]) for line in rows}
+    fx = {line.split(",")[0]: _price(line.split(",")[1]) for line in rows}
+    if not any(value is not None for value in fx.values()):
+        raise ProbeDataError(f"{start}～{end} 没有有效汇率")
+    return fx
 
 
 def _fetch_secondary(session, code, days, *, span=28, pause=0.3) -> tuple[dict, int]:
@@ -524,7 +577,31 @@ def print_report(report) -> None:
         print(f"  候选 {name:<18} 没有可比的净值日：{excluded}")
 
 
+def _write_report(args, report):
+    """成功与失败共用同一原子写入口，报告不得包含非标准 JSON 数值。"""
+    if args.json:
+        from core import config
+
+        json.dumps(report, allow_nan=False)
+        config.save_json_file(Path(args.json), report, mode=0o600)
+
+
+def _failure(args, status, reason, rc=3):
+    _write_report(args, {"code": args.code, "since": args.since, "status": status, "reason": reason,
+                         "candidates": {}, "nav_days": 0, "common_days": 0})
+    print(reason, file=sys.stderr)
+    return rc
+
+
 def main(argv=None) -> int:
+    try:
+        return _run(argv)
+    except (ValueError, OSError, OverflowError) as exc:
+        print(f"无法完成回测或写出报告（{type(exc).__name__}）", file=sys.stderr)
+        return 3
+
+
+def _run(argv) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("code")
     parser.add_argument("--candidates", default=",".join(DEFAULT_CANDIDATES))
@@ -545,44 +622,54 @@ def main(argv=None) -> int:
 
     anchors = [item.strip() for item in args.candidates.split(",") if item.strip()]
     bad = [item for item in anchors if not config.is_valid_anchor(item)]
-    if bad:
-        print(f"不在行情池里的候选：{bad}", file=sys.stderr)
-        return 2
+    if bad or not anchors:
+        return _failure(args, "invalid_candidates", f"候选为空或不在行情池里：{bad}", 2)
+    if args.since is not None:
+        try:
+            if date.fromisoformat(args.since).isoformat() != args.since:
+                raise ValueError
+        except ValueError:
+            return _failure(args, "invalid_since", "统计起点应为有效日期 YYYY-MM-DD", 2)
     session = FETCHER.mutual_session
     row = hk_mutual.catalog(session).get(args.code)
     if not row:
-        print("目录里没有这只人民币互认份额，或目录暂不可用", file=sys.stderr)
-        return 2
+        return _failure(args, "unknown_share", "目录里没有这只人民币互认份额，或目录暂不可用", 2)
     prices, stale = hk_mutual.history(session, args.code)
     if stale or len(prices) < 3:
-        print("历史净值不完整，稍后重试", file=sys.stderr)
-        return 3
+        return _failure(args, "history_unavailable", "历史净值不完整，稍后重试")
+    days = sorted(prices)
+    if args.since and args.since > days[-1]:
+        return _failure(args, STATUS_NO_NAV_DAYS, _STATUS_TEXT[STATUS_NO_NAV_DAYS])
     events = hk_mutual.dividends(session, row)
     if events is None and not args.allow_missing_dividends:
-        print("分红表取不到：无法判断哪些天有分红，不出读数。稍后重试，或加 --allow-missing-dividends 只做初筛",
-              file=sys.stderr)
-        return 3
+        return _failure(args, "dividends_unavailable",
+                        "分红表取不到：无法判断哪些天有分红，不出读数。稍后重试，或加 --allow-missing-dividends 只做初筛")
     plain = _plain_session()
     # 与运行时同一判据核对分红：主源分红表之外还要副源的累计净值。分红表取不到时无从核对。
     secondary, failed_chunks = ({}, 0) if events is None else _fetch_secondary(plain, args.code, sorted(prices))
     cross_check = bool(secondary)
     if events is not None and not cross_check and not args.allow_missing_dividends:
-        print("副源累计净值取不到：无法核对分红，不出读数。稍后重试，或加 --allow-missing-dividends 只做初筛",
-              file=sys.stderr)
-        return 3
-    start, end = min(prices), date.today().isoformat()
-    # 行情或汇率取不到（接口限流、断连、返回空数据）时不重试、不拿空表顶替：这个候选不出数，并在结果里写明。
-    closes, fx, unavailable = {}, {}, []
+        return _failure(args, STATUS_NO_SECONDARY,
+                        "副源累计净值取不到：无法核对分红，不出读数。稍后重试，或加 --allow-missing-dividends 只做初筛")
+    closes, fx, unavailable, missing_segments = {}, {}, [], {}
+    ranges = {a: _quote_range(days, args.since, anchor_family(a)) for a in anchors}
     for anchor in anchors:
+        gaps = []
         try:
-            closes[anchor] = _fetch_kline(plain, KLINE_SYMBOL.get(anchor, anchor), start, end)
+            start, end = ranges[anchor]
+            closes[anchor] = _fetch_kline(plain, KLINE_SYMBOL.get(anchor, anchor), start, end, gaps=gaps)
         except Exception as exc:  # noqa: BLE001 — 单个候选取数失败不连累其它候选
             unavailable.append(f"{anchor} 行情（{_why(exc)}）")
+        if gaps:
+            missing_segments[anchor] = gaps
     for pair in sorted({pair for anchor in closes if (pair := _ANCHOR_CURRENCY.get(anchor)) in FX_SECID}):
         try:
-            fx[pair] = _fetch_fx(plain, FX_SECID[pair], start, end)
+            start = min(ranges[a][0] for a in closes if _ANCHOR_CURRENCY.get(a) == pair)
+            fx[pair] = _fetch_fx(plain, FX_SECID[pair], start, days[-1])
         except Exception as exc:  # noqa: BLE001
             unavailable.append(f"{pair} 汇率（{_why(exc)}）")
+    for anchor, gaps in missing_segments.items():
+        print(f"{anchor} 行情缺段：{'、'.join(gaps)}", file=sys.stderr)
     for item in unavailable:
         print(f"取不到 {item}：相关候选不出数", file=sys.stderr)
     pairs = None if events is None else [(item[1], item[3]) for item in events]
@@ -596,10 +683,11 @@ def main(argv=None) -> int:
     report["dividend_check"].update(secondary_days=len(secondary), secondary_failed_chunks=failed_chunks)
     report.update(code=args.code, share_class=hk_mutual.profile(row), since=args.since,
                   dividend_events=len(events or ()), dividend_table_available=events is not None,
-                  unavailable=unavailable)
-    if args.json:
-        Path(args.json).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+                  unavailable=unavailable, missing_segments=missing_segments)
     if report["status"] not in (STATUS_OK, STATUS_SCREENING):
+        report["reason"] = _STATUS_TEXT[report["status"]]
+    _write_report(args, report)
+    if "reason" in report:
         hint = "。稍后重试，或加 --allow-missing-dividends 只做初筛" if report["status"] in (
             STATUS_NO_SECONDARY, STATUS_NO_VERIFIED) else ""
         print(f"{_STATUS_TEXT[report['status']]}：不出读数{hint}", file=sys.stderr)

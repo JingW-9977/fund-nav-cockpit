@@ -194,7 +194,7 @@ def offline_main(monkeypatch):
     monkeypatch.setattr(hk_mutual, "history", lambda session, code: (prices, False))
     monkeypatch.setattr(hk_mutual, "dividends", lambda session, row: state["events"])
     monkeypatch.setattr(hk_mutual, "profile", lambda row: {})
-    monkeypatch.setattr(probe, "_fetch_kline", lambda session, symbol, start, end: closes)
+    monkeypatch.setattr(probe, "_fetch_kline", lambda session, symbol, start, end, **kw: closes)
     monkeypatch.setattr(probe, "_fetch_fx", lambda session, secid, start, end: {})
     # 副源：累计净值恒等于单价（没有分红台阶），整段都有读数。
     state["secondary"] = ({day: (Decimal(nav), Decimal(nav)) for day, nav in prices.items()}, 0)
@@ -429,7 +429,7 @@ def test_empty_window_and_missing_quotes_are_reported_as_failures(offline_main, 
     code, report = run_main(tmp_path, "--since", "2030-01-01")
     assert code == 3 and report["status"] == probe.STATUS_NO_NAV_DAYS and "没有净值日" in capsys.readouterr().err
 
-    def down(session, symbol, start, end):
+    def down(session, symbol, start, end, **kwargs):
         raise probe.ProbeDataError("2026-01-01～2026-12-19 没有数据")
 
     monkeypatch.setattr(probe, "_fetch_kline", down)
@@ -460,3 +460,95 @@ def test_empty_later_kline_segment_is_reported_with_its_range(monkeypatch):
 def test_tool_text_points_to_the_page_for_registration():
     assert "换锚脚本里完成" not in probe.__doc__ and "页面的参照指数入口" in probe.__doc__
     assert "退出码" in probe.__doc__
+
+
+@pytest.mark.parametrize("bad", [0, -1, float("nan"), float("inf")])
+def test_invalid_prices_exclude_both_affected_days(bad):
+    prices = dict.fromkeys(WEEK, 100.0)
+    dirty = {**prices, WEEK[1]: bad}
+    for closes, fx, reason in [(dirty, None, probe.MISSING_QUOTE), (prices, dirty, probe.FX_MISSING)]:
+        problems = {}
+        rows = probe.session_estimates(WEEK, closes, fx, family="us", problems=problems)
+        assert rows == {WEEK[3]: (0.0, 1)}
+        assert problems == {day: reason for day in WEEK[1:3]}
+    assert not probe.evaluate(PRICES, [], {"usNDX": dict.fromkeys(CLOSES, bad)}, {})["candidates"]
+    assert probe.summarize([(WEEK[0], float("nan"), 0.0)]) is None
+
+
+@pytest.mark.parametrize("bad", ["0", "NaN", "Infinity"])
+def test_bad_kline_never_produces_success(offline_main, monkeypatch, tmp_path, bad):
+    offline_main["events"] = []
+    days = sorted(offline_main["secondary"][0])
+    monkeypatch.setattr(probe, "_fetch_kline", lambda *a, **kw: dict.fromkeys(days, float(bad)))
+    code, report = run_main(tmp_path)
+    assert code == 3 and report["status"] == probe.STATUS_NO_CANDIDATES
+    assert "NaN" not in (tmp_path / "report.json").read_text()
+
+
+@pytest.mark.parametrize("fail", ["history", "dividend", "secondary"])
+def test_early_failure_replaces_old_success_report(offline_main, monkeypatch, tmp_path, fail):
+    from core import hk_mutual
+
+    offline_main["events"] = []
+    assert run_main(tmp_path)[1]["status"] == "ok"
+    if fail == "history":
+        monkeypatch.setattr(hk_mutual, "history", lambda *a: ({}, True))
+    elif fail == "dividend":
+        offline_main["events"] = None
+    else:
+        offline_main["secondary"] = ({}, 1)
+    rc, report = run_main(tmp_path, "--since", "2026-08-07")
+    assert rc == 3 and report["status"] not in ("ok", "screening")
+    assert report["code"] == "968998" and report["since"] == "2026-08-07"
+    assert report["reason"] and not report["candidates"]
+
+
+def test_ignore_pre_window_missing_quotes(offline_main, monkeypatch, tmp_path):
+    from core import hk_mutual
+
+    days, closes, prices = _synthetic_month()
+    offline_main["events"] = []
+    monkeypatch.setattr(hk_mutual, "history", lambda *a: ({"2024-01-02": "1.0000", **prices}, False))
+    intervals = []
+
+    def fetch(session, symbol, start, end, **kwargs):
+        intervals.append((start, end))
+        if start < "2026-01-01":
+            raise probe.ProbeDataError("统计期外没有行情")
+        return closes
+
+    monkeypatch.setattr(probe, "_fetch_kline", fetch)
+    rc, report = run_main(tmp_path, "--since", days[2])
+    assert rc == 0 and report["candidates"]["usNDX:no_fx"]["n"] == len(days) - 2
+    assert days[0] <= intervals[0][0] <= days[1] and intervals[0][1] == days[-1]
+
+
+def test_empty_short_segment_uses_exchange_calendar(monkeypatch):
+    monkeypatch.setattr(probe.time, "sleep", lambda seconds: None)
+    with pytest.raises(probe.ProbeDataError, match="2026-01-01～2026-01-05"):
+        probe._fetch_kline(_Session(_Reply({"data": {}})), "us.NDX", "2026-01-01", "2026-01-05")
+
+
+def test_partial_history_retains_usable_quotes_and_reports_missing_segments(monkeypatch):
+    monkeypatch.setattr(probe.time, "sleep", lambda seconds: None)
+
+    class Quotes:
+        def get(self, url, **kwargs):
+            rows = [] if "2024-01-02" in url else [[d, "1", "100"] for d in WEEK]
+            return _Reply({"data": {"us.NDX": {"day": rows}}})
+
+    gaps = []
+    got = probe._fetch_kline(Quotes(), "us.NDX", "2024-01-02", WEEK[-1], gaps=gaps)
+    assert got == dict.fromkeys(WEEK, 100.0)
+    assert gaps == ["2024-01-02～2025-12-31 没有数据"]
+
+
+def test_invalid_upstream_values_do_not_bridge_price_or_fx(monkeypatch):
+    monkeypatch.setattr(probe.time, "sleep", lambda seconds: None)
+    values = ["10", "NaN", "11", "12"]
+    quotes = _Session(_Reply({"data": {"us.NDX": {"day": [[d, "0", v] for d, v in zip(WEEK, values)]}}}))
+    rates = _Session(_Reply({"data": {"klines": [f"{d},{v}" for d, v in zip(WEEK, values)]}}))
+    closes = probe._fetch_kline(quotes, "us.NDX", WEEK[0], WEEK[-1])
+    fx = probe._fetch_fx(rates, "133.USDCNH", WEEK[0], WEEK[-1])
+    assert closes[WEEK[1]] is fx[WEEK[1]] is None
+    assert set(probe.session_changes(closes)[0]) == set(probe.fx_changes(fx)) == {WEEK[-1]}
