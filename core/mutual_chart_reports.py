@@ -96,8 +96,28 @@ def _fetch(session, row, year, deadline):
     return matches[0], _parse(text, code, name, year)
 
 
+def _cached_payments(snap, identity, now):
+    """只沿用同份额、同年度的已核记录，重取预约不能延长有效期。"""
+    values = snap.get("payments")
+    if (not all(snap.get(k) == v for k, v in identity.items())
+            or not isinstance(values, dict) or not 0 <= now - snap["ts"] < 2 * _TTL):
+        return None
+    if not values:
+        return {}
+    if not re.fullmatch(r"[0-9]{1,12}", str(snap.get("report"))):
+        return None
+    try:
+        checked = {hk._day(day): hk._amount(amount) for day, amount in values.items()}
+        if all(date.fromisoformat(day).year == identity["year"] and Decimal(value) > 0
+               for day, value in checked.items()):
+            return checked
+    except (ValueError, ArithmeticError, TypeError):
+        pass
+    return None
+
+
 def payments(session, row, year, deadline, progress):
-    """按份额和年度复用已核记录，失败短暂退避。只保存日期、金额、公告编号和身份。"""
+    """七天后尝试刷新。失败保留原记录，最多再沿用七天，换份额或超期继续待核。"""
     name = row.get("FULLNAME")
     if not isinstance(name, str) or not name.strip() or year >= hk.today_bjt().year:
         return {}
@@ -108,28 +128,35 @@ def payments(session, row, year, deadline, progress):
         with config.state_file_lock(path):
             snap = hk._snapshot(path)
             now = time.time()
-            if all(snap.get(k) == v for k, v in identity.items()):
-                if snap.get("failed") and now - snap["ts"] < hk._RETRY_SECONDS:
-                    return {}
-                if now - snap["ts"] < _TTL and isinstance(snap.get("payments"), dict):
-                    if not snap["payments"]:
-                        return {}
-                    if re.fullmatch(r"[0-9]{1,12}", str(snap.get("report"))):
-                        return {hk._day(day): hk._amount(amount) for day, amount in snap["payments"].items()
-                                if date.fromisoformat(day).year == year and Decimal(amount) > 0}
+            same = all(snap.get(k) == v for k, v in identity.items())
+            cached = _cached_payments(snap, identity, now)
+            if cached is not None and now - snap["ts"] < _TTL:
+                return cached
+            attempt = snap.get("attempt_ts", snap["ts"] if snap.get("failed") else None)
+            if same and isinstance(attempt, (int, float)) and 0 <= now - attempt < hk._RETRY_SECONDS:
+                return cached or {}
             if time.monotonic() >= deadline or progress["reports"] >= 2:
                 progress["remaining"] += 1
-                return {}
+                return cached or {}
             progress["reports"] += 1
-            # 只锁年度分片的预约与提交，外部取数期间其它请求直接保留断点。
-            config.save_json_file(path, {**identity, "ts": now, "failed": True}, mode=0o600)
-        report, values = _fetch(session, row, year, deadline)
+            # 预约和成功时间分开。网络调用在锁外，进程异常退出也保留上次已核的分派明细。
+            reservation = snap if same else {**identity, "ts": 0}
+            config.save_json_file(path, {**reservation, "attempt_ts": now}, mode=0o600)
+        try:
+            report, values = _fetch(session, row, year, deadline)
+        except (*hk._ERRORS, KeyError, AttributeError, TypeError):
+            logger.warning("互认走势年报取数失败 %s %s", code, year)
+            # 取数期间其它进程可能已重试成功，只回读当前仍可用的同份额记录。
+            return _cached_payments(hk._snapshot(path), identity, time.time()) or {}
         with config.state_file_lock(path):
             latest = hk._snapshot(path)
-            if latest.get("ts") != now or latest.get("key") != row["HKFCODE"]:
-                return {}
+            if latest.get("attempt_ts") != now or not all(latest.get(k) == v for k, v in identity.items()):
+                return _cached_payments(latest, identity, time.time()) or {}
+            if not values and latest.get("payments"):
+                # 未取得可识别的分派表，保留此前核过的明细。
+                return cached or {}
             config.save_json_file(path, {**identity, "ts": now, "report": report, "payments": values}, mode=0o600)
         return values
-    except (*hk._ERRORS, KeyError, AttributeError, TypeError):
-        logger.warning("互认走势年报核验暂不可用 %s %s", code, year)
+    except (OSError, ValueError, RuntimeError):
+        logger.warning("互认走势年报缓存暂不可用 %s %s", code, year)
         return {}

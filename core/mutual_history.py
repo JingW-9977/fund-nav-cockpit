@@ -33,14 +33,23 @@ def _month_window(session, row, days, deadline, cache_only, progress=None):
     cached = hk._read_secondary(row, started, previous)
     recent = (hk.today_bjt() - date.fromisoformat(days[-1])).days <= 45
     ttl = hk._HISTORY_TTL if recent else 7 * 86400
+    # 已成功查过但缺数据的老月份每天再核，近期按五分钟复核。只给走势延长间隔。
+    gap_ttl = hk._HISTORY_TTL if recent else 86400
+    empty = previous.get("chart_empty")
+    if (progress is not None and isinstance(empty, dict) and empty.get("code") == code
+            and empty.get("key") == row["HKFCODE"] and empty.get("days") == days
+            and isinstance(empty.get("ts"), (int, float)) and 0 <= started - empty["ts"] < gap_ttl):
+        return (cached or {}), previous["ts"]
     if cached is not None and not all(day in cached and cached[day][1] is not None for day in days):
-        ttl = hk._RETRY_SECONDS
+        queried = previous.get("chart_days") == days or all(day in cached for day in days)
+        ttl = gap_ttl if progress is not None and queried else hk._RETRY_SECONDS
     if (cache_only or time.monotonic() < _retry.get(path, 0)
             or cached is not None and started - previous["ts"] < ttl):
         return (cached or {}), previous["ts"]
     if time.monotonic() >= deadline or (progress is not None and progress["months"] >= 10):
         if progress is not None:
             progress["remaining"] += 1
+            progress["pending_months"] = progress.get("pending_months", 0) + 1
         return (cached or {}), previous["ts"]
     if progress is not None:
         # 取数前先在跨进程锁内预约。失败、进程退出都只等一分钟，旧分片原样保留。
@@ -56,7 +65,7 @@ def _month_window(session, row, days, deadline, cache_only, progress=None):
                                   mode=0o600)
         progress["months"] += 1
     fresh = hk._secondary_window(session, code, days[0], days[-1], None)
-    if not fresh:
+    if fresh is None or (not fresh and progress is None):
         _retry[path] = time.monotonic() + hk._RETRY_SECONDS
         return (cached or {}), previous["ts"]
     _retry.pop(path, None)
@@ -71,10 +80,17 @@ def _month_window(session, row, days, deadline, cache_only, progress=None):
             if latest["ts"] >= started or (isinstance(latest.get("chart_attempt"), (int, float))
                                             and latest["chart_attempt"] > started):
                 return (hk._read_secondary(row, time.time(), latest) or {}), latest["ts"]
+            if progress is not None:
+                if not fresh:
+                    # 已核身份的完整空响应不等于网络失败，也不能抹掉旧分片或给旧数据续期。
+                    marker = dict(code=code, key=row["HKFCODE"], days=days, ts=started)
+                    config.save_json_file(path, {**latest, "chart_empty": marker}, mode=0o600)
+                    return (cached or {}), previous["ts"]
+                payload["chart_days"] = days
             config.save_json_file(path, payload, mode=0o600)
     except OSError as exc:
         logger.warning("互认历史副源缓存写入失败 %s %s (%s)", code, month, type(exc).__name__)
-    return fresh, started
+    return (fresh, started) if fresh else (cached or {}, previous["ts"])
 
 
 def _skipped_day(before, after, secondary=None):

@@ -446,6 +446,28 @@ it('互认价格参照只对照同日，悬停缺日时不拿前一日冒充', a
   expect(screen.queryByText(/与参照相差/)).toBeNull()
 })
 
+it.each([1, 3])('月份补齐后新发现 %i 份年报，剩余总数未减少也继续核对', async reports => {
+  const timers = vi.spyOn(window, 'setTimeout')
+  try {
+    const data = { ...samplePayload, raw_nav_list: samplePayload.nav_list }
+    apiGet.mockResolvedValueOnce({ ...data, pending_batches: 1, pending_months: 1 })
+      .mockResolvedValueOnce({ ...data, pending_batches: reports, pending_months: 0 })
+      .mockResolvedValueOnce(data)
+    render(<NavChart code="968998" />)
+    await screen.findByText(/正在分批核对/)
+    for (let i = 0; i < 2; i++) {
+      const next = timers.mock.calls.filter(call => call[1] === 1500)[i]?.[0]
+      expect(next).toBeTypeOf('function')
+      await act(async () => { (next as () => void)() })
+      expect(screen.queryByText(/暂未取得新数据/)).toBeNull()
+    }
+    expect(apiGet).toHaveBeenCalledTimes(3)
+    expect(screen.queryByText(/正在分批核对/)).toBeNull()
+  } finally {
+    timers.mockRestore()
+  }
+})
+
 it('补证没有进展时停止自动请求，允许手动重试', async () => {
   const timers = vi.spyOn(window, 'setTimeout')
   try {

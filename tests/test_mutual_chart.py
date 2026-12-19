@@ -136,16 +136,121 @@ def test_restart_resumes_missing_months_and_retries_failed_batch(feed, monkeypat
     monkeypatch.setattr(hk, "_secondary_window", fetch)
     monkeypatch.setattr(history, "is_mutual_dealing_day", lambda d: False)
     first = FETCHER.get_nav_chart_data(CNY, 0)
-    assert first["pending_batches"] == 2
+    assert first["pending_batches"] == first["pending_months"] == 2
     monkeypatch.setattr(history, "_retry", {})
     monkeypatch.setattr(hk, "_catalog_memory", None)
     second = FETCHER.get_nav_chart_data(CNY, 0)
-    assert not second["pending_batches"] and not second["period_complete"]
+    assert second["pending_batches"] == second["pending_months"] == 0 and not second["period_complete"]
     assert seen.count("2024-11-02") == 1
     monkeypatch.setattr(hk, "_RETRY_SECONDS", 0)
     assert FETCHER.get_nav_chart_data(CNY, 0)["period_complete"]
     assert seen.count("2024-11-02") == 2
     assert seen.count("2024-10-02") == 1
+
+
+def test_report_failure_preserves_verified_payments_and_age(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    now = time.time()
+    monkeypatch.setattr(reports.time, "time", lambda: now)
+    saved = {"2024-05-02": "0.00125"}
+    revised = {"2024-05-02": "0.00126"}
+    lookup = Mock(side_effect=[("1234567", saved), OSError("offline"), ("1234568", revised)])
+    monkeypatch.setattr(reports, "_fetch", lookup)
+
+    def retrieve():
+        return reports.payments(None, ENTRY, 2024, time.monotonic() + 10, _progress())
+
+    assert retrieve() == saved
+    path = tmp_path / "hk_mutual" / f"{CNY}.chart-report.2024.json"
+    original = hk._snapshot(path)
+    now += reports._TTL + 1
+    assert retrieve() == saved
+    after = hk._snapshot(path)
+    assert after["ts"] == original["ts"]
+    assert after["payments"] == saved and after["report"] == original["report"]
+    now += 30
+    assert retrieve() == saved
+    assert lookup.call_count == 2
+    now += hk._RETRY_SECONDS
+    assert retrieve() == revised
+    assert hk._snapshot(path)["ts"] == now
+
+
+@pytest.mark.parametrize("kind", ["empty", "partial", "missing_total"])
+def test_archived_gaps_are_cached_but_new_dates_recheck(tmp_path, monkeypatch, kind):
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    now = time.time()
+    monkeypatch.setattr(history.time, "time", lambda: now)
+    days = ["2024-05-02", "2024-05-03"]
+    observed = {} if kind == "empty" else {days[0]: (D("1"), D("1"))}
+    if kind == "missing_total":
+        observed[days[1]] = (D("1.1"), None)
+    complete = {d: (D("1"), D("1")) for d in days + ["2024-05-06"]}
+    get = Mock(side_effect=[observed, observed, complete])
+    monkeypatch.setattr(hk, "_secondary_window", get)
+
+    def retrieve(dates):
+        return history._month_window(None, ENTRY, dates, time.monotonic() + 10, False, _progress())[0]
+
+    assert retrieve(days) == observed
+    monkeypatch.setattr(history, "_retry", {})
+    now += 3600
+    assert retrieve(days) == observed
+    assert get.call_count == 1
+    now += 86400
+    assert retrieve(days) == observed
+    assert get.call_count == 2
+    now += hk._RETRY_SECONDS + 1
+    assert retrieve([*days, "2024-05-06"]) == complete
+    assert get.call_count == 3
+
+
+def test_late_report_response_cannot_replace_newer_verified_data(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    now = time.time()
+    monkeypatch.setattr(reports.time, "time", lambda: now)
+    latest = {"2024-05-02": "0.00128"}
+
+    def retrieve():
+        return reports.payments(None, ENTRY, 2024, time.monotonic() + 10, _progress())
+
+    def late(*args):
+        nonlocal now
+        now += hk._RETRY_SECONDS + 1
+        monkeypatch.setattr(reports, "_fetch", lambda *a: ("1234568", latest))
+        assert retrieve() == latest
+        return "1234567", {"2024-05-02": "0.00124"}
+
+    monkeypatch.setattr(reports, "_fetch", late)
+    assert retrieve() == latest
+    assert retrieve() == latest
+    now += 2 * reports._TTL + 1
+    monkeypatch.setattr(reports, "_fetch", Mock(side_effect=OSError("offline")))
+    assert not retrieve()
+    assert hk._snapshot(tmp_path / "hk_mutual" / f"{CNY}.chart-report.2024.json")["payments"] == latest
+
+
+def test_recent_empty_month_rechecks_without_hiding_network_errors(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(hk, "today_bjt", lambda: date(2024, 5, 3))
+    now = time.time()
+    monkeypatch.setattr(history.time, "time", lambda: now)
+    days = ["2024-05-02"]
+    valid = {days[0]: (D("1"), D("1"))}
+    get = Mock(side_effect=[None, {}, valid])
+    monkeypatch.setattr(hk, "_secondary_window", get)
+
+    def retrieve():
+        monkeypatch.setattr(history, "_retry", {})
+        return history._month_window(None, ENTRY, days, time.monotonic() + 10, False, _progress())[0]
+
+    assert retrieve() == {}
+    now += hk._RETRY_SECONDS + 1
+    assert retrieve() == {} and get.call_count == 2
+    now += hk._RETRY_SECONDS + 1
+    assert retrieve() == {} and get.call_count == 2
+    now += hk._HISTORY_TTL
+    assert retrieve() == valid and get.call_count == 3
 
 
 def test_report_cache_reused_only_for_matching_share(tmp_path, monkeypatch):

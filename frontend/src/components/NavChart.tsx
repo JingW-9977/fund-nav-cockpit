@@ -61,8 +61,8 @@ export default function NavChart({ code, showTable = false, active = true, offic
   const [retryKey, setRetryKey] = useState(0)
   const [visible, setVisible] = useState(() => !document.hidden)
   const loadedKey = useRef<string | null>(null)
-  // 只在待补量减少时持续自动请求，断网、持久化异常或上游持续缺数时允许手动续取。
-  const lastBatch = useRef<{ days: number; remaining: number } | null>(null)
+  // 先比较待补月份，再比较总量。月份补齐时才可能发现还需查哪些年报。
+  const lastBatch = useRef<{ window: string; months: number; remaining: number } | null>(null)
   const [stalled, setStalled] = useState(false)
   const [rows, setRows] = useState(8)                       // 历史净值表展开行数
   const svgRef = useRef<SVGSVGElement>(null)
@@ -87,7 +87,8 @@ export default function NavChart({ code, showTable = false, active = true, offic
   }, [])
   useEffect(() => {
     if (!active || !visible) return
-    const requestKey = `${code}:${days}:${officialNavRevision ?? ''}:${retryKey}`
+    const windowKey = `${code}:${days}:${officialNavRevision ?? ''}`
+    const requestKey = `${windowKey}:${retryKey}`
     if (loadedKey.current === requestKey) {
       // 切回仍在屏幕上的成功窗口，清掉另一个窗口留下的加载或失败状态。
       setErr(null)
@@ -118,8 +119,9 @@ export default function NavChart({ code, showTable = false, active = true, offic
           loadedKey.current = needsSync || p.history_refresh_failed || p.pending_batches ? null : requestKey
           const last = lastBatch.current
           const pending = p.pending_batches ?? 0
-          setStalled(pending > 0 && last?.days === days && pending >= last.remaining)
-          lastBatch.current = pending ? { days, remaining: pending } : null
+          const months = p.pending_months ?? 0
+          setStalled(pending > 0 && last?.window === windowKey && months >= last.months && pending >= last.remaining)
+          lastBatch.current = pending ? { window: windowKey, months, remaining: pending } : null
           setDisplayed({ days, data: p })
         }
         if (needsSync) setErr('sync')
