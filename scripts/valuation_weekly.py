@@ -233,6 +233,8 @@ def _nav_day_suggestions(data_dir: Path, samples_by_lab: dict) -> list[dict]:
 def _suggestions(data_dir: Path, funds_state: dict, decisions: dict, facts: dict, cache: dict, switches: dict,
                  groups: dict, samples_by_lab: dict) -> list[dict]:
     """全部建议(方案 8.5:结构级的调整只出建议)。各条的判据见 ``core/valuation/advice.py``。"""
+    # 未核实登记的互认份额没有参与分类，不能据此推断开关与分类不符。实际开关仍在单独一栏列全。
+    switches = {code: row for code, row in switches.items() if universe.mutual_ready(code, cache.get(code))}
     return [
         *advice.champion_family(funds_state, decisions, _family_of, profile.CANDIDATE_FAMILIES),
         *advice.anchor_review(decisions, facts, cache, (profile.DECISION_TRACKING, profile.DECISION_COMBINATION)),
