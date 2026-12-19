@@ -321,22 +321,12 @@ def _secondary_window(session, code, first, last, on_request):
         return None
 
 
-def _store_secondary(row, started, window):
-    path = config.DATA_DIR / "hk_mutual" / f"{row['FCODE']}.secondary.json"
-    if not window:
-        return          # 空窗口不是证据，不覆盖此前的有效快照
-    rows = {day: [format(nav, "f"), None if total is None else format(total, "f")]
-            for day, (nav, total) in sorted(window.items())}
-    with config.state_file_lock(path):
-        if _snapshot(path)["ts"] > started:
-            return          # 较晚发出的响应已经落盘
-        config.save_json_file(path, {"ts": started, "code": row["FCODE"], "key": row["HKFCODE"], "rows": rows},
-                              mode=0o600)
+def _secondary_path(row):
+    return config.DATA_DIR / "hk_mutual" / f"{row['FCODE']}.secondary.json"
 
 
-def _stored_secondary(row, now):
-    """主轮最近落盘的副源窗口。身份不符、过期或内容损坏都按没有覆盖处理。"""
-    snap = _snapshot(config.DATA_DIR / "hk_mutual" / f"{row['FCODE']}.secondary.json")
+def _read_secondary(row, now, snap):
+    """只认同一份额、有效期内且内容完整的副源快照。"""
     rows = snap.get("rows")
     if (snap.get("code") != row["FCODE"] or snap.get("key") != row["HKFCODE"]
             or not isinstance(rows, dict) or not 0 <= now - snap["ts"] < _SECONDARY_SHARED):
@@ -746,55 +736,99 @@ def _checked_evidence(snap, row):
     return dict(sorted(days.items()))
 
 
-def _stored_evidence(row):
-    return _checked_evidence(_snapshot(_evidence_path(row)), row)
+def _generation(snap):
+    return snap.get("ts", 0), snap.get("seq", 0)
 
 
-def _update_evidence(row, prices, events, secondary, started):
-    """主流程在文件锁下读改写，返回更新前的落盘结论供本次沿用。
+def _read_commit(path, now):
+    """排序用的快照不能把未来时间或读不懂的文件当成空文件覆盖。"""
+    raw = config.load_json_file(path, None)
+    if raw is None and not path.exists():
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("互认取数记录损坏")
+    ts, seq = _generation(raw)
+    if (isinstance(ts, bool) or not isinstance(ts, (int, float)) or not 0 < ts <= now
+            or type(seq) is not int or seq < 0):
+        raise ValueError("互认取数时间或顺序异常")
+    return raw
 
-    文件记着写它的那次取数的开始时刻，和副源快照、分红表同一个规矩：比它更早发出的取数晚到时整次作废（抛错，
-    调用方按这次没取到处理），不让旧的副源读数把已被推翻的结论写回来，也不让它算出的记录往下游走。
-    所以内容没变也要写一次，把时刻推进到这次取数。
-    """
+
+def _begin_fetch(row):
+    """短暂持有同一把跨进程锁登记取数顺序。新请求已开始时旧请求不能抢先提交，网络在锁外。"""
+    path = _evidence_path(row)
+    ticket = path.with_suffix(".request.json")
+    with config.state_file_lock(path):
+        now = time.time()
+        latest = max(_generation(_read_commit(p, now)) for p in (ticket, path, _secondary_path(row)))
+        seq = latest[1] + 1 if now == latest[0] else 0
+        config.save_json_file(ticket, {"ts": now, "seq": seq}, mode=0o600)
+        return now, seq
+
+
+def _committed_days(row, evidence, secondary, now):
+    # 副源文件内同时保存这次的逐日结论。它先原子落盘；若结论文件写失败或中途重启，
+    # 读到较新的完整一组，不能从旧文件里复活被作废的记录。旧版副源文件只含 rows。
+    if ("days" in secondary and _generation(secondary) > _generation(evidence)
+            and (evidence.get("ts") or now - secondary["ts"] < _SECONDARY_SHARED)):
+        return _checked_evidence(secondary, row)
+    return _checked_evidence(evidence, row)
+
+
+def _update_evidence(row, prices, events, window, generation):
+    """同一份额的两个文件共用一个提交顺序；过期请求不得写其中任何一个。"""
     path = _evidence_path(row)
     with config.state_file_lock(path):
-        snap = _snapshot(path)
-        if snap["ts"] > started:
-            raise ValueError("较晚发出的取数已经更新了已核实结论")
-        known = _checked_evidence(snap, row)
-        days = evidence_after(known, prices, events, secondary)
-        try:
-            config.save_json_file(path, {"ts": started, "code": row["FCODE"], "key": row["HKFCODE"],
-                                         "days": days}, mode=0o600)
-        except OSError as exc:
-            # 写不进去只影响以后的沿用，本次记录照常给出；下次主流程会重新写。
-            logger.warning("互认基金 %s 的已核实结论暂未落盘 (%s)", row["FCODE"], type(exc).__name__)
+        now = time.time()
+        ticket = _read_commit(path.with_suffix(".request.json"), now)
+        snap = _read_commit(path, now)
+        secondary = _read_commit(_secondary_path(row), now)
+        if (generation != _generation(ticket)
+                or generation <= max(_generation(snap), _generation(secondary))):
+            raise ValueError("较晚的取数已开始，忽略旧响应")
+        known = _committed_days(row, snap, secondary, now)
+        days = evidence_after(known, prices, events, window)
+        record = {"ts": generation[0], "seq": generation[1], "code": row["FCODE"],
+                  "key": row["HKFCODE"], "days": days}
+        if window or days != known:
+            # 空窗口不刷新副源有效期。没有新读数却作废了结论时，旧窗口也不能再替影子作证。
+            rows = {day: [format(nav, "f"), None if total is None else format(total, "f")]
+                    for day, (nav, total) in sorted((window or {}).items())}
+            try:
+                config.save_json_file(_secondary_path(row), {**record, "rows": rows}, mode=0o600)
+            except OSError:
+                # 一个文件不可写时另一个仍能记下撤销，影子不再读已经过时的副源。
+                config.save_json_file(path, {**record, "discard_secondary": True}, mode=0o600)
+                raise
+        elif snap.get("discard_secondary") and _generation(snap) >= _generation(secondary):
+            record["discard_secondary"] = True
+        config.save_json_file(path, record, mode=0o600)
     return known
 
 
 def _official(session, row, on_request, *, shadow=False):
-    # 同一份额各次取数的先后以开始时刻为准：主源、副源、分红表都在它之后取。
-    started = time.time()
+    generation = None if shadow else _begin_fetch(row)
     prices = _prices(session, row, on_request=on_request, secondary=False)
     days = sorted(prices)
     if shadow:
-        window = _stored_secondary(row, time.time())
+        # 先读结论再读副源。并发提交时，副源中的同批结论可以完整接替旧版本。
+        now = time.time()
+        snap = _read_commit(_evidence_path(row), time.time())
+        secondary = _read_commit(_secondary_path(row), time.time())
+        if snap.get("discard_secondary") and _generation(snap) >= _generation(secondary):
+            secondary = {}
+        window = _read_secondary(row, now, secondary)
+        known = _committed_days(row, snap, secondary, now)
     else:
         window = _secondary_window(session, row["FCODE"], days[0], days[-1], on_request)
-        if window is not None:
-            _store_secondary(row, started, window)
-        if _snapshot(config.DATA_DIR / "hk_mutual" / f"{row['FCODE']}.secondary.json")["ts"] > started:
-            # 较晚发出的取数已经把副源读数落盘：这一次是迟到的旧响应，整次不用。
-            raise ValueError("较晚发出的取数已经落盘")
     latest_other = (window or {}).get(days[-1])
     if latest_other is not None and not _same_price(Decimal(prices[days[-1]]), latest_other[0]):
         logger.warning("香港基金同日单位净值不一致 %s %s", row["FCODE"], days[-1])
         raise ValueError("同日单位净值冲突")
     events = dividends(session, row, on_request, refresh=not shadow)
     events = None if events is None else [(item[1], item[3]) for item in events]
-    # 只有主流程写已核实结论；影子只读，与主流程按同一规则沿用。
-    known = _stored_evidence(row) if shadow else _update_evidence(row, prices, events, window, started)
+    if not shadow:
+        known = _update_evidence(row, prices, events, window, generation)
     return official_rows(prices, events, window, known)
 
 

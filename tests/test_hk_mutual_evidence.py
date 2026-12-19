@@ -522,3 +522,92 @@ def test_daily_excluded_uses_strategy_ready():
     assert hk_mutual.daily_excluded({"actual": act, "strategy": {"anchor": "sh000300"}}, CNY)
     assert hk_mutual.daily_excluded({"actual": act, "strategy": {**GOOD, "anchor": "sh000300"}}, CNY)
     assert not hk_mutual.daily_excluded({"strategy": {"anchor": "sh000300"}}, "990001")
+
+
+def test_rejected_late_fetch_does_not_publish_a_secondary_snapshot(source, monkeypatch):
+    # 更晚的轮次没有副源读数。被拒的旧响应也不能给影子留下一个新快照。
+    source["events"] = []
+    old = {d: (nav, nav) for d, (nav, _) in source["secondary"].items()}
+    interleaved(source, monkeypatch, late_window=old, newer_secondary=None)
+    target = source["days"][5]
+    assert states(hk_mutual._official(None, ROW, None, shadow=True))[target] == "coverage"
+
+
+def test_overlapping_dividend_requests_cannot_publish_the_older_verdict(source, monkeypatch):
+    # 先发的请求已经拿到副源，等待分红表时后发的请求也取得副源，还没有提交结论。
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    old_waiting, new_waiting, old_done = Event(), Event(), Event()
+    stepped = source["secondary"]
+    flat_total = {d: (nav, nav) for d, (nav, _) in stepped.items()}
+
+    def bonus(session, *args, **kwargs):
+        if session == "old":
+            old_waiting.set()
+            assert new_waiting.wait(5)
+        else:
+            new_waiting.set()
+            assert old_done.wait(5)
+        return []
+
+    monkeypatch.setattr(hk_mutual, "dividends", bonus)
+    monkeypatch.setattr(hk_mutual, "_secondary_window",
+                        lambda session, *args: flat_total if session == "old" else stepped)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        old = pool.submit(hk_mutual._official, "old", ROW, None)
+        assert old_waiting.wait(5)
+        new = pool.submit(hk_mutual._official, "new", ROW, None)
+        try:
+            with pytest.raises(ValueError):
+                old.result(timeout=6)
+        finally:
+            old_done.set()
+        assert states(new.result(timeout=6))[source["days"][5]] == "dividend"
+
+
+def test_clock_rollback_never_discards_committed_days(source, monkeypatch):
+    now = hk_mutual.time.time()
+    monkeypatch.setattr(hk_mutual.time, "time", lambda: now)
+    hk_mutual._official(None, ROW, None)
+    saved = source["path"].read_bytes()
+    source["secondary"] = None
+    now -= 0.5
+    with pytest.raises(ValueError):
+        hk_mutual._official(None, ROW, None)
+    assert source["path"].read_bytes() == saved
+    now += 1
+    assert rates(hk_mutual._official(None, ROW, None))[source["days"][5]] == "0.0000"
+
+
+@pytest.mark.parametrize("failed", ["evidence", "secondary"])
+def test_revocation_survives_failed_evidence_write_and_restart(source, monkeypatch, failed):
+    target = source["days"][5]
+    source["events"] = []
+    stepped = source["secondary"]
+    source["secondary"] = {day: (nav, nav) for day, (nav, _) in stepped.items()}
+    assert rates(hk_mutual._official(None, ROW, None))[target] == "-1.0000"
+    source["secondary"] = stepped
+    save = config.save_json_file
+
+    def fail(path, data, **kwargs):
+        if path == source["path"].with_name(f"{CNY}.{failed}.json"):
+            raise OSError("模拟提交中断")
+        save(path, data, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(config, "save_json_file", fail)
+        with pytest.raises(OSError):
+            hk_mutual._official(None, ROW, None)
+    restart(monkeypatch)
+    source["secondary"] = None
+    assert states(hk_mutual._official(None, ROW, None))[target] == "coverage"
+    assert target not in json.loads(source["path"].read_text())["days"]
+    assert states(hk_mutual._official(None, ROW, None, shadow=True))[target] in {"dividend", "coverage"}
+
+
+def test_equal_clock_ticks_use_request_order(source, monkeypatch):
+    now = hk_mutual.time.time()
+    monkeypatch.setattr(hk_mutual.time, "time", lambda: now)
+    interleaved(source, monkeypatch, late_window=source["secondary"], newer_secondary=None)
+    assert json.loads(source["path"].read_text())["seq"] == 1
