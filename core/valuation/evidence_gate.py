@@ -9,7 +9,9 @@
 ① **分片 `actual` 身份**:批内每个带 dict `actual` 的 code,先比调用方消费时的分片身份(`identities`,来自
    monitor 结果 `_cache_view.file_identities`)与此刻 stat 到的身份;身份变了才读该分片正文,按落盘口径
    (`same_persisted`,剥离内部窗口键)比对整个 `actual` —— 日期前进、同日净值 / 涨幅修订、`base_nav` 修订
-   都算变化。没给 `identities` 时直接比正文。盘上没有该 code 条目(维护删除 / 测试环境)时无从比对,不作拒绝理由;
+   都算变化。香港互认份额另核行里带来的逐日结论(`_official_window`:更早净值日的涨跌幅、前值、是否已核实):
+   它决定展示账本给哪一天留样、补配、收尾,最新净值与公开字段相同而更早某天不同的旧基底同样拒绝。
+   没给 `identities` 时直接比正文。盘上没有该 code 条目(维护删除 / 测试环境)时无从比对,不作拒绝理由;
    盘上**读不出来**(布局异常等)按不可验证拒绝(fail-closed)。
 ② **目标日已观测**:候选行会在账本里走 `_capture_action == "create"`(重新建槽)、而 `history[code]` 已有该
    目标日同策略版本的配对行 → 拒绝;候选行只是完成**既有**等待样本(`replace` / `close_snapshot`,即「官净早于
@@ -27,7 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from threading import RLock
 
-from core import config, quant_cache_store
+from core import config, mutual_identity, quant_cache_store
 from core.money import same_persisted
 from core.safe_num import safe_finite
 from core.valuation.constants import _DISPLAY_POLICY_VERSION
@@ -67,7 +69,8 @@ def identities_for(view, codes):
 
 
 def _disk_actuals(codes):
-    """盘上各 code 当前 `actual`(公开形态,剥离内部窗口键);缓存不存在按全部缺失。读失败上抛给调用方判拒绝。"""
+    """盘上各 code 当前 `actual`(原样,含内部窗口键,由调用方取公开形态或逐日结论);缓存不存在按全部缺失。
+    读失败上抛给调用方判拒绝。"""
     if not codes:
         return {}
     try:
@@ -80,17 +83,38 @@ def _disk_actuals(codes):
     for code in codes:
         entry = data.get(code) if isinstance(data, Mapping) else None
         if isinstance(entry, Mapping) and isinstance(entry.get("actual"), Mapping):
-            found[code] = official_window.public_actual(entry["actual"])
+            found[code] = entry["actual"]
     return found
 
 
+def _same_daily_conclusions(code, carried, disk_actual) -> bool:
+    """互认份额：行里带来的逐日结论是不是盘上这份官方记录整理出来的。普通基金不带、不核，恒为真。
+
+    两边都按展示账本读取时的口径规范化后比（涨跌幅保留六位小数，前值按数值）。行里没带而盘上有、
+    或盘上已不是完整官方记录而行里还带着，都算不同。
+    """
+    if not mutual_identity.is_mutual(code):
+        return True
+
+    def canon(raw):
+        window = display_evidence._official_window({"_official_window": raw})
+        if window is None:
+            return None
+        return {day: (None if item["rate"] is None else round(item["rate"], 6), item["base_nav"])
+                for day, item in window.items()}
+
+    expected = official_window.daily_conclusions(mutual_identity.verified_actual(code, disk_actual))
+    return canon(carried) == canon(expected)
+
+
 def _check_actual_identity(rows, identities, reasons):
-    consumed = {}
+    consumed, carried = {}, {}
     for row in rows:
         code = row.get("code")
         actual = row.get("actual")
-        if isinstance(code, str) and code and isinstance(actual, Mapping):
-            consumed.setdefault(code, actual)
+        if isinstance(code, str) and code and isinstance(actual, Mapping) and code not in consumed:
+            consumed[code] = actual
+            carried[code] = row.get("_official_window")
     if not consumed:
         return
     suspects = list(consumed)
@@ -121,7 +145,9 @@ def _check_actual_identity(rows, identities, reasons):
         disk = on_disk.get(code)
         if disk is None:
             continue
-        if not same_persisted(official_window.public_actual(consumed[code]), disk):
+        if not same_persisted(official_window.public_actual(consumed[code]), official_window.public_actual(disk)):
+            reasons[code] = REASON_ACTUAL_CHANGED
+        elif not _same_daily_conclusions(code, carried[code], disk):
             reasons[code] = REASON_ACTUAL_CHANGED
 
 

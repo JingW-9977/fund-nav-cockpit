@@ -389,7 +389,7 @@ def project_valuation(data, cache, fund_rows):
         if hk_mutual.is_mutual(code):
             # 互认份额的涨跌幅逐日核实、可能迟到几天：把官方记录里每个净值日的结论带给展示账本，
             # 待核的日子留着等核实，核实后按那一天的涨跌幅补配。普通基金不带，账本行为不变。
-            window = _mutual_display_window(entry, code)
+            window = official_window.daily_conclusions(mutual_identity.actual_of(entry, code))
             if window is not None:
                 capture["_official_window"] = window
         # v1.15.2:这只基金这一行的展示是候选记账台的候选给的 → 把那一段展示身份带给展示账本(逐代码的
@@ -413,26 +413,6 @@ def _rate_awaiting_verification(code, actual) -> bool:
     """
     return (hk_mutual.is_mutual(code) and isinstance(actual, dict) and actual.get("rate") is None
             and isinstance(actual.get("rate_pending"), str) and bool(actual["rate_pending"]))
-
-
-def _mutual_display_window(entry, code):
-    """互认份额官方记录里每个净值日的结论 → {YYYYMMDD: {"rate": 涨跌幅或 None, "base_nav": 前值或 None}}。
-
-    ``rate`` 只在这一天已核实时给出；None 表示净值已出、涨跌幅还在核实。没有完整官方记录时返回 None。
-    """
-    actual = mutual_identity.actual_of(entry, code)
-    facts = actual.get(mutual_identity.MUTUAL_DAYS_KEY) if isinstance(actual, dict) else None
-    if not isinstance(facts, dict):
-        return None
-    window = {}
-    for day, rate in official_window.window_from_actual(actual).items():
-        fact = facts.get(f"{day[:4]}-{day[4:6]}-{day[6:]}")
-        if not isinstance(fact, dict):
-            continue
-        base_nav = fact.get("base_nav")
-        window[day] = {"rate": rate if fact.get("state") == "verified" else None,
-                       "base_nav": base_nav if isinstance(base_nav, str) else None}
-    return window
 
 
 def _slot_display_identity(pending, target, row):

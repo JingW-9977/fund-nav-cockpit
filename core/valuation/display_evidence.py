@@ -539,10 +539,13 @@ def _official_work(code_pending, plan, display_policy_version, now) -> bool:
         if sample.get("official") != _official_marker(plan):
             return True
         deferred = True
-    if deferred:
-        return False
-    return any(isinstance(day, str) and day < official_day and not _awaiting_verification(plan, day)
+    past = any(isinstance(day, str) and day < official_day and not _awaiting_verification(plan, day)
                for day in code_pending)
+    if deferred:
+        # 最新一天还在等收盘后展示。带逐日结论的行里更早的日子刚核实时照样要写（结算时本来就会补配），
+        # 不拖到最新一天收盘或下一次别的写入；没带的行（普通基金）沿用原口径。
+        return past and plan.get("window") is not None
+    return past
 
 
 def _needs_write(ledger, plans, display_policy_version, now) -> bool:

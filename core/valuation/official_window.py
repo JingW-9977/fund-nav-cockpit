@@ -221,6 +221,26 @@ def known_dates(act) -> frozenset[str]:
     return frozenset(dates)
 
 
+def daily_conclusions(act):
+    """互认份额官方记录里每个净值日的结论 → {YYYYMMDD: {"rate": 涨跌幅或 None, "base_nav": 前值或 None}}。
+
+    ``rate`` 只在这一天已核实时给出；None 表示净值已出、涨跌幅还在核实。记录里没有逐日事实（普通基金、
+    只有单价的份额）返回 None。展示账本据此逐日留样、补配，共享证据闸据此核对调用方带来的是不是盘上这一份。
+    """
+    facts = act.get(MUTUAL_DAYS_KEY) if isinstance(act, Mapping) else None
+    if not isinstance(facts, Mapping):
+        return None
+    window = {}
+    for day, rate in window_from_actual(act).items():
+        fact = facts.get(f"{day[:4]}-{day[4:6]}-{day[6:]}")
+        if not isinstance(fact, Mapping):
+            continue
+        base_nav = fact.get("base_nav")
+        window[day] = {"rate": rate if fact.get("state") == "verified" else None,
+                       "base_nav": base_nav if isinstance(base_nav, str) else None}
+    return window
+
+
 _INTERNAL_KEYS = (OFFICIAL_WINDOW_KEY, PREV_EVENT_KEY, MUTUAL_DAYS_KEY, MUTUAL_ASOF_KEY)
 
 

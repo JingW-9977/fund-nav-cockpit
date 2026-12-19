@@ -1,13 +1,14 @@
 """互认份额官方涨跌幅待核期间的页面估值与展示误差样本。仅用虚构份额与离线数据。"""
+import json
 from datetime import date, datetime
 from decimal import Decimal
 
 import pytest
 
-from core import hk_mutual
+from core import config, hk_mutual, quant_cache_store
 from core.engine import official_fetch
 from core.timeutil import BJT
-from core.valuation import display_evidence, nav_alignment
+from core.valuation import display_evidence, evidence_gate, nav_alignment
 from tests.test_overseas_cumulative_preview import rec, slot
 from web.services import api_service
 
@@ -269,3 +270,109 @@ def test_ordinary_overseas_estimate_is_not_blanked_but_bad_label_stays_blocked(m
     assert funds[0]["official_rate_unusable"] is False
     assert blocked == {code: {"20261210": "official_label_unusable"}}
     assert "_official_window" not in captures[0]
+
+
+# ── 共享证据闸：旧基底带来的逐日结论不能写进展示账本 ─────────────────────────────
+
+@pytest.fixture
+def gated(ledger, monkeypatch):
+    """经共享证据闸写展示账本；``disk["actual"]`` 是盘上这只份额当前的官方记录（写盘再读回的形态）。"""
+    disk = {}
+    monkeypatch.setattr(quant_cache_store, "read_cache_at", lambda path, codes=None, *, active_cache_file=None: {
+        code: {"actual": json.loads(json.dumps(disk["actual"], default=str))} for code in (codes or ()) if code == CNY})
+    monkeypatch.setattr(config, "cache_entry_file_identities", lambda codes: tuple((code, "new") for code in codes))
+
+    def record(captures, blocked, *, identities=None):
+        evidence_gate.record_display_batch(captures, display_policy_version=VERSION, incomparable_dates=blocked,
+                                           identities=identities)
+        return display_evidence.load_display_evidence()
+    return disk, record
+
+
+def waiting_sample(monkeypatch, ledger):
+    before = actual([], FLAT, until="2026-12-08")
+    _f, captures, blocked = project(monkeypatch, shown(before, "20261209", 0.45), cache_for(
+        before, {"20261209": closed("20261209", 0.45)}), today="20261210", closed="20261209")
+    ledger(captures, blocked)
+
+
+def verified_batch(monkeypatch):
+    done = actual(PAID, STEP)
+    _f, captures, blocked = project(monkeypatch, engine_row(
+        done, est_rate=1.0, est_rate_raw=1.0, est_source="官方", effective_date="20261210"),
+        cache_for(done), today="20261211", closed="20261210")
+    return done, captures, blocked
+
+
+@pytest.mark.parametrize("stale", ["missing_day", "old_rate", "not_carried", "pending_again"])
+def test_gate_rejects_stale_daily_conclusions_then_pairs_from_current_ones(monkeypatch, ledger, gated, stale):
+    disk, record = gated
+    waiting_sample(monkeypatch, ledger)
+    disk["actual"], captures, blocked = verified_batch(monkeypatch)
+    # 另一个进程手里的旧基底：最新净值和公开字段都与盘上相同，只有更早的 12-09 不一样。
+    old = json.loads(json.dumps(captures, default=str))
+    if stale == "missing_day":
+        old[0]["_official_window"].pop("20261209")
+    elif stale == "old_rate":
+        old[0]["_official_window"]["20261209"]["rate"] = 2.0
+    elif stale == "not_carried":
+        old[0].pop("_official_window")
+    else:
+        old[0]["_official_window"]["20261209"]["rate"] = None
+    with pytest.raises(evidence_gate.EvidenceGateRejected) as rejected:
+        record(old, blocked, identities={CNY: "old"})
+    assert rejected.value.reasons == {CNY: evidence_gate.REASON_ACTUAL_CHANGED}
+    state = display_evidence.load_display_evidence()
+    assert list(state["pending"][CNY]) == ["20261209"] and CNY not in state["history"]
+    assert CNY not in state["diagnostics"]
+    # 盘上这一份（经进程间转发后也一样）照常补配，官方涨跌幅是核实后的 0%。
+    state = record(json.loads(json.dumps(captures, default=str)), blocked, identities={CNY: "old"})
+    assert [(r["date"], r["official"]) for r in state["history"][CNY]] == [("2026-12-09", 0.0)]
+    assert CNY not in state["pending"] and CNY not in state["diagnostics"]
+
+
+def test_gate_skips_the_comparison_when_shard_identity_is_unchanged(monkeypatch, ledger, gated):
+    disk, record = gated
+    waiting_sample(monkeypatch, ledger)
+    disk["actual"], captures, blocked = verified_batch(monkeypatch)
+    monkeypatch.setattr(quant_cache_store, "read_cache_at", lambda *a, **k: pytest.fail("身份没变不该读正文"))
+    state = record(captures, blocked, identities={CNY: "new"})
+    assert [(r["date"], r["official"]) for r in state["history"][CNY]] == [("2026-12-09", 0.0)]
+
+
+def test_gate_leaves_ordinary_funds_on_the_old_criterion(monkeypatch, ledger):
+    # 普通基金的行即使带着同名字段也不核：只比公开的官方记录。
+    act = {"date": "2026-12-10", "nav": "1.2019", "base_nav": "1.1900", "rate": 1.0, "base_date": "2026-12-09"}
+    monkeypatch.setattr(quant_cache_store, "read_cache_at", lambda path, codes=None, *, active_cache_file=None: {
+        "990001": {"actual": dict(act, official_window={"20261209": 0.5, "20261210": 1.0})}})
+    row = {"code": "990001", "actual": act, "est_rate": 1.0, "est_source": "官方", "effective_date": "20261210",
+           "_official_window": {"20261209": {"rate": 9.0, "base_nav": "1.0"}}}
+    assert evidence_gate.check([row], display_policy_version=VERSION) == {}
+
+
+def test_earlier_day_is_paired_while_latest_day_still_waits_for_market_close(ledger):
+    # 港股指数作参照的份额：12-10 的官方净值在港股收盘前就到了，那一天的展示样本还在等收盘后的展示。
+    def hk_row(day, **fields):
+        return {"code": CNY, "name": NAME, "anchor_code": "hkHSI", "effective_date": day, **fields}
+
+    def official(window):
+        act = {"date": "2026-12-10", "nav": "1.2019", "base_nav": "1.1900", "rate": 1.0}
+        return hk_row("20261210", actual=act, est_rate=1.0, est_source="官方", _official_window=window)
+
+    base = {"date": "2026-12-08", "nav": "1.2000", "base_nav": "1.2000", "rate": 0.0}
+    ledger([hk_row("20261209", actual=base, est_rate=0.45, est_source="拟合", _display_pending=True)], {},
+           datetime(2026, 12, 9, 16, 30, tzinfo=BJT))
+    ledger([hk_row("20261210", actual=base, est_rate=0.3, est_source="拟合", _display_pending=True)], {},
+           datetime(2026, 12, 10, 11, 0, tzinfo=BJT))
+    waiting = {"20261209": {"rate": None, "base_nav": "1.2000"}, "20261210": {"rate": 1.0, "base_nav": "1.1900"}}
+    state = ledger([official(waiting)], {}, datetime(2026, 12, 10, 14, 0, tzinfo=BJT))
+    assert sorted(state["pending"][CNY]) == ["20261209", "20261210"]
+    assert state["pending"][CNY]["20261210"][VERSION]["official"]["rate"] == 1.0
+    # 12-09 核实了：不等 12-10 收盘，这一轮就补配；12-10 继续等收盘后的展示。
+    verified = {**waiting, "20261209": {"rate": 0.0, "base_nav": "1.2000"}}
+    assert display_evidence.record_display_batch([official(verified)], display_policy_version=VERSION) is True
+    state = display_evidence.load_display_evidence()
+    assert [(r["date"], r["estimate"], r["official"]) for r in state["history"][CNY]] == [("2026-12-09", 0.45, 0.0)]
+    assert list(state["pending"][CNY]) == ["20261210"]
+    # 同一状态再来一轮不写盘；没带逐日结论的行（普通基金）这种时候照旧不写。
+    assert display_evidence.record_display_batch([official(verified)], display_policy_version=VERSION) is False
