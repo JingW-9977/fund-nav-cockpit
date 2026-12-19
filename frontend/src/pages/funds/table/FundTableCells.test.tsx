@@ -31,6 +31,22 @@ function renderToday(onOpenDailyPnl?: (f: FundsRow) => void) {
 }
 
 describe('today 列误差角标与确认同在标签行', () => {
+  it.each([false, true])('互认除息待核当天留空并说明，入账日模式 %s', (auto) => {
+    const code = '968998', date = '2026-07-22'
+    const p: Position = { ...pos, code, daily_ready: true, official_pending: 'dividend', official_nav_date: date,
+      preview_kind: 'missing', preview_daily_pnl: null, preview_nav_date: date, estimated_daily_pnl: null,
+      official_daily_pnl: null, daily_pnl_error: null, official_daily_pnl_status: 'missing',
+      booking_preview: auto ? { date, target_nav_date: date, nav_dates: [], kind: 'missing', amount: null,
+        complete: false, reason: 'official_pending', policy: { status: 'identified', lag: 0, sample_count: 3 } } : null,
+    }
+    const { container } = render(<table><tbody><tr>
+      {renderCell('today', { ...fund, code }, p, { watchMeta: {}, mask: false, profitAmt: false,
+        riskFilter: null, toggleRisk: () => {} })}
+    </tr></tbody></table>)
+    expect(container.querySelector('.cell-number')?.textContent).toBe('—分红待核')
+    expect(container.querySelector('.tag-pnl-missing')?.getAttribute('title')).toContain(date)
+  })
+
   it('误差角标与「确认」同在 .cell-pnl-tag-line(状态在前),金额独占首行', () => {
     const { container } = renderToday(() => {})
     const cell = container.querySelector('.cell-number')!

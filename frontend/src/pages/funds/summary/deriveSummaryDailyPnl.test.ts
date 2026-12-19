@@ -16,6 +16,17 @@ const baseSummary: PortfolioSummary = {
 
 describe('deriveSummaryDailyPnl', () => {
   describe('v1.9.16 今日预估(白天主位)', () => {
+    it('入账日除息待核时不可用次一净值日行情预览填补', () => {
+      const day = '2026-07-23'
+      const view = deriveSummaryDailyPnl({
+        ...baseSummary, preview_daily_pnl: 99, preview_live_count: 1,
+        booking_preview: { date: day, amount: null, pct: null, as_of: day + 'T14:15:00+08:00',
+          counts: { missing: 1 }, complete: false, missing_count: 1, learning_count: 0 },
+      }, at(day, '14:15'))
+      expect(view.mainValue).toBeNull()
+      expect(view.mainLabel).toBe('今日预估（按入账日）')
+    })
+
     it('preview 只派生今日预估主数，口径说明与覆盖只数进 tooltip', () => {
       const view = deriveSummaryDailyPnl(
         {

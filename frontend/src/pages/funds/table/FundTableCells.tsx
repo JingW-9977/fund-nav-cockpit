@@ -5,7 +5,7 @@ import { confidenceLabel, dirClass, fmtMoney, fmtNav, fmtNum, fmtPct, isMutualFu
 import { maskMoney } from '../../../components/MaskContext'
 import { COL_META, HOLDING_ONLY_COL_KEYS, type ColKey } from '../constants'
 import { deriveRowStatus, type RiskKey } from '../rowStatus'
-import { clearedPreviewNote, clearedPreviewText, clearedPreviewTitle, clearedTodayTitle, dailyPnlTagClass, dailyPnlTooltip, displayDailyPnl, echoNavDate, holdingPnlRate, pnlAmount, signed } from '../utils'
+import { clearedPreviewNote, clearedPreviewText, clearedPreviewTitle, clearedTodayTitle, dailyPnlTagClass, dailyPnlTooltip, displayDailyPnl, echoNavDate, holdingPnlRate, pendingDailyPnlLabel, pnlAmount, signed } from '../utils'
 import type { FundsRow, WatchMeta } from '../types'
 
 export type { RiskKey }
@@ -41,7 +41,7 @@ export function pnlDisplay(pos: Position | undefined, profitAmt: boolean, mask: 
 export function todayDisplay(pos: Position | undefined, mask: boolean) {
   const daily = displayDailyPnl(pos)
   const isCleared = !!pos?.cleared_today
-  const label = isCleared ? '今日已卖' : daily.kind ? daily.label : ''
+  const label = isCleared ? '今日已卖' : daily.kind ? daily.label : pendingDailyPnlLabel(pos)
   // 最近确认 / 待披露的金额不属于今日：标签带上所属净值日(与手机列表一致)，减少「当日」误读。
   const echoDate = isCleared ? null : echoNavDate(daily)
   return {
@@ -178,7 +178,7 @@ function renderCellInner(k: DataColumn, f: FundsRow, pos: Position | undefined, 
         >{tagText}</button>
       ) : td.kind ? (
         <span className={`tag ${dailyPnlTagClass(td)}`} title={dailyPnlTooltip(pos)}>{tagText}</span>
-      ) : null
+      ) : tagText ? <span className="tag tag-pnl-missing" title={dailyPnlTooltip(pos)}>{tagText}</span> : null
       // review-fix(codex P3):误差也做成 button 进「我的收益」,与 确认/预估 标签一致。
       const errTag = errText === null ? null : deps.onOpenDailyPnl ? (
         <button

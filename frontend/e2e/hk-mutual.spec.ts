@@ -225,11 +225,13 @@ test('互认份额官方涨跌幅缺失时写明原因：分红待核、证据�
   await expect(drawer.getByText(/香港互认基金 · 分红待核：两处官方来源在分红上对不上/)).toBeVisible()
 })
 
-test('互认卖出缺净值按回单更正，不重复扣份额', async ({ page }, info) => {
+async function openPendingSale(page: import('@playwright/test').Page, mobile: boolean) {
   const code = '968998'
   const name = '示例互认分派'
   const correctionId = 'b'.repeat(64)
   const sent: unknown[] = []
+  const renewed = 'c'.repeat(64)
+  let voided = false
   await mockApi(page)
   const row = fund(code, name, {
     region: 'MRF', market_group: '海外', daily_ready: true, nav_only: false,
@@ -243,23 +245,39 @@ test('互认卖出缺净值按回单更正，不重复扣份额', async ({ page 
     portfolio: { ...dashboardPayload.portfolio, positions: [holding] },
   } }))
   await page.route('**/api/funds/*/history', route => route.fulfill({ json: {
-    code, name, history: [sent.length
+    code, name, history: voided ? [] : [sent.length >= 3
       ? { date: '2026-07-03', type: 'sell', shares: '40', nav: '1.23', mutual_original_date: '2026-07-02' }
       : { date: '2026-07-02', type: 'sell', shares: '40', pending: true, stage: 'failed',
-          stage_label: '成交日缺少官方净值', correction_id: correctionId }],
+          stage_label: '成交日缺少官方净值', correction_id: sent.length >= 2 ? renewed : correctionId,
+          correction_ref: 'd'.repeat(64), correction_min_date: '2026-06-18', correction_max_date: '2026-07-16',
+          void_id: 'e'.repeat(64), void_mode: 'restore' }],
   } }))
   await page.route('**/api/funds/*/mutual-pending/correct', route => {
     sent.push(route.request().postDataJSON())
+    if (sent.length === 1) return route.fulfill({ status: 422, json: {
+      detail: [{ loc: ['body', 'redeem_fee_rate'], msg: '回单费率需要核对' }],
+    } })
+    if (sent.length === 2) return route.fulfill({ status: 409, json: { detail: '原单版本变化' } })
     return route.fulfill({ json: { ok: true, message: '已按回单核对成交日' } })
   })
+  await page.route('**/api/funds/*/mutual-pending/void', route => {
+    sent.push(route.request().postDataJSON())
+    voided = true
+    return route.fulfill({ json: { ok: true, message: '已撤销未成交卖出，份额、成本及已收分红已恢复' } })
+  })
   await page.goto('/')
-  if (info.project.name === 'mobile-chrome') {
+  if (mobile) {
     await page.locator('.mrow').filter({ hasText: name }).click()
   } else {
     await page.getByRole('button', { name: '示例互认分派 详情' }).click()
   }
   const drawer = page.getByRole('dialog', { name: '基金估值详情' })
   await drawer.locator('summary').filter({ hasText: '交易记录' }).click()
+  return { drawer, sent, correctionId, renewed }
+}
+
+test('互认卖出缺净值按回单更正，失败保留草稿，核对原单后才能继续', async ({ page }, info) => {
+  const { drawer, sent, correctionId, renewed } = await openPendingSale(page, info.project.name === 'mobile-chrome')
   await drawer.getByRole('button', { name: '核对成交日' }).click()
   const dialog = page.getByRole('dialog', { name: '核对实际成交日' })
   await expect(dialog.getByText(/不会重复扣减/)).toBeVisible()
@@ -269,9 +287,42 @@ test('互认卖出缺净值按回单更正，不重复扣份额', async ({ page 
   await dialog.getByLabel('实际赎回费率（小数）').fill('0')
   expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
   await submit.click()
+  await expect(dialog.getByText(/回单费率需要核对/)).toBeVisible()
+  await expect(dialog.getByLabel('回单成交日')).toHaveValue('2026-07-03')
+  await dialog.getByLabel('实际赎回费率（小数）').fill('0.005')
+  await submit.click()
+  await expect(dialog.getByText(/资金记录已更新/)).toBeVisible()
+  await expect(submit).toBeDisabled()
+  await dialog.getByRole('button', { name: '核对原单并沿用输入' }).click()
+  await expect(dialog.getByLabel('实际赎回费率（小数）')).toHaveValue('0.005')
+  await submit.click()
   await expect(dialog).toBeHidden()
   await expect(drawer.getByText(/回单更正/)).toBeVisible()
-  expect(sent).toEqual([{ correction_id: correctionId, date: '2026-07-03', redeem_fee_rate: '0' }])
+  expect(sent).toEqual([
+    { correction_id: correctionId, date: '2026-07-03', redeem_fee_rate: '0' },
+    { correction_id: correctionId, date: '2026-07-03', redeem_fee_rate: '0.005' },
+    { correction_id: renewed, date: '2026-07-03', redeem_fee_rate: '0.005' },
+  ])
+})
+
+test('互认手工未成交卖出按原单撤销，取消不提交', async ({ page }, info) => {
+  const { drawer, sent } = await openPendingSale(page, info.project.name === 'mobile-chrome')
+  const open = drawer.getByRole('button', { name: '撤销未成交记录' })
+  await open.click()
+  const dialog = page.getByRole('dialog', { name: '撤销未成交记录' })
+  const submit = dialog.getByRole('button', { name: '确认撤销记录' })
+  await expect(submit).toBeDisabled()
+  await dialog.getByRole('checkbox').check()
+  await dialog.getByRole('button', { name: '取消' }).click()
+  expect(sent).toEqual([])
+  await open.click()
+  await expect(submit).toBeDisabled()
+  await dialog.getByRole('checkbox').check()
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+  await submit.click()
+  await expect(drawer.getByText(/已撤销未成交卖出/)).toBeVisible()
+  await expect(open).toHaveCount(0)
+  expect(sent).toEqual([{ void_id: 'e'.repeat(64), mode: 'restore' }])
 })
 
 test('互认目录可继续加载并选择下一页份额', async ({ page }) => {

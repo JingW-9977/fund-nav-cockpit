@@ -1,11 +1,10 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ApiError, api } from '../../api/client'
-import { dirClass, fmtDate, fmtNav, fmtNum, fmtSignedNum, feePercent, feeRateConversion, isMutualFund, toNum } from '../../format'
+import { dirClass, fmtDate, fmtNav, fmtNum, fmtSignedNum, feePercent, isMutualFund, toNum } from '../../format'
 import { maskMoney, useMask } from '../MaskContext'
 import { useAuth } from '../AuthContext'
 import { useConfirmDialog } from '../useConfirmDialog'
-import Modal from '../Modal'
-import { bjtToday } from '../tradeCutoff'
+import MutualPendingDialog, { type PendingSelection } from './MutualPendingDialog'
 
 /** v1.6.37:本基金交易流水(buy / sell / ⏳ 待结算赎回)。
  *  后端 /api/funds/{code}/history 已 sort(date desc)+ 把 pending_sells 注入条目
@@ -36,7 +35,7 @@ function appliedDateText(value: unknown): string {
   return fmtDate(typeof value === 'object' ? JSON.stringify(value) : String(value))
 }
 
-interface HistoryItem {
+export interface HistoryItem {
   type: 'buy' | 'sell'
   date: string
   shares: number | string | null
@@ -56,6 +55,13 @@ interface HistoryItem {
   stage?: 'waiting_nav' | 'retrying' | 'failed'
   retry_id?: string
   correction_id?: string
+  correction_ref?: string
+  correction_min_date?: string
+  correction_max_date?: string
+  void_id?: string
+  void_mode?: 'remove' | 'restore' | 'confirm_holding'
+  void_holding?: { shares: string; total_cost: string; cash_dividend: string | null; cash_dividend_date: string | null }
+  void_blocked_reason?: string
   mutual_original_date?: string
   stage_label?: string
   next_action?: string
@@ -85,8 +91,7 @@ export default function HistoryList({
   const mutual = isMutualFund(code)
   const canWrite = useAuth().canWrite
   const { confirm, dialog } = useConfirmDialog()
-  const uid = useId()
-  const [correction, setCorrection] = useState<{ id: string; date: string; fee: string } | null>(null)
+  const [selected, setSelected] = useState<PendingSelection | null>(null)
   const [dcaBusy, setDcaBusy] = useState<string | null>(null)
   const [dcaNote, setDcaNote] = useState<{ text: string; masked?: string } | null>(null)
   const [page, setPage] = useState(0)
@@ -189,7 +194,8 @@ export default function HistoryList({
   }
   const statusNote = dcaNote && <p className="drawer-empty" role="status">{(mask && dcaNote.masked) || dcaNote.text}</p>
   const history = data?.history ?? []
-  if (history.length === 0) {
+  const showOrder = selected && selected.code === code && data?.code === code && active && mutual && canWrite
+  if (history.length === 0 && !showOrder) {
     // v1.6.37-C5 codex P2:首次拉空 + 二次拉失败时,error 与 data(=[])同时存在,
     // 不能落到「暂无交易记录」吞错;此时显示 stale error 提示用户「刚买/卖那笔可能没拉到」。
     if (error !== null) {
@@ -207,66 +213,25 @@ export default function HistoryList({
   const pendingRead = loading || error !== null
   // refreshVersion 触发的重拉失败:旧表保留,顶部带 stale 提示 + 重试入口(对齐 FundErrorHistory)
   const showStaleError = error !== null
-  const target = correction && mutual && canWrite && data?.code === code
-    ? history.find(h => h.pending && h.stage === 'failed' && h.correction_id === correction.id)
-    : undefined
-  const canCorrect = target && correction && !pendingRead && !dcaBusy
-    && correction.date && correction.date <= bjtToday()
-    && (target.type !== 'sell' || (correction.fee.trim() && Number(correction.fee) >= 0 && Number(correction.fee) <= 1))
-
-  const submitCorrection = async () => {
-    if (!canCorrect || !correction || !target) return
-    setDcaBusy(correction.id)
+  const openOrder = (row: HistoryItem, action: PendingSelection['action']) => {
+    const ref = row.correction_ref
+    const uniqueRef = ref && history.filter(h => h.pending && h.correction_ref === ref).length === 1 ? ref : undefined
+    setSelected({ action, code, row, uniqueRef })
     setDcaNote(null)
-    try {
-      const result = await api.post<{ message: string }>(`/api/funds/${code}/mutual-pending/correct`, {
-        correction_id: correction.id, date: correction.date,
-        ...(target.type === 'sell' ? { redeem_fee_rate: correction.fee } : {}),
-      })
-      setDcaNote({ text: result.message })
-      onChanged?.()
-    } catch (e) {
-      if (!(e instanceof ApiError && e.status === 401)) {
-        setDcaNote({ text: e instanceof ApiError && [400, 409].includes(e.status)
-          ? e.message : '核对结果未确认，查看最新交易记录后再操作' })
-      }
-    } finally {
-      setCorrection(null)
-      setDcaBusy(null)
-      setLoading(true)
-      retry()
-    }
   }
 
   return (
     <>
       {dialog}
-      {target && correction && active && (
-        <Modal title="核对实际成交日" busy={!!dcaBusy} onClose={() => setCorrection(null)}
-          onSubmit={() => void submitCorrection()} footer={<>
-            <button type="button" className="btn" disabled={!!dcaBusy} onClick={() => setCorrection(null)}>取消</button>
-            <button type="submit" className="btn btn-primary" disabled={!canCorrect}>按回单恢复结算</button>
-          </>}>
-          <p className="form-note">{data?.name}（{code}）原定 {target.date}
-            {target.type === 'sell' ? ` 卖出 ${mm(fmtNum(target.shares, 2))} 份，份额已扣，不会重复扣减。`
-              : ` 买入 ¥${mm(fmtNum(target.amount, 2))}，按原扣款金额和费率核对。`}
-            只记录渠道已成交的交易，按填写日期的官方净值结算。原日补发净值后也能填写原日。
-          </p>
-          <div className="form-row">
-            <label className="form-label" htmlFor={`${uid}-day`}>回单成交日</label>
-            <input className="input" id={`${uid}-day`} type="date" required max={bjtToday()} value={correction.date}
-              onChange={e => setCorrection({ ...correction, date: e.target.value })} />
-          </div>
-          {target.type === 'sell' && (
-            <div className="form-row">
-              <label className="form-label" htmlFor={`${uid}-rate`}>实际赎回费率（小数）</label>
-              <input className="input" id={`${uid}-rate`} type="number" required inputMode="decimal" min="0" max="1"
-                step="any" value={correction.fee} onChange={e => setCorrection({ ...correction, fee: e.target.value })} />
-              <div className="form-hint" aria-live="polite">{feeRateConversion(correction.fee, '0.005')}，免手续费填 0</div>
-            </div>
-          )}
-        </Modal>
-      )}
+      {showOrder && <MutualPendingDialog selection={selected} name={data.name} history={history}
+        loading={loading} readError={showStaleError} refresh={retry} close={() => setSelected(null)}
+        done={message => {
+          setSelected(null)
+          setDcaNote({ text: message })
+          setLoading(true)
+          retry()
+          onChanged?.()
+        }} />}
       {statusNote}
       {showStaleError ? (
         <p className="drawer-empty">
@@ -336,12 +301,18 @@ export default function HistoryList({
                     {h.type === 'sell' && h.cost_review_pending ? (
                       <div className="dca-check"><span className="tag tag-pending">卖出收益待核对</span></div>
                     ) : null}
-                    {canWrite && mutual && h.pending && h.stage === 'failed' && h.correction_id && (
+                    {canWrite && mutual && h.pending && h.correction_id && (
                       <button type="button" className="acc-chip" disabled={pendingRead || dcaBusy !== null || data?.code !== code}
-                        onClick={() => h.correction_id && setCorrection({ id: h.correction_id, date: '', fee: '' })}>
+                        onClick={() => openOrder(h, 'correct')}>
                         核对成交日
                       </button>
                     )}
+                    {canWrite && mutual && h.pending && !h.dca_status && h.void_id && h.void_mode && (
+                      <button type="button" className="acc-chip" disabled={pendingRead || dcaBusy !== null || data?.code !== code}
+                        onClick={() => openOrder(h, 'void')}>撤销未成交记录</button>
+                    )}
+                    {canWrite && mutual && h.pending && h.void_blocked_reason &&
+                      <span className="pending-next">{h.void_blocked_reason}</span>}
                     {canWrite && h.pending && h.type === 'buy' && h.stage === 'failed' && h.retry_id && !h.dca_status ? (
                       <button type="button" className="acc-chip" disabled={pendingRead || dcaBusy !== null || data?.code !== code}
                         onClick={() => void retryBuy(h)}>重试结算</button>

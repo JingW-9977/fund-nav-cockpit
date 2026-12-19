@@ -86,6 +86,23 @@ describe('AnchorEditControl 互认份额示例', () => {
     expect(await screen.findByText('改锚')).toBeTruthy()
   })
 
+  it.each([false, true])('策略未就绪时明确区分沿用原类别和主动清空 %s', async (clear) => {
+    vi.mocked(api.put).mockClear()
+    render(<AuthProvider><AnchorEditControl code="968998" currentAnchor="" mutualProfile={{ currency: 'CNY' }} /></AuthProvider>)
+    fireEvent.click(await screen.findByText('改锚'))
+    const field = screen.getByLabelText('核实的候选类别') as HTMLSelectElement
+    expect(field.selectedOptions[0].textContent).toContain('沿用兼容')
+    fireEvent.change(screen.getByLabelText('手动锚代码'), { target: { value: 'sh000300' } })
+    if (clear) fireEvent.change(field, { target: { value: '' } })
+    fireEvent.click(screen.getByText('确定'))
+    expect(screen.getByText(clear ? /将清空已登记/ : /沿用已登记且/)).toBeTruthy()
+    fireEvent.click(screen.getByText('确认应用到所有账户'))
+    expect(api.put).toHaveBeenCalledWith('/api/funds/968998', {
+      anchor: 'sh000300', ...(clear ? { anchor_family: null } : {}),
+    })
+    expect(await screen.findByText('改锚')).toBeTruthy()
+  })
+
   it('撤销已有基准只提交旧版本与清空字段，无效草稿不影响撤销', async () => {
     const revision = 'a'.repeat(32)
     vi.mocked(api.get).mockResolvedValue({ fund: { mutual_benchmark: {

@@ -147,6 +147,7 @@ function isPortfolioReturnsPayload(value: unknown): value is PortfolioReturnsPay
     || !isStringArray(value.quality.degraded_codes)
     || !isRecord(value.quality.degraded_reasons)
     || (value.quality.mutual_gap_dates !== undefined && !isStringArray(value.quality.mutual_gap_dates))
+    || (value.quality.mutual_gap_codes !== undefined && !isStringArray(value.quality.mutual_gap_codes))
     || !isStringArray(value.quality.nav_unavailable_codes)
     || !isStringArray(value.quality.earnings_degraded_codes)
     || !isRecord(value.fingerprints)
@@ -192,18 +193,25 @@ function isPortfolioReturnsPayload(value: unknown): value is PortfolioReturnsPay
 }
 
 function mutualGapNote(payload?: PortfolioReturnsPayload | null) {
-  const count = Object.values(payload?.quality.degraded_reasons ?? {})
+  if (!payload) return null
+  const count = payload.quality.mutual_gap_codes?.length ?? Object.values(payload.quality.degraded_reasons)
     .filter((reason) => reason === 'mutual_return_unverified').length
-  const dates = payload?.quality.mutual_gap_dates ?? []
-  if (!count || !payload) return null
-  const lastDates = new Set(dates.slice(-3))
-  const examples = payload.points.filter((point) => lastDates.has(point.date))
-    .map((point) => point.coverage_pct == null ? point.date : `${point.date} 覆盖 ${point.coverage_pct.toFixed(2)}%`)
-    .join('、')
-  const when = dates.length ? `${dates.length} 天有待核收益${examples ? '（' + examples + '）' : ''}。` : ''
+  if (!count) return null
+  const threshold = payload.coverage_thresholds.partial_min_pct
+  const dates = new Set(payload.quality.mutual_gap_dates ?? [])
+  const points = payload.points.filter((point) => dates.has(point.date))
+  const below = points.filter((point) => point.coverage_pct != null && point.coverage_pct < threshold).length
+  const examples = points.slice(-3).map((point) => {
+    const coverage = point.coverage_pct == null ? '' : ` 覆盖 ${point.coverage_pct.toFixed(2)}%`
+    const blank = point.cumulative_return == null ? '，累计留空' : ''
+    return point.date + coverage + blank
+  }).join('、')
+  const when = dates.size ? `${dates.size} 天有待核收益${examples ? '（' + examples + '）' : ''}。` : ''
   return {
     count,
-    detail: `${when}待核当天只计已核实部分，覆盖率按全部期初市值计算。累计收益不含待核部分，后续已核实的收益继续计入。`,
+    summary: below ? `${below} 天覆盖低于 ${threshold}%，当天累计收益留空` : '累计只计已核实部分',
+    detail: `${when}覆盖率按全部期初市值计算。低于 ${threshold}% 时，当天收益和累计收益均留空。`
+      + '达到门槛时只显示已核实部分。恢复计算后，累计包含此前已核实的贡献，不补算待核部分。',
   }
 }
 
@@ -1141,8 +1149,12 @@ export default function PortfolioReturnsChart({
   const gapNote = mutualGapNote(visiblePayload)
   const overviewGap = mutualGapNote(overviewPayload)
   const mutualGaps = gapNote?.count ?? 0
-  const approximate = visiblePayload?.quality.precision === 'inferred'
-    || (visiblePayload?.quality.degraded_codes.length ?? 0) > mutualGaps
+  const reasons = visiblePayload?.quality.degraded_reasons ?? {}
+  const cashFlowGaps = Object.values(reasons).filter((reason) => reason === 'cash_flow_nav_missing').length
+  const inferredCount = visiblePayload?.quality.degraded_codes.filter((code) => (
+    reasons[code] !== 'mutual_return_unverified' && reasons[code] !== 'cash_flow_nav_missing'
+  )).length ?? 0
+  const approximate = visiblePayload?.quality.precision === 'inferred' || inferredCount > 0
   const navUnavailableCount = visiblePayload?.quality.nav_unavailable_codes.length ?? 0
   const partialCoverages = partialPoints
     .map((point) => point.coverage_pct)
@@ -1161,8 +1173,15 @@ export default function PortfolioReturnsChart({
       detail: gapNote.detail,
     })
   }
+  if (cashFlowGaps) {
+    notes.push({
+      key: 'cash-flow-nav',
+      label: `交易日缺净值 ${cashFlowGaps} 只`,
+      detail: '买入或卖出当天缺少官方净值，无法区分交易前后的收益。从该日起累计收益留空，等官方净值补齐后重算。',
+    })
+  }
   if (approximate) {
-    const count = Math.max(0, (visiblePayload?.quality.degraded_codes.length ?? 0) - mutualGaps)
+    const count = inferredCount
     notes.push({
       key: 'approximate',
       label: '近似',
@@ -1377,7 +1396,7 @@ export default function PortfolioReturnsChart({
         {overviewNote}
         {overviewGap && (
           <p className="form-note" title={overviewGap.detail}>
-            {overviewGap.count} 只互认基金有待核收益，累计只计已核实部分。
+            {overviewGap.count} 只互认基金有待核收益，{overviewGap.summary}。
           </p>
         )}
         {!!overviewPayload?.nav_only_excluded_count && (
@@ -1709,7 +1728,7 @@ export default function PortfolioReturnsChart({
                     <li>估算时间按北京时间显示。虚线终点是画图位置，所含基金可能对应不同净值日。</li>
                     <li>曲线预估增量只计入所选范围内尚未进入曲线的预估收益。首页按预计入账日汇总。</li>
                     <li>当日官方净值覆盖 ≥{visiblePayload.coverage_thresholds.official_min_pct}% 计为官方点，≥{visiblePayload.coverage_thresholds.partial_min_pct}% 标为部分披露</li>
-                    {gapNote && <li>互认收益待核的日期即使超过官方点门槛，也只标为部分披露。</li>}
+                    {gapNote && <li>互认收益待核时，覆盖率低于 {visiblePayload.coverage_thresholds.partial_min_pct}% 的日期留空，达到门槛也最多标为部分披露。后续累计保留已核实的贡献。</li>}
                     <li>区间内 {eventDateCount} 个交易事件日(买入 / 卖出 / 现金分红 / 份额折算)</li>
                   </ul>
                 </details>

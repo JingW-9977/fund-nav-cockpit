@@ -29,12 +29,13 @@ export default function AnchorEditControl({ code, currentAnchor, mutualProfile, 
   // 香港互认份额：参照指数是美股、港股这类外币口径时，对冲份额不叠加汇率、非对冲份额叠加。
   // 名称写明的由后端按目录判断；没写明时管理员在这里说明，否则后端拒绝登记。
   const mutual = isMutualFund(code)
-  const [family, setFamily] = useState('')
+  // 估值策略未就绪时，页面不知道当前类别。省略字段沿用兼容登记，显式待核才传 null。
+  const [family, setFamily] = useState('keep')
   const [familyEdited, setFamilyEdited] = useState(false)
   const openEditor = () => {
     const active = mutual && mutualProfile?.anchor === currentAnchor ? mutualProfile : undefined
     setDraft(currentAnchor)
-    setFamily(active?.family ?? '')
+    setFamily(active && 'family' in active ? active.family ?? '' : 'keep')
     setFamilyEdited(false)
     setHedge(active?.fx_hedged == null ? '' : active.fx_hedged ? 'hedged' : 'unhedged')
     setConfirmAnchor(null)
@@ -57,7 +58,7 @@ export default function AnchorEditControl({ code, currentAnchor, mutualProfile, 
       await api.put(`/api/funds/${code}`, {
         anchor,
         ...mutual && anchor && !currencyNeutral && hedge ? { anchor_fx_hedge: hedge } : {},
-        ...mutual && anchor && familyEdited ? { anchor_family: family || null } : {},
+        ...mutual && anchor && familyEdited && family !== 'keep' ? { anchor_family: family || null } : {},
       })
       setEditing(false)
       setConfirmAnchor(null)
@@ -87,7 +88,7 @@ export default function AnchorEditControl({ code, currentAnchor, mutualProfile, 
     <span className="anchor-edit">
       {mutual && <select className="input" aria-label="估值方法" disabled={saving || confirmAnchor !== null}
         value={mean ? 'mean' : 'index'}
-        onChange={(e) => { setDraft(e.target.value === 'mean' ? 'mutual_mean' : ''); setHedge(''); setFamily(''); setFamilyEdited(true) }}>
+        onChange={(e) => { setDraft(e.target.value === 'mean' ? 'mutual_mean' : ''); setHedge(''); setFamily('keep'); setFamilyEdited(false) }}>
         <option value="index">登记参照指数</option>
         <option value="mean">近五期均值（债券等）</option>
       </select>}
@@ -97,6 +98,7 @@ export default function AnchorEditControl({ code, currentAnchor, mutualProfile, 
       />}
       {mutual && <select className="input" aria-label="核实的候选类别" disabled={saving || confirmAnchor !== null}
         value={family} onChange={(e) => { setFamily(e.target.value); setFamilyEdited(true) }}>
+        <option value="keep">沿用兼容的已登记类别（如有）</option>
         <option value="">候选类别待核（只记录，不晋升）</option>
         {mean ? <option value="fixed_income">固收型</option> : <>
           <option value="tracking">跟踪型</option>
@@ -117,6 +119,11 @@ export default function AnchorEditControl({ code, currentAnchor, mutualProfile, 
       <button type="button" className="btn" onClick={() => setConfirmAnchor('')} disabled={saving} title={mutual ? '撤销登记的参照指数，只显示官方净值' : '清手动锚,系统重新自动识别'}>{mutual ? '撤销登记' : '恢复自动'}</button>
       </> : <>
       <span className="muted">{title(currentAnchor) || '未设置'} → {title(confirmAnchor) || (mutual ? '撤销登记' : '恢复自动')}</span>
+      {mutual && confirmAnchor && <span className="muted">
+        {family === 'keep' || !familyEdited
+          ? '沿用已登记且与估值方法兼容的类别，没有兼容类别时保留待核。'
+          : family ? '将使用上方选定的候选类别。' : '将清空已登记的候选类别，恢复待核。'}
+      </span>}
       <button type="button" className="btn" onClick={() => void submit(confirmAnchor)} disabled={saving}>确认应用到所有账户</button>
       <button type="button" className="btn" onClick={() => { setConfirmAnchor(null); setErr(null) }} disabled={saving}>返回修改</button>
       </>}

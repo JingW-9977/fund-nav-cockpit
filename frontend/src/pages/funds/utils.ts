@@ -338,8 +338,26 @@ export function disclosureBasisText(policy: DisclosurePolicy): string {
   return policy.sample_count > 0 ? '近 ' + policy.sample_count + ' 次入账记录' : ''
 }
 
+/** 待核只对应具体净值日，不能遮住后续日期的估值或已有的入账金额。 */
+export function pendingDailyPnlLabel(p: Position | undefined): string {
+  if (!p || isDailyExcluded(p)) return ''
+  const booking = p.booking_preview
+  if (booking) {
+    if (booking.amount != null || booking.reason !== 'official_pending') return ''
+    if (booking.target_nav_date !== p.official_nav_date) return '官方待核'
+  } else if (!p.official_nav_date || p.preview_nav_date !== p.official_nav_date || p.preview_kind !== 'missing') {
+    return ''
+  }
+  return p.official_pending === 'dividend' ? '分红待核' : p.official_pending === 'coverage' ? '官方待核' : ''
+}
+
 export function dailyPnlTooltip(p: Position | undefined): string {
   if (isDailyExcluded(p)) return '这只互认基金暂未纳入今日收益：只有单位净值，或参照指数尚未核实'
+  const pending = pendingDailyPnlLabel(p)
+  if (pending) {
+    const day = p?.booking_preview?.target_nav_date ?? p?.official_nav_date
+    return [day, pending, '官方净值已公布，含息涨跌待核实，当日收益留空'].filter(Boolean).join(' · ')
+  }
   if (p?.booking_preview) {
     const b = p.booking_preview
     const label = b.policy.status === 'identified'
@@ -468,6 +486,9 @@ export function explainDailyPnl(p: Position | undefined): DailyPnlExplain {
       reason: `${p.market_closed_today}今日休市,已收盘市场不计当日浮动,当日收益不计入`,
       officialNavDate, estTime,
     }
+  }
+  if (pendingDailyPnlLabel(p)) {
+    return { status: 'missing', statusLabel: '待补齐', reason: dailyPnlTooltip(p), officialNavDate, estTime }
   }
   // 海外分场累计:累计不完整 / 起点净值链缺失 → 金额留空,但原因要说清(后端 preview_note)
   if (p.preview_note) {
