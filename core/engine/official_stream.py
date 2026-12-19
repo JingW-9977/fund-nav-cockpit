@@ -1362,10 +1362,10 @@ class OfficialStream:
         影子比主流程先看到这只份额时不出预测，手里的净值又已是最新，按长周期要睡一整天。主流程建基线用的若是更早的
         净值日，同一天稍后就会把影子已经见过的那一天记下；影子隔天才重取，同一笔的入账日就对不上。
         盘上一直没有首见日的份额不受影响，不会因此多取。"""
-        if st.baseline_wait and self._has_baseline(disk):
-            st.baseline_wait = False
-            if not st.inflight:
-                st.retry_m = self._mono()
+        # 扫描只安排重取。干跑读到基线并成功后才清等待标记，避免在途失败或重启吞掉唤醒。
+        if st.baseline_wait and self._has_baseline(disk) and not st.inflight and st.retry_m is None:
+            st.retry_m = self._mono()
+            self._dirty = True
 
     def _decide_ledger(self, code, act, disk: _DiskView, st: _CodeState):
         """影子私有账本镜像上调 `plan_events`(只读 `st`);还没有镜像时先由 `_rebuild_mirror` 给出前态。"""
@@ -2836,7 +2836,10 @@ class OfficialStream:
         known_from = raw.get("seen_from")
         st.seen_known_from = known_from if isinstance(known_from, str) and (not known_from or _ymd(known_from) == known_from) \
             else None                        # None = 文件里没有(或读不懂):由 `_install` 收尾时按旧文件处理
-        st.baseline_wait = raw.get("baseline_wait") is True
+        st.baseline_wait = hk_mutual.is_mutual(code) and raw.get("baseline_wait") is True
+        if (st.baseline_wait and st.retry_m is None and num(raw.get("next_due_wall"))
+                and raw["next_due_wall"] <= now_wall):
+            st.retry_m = now_m
         base = raw.get("baseline")
         if isinstance(base, dict):
             st.baseline_done = True

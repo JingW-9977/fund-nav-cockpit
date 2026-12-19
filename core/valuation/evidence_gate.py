@@ -30,7 +30,7 @@ from datetime import datetime
 from threading import RLock
 
 from core import config, mutual_identity, quant_cache_store
-from core.money import same_persisted
+from core.money import same_persisted, strict_decimal
 from core.safe_num import safe_finite
 from core.valuation.constants import _DISPLAY_POLICY_VERSION
 from core.valuation import champion_model, display_evidence, official_window
@@ -84,6 +84,8 @@ def _disk_actuals(codes):
         entry = data.get(code) if isinstance(data, Mapping) else None
         if isinstance(entry, Mapping) and isinstance(entry.get("actual"), Mapping):
             found[code] = entry["actual"]
+        elif isinstance(data, Mapping) and code in data:
+            found[code] = None  # 区分整条不存在与条目仍在但官净已不可用
     return found
 
 
@@ -100,7 +102,7 @@ def _same_daily_conclusions(code, carried, disk_actual) -> bool:
         window = display_evidence._official_window({"_official_window": raw})
         if window is None:
             return None
-        return {day: (None if item["rate"] is None else round(item["rate"], 6), item["base_nav"])
+        return {day: (None if item["rate"] is None else round(item["rate"], 6), strict_decimal(item["base_nav"]))
                 for day, item in window.items()}
 
     expected = official_window.daily_conclusions(mutual_identity.verified_actual(code, disk_actual))
@@ -144,6 +146,8 @@ def _check_actual_identity(rows, identities, reasons):
     for code in suspects:
         disk = on_disk.get(code)
         if disk is None:
+            if code in on_disk and mutual_identity.is_mutual(code) and carried[code] is not None:
+                reasons[code] = REASON_ACTUAL_CHANGED
             continue
         if not same_persisted(official_window.public_actual(consumed[code]), official_window.public_actual(disk)):
             reasons[code] = REASON_ACTUAL_CHANGED

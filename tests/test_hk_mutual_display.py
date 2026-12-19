@@ -376,3 +376,30 @@ def test_earlier_day_is_paired_while_latest_day_still_waits_for_market_close(led
     assert list(state["pending"][CNY]) == ["20261210"]
     # 同一状态再来一轮不写盘；没带逐日结论的行（普通基金）这种时候照旧不写。
     assert display_evidence.record_display_batch([official(verified)], display_policy_version=VERSION) is False
+
+
+@pytest.mark.parametrize("entry", [{}, {"strategy": {}}, {"actual": None}, {"actual": []}])
+def test_gate_rejects_missing_official_block_in_existing_shard(monkeypatch, ledger, gated, entry):
+    _disk, record = gated
+    waiting_sample(monkeypatch, ledger)
+    _done, captures, blocked = verified_batch(monkeypatch)
+    monkeypatch.setattr(quant_cache_store, "read_cache_at", lambda *a, **k: {CNY: entry})
+    with pytest.raises(evidence_gate.EvidenceGateRejected):
+        record(captures, blocked, identities={CNY: "old"})
+    state = display_evidence.load_display_evidence()
+    assert list(state["pending"][CNY]) == ["20261209"] and not state["diagnostics"]
+    # 整条记录不存在仍遵守原有无从核对的规则。
+    monkeypatch.setattr(quant_cache_store, "read_cache_at", lambda *a, **k: {})
+    assert evidence_gate.check(captures) == {}
+
+
+def test_gate_compares_base_nav_numerically(monkeypatch, ledger, gated):
+    disk, record = gated
+    waiting_sample(monkeypatch, ledger)
+    disk["actual"], captures, blocked = verified_batch(monkeypatch)
+    captures[0]["_official_window"]["20261209"]["base_nav"] = "1.2"
+    state = record(captures, blocked, identities={CNY: "old"})
+    assert state["history"][CNY][0]["official"] == 0.0
+    captures[0]["_official_window"]["20261209"]["base_nav"] = "1.2001"
+    with pytest.raises(evidence_gate.EvidenceGateRejected):
+        record(captures, blocked, identities={CNY: "old"})

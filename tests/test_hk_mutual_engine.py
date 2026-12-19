@@ -394,8 +394,9 @@ def test_shadow_wakes_when_main_baseline_appears_so_the_booking_day_matches(week
     env.advance(600)
     env.stream._full_scan(env.stream._generation)
     st = env.stream._codes[CNY]
-    assert st.baseline_wait is False and env.due_in() <= 0
+    assert st.baseline_wait is True and env.due_in() <= 0
     env.fetch()
+    assert not st.baseline_wait
     # 影子预测的入账日与主流程同是周六，对账一致。
     assert env.ledger_decisions() == [("match", None, ["2026-12-19"])]
     # 之后回到原来的节奏：手里已是最新净值、没有待核的日子，按长周期。
@@ -415,8 +416,9 @@ def test_shadow_baseline_wait_survives_restart(weekend):
     st = env.stream._codes[CNY]
     assert st.baseline_wait is True and env.due_in() > 3600
     env.stream._full_scan(env.stream._generation)
-    assert st.baseline_wait is False and env.due_in() <= 0
+    assert st.baseline_wait is True and env.due_in() <= 0
     env.fetch()
+    assert not st.baseline_wait
     assert env.ledger_decisions() == [("match", None, ["2026-12-19"])]
 
 
@@ -731,3 +733,32 @@ def test_changing_reference_keeps_official_nav_when_fetch_fails(override, monkey
 
     monkeypatch.setattr(FETCHER, "get_nav_raw", offline)
     assert engine.get_actual_nav(CNY, cache=cache) == official
+
+
+@pytest.mark.parametrize("cut", ["restart", "disk", "ledger", "inflight"])
+def test_baseline_wakeup_is_not_consumed_before_success(weekend, monkeypatch, cut):
+    env = weekend
+    reverse_first_sight(env)
+    env.advance(600)
+    st = env.stream._codes[CNY]
+    st.inflight = cut == "inflight"
+    env.stream._full_scan(env.stream._generation)
+    if cut == "restart":
+        assert env.stream._persist(env.stream._generation, final=True)
+        env.stream = env.new_stream()
+        with env.stream._lock:
+            env.stream._install(env.stream._load_file())
+    else:
+        def fail(*args, **kwargs):
+            raise OSError("模拟对账中断")
+
+        with monkeypatch.context() as m:
+            m.setattr(env.stream, "_decide_ledger" if cut == "ledger" else "_read_disk", fail)
+            env.fetch()
+    env.advance(600)
+    env.stream._full_scan(env.stream._generation)
+    assert env.due_in() <= 0
+    env.fetch()
+    assert env.ledger_decisions() == [("match", None, ["2026-12-19"])]
+    assert not env.stream._codes[CNY].baseline_wait
+    assert env.due_in() == LiveMonitorEngine._NAV_CACHE_TTL_FRESH
