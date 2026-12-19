@@ -383,7 +383,7 @@ def _mutual_rechecks(original, booked, days, listed, today):
     """撤日或补回把同一段收益拆成不同笔数。只有新段完整核实后才整体换掉原有的完整段。
 
     原链以事件中的前值日为准，重启后能沿原来的净值日逐笔回溯。没有原链、端点已变或已收到
-    与旧账矛盾的分红公告时不借旧账填缺口。待核记录只用于追溯，不能凭它生成新收益。
+    与旧账矛盾的分红公告时不借旧账填缺口。待核记录只认原链仍在的关联，不能凭它生成新收益。
     """
     first = listed[0]
     cutoff = (_dt.date.fromisoformat(today) - _dt.timedelta(days=_RETENTION_DAYS)).isoformat()
@@ -396,21 +396,34 @@ def _mutual_rechecks(original, booked, days, listed, today):
                 and all(days[d]["state"] == "verified" for d in listed if start < d <= end)):
             pending.pop(end)
     held = set()
-    for end in listed[1:]:
+    # 从后往前找终点。撤日同时修订相邻价时，改价两侧的旧记录要在同一段里，
+    # 不能先冲销其中一侧，等另一侧滚到窗口边界才发现无从补证。
+    for end in reversed(listed[1:]):
         last = booked.get((end, None))
-        if not last or not _valid_date(last.get("base_date")):
+        if end in held or not last or not _valid_date(last.get("base_date")):
             continue
         prior = last["base_date"]
-        if prior == days[end].get("base_date"):
+        reshaped = prior != days[end].get("base_date")
+        if not reshaped and not _nav_changed(last["base_nav"], days[end].get("base_nav")):
             continue
-        # 从共同终点逆推到最近的共同起点。中间撤掉多天也只处理一组。
         old = [end]
-        while prior not in days and prior >= first:
-            prev = booked.get((prior, None))
-            if not prev or not _valid_date(prev.get("base_date")) or prev["base_date"] >= prior:
+        while prior >= first:
+            prev_price = booked[old[-1], None]["base_nav"]
+            if prior in days and not _nav_changed(prev_price, days[prior]["nav"]):
                 break
+            prev = booked.get((prior, None))
+            if (not prev or not _valid_date(prev.get("base_date")) or prev["base_date"] >= prior
+                    or _nav_changed(prev["nav"], prev_price)):
+                break
+            if prior not in days or (prior > first and prev["base_date"] != days[prior].get("base_date")):
+                reshaped = True
             old.append(prior)
             prior = prev["base_date"]
+        # 撤日恢复或移出窗口后，改价的两侧可能只是原保留段的子集。单独改价仍按逐日规则。
+        if not reshaped and not any(
+                group.get("held") is True and isinstance(group.get("booked"), list)
+                and all(day in group["booked"] for day in old) for group in pending.values()):
+            continue
         current = [day for day in listed if prior < day <= end]
         if not current:
             continue

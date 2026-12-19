@@ -6,6 +6,8 @@ import json
 from datetime import date, timedelta
 from decimal import Decimal
 
+import pytest
+
 from core import hk_mutual, nav_confirm_log
 from core.engine import official_fetch
 from web.services import daily_pnl_service
@@ -215,3 +217,40 @@ def test_pending_withdrawal_can_resolve_or_reverse_before_window_rolls():
         chain.see(final, days[13])
         assert chain.amount() == D("1100") and not chain.funds[CNY].get("mutual_rechecks")
         assert chain.see(final, days[13]) == []
+
+
+@pytest.mark.parametrize("withdraw_at, revised, outage, restore", [
+    (24, 4, True, False), (24, 6, True, False), (25, 6, False, False), (22, 4, True, True),
+])
+def test_withdrawal_with_repriced_neighbor_keeps_both_sides_of_the_revision(withdraw_at, revised, outage, restore):
+    # 撤掉第 6 天的同时改动前一天或后一天，每份增加 0.0005。改价两边应抵消。
+    days = nav_days(30)
+    chain = Chain()
+    for end in range(2, 30):
+        prices = {d: format(D("1.0000") + D(i) * D("0.01"), "f") for i, d in enumerate(days[:end + 1])}
+        if end >= withdraw_at:
+            if not restore or end == withdraw_at:
+                prices.pop(days[5])
+            prices[days[revised]] = format(D(prices[days[revised]]) + D("0.0005"), "f")
+        blocked = outage and end == withdraw_at
+        chain.see(prices, days[end], secondary=None if blocked else "flat")
+        # 断数时只缺尚未核实的当日。后续窗口继续滚动，不能只更正改价的一侧。
+        assert chain.amount() == D(100) * (end - 2 - int(blocked))
+    assert chain.amount() == D("2700")
+
+
+def test_repriced_withdrawal_is_replaced_after_the_entire_segment_is_verified():
+    days = nav_days(12)
+    chain = Chain()
+    prices = {d: format(D("1.0000") + D(i) * D("0.01"), "f") for i, d in enumerate(days)}
+    for end in range(2, 10):
+        chain.see({d: prices[d] for d in days[:end + 1]}, days[end])
+    prices.pop(days[5])
+    prices[days[6]] = "1.0605"
+    chain.see(prices, days[11], secondary=None)
+    assert chain.amount() == D("700")
+    added = chain.see(prices, days[11])
+    assert {e["nav_date"]: chain.amount([e]) for e in added if "revision_of" in e} == {
+        days[5]: D("-100"), days[6]: D("105"), days[7]: D("-5")}
+    assert chain.amount() == D("900") and not chain.funds[CNY].get("mutual_rechecks")
+    assert chain.see(prices, days[11]) == []
