@@ -221,6 +221,23 @@ def parse_official_records(records, *, today=None, mutual=False) -> tuple[dict |
 
 # dividend = 两处来源对不上；coverage = 证据没取全；boundary = 只是被窗口边界挡住。
 _MUTUAL_PENDING = ("dividend", "coverage", "boundary")
+# 只保留到期标记的记录（官净流影子重启后还原的那一份）没有逐日事实，用这个键续接「窗口里还有待核的日子」。
+DAYS_PENDING_KEY = "days_pending"
+
+
+def days_pending(act) -> bool:
+    """互认份额官方记录里，除最新一天外是否还有净值日的涨跌幅在等核实。
+
+    最早两天不算：它们的分红台阶可能落在窗口以外，本次取到的证据不可能再把它们核实出来，等下去没有意义。
+    最新一天由 ``rate`` 是否为空单独判断。记录里没有逐日事实时读 ``DAYS_PENDING_KEY``。
+    """
+    if not isinstance(act, Mapping):
+        return False
+    days = act.get(MUTUAL_DAYS_KEY)
+    if not isinstance(days, Mapping):
+        return act.get(DAYS_PENDING_KEY) is True
+    return any(not (isinstance(days[day], Mapping) and days[day].get("state") == "verified")
+               for day in sorted(days)[2:-1])
 
 
 def _mutual_days(records) -> dict:

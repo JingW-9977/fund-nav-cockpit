@@ -135,6 +135,33 @@ def test_old_shadow_file_without_flags_polls_mutual_share_on_short_cycle(tmp_pat
     assert after._codes[PLAIN].act == {"date": "2025-01-08"}
 
 
+def test_older_pending_day_keeps_both_flows_on_the_short_cycle(tmp_path, fresh_ttl):
+    clock, engine = Clock(), LiveMonitorEngine()
+    days = [("2025-01-02", "1.1900"), ("2025-01-03", "1.1900"), ("2025-01-06", "1.2000"), ("2025-01-07", "1.2100"),
+            ("2025-01-08", "1.2200"), ("2025-01-09", "1.2300")]
+
+    def record(states):
+        return ledger_record([(day, nav, states.get(day, "verified"), "0") for day, nav in days])
+
+    # 最新一天已核实，窗口里 01-07 的分红还对不上：主流程和影子都按五分钟取，不各睡各的一整天。
+    waiting = record({"2025-01-07": "dividend"})
+    assert waiting["rate"] is not None and engine._official_ttl(waiting) == engine._NAV_CACHE_TTL_STALE
+    assert engine._official_ttl(record({"2025-01-08": "coverage"})) == engine._NAV_CACHE_TTL_STALE
+    # 全部核实，或只剩最早两天没核实（它们不可能再核实出来）：照旧长周期。
+    assert engine._official_ttl(record({})) == engine._NAV_CACHE_TTL_FRESH
+    assert engine._official_ttl(record({"2025-01-03": "boundary"})) == engine._NAV_CACHE_TTL_FRESH
+    # 影子重启后只还原到期标记，没有逐日事实：结论随标记续接，下次到期不变。
+    before, after = restart(tmp_path, clock, {CNY: fetched_state(waiting, clock)})
+    assert before._due_m(before._codes[CNY]) - clock.m == engine._NAV_CACHE_TTL_STALE
+    assert after._due_m(after._codes[CNY]) - clock.m == engine._NAV_CACHE_TTL_STALE
+    assert mutual_identity.MUTUAL_DAYS_KEY not in after._codes[CNY].act
+    _, settled = restart(tmp_path, clock, {CNY: fetched_state(record({}), clock)})
+    assert settled._due_m(settled._codes[CNY]) - clock.m == engine._NAV_CACHE_TTL_FRESH
+    # 普通基金的记录里出现同名字段也不受影响。
+    plain = {"date": "2025-01-09", "nav": D("1.1"), "rate": 0.5, "days_pending": True}
+    assert engine._official_ttl(plain) == engine._NAV_CACHE_TTL_FRESH
+
+
 # ── 10 影子与主流程共用同一条入账基线 ──────────────────────────────────────────
 
 def ledger_record(rows, asof=1.0):
@@ -239,6 +266,39 @@ def test_shadow_baseline_survives_restart_without_its_own_copy(tmp_path):
     assert not restored.mirror_ready and "floor" not in restored.mirror_wm
     latest = ledger_record(ROWS, asof=3.0)
     assert shadow_sees(after, restored, latest, main.entry) == main.see(latest) != []
+
+
+def test_restarted_shadow_still_predicts_what_main_wrote_from_newer_evidence(tmp_path):
+    clock = Clock()
+    stream, st, main = shadow(tmp_path, clock), fetched_state(verified(), clock), Main()
+    first = ledger_record(ROWS[:3], asof=2.0)
+    assert main.see(first) == [] and shadow_sees(stream, st, first, main.entry) == []
+    st.baseline_done = True
+    _, after = restart(tmp_path, clock, {CNY: st})
+    restored = after._codes[CNY]
+    # 影子停机期间主流程先看到 01-09 并记下，它那份记录整理得更晚。
+    written = main.see(ledger_record(ROWS, asof=4.0))
+    assert [event["nav_date"] for event in written] == ["2025-01-09"]
+    assert D(main.entry[mutual_identity.MUTUAL_ASOF_KEY]) == 4
+    # 影子重启后第一次拿到的记录整理得稍早（锁外先抓、锁内后读盘）：照常预测出同一笔，
+    # 不因为盘上的整理时间更新就整笔跳过、之后被判成漏记。
+    assert shadow_sees(after, restored, ledger_record(ROWS, asof=3.5), main.entry) == written
+    # 镜像从这次起记影子自己的整理时间，更旧的记录照样忽略。
+    assert D(restored.ledger_mirror[mutual_identity.MUTUAL_ASOF_KEY]) == D("3.5")
+    assert shadow_sees(after, restored, ledger_record(ROWS[:3], asof=3.0), main.entry) == []
+    assert restored.ledger_mirror["last_seen_date"] == "2025-01-09"
+
+
+def test_weekend_first_sight_without_main_baseline_does_not_fork(tmp_path):
+    # 周末影子先看到这只份额、最新净值已核实（长周期），主流程还没写首见日；之后主流程首见、周一新净值公布。
+    stream, st, main = shadow(tmp_path, Clock()), osm._CodeState(), Main()
+    friday = ledger_record(ROWS[:3], asof=1.0)
+    assert shadow_sees(stream, st, friday, None) == []
+    assert main.see(friday, today="2025-01-11") == [] and main.entry["mutual_floor"] == "2025-01-08"
+    # 影子周日再取一次：读到盘上的首见日，仍没有可入账的日子。
+    assert shadow_sees(stream, st, ledger_record(ROWS[:3], asof=2.0), main.entry) == []
+    monday = ledger_record(ROWS, asof=3.0)
+    assert shadow_sees(stream, st, monday, main.entry) == main.see(monday) != []
 
 
 # ── 08 分红证据迟到：已配对的标签失效，用当时的预测重配 ─────────────────────────────
@@ -379,6 +439,57 @@ def test_shadow_dry_run_pairing_sees_the_same_relabel():
     osm._ShadowEngine._relabel_mutual_samples(copy_for_shadow, corrected, CNY)
     assert copy_for_shadow == entry
     assert evaluation.LABEL_VOIDED_KEY in osm._PAIR_TRACE_TABLES
+
+
+def pair_decision(code, row):
+    return {"id": 1, "kind": "pair", "code": code, "status": "pending", "date": YMD, "seen_at": 1.0,
+            "rows": [osm._jsonable(row)], "popped": [YMD]}
+
+
+def reconciled(tmp_path, decision, entry):
+    stream = shadow(tmp_path, Clock())
+    history = [row for row in entry.get("error_history") or []]
+    with stream._lock:
+        stream._reconcile_pair(decision, entry, history, 2.0)
+    return decision["status"], decision.get("reason")
+
+
+def test_shadow_pair_decision_survives_main_relabel_before_reconcile(tmp_path):
+    # 影子按当时已核实的 -0.8333 预测了配对；对账之前主流程因为分红证据迟到把这一行更正成 0.0。
+    entry = paired_entry()
+    predicted = copy.deepcopy(entry["error_history"][0])
+    assert LiveMonitorEngine._relabel_mutual_samples(entry, v8(rate=0.0, base_nav="1.2201"), CNY)
+    assert entry["error_history"][0]["official"] == 0.0
+    assert reconciled(tmp_path, pair_decision(CNY, predicted), reload(entry)) == ("match", None)
+
+
+def test_shadow_pair_decision_survives_main_void_and_later_restore(tmp_path):
+    entry = paired_entry()
+    predicted = copy.deepcopy(entry["error_history"][0])
+    # 分红存疑：整行移进作废记录。预测的那一笔确实写过，不算对不上，也不一直挂着。
+    assert LiveMonitorEngine._relabel_mutual_samples(entry, p8("dividend"), CNY)
+    assert not entry.get("error_history") and entry[evaluation.LABEL_VOIDED_KEY]
+    assert reconciled(tmp_path, pair_decision(CNY, predicted), reload(entry)) == ("match", None)
+    # 核实后按新标签放回，旧标签在更正记录里：同样对得上。
+    assert LiveMonitorEngine._relabel_mutual_samples(entry, v8(rate=0.0, base_nav="1.2201"), CNY)
+    assert entry["error_history"][0]["official"] == 0.0
+    assert reconciled(tmp_path, pair_decision(CNY, predicted), reload(entry)) == ("match", None)
+
+
+def test_shadow_pair_decision_still_flags_a_real_difference(tmp_path):
+    entry = paired_entry()
+    predicted = copy.deepcopy(entry["error_history"][0])
+    assert LiveMonitorEngine._relabel_mutual_samples(entry, v8(rate=0.0, base_nav="1.2201"), CNY)
+    # 影子预测的标签从没在盘上出现过：照旧判对不上。
+    other = {**predicted, "official": -0.5}
+    assert reconciled(tmp_path, pair_decision(CNY, other), reload(entry)) == ("mismatch", "pair_differs")
+    # 预测值不同也一样，更正记录只放过「同一笔预测、标签后来被更正」。
+    shifted = {**predicted, "est_raw": 0.3}
+    assert reconciled(tmp_path, pair_decision(CNY, shifted), reload(entry)) == ("mismatch", "pair_differs")
+    # 普通基金的行里即使带着同名字段也不放过。
+    assert reconciled(tmp_path, pair_decision(PLAIN, predicted), reload(entry)) == ("mismatch", "pair_differs")
+    # 还没写下的仍旧等着。
+    assert reconciled(tmp_path, pair_decision(CNY, predicted), {})[0] == "pending"
 
 
 # ── 11 参照指数资格读写一致；换指数保留官方净值 ─────────────────────────────────

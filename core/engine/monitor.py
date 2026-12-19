@@ -1090,11 +1090,15 @@ class LiveMonitorEngine:
         return self._NAV_CACHE_TTL_STALE
 
     def _official_ttl(self, act):
-        """手里这份官净多久后重取。互认份额只有单价或涨幅待核实时按短周期，周期取数与官净流影子共用。"""
+        """手里这份官净多久后重取。互认份额只有单价、最新一天或窗口里更早的净值日涨幅待核实时按短周期，
+        周期取数与官净流影子共用。
+
+        更早的日子也算：分红证据常晚几天才齐，最新一天已核实不代表窗口里都核实了。按长周期等的话，
+        主流程和影子各睡各的一整天，同一笔补记会落在不同的入账日，影子对账就会报对不上。"""
         ttl = self._nav_cache_ttl(act.get("date"))
         mutual = act.get("nav_only") is True or (
             act.get(mutual_identity.OFFICIAL_SOURCE_KEY) == mutual_identity.OFFICIAL_SOURCE)
-        if mutual and official_window._rate(act.get("rate")) is None:
+        if mutual and (official_window._rate(act.get("rate")) is None or official_fetch.days_pending(act)):
             ttl = min(ttl, self._NAV_CACHE_TTL_STALE)
         return ttl
 

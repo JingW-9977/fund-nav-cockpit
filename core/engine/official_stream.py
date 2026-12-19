@@ -255,6 +255,8 @@ def _ttl_flags(raw, code) -> dict:
         out["rate"] = official_window._rate(raw.get("rate"))
     if isinstance(raw.get("rate_pending"), str):
         out["rate_pending"] = raw["rate_pending"]
+    if raw.get(official_fetch.DAYS_PENDING_KEY) is True:
+        out[official_fetch.DAYS_PENDING_KEY] = True
     return out
 
 
@@ -1334,6 +1336,10 @@ class OfficialStream:
         mirror = dict(base or {})
         mirror.update({"last_seen_date": wm.get("d"), "last_seen_nav": wm.get("n"),
                        "last_seen_rate": wm.get("r"), "events": events})
+        # 盘上的证据整理时间属于主流程写下的最新结论，不属于退回水位后的镜像。留着的话，影子这次拿到的记录只要
+        # 整理得比它早一点(锁外先抓、锁内后读盘，或时钟轻微回拨)就会被当成旧证据整笔跳过，停机期间主流程写下的
+        # 事件再也预测不出来。镜像从这次干跑起记影子自己的。
+        mirror.pop(mutual_identity.MUTUAL_ASOF_KEY, None)
         if wm.get("basis"):
             mirror["last_seen_basis"] = wm["basis"]
         else:
@@ -2260,9 +2266,36 @@ class OfficialStream:
                       and same_qty(x["entries"][0]) for x in self._decisions)
         return None if waiting else extra
 
+    @staticmethod
+    def _relabeled_from(row, disk_row, voided) -> bool:
+        """互认份额：盘上这一天的标签是不是影子预测的那一笔之后才被更正或作废的。
+
+        影子按当时已核实的涨幅预测了配对，对账之前主流程又因为分红证据迟到把同一行改成了新标签(旧标签记在
+        ``label_history``)，或整行移进了 ``label_voided``。预测的那一笔确实写过，只是后来被更正：算对上。"""
+        want = {k: row.get(k) for k in ("est_raw", "official")}
+        if isinstance(disk_row, Mapping):
+            trail = disk_row.get("label_history")
+            return any(isinstance(old, Mapping)
+                       and _same({"est_raw": disk_row.get("est_raw"), "official": old.get("official")}, want)
+                       for old in (trail if isinstance(trail, list) else ()))
+        day = _ymd(row.get("date"))
+        for item in voided:
+            old = item.get("row") if isinstance(item, Mapping) else None
+            if not isinstance(old, Mapping) or item.get("table") != "error_history" or _ymd(old.get("date")) != day:
+                continue
+            trail = old.get("label_history")
+            labels = [old.get("official"), *(h.get("official") for h in (trail if isinstance(trail, list) else ())
+                                             if isinstance(h, Mapping))]
+            if any(_same({"est_raw": old.get("est_raw"), "official": label}, want) for label in labels):
+                return True
+        return False
+
     def _reconcile_pair(self, d, entry, history, now_wall) -> None:
         by_date = {_ymd(r.get("date")): r for r in history}
         pending = entry.get("pending_estimates") if isinstance(entry.get("pending_estimates"), dict) else {}
+        mutual = hk_mutual.is_mutual(d.get("code"))
+        voided = entry.get(evaluation.LABEL_VOIDED_KEY) if mutual else None
+        voided = voided if isinstance(voided, list) else []
         matched = mismatched = waiting = 0
         row_dates = set()
         for row in d.get("rows") or []:
@@ -2270,9 +2303,14 @@ class OfficialStream:
             row_dates.add(day)
             disk_row = by_date.get(day)
             if disk_row is None:
-                waiting += 1
+                if mutual and self._relabeled_from(row, None, voided):
+                    matched += 1
+                else:
+                    waiting += 1
             elif _same({k: disk_row.get(k) for k in ("est_raw", "official")},
                        {k: row.get(k) for k in ("est_raw", "official")}):
+                matched += 1
+            elif mutual and self._relabeled_from(row, disk_row, voided):
                 matched += 1
             else:
                 mismatched += 1
@@ -2508,6 +2546,9 @@ class OfficialStream:
             if (st.act.get(mutual_identity.OFFICIAL_SOURCE_KEY) == mutual_identity.OFFICIAL_SOURCE
                     or st.act.get("nav_only") is True):
                 out["act_flags"] = {key: st.act[key] for key in _TTL_FLAG_KEYS if key in st.act}
+                if official_fetch.days_pending(st.act):
+                    # 逐日事实不落盘，只留「窗口里还有待核的日子」这一个结论，重启后照样按短周期取。
+                    out["act_flags"][official_fetch.DAYS_PENDING_KEY] = True
         dates = sorted(st.seen_dates)
         kept = dates[-SEEN_DATES_MAX:]
         if kept:
