@@ -93,19 +93,18 @@ def test_guard_also_protects_degraded_tracking_but_not_normal_price_gap(lab):
     assert _shown(choice, quotes, NOW, batches=memo)[1].startswith("degraded:")
 
 
-def test_new_tracking_display_does_not_reuse_old_residuals(lab):
+@pytest.mark.parametrize("name", ["lab_track_beta", "lab_track_unit"])
+def test_tracking_guard_preserves_existing_pending_slot_and_display_identity(lab, name):
     from core.valuation import champion_model
 
-    choice = _pin("lab_track_beta")
-    row = _stamped(choice)
-    identity = row["display_policy_version"]
-    assert "_etf1+lab.cn." in identity
+    choice = _pin(name)
+    identity = f"{_DISPLAY_POLICY_VERSION}+lab.cn.{name}@{choice.formula_version}#s1"
+    slot = _stamped(choice, display_policy_version=identity)
+    cd.reset_cache()
     assert cd.effective_identity(CODE, _DISPLAY_POLICY_VERSION) == identity
-    assert champion_model.current_takeover(row, _DISPLAY_POLICY_VERSION)
-    old = {**row, "display_policy_version": identity.replace("_etf1", "")}
-    assert champion_model.takeover_group_ok(old)
-    assert not champion_model.current_takeover(old, _DISPLAY_POLICY_VERSION)
-    assert champion_model.identity_base(identity) == champion_model.identity_base(old["display_policy_version"])
+    assert champion_model.slot_identity_ok(slot, _DISPLAY_POLICY_VERSION)
+    assert champion_model.current_takeover(slot, _DISPLAY_POLICY_VERSION)
+    assert cd.held_display(slot, choice, _DISPLAY_POLICY_VERSION, anchor="sh510300")[0] == 6.5
 
 
 def test_combination_is_the_weighted_sum_and_small_weights_need_no_quote(lab):

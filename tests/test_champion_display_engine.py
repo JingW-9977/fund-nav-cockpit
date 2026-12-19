@@ -278,7 +278,7 @@ class TestSwitchOn:
         assert slot["display_model"] == {**COMBO_MODEL, "candidate": "lab_track_beta",
                                          "formula_version": "lab_track_beta_w120_l10_v1"}
         assert slot["display_policy_version"] == (
-            f"{_DISPLAY_POLICY_VERSION}_etf1+lab.cn.lab_track_beta@lab_track_beta_w120_l10_v1#s1")
+            f"{_DISPLAY_POLICY_VERSION}+lab.cn.lab_track_beta@lab_track_beta_w120_l10_v1#s1")
         assert slot["base_display_rate"] == pytest.approx(1.0) and slot["base_display_source"] == "拟合"
         assert champion_model.slot_identity_ok(slot, _DISPLAY_POLICY_VERSION)
         assert eng._champion_state[CODE] == "degraded:lab_track_beta:missing_leg:sh000905"
@@ -858,7 +858,7 @@ class TestPreservedSlot:
     变成 9.9:槽里的训练口径仍是第一轮的,就证明槽确实被保留;测的是保留轮里盖章逻辑本身。"""
 
     NOW = datetime(2026, 10, 21, 7, 20, tzinfo=timezone.utc)       # 北京时间 15:20
-    TRACK_IDENTITY = f"{_DISPLAY_POLICY_VERSION}_etf1+lab.cn.lab_track_beta@lab_track_beta_w120_l10_v1#s1"
+    TRACK_IDENTITY = f"{_DISPLAY_POLICY_VERSION}+lab.cn.lab_track_beta@lab_track_beta_w120_l10_v1#s1"
 
     def _go(self, eng, cache, first=False):
         naive = self.NOW.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
@@ -958,6 +958,19 @@ class TestCandidateMaturity:
             [0.05, -0.04, 0.06, -0.05, 0.03, -0.02])
         seasoned = _run(LiveMonitorEngine(), cache)
         assert seasoned.error_history_n == 6 and seasoned.confidence == "medium"
+
+    def test_tracking_keeps_band_and_maturity_from_before_the_etf_guard(self):
+        _pin(CODE, "lab_track_beta")
+        model = {**COMBO_MODEL, "candidate": "lab_track_beta", "formula_version": "lab_track_beta_w120_l10_v1"}
+        identity = f"{_DISPLAY_POLICY_VERSION}+lab.cn.lab_track_beta@lab_track_beta_w120_l10_v1#s1"
+        rows = TestSwitchOn()._candidate_history([0.05, -0.04, 0.06, -0.05] * 3, model=model)
+        for row in rows:
+            row.update(display_policy_version=identity, display_source="记账台·跟踪")
+        cache = _cache(error_history=rows)
+        vr = _run(LiveMonitorEngine(), cache)
+        assert vr.error_history_n == 12 and vr.confidence != "low"
+        assert vr.est_rate_band_source.startswith("champion_resid")
+        assert _slot(cache)["display_policy_version"] == identity
 
     def test_the_current_algorithm_keeps_its_own_count(self):
         assert _run(LiveMonitorEngine(), _cache()).error_history_n == 12

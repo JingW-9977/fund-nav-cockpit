@@ -43,14 +43,6 @@ def build(*, lab: str, candidate: str, formula_version: str, generation: int, se
             "generation": int(generation), "segment": int(segment)}
 
 
-# 仅境内跟踪展示启用 ETF 基期保护；候选公式、原算法对照和其它类别的身份不变。
-_ETF_POLICY = "_etf1"
-
-
-def _tracking(model: dict) -> bool:
-    return model["lab"] == "cn" and model["candidate"] in ("lab_track_beta", "lab_track_unit")
-
-
 def display_identity(policy_version: str, model: dict) -> str:
     """这只基金被候选接管期间的展示身份:全局展示策略版本 + 实例、候选、公式版本、第几段开关。
 
@@ -58,12 +50,6 @@ def display_identity(policy_version: str, model: dict) -> str:
     接管前后、换了候选、关掉再打开,各算各的一段;全局版本不用为某一只基金的切换而升。
     参数代次每晚都变,不进身份(它只是追溯用的,见方案 8.2)。
     """
-    if _tracking(model):
-        policy_version += _ETF_POLICY
-    return _format_identity(policy_version, model)
-
-
-def _format_identity(policy_version: str, model: dict) -> str:
     return (f"{policy_version}+lab.{model['lab']}.{model['candidate']}"
             f"@{model['formula_version']}#s{model['segment']}")
 
@@ -76,16 +62,13 @@ def identity_base(value) -> str | None:
     """候选身份里的全局展示策略版本(``+lab.`` 之前那一段);不是候选身份、或那一段是空的,返回 None。"""
     if not is_champion_identity(value):
         return None
-    base, rest = value.split("+lab.", 1)
-    if rest.startswith(("cn.lab_track_beta@", "cn.lab_track_unit@")):
-        base = base.removesuffix(_ETF_POLICY)
+    base = value.split("+lab.", 1)[0]
     return base or None
 
 
 def current_takeover(row, policy_version: str) -> bool:
     """一行候选接管的展示是否成组成立,且身份里的全局版本正是 ``policy_version``(离线统计只收当前版本)。"""
-    return (takeover_group_ok(row)
-            and row["display_policy_version"] == display_identity(policy_version, row["display_model"]))
+    return takeover_group_ok(row) and identity_base(row.get("display_policy_version")) == policy_version
 
 
 def slot_identity_ok(slot, policy_version: str) -> bool:
@@ -129,8 +112,7 @@ def takeover_group_ok(row) -> bool:
         return False
     if not is_champion_source(row.get("display_source")):
         return False
-    # 已存在的旧章仍可按原身份完成配对，不能被当作当前展示重新使用。
-    return version == _format_identity(version.split("+lab.", 1)[0], model)
+    return version == display_identity(version.split("+lab.", 1)[0], model)
 
 
 def display_model_ok(value) -> bool:

@@ -28,12 +28,6 @@ READER_SPEC.loader.exec_module(reader)
 STATS_SCRIPT = ROOT / "scripts/stat_inference.py"
 
 
-def test_etf_display_guard_partition():
-    identity = "display_policy_v4_etf1+lab.cn.lab_track_beta@lab_track_beta_w120_l10_v1#s2"
-    assert arc.policy_label(identity) == identity
-    assert arc.policy_label(identity.replace("_etf1", "")) == identity.replace("_etf1", "")
-
-
 def rows(count=45, offset=0, policy="display_policy_v4"):
     """构造上游已经配对的原行；估值、误差与时间独立可验。"""
     display, factor = [], []
