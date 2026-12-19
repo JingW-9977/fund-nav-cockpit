@@ -200,7 +200,7 @@ test.describe('Funds mobile', () => {
     // v1.13.3:手机横轴首尾必出，中间按等距补到最多 4 个日期。
     expect(await overviewDates.count()).toBeGreaterThanOrEqual(2)
     expect(await overviewDates.count()).toBeLessThanOrEqual(4)
-    await expect(overviewDates.first()).toHaveCSS('font-size', '11px')
+    await expect(overviewDates.first()).toHaveCSS('font-size', '12px')
     await expect(overviewDates.first()).toHaveCSS('color', 'rgb(154, 166, 186)')
     await expectMinTouchTarget(overview.getByRole('button', { name: '收益明细' }), { h: 34, label: '收益明细' })
 
@@ -242,7 +242,7 @@ test.describe('Funds mobile', () => {
     await expect(footer.locator(':scope > button')).toHaveCount(1)
     const xLabels = chart.locator('.returns-x-label')
     await expect(xLabels).toHaveCount(3)
-    await expect(xLabels.first()).toHaveCSS('font-size', '11px')
+    await expect(xLabels.first()).toHaveCSS('font-size', '12px')
     await expect(xLabels.first()).toHaveCSS('color', 'rgb(154, 166, 186)')
     await expect(chart.locator('.returns-axis-label').first()).toBeVisible()
     const box = await plot.boundingBox()

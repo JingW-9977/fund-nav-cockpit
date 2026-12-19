@@ -90,16 +90,15 @@ describe('行级键盘守卫(移动列表)', () => {
     )
   }
 
-  it('焦点在行容器按 Space → 开抽屉;子按钮 Enter 冒泡 → 不开', () => {
+  it('详情使用独立原生按钮，收益与操作按钮不会同时打开详情', () => {
     const onSelect = vi.fn()
-    const { container } = renderMobile(onSelect)
+    const { container, getByRole } = renderMobile(onSelect)
     const row = container.querySelector('.mrow')!
-    fireEvent.keyDown(row, { key: ' ' })
+    expect(row.hasAttribute('role')).toBe(false)
+    expect(row.querySelector('button button, [role="button"] button')).toBeNull()
+    fireEvent.click(getByRole('button', { name: `${fund.name} ${fund.code} 详情` }))
+    fireEvent.click(row.querySelector('.mrow-more')!)
+    fireEvent.click(row.querySelector('button.mrow-estimate')!)
     expect(onSelect).toHaveBeenCalledTimes(1)
-    const btn = row.querySelector('button')
-    if (btn) {
-      fireEvent.keyDown(btn, { key: 'Enter' })
-      expect(onSelect).toHaveBeenCalledTimes(1)
-    }
   })
 })

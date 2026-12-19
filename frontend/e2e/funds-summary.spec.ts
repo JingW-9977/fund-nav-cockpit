@@ -562,7 +562,7 @@ test.describe('Funds summary visual regression', () => {
     // v1.13.3:横轴首尾必出，中间按等距补到最多 5 个日期。
     expect(await xLabels.count()).toBeGreaterThanOrEqual(2)
     expect(await xLabels.count()).toBeLessThanOrEqual(5)
-    await expect(xLabels.first()).toHaveCSS('font-size', '11px')
+    await expect(xLabels.first()).toHaveCSS('font-size', '12px')
     await expect(xLabels.first()).toHaveCSS('color', 'rgb(154, 166, 186)')
     const plotBox = await chart.locator('.returns-overview-plot svg').boundingBox()
     const [firstDateBox, lastDateBox] = await Promise.all([

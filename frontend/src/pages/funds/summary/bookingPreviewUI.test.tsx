@@ -27,6 +27,20 @@ describe('入账日预览汇总展示', () => {
 
 
 
+it('互认基金说明更新节奏与实收分红是两个独立问题', () => {
+  const position: Position = {
+    code: '968998', name: '示例互认', shares: 100, cost: 1, nav: 1, market_val: 100, total_cost: 100,
+    pnl_rate: 0, est_rate: 0, holding_days: 10, is_today_real: false, pending: false, tags: null, weight_pct: 100,
+    daily_ready: true, pnl_method: 'unavailable', pnl_fallback_reason: 'dividend_records_missing',
+    booking_preview: { amount: null, date: '2026-07-03', target_nav_date: null, reason: 'learning',
+      nav_dates: [], complete: false, kind: 'missing', policy: { lag: null, status: 'learning', sample_count: 2 } },
+  }
+  const { container } = render(<DailyPnlPanel position={position} />)
+  expect(container.querySelector('.myret-explain')?.textContent).toContain('等待新的官方净值或入账记录（近 2 次入账记录）')
+  expect(container.textContent).toContain('按内地和香港共同交易日计算')
+  expect(screen.getByTestId('holding-pnl-method').textContent).toContain('实收分红待核对，暂不计算持有收益')
+})
+
 it('互认预览的待核日可见，区分公告日期和实际到账', () => {
   const position: Position = {
     code: '968996', name: '示例分派', shares: 100, cost: 1, nav: 1, market_val: 100, total_cost: 100,

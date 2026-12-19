@@ -93,7 +93,7 @@ export default function TodayFocus({ summary, rows, posMap, watchMeta, mask, onP
       ) : null}
       {summary.booking_preview && !summary.booking_preview.complete ? (
         <p className="today-focus-ref">待确认 {summary.booking_preview.missing_count} 只
-          {summary.booking_preview.learning_count > 0 ? ' · 更新节奏识别中 ' + summary.booking_preview.learning_count + ' 只' : ''}
+          {summary.booking_preview.learning_count > 0 ? ' · 更新节奏识别中 ' + summary.booking_preview.learning_count + ' 只，依据净值日期和入账记录判断' : ''}
         </p>
       ) : null}
       <div className="today-focus-breakdown">

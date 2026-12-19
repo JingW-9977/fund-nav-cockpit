@@ -76,13 +76,11 @@ export default function FundsMobileList({ sorted, posMap, mask, onSelect, onOpen
         const Estimate = canOpenPnl ? 'button' : 'div'
         const badge = abnormalRowBadge(f, pos)
         const waveBadge = deriveRowStatus(f, pos).all.find((b) => b.kind === 'anomaly') ?? null
-        const onRowKeyDown = (e: React.KeyboardEvent) => {
-          if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onSelect(f) }
-        }
         return (
-          <div key={f.code} className={`mrow cockpit-mrow${!pos ? ' cockpit-mrow-watch' : ''}`} role="button" tabIndex={0} onClick={() => onSelect(f)} onKeyDown={onRowKeyDown}>
+          <div key={f.code} className={`mrow cockpit-mrow${!pos ? ' cockpit-mrow-watch' : ''}`}>
             <div className="mrow-identity">
-              <span className="mrow-name" title={f.name}>{f.name}</span>
+              <button type="button" className="mrow-name" title={f.name} aria-label={`${f.name} ${f.code} 详情`}
+                onClick={() => onSelect(f)}><span>{f.name}</span></button>
               <div className="mrow-meta">
                 <span>{f.code}</span>
                 {isCleared ? <span className="tag tag-pnl-cleared">今日已卖</span> : null}
@@ -97,13 +95,13 @@ export default function FundsMobileList({ sorted, posMap, mask, onSelect, onOpen
                 <strong className="mrow-money">{isCleared ? '今日已清仓' : mm(fmtMoney(pos.market_val))}</strong>
                 {td.kind === 'official' && isNotableDailyPnlError(pos) ? (
                   <button type="button" className="mrow-error-hint" title="今日收益误差 = 盘中预估 − 官方确认；查看时间线"
-                    onClick={(e) => { e.stopPropagation(); onOpenDailyPnl ? onOpenDailyPnl(f) : onSelect(f) }}>收益误差 {mm(signed(pos.daily_pnl_error ?? null))}</button>
+                    onClick={() => (onOpenDailyPnl ?? onSelect)(f)}>收益误差 {mm(signed(pos.daily_pnl_error ?? null))}</button>
                 ) : null}
               </div>
             ) : null}
             <Estimate className={`mrow-estimate${canOpenPnl ? ' tag-btn' : ''}`} type={canOpenPnl ? 'button' : undefined}
               title={`${pos ? dailyPnlTooltip(pos) : `${quote.rateLabel} ${fmtPct(rate)} · 来源 ${src || '未知'}`}；数据时间 ${stamp || '未知'}`}
-              onClick={canOpenPnl ? (e) => { e.stopPropagation(); onOpenDailyPnl?.(f) } : undefined}>
+              onClick={canOpenPnl ? () => onOpenDailyPnl(f) : undefined}>
               {rateMissing ? <>
                 {/* 这一栏在手机上只有三分之一宽：原因是要紧的信息，不参与省略(标题放不下时省略标题)；
                     净值日和单位净值各占一行，不挤成一长行压到右边的持有收益上。 */}
@@ -144,7 +142,7 @@ export default function FundsMobileList({ sorted, posMap, mask, onSelect, onOpen
               <small className="mrow-cleared-preview" title={clearedPreviewTitle(clearedNote)}>{clearedPreviewText(clearedNote, mm)}</small>
             ) : null}
             <button type="button" className="mrow-more" aria-label={`${f.name} 操作`}
-              onClick={(e) => { e.stopPropagation(); onOpenAction(f, e.currentTarget.getBoundingClientRect()) }}>⋯</button>
+              onClick={(e) => onOpenAction(f, e.currentTarget.getBoundingClientRect())}>⋯</button>
           </div>
         )
       })}

@@ -1,4 +1,4 @@
-import { isDailyExcluded, fmtDate, fmtMoney, srcShort, toNum } from '../../format'
+import { isDailyExcluded, isMutualFund, fmtDate, fmtMoney, srcShort, toNum } from '../../format'
 import type { DisclosurePolicy, FundActual, PortfolioSummary, Position, ValuationFund } from '../../api/types'
 import type { MergedFields } from './types'
 import { PREVIEW_STATUS } from '../../previewStatus'
@@ -65,7 +65,7 @@ export function holdingPnlMethodHint(p: Position | undefined, maskAmount: (text:
     }
   }
   if (method === 'unavailable') {
-    if (reason === 'dividend_records_missing') return '实收分红待核对，暂不计算持有收益'
+    if (reason === 'dividend_records_missing') return '实收分红待核对，暂不计算持有收益，以免漏算分红'
     if (reason === 'nav_missing') return '暂无官方净值,持有收益待计算'
     if (reason === 'cash_dividend_invalid') return '已收现金分红资料异常,持有收益待计算(可在「调整」里重新填写)'
     // cost_invalid:零份额(自选 / 已清仓)行没有持有收益可言,静默;有份额却成本非正是账本
@@ -338,6 +338,17 @@ export function disclosureBasisText(policy: DisclosurePolicy): string {
   return policy.sample_count > 0 ? '近 ' + policy.sample_count + ' 次入账记录' : ''
 }
 
+/** 列表与详情共用同一份更新说明。净值日期也可以用于识别，不承诺固定等待天数。 */
+export function disclosureTimingText(policy: DisclosurePolicy, code: string): string {
+  const basis = disclosureBasisText(policy)
+  const label = policy.status === 'identified'
+    ? policy.lag === 0 ? '通常当天更新' : '通常 T+' + policy.lag + ' 更新'
+    : policy.status === 'unstable' ? '更新时间不稳定'
+      : policy.status === 'unavailable' ? '暂时无法判断更新日期'
+        : '更新节奏识别中，等待新的官方净值或入账记录'
+  return label + (basis ? '（' + basis + '）' : '') + (isMutualFund(code) ? ' · 按内地和香港共同交易日计算' : '')
+}
+
 /** 待核只对应具体净值日，不能遮住后续日期的估值或已有的入账金额。 */
 export function pendingDailyPnlLabel(p: Position | undefined): string {
   if (!p || isDailyExcluded(p)) return ''
@@ -360,14 +371,10 @@ export function dailyPnlTooltip(p: Position | undefined): string {
   }
   if (p?.booking_preview) {
     const b = p.booking_preview
-    const label = b.policy.status === 'identified'
-      ? b.policy.lag === 0 ? '通常当天更新' : '通常 T+' + b.policy.lag + ' 更新'
-      : b.policy.status === 'unstable' ? '更新时间不稳定' : '更新节奏识别中'
     const dates = b.nav_dates.length ? '净值日 ' + b.nav_dates.join('、')
       : b.reason === 'already_booked' ? '目标日已于此前入账，今天不再重复计入'
         : b.kind === 'closed' ? displayDailyPnl(p).label : '净值日待确定'
-    const basis = disclosureBasisText(b.policy)
-    return '按入账日预览 · ' + dates + ' · ' + label + (basis ? '（' + basis + '）' : '')
+    return '按入账日预览 · ' + dates + ' · ' + disclosureTimingText(b.policy, p.code)
       + (b.complete ? '' : b.reason === 'calendar_unavailable'
         ? ' · 交易日历资料未齐，暂无法对齐更新日期；金额仅含已有部分'
         : ' · 数据尚未齐全，金额仅含已有部分')

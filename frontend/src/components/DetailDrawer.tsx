@@ -9,7 +9,8 @@ import DrawerActions from './detail-drawer/DrawerActions'
 import HistoryList from './detail-drawer/HistoryList'
 import ErrorBoundary from './ErrorBoundary'
 import { useDialogA11y, useEscapeStack, useBodyScrollLock } from './useDialog'
-import { dirClass, fmtNav, fmtPct, isDailyExcluded, isMutualFund, MUTUAL_GAP_TEXT, mutualGap, mutualRateMissing, quotePresentation, toNum } from '../format'
+import { dirClass, fmtNav, fmtPct, isDailyExcluded, isMutualFund, MUTUAL_GAP_TEXT, mutualGap, mutualRateMissing, quotePresentation, srcShort, toNum } from '../format'
+import { isModelLowConfidence } from '../pages/funds/rowStatus'
 import { displayDailyPnl, officialNavOf } from '../pages/funds/utils'
 
 type DrawerTab = 'chart' | 'hold' | 'mine'
@@ -95,12 +96,18 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
   }
 
   const drawerRef = useRef<HTMLElement>(null)
+  // 展开时把标题和正文开头一起带进视野，避免只看见贴在滚动区底边的标题。
+  useEffect(() => {
+    if (openSection) drawerRef.current?.querySelector('.dt-explain[open]')?.scrollIntoView?.({ block: 'start' })
+  }, [openSection])
   useEscapeStack(onClose)
   useBodyScrollLock()
   const { onKeyDown } = useDialogA11y(drawerRef)
   if (!fund) return null
 
   const quote = quotePresentation(fund)
+  const source = quote.official ? '' : srcShort(fund.est_source)
+  const lowConfidence = isModelLowConfidence(fund)
   const navAvailable = toNum(fund.est_nav) !== null
   // 互认份额缺官方涨跌幅或不出估值的原因：分红待核 / 证据不足 / 只有单位净值 / 参照指数待核。
   const gap = mutualGap(fund)
@@ -147,8 +154,12 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
             <div className="hero-label">{quote.rateLabel} · {quote.date}</div>
             <div className={`hero-rate ${dirClass(fund.est_rate)}`}>{fmtPct(fund.est_rate)}</div>
           </div>
-          {navAvailable ? (
-            <div className="hero-meta">{quote.navLabel} <b>{fmtNav(fund.est_nav)}</b></div>
+          {navAvailable || source || lowConfidence ? (
+            <div className="hero-meta">
+              {navAvailable && <div>{quote.navLabel} <b>{fmtNav(fund.est_nav)}</b></div>}
+              {source && <div>估值来源 · {source}</div>}
+              {lowConfidence && <span className="tag tag-low" title={fund.model_confidence_reason ?? undefined}>模型低可信</span>}
+            </div>
           ) : null}
           {gapText && (gap === 'dividend' || gap === 'coverage') ? (
             <div className="hero-meta">最新净值日 {fund.actual?.date ?? '未知'} · {gapText.label}：{gapText.detail}</div>
@@ -215,7 +226,7 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
         <details className="dt-explain" open={openSection === 'history'} onToggle={toggleSection('history')}>
           <summary className="dt-explain-sum">交易记录</summary>
           <ErrorBoundary label="交易记录">
-            {historyMounted ? <HistoryList code={fund.code} refreshVersion={historyVersion} fundsRevision={fundsRevision} active={openSection === 'history'} onChanged={handleChanged} /> : null}
+            {historyMounted ? <HistoryList code={fund.code} hasHoldingDays={position?.holding_days != null} refreshVersion={historyVersion} fundsRevision={fundsRevision} active={openSection === 'history'} onChanged={handleChanged} /> : null}
           </ErrorBoundary>
         </details>
 

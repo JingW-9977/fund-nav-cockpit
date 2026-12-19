@@ -196,7 +196,7 @@ button.tf-mkt:hover { background: var(--bg-elev-2); }
 .returns-overview-yaxis { position: relative; grid-area: 1 / 1; }
 .returns-overview-yaxis > span {
   position: absolute; right: 0; transform: translateY(-50%);
-  color: var(--returns-date); font-size: 11px; line-height: 1; font-variant-numeric: tabular-nums; white-space: nowrap;
+  color: var(--returns-date); font-size: var(--fs-sm); line-height: 1; font-variant-numeric: tabular-nums; white-space: nowrap;
 }
 .returns-overview-canvas { position: relative; grid-area: 1 / 2; min-width: 0; }
 .summary-cockpit .returns-overview-canvas svg { position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0; overflow: visible; }
@@ -219,11 +219,11 @@ button.tf-mkt:hover { background: var(--bg-elev-2); }
 .sum-assets { font-size: 24px; }
 .sum-section-title { color: var(--text); font-size: 17px; font-weight: 700; }
 /* ⓘ 口径说明(v1.13.3 按设计稿)：标题旁的小图标按钮，点开浮层；浮层在按钮下方，start 从左缘向右、end 从右缘向左展开，
-   宽度不超过视口，避免手机横向溢出。触屏热区放大到 32px(上下负外边距抵消，不撑高标题行；左右不用负外边距，
+   宽度不超过视口，避免手机横向溢出。触屏热区放大到 36px(上下负外边距抵消，不撑高标题行；左右不用负外边距，
    免得按钮越出标签盒)。 */
 .info-tip { position: relative; display: inline-flex; align-items: center; flex: none; }
 .info-tip-btn {
-  display: inline-grid; place-items: center; width: 18px; height: 18px; margin: -2px 0; padding: 0;
+  display: inline-grid; place-items: center; width: 28px; height: 28px; margin: -7px 0; padding: 0;
   border: 0; border-radius: 50%; background: none; color: var(--text-faint); font-size: 15px; line-height: 1; cursor: pointer;
 }
 .info-tip-btn:hover, .info-tip-btn[aria-expanded="true"] { color: var(--accent-text); }
@@ -235,7 +235,7 @@ button.tf-mkt:hover { background: var(--bg-elev-2); }
 }
 .info-tip.is-end > .info-tip-pop { left: auto; right: -8px; }
 @media (max-width: 640px), (pointer: coarse) {
-  .info-tip-btn { width: 32px; height: 32px; margin: -7px 0; }
+  .info-tip-btn { width: 36px; height: 36px; margin: -9px 0; }
 }
 /* 「（官方）」后缀作为整体，不在「官」「方」之间断开(Review R3 P3)。 */
 .official-suffix { white-space: nowrap; }
@@ -285,9 +285,14 @@ button.tf-mkt:hover { background: var(--bg-elev-2); }
   display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 10px 16px; margin-top: 8px;
 }
 .sum-card-market .sum-body > .sum-mid { flex: 0 0 auto; max-width: 100%; margin: 0; }
-.sum-card-market .sum-body > .sum-foot { flex: 0 0 auto; display: block; margin: 0 0 0 auto; padding: 0; border: 0; text-align: right; }
+.sum-card-market .sum-body > .sum-foot { flex: 0 1 auto; min-width: 0; max-width: 100%; display: block; margin: 0 0 0 auto; padding: 0; border: 0; text-align: right; }
 .sum-card-market .sum-body > .sum-foot > .sum-cell:first-child { padding-left: 0; border-left: 0; }
-.sum-card-market .sum-cell > div:last-child { font-size: 18px; }
+.sum-card-market .sum-cell { min-width: 0; }
+.sum-card-market .sum-cell > div:last-child { font-size: 18px; overflow-wrap: anywhere; }
+.sum-card-market .sum-pct { display: inline-block; }
+.sum-card-market .sum-pnl-partial {
+  display: block; width: fit-content; max-width: 100%; white-space: normal; margin: 4px 0 0 auto;
+}
 .sum-card-market .sum-assets { font-size: 26px; }
 .sum-share-line { grid-area: share; order: 3; flex: 1 0 100%; display: flex; align-items: center; gap: 10px; min-width: 0; }
 .sum-share-line > .sum-share { display: inline-flex; align-items: baseline; gap: 4px; white-space: nowrap; }
@@ -307,6 +312,7 @@ button.tf-mkt:hover { background: var(--bg-elev-2); }
   .sum-share-line > .sum-share { flex-direction: column; align-items: flex-start; gap: 2px; }
   .sum-share-line > .sum-share b { font-size: 16px; }
   .sum-share-bar { display: none; }
+  .sum-card-market .sum-pnl-partial { margin-left: 0; }
   .sum-card-market .sum-body > .sum-foot {
     grid-area: foot; align-self: stretch; display: flex; align-items: center; margin: 0;
     padding-left: 20px; border-left: 1px solid var(--border-soft); text-align: left;
@@ -318,7 +324,7 @@ button.tf-mkt:hover { background: var(--bg-elev-2); }
 .fund-table td { padding-top: 13px; padding-bottom: 13px; }
 .fund-table .col-name { width: 28%; }
 .cell-name { font-weight: 600; }
-.cell-pnl-secondary { display: block; margin-top: 3px; font-size: 11px; opacity: .85; }
+.cell-pnl-secondary { display: block; margin-top: 3px; font-size: var(--fs-sm); opacity: .85; }
 .col-pnl .cell-pnl-secondary { font-size: var(--fs-md); opacity: 1; }
 .summary-focus-skeleton { min-height: 238px; }
 .sort-hint { margin-left: 5px; opacity: .55; }
@@ -400,7 +406,11 @@ button.tf-mkt:hover { background: var(--bg-elev-2); }
   .cockpit-mrow > .mrow-holding { grid-area: hold; }
   /* v1.12.16 D02:清仓行「计入今日预估」补充行占满三列，一行显示完 */
   .cockpit-mrow > .mrow-cleared-preview { grid-column: 1 / -1; }
-  .cockpit-mrow .mrow-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; flex: 0 1 auto; min-width: 0; white-space: normal; overflow: hidden; overflow-wrap: anywhere; font-size: 13px; font-weight: 600; line-height: 1.25; }
+  .cockpit-mrow .mrow-name { flex: 0 1 auto; min-width: 0; max-width: 100%; white-space: normal; font-size: 13px; font-weight: 600; line-height: 1.25; }
+  .cockpit-mrow button.mrow-name { overflow: visible; }
+  .cockpit-mrow .mrow-name > span, .cockpit-mrow span.mrow-name {
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere;
+  }
   .mrow-meta { display: flex; align-items: center; gap: 4px; flex: none; font-size: var(--fs-sm); line-height: 1.3; color: var(--text-faint); white-space: nowrap; }
   .mrow-meta .tag { font-size: var(--fs-sm); padding: 0 4px; line-height: 1.35; }
   .mrow-position, .mrow-estimate, .mrow-holding { display: flex; flex-direction: column; align-items: flex-start; gap: 0; min-width: 0; font-size: var(--fs-sm); line-height: 1.25; text-align: left; }
@@ -478,6 +488,7 @@ button.tf-mkt:hover { background: var(--bg-elev-2); }
   .sum-grid-markets > .sum-card:only-child { width: 100%; }
   .sum-grid-markets > .sum-card:focus-visible { outline-offset: -2px; }
   .sum-card-market .sum-assets { font-size: 22px; }
+  .sum-card-market .sum-pnl-partial { margin-right: var(--space-2); max-width: calc(100% - var(--space-2)); }
   .sum-card-market .sum-cell > div:last-child { font-size: 16px; }
   .sum-card { padding: 14px 16px; }
   .sum-mid { margin: 10px 0 0; }

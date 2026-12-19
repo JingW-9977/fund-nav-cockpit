@@ -352,7 +352,11 @@ test.describe('Funds table (desktop) actions', () => {
       await expect(page.locator('.fund-mlist')).toBeHidden()
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
     }
-    await expect(page.locator('.table-wrap')).toHaveClass(/is-overflowing/)
+    const wrap = page.locator('.table-wrap')
+    await expect(wrap).toHaveClass(/is-overflowing/)
+    await expect(wrap).toHaveAttribute('data-more-right', '')
+    await wrap.evaluate(el => { el.scrollLeft = el.scrollWidth })
+    await expect(wrap).not.toHaveAttribute('data-more-right', '')
   })
 
   test('v1.6.47 codex fold #1:≤768 切紧凑列表(壳层仍按 640)+ 720 无横向溢出 + ⋯ 弹锚定 popover', async ({ page }, testInfo) => {
@@ -519,7 +523,7 @@ test.describe('Funds table (desktop) actions', () => {
     await expect(anomalyRow).toHaveCount(1)
     const lowBadge = anomalyRow.locator('.col-status .tag-low')
     await expect(lowBadge).toHaveText('低可信')
-    await expect(lowBadge).toHaveAttribute('title', '近窗实测误差偏大')
+    await expect(lowBadge).toHaveAttribute('title', '近窗实测误差偏大 · 点击筛选同类基金')
     await expect(anomalyRow.locator('.col-status .tag-wave')).toHaveCount(0)
     const confBadge = anomalyRow.locator('.col-conf .badge')
     await expect(confBadge).toHaveText('低')

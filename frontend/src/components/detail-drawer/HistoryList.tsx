@@ -79,9 +79,10 @@ interface HistoryPayload {
 }
 
 export default function HistoryList({
-  code, refreshVersion = 0, fundsRevision = null, active = true, onChanged,
+  code, refreshVersion = 0, fundsRevision = null, active = true, hasHoldingDays, onChanged,
 }: {
   code: string; refreshVersion?: number; fundsRevision?: string | null; active?: boolean
+  hasHoldingDays?: boolean
   /** v1.15.3:撤销定投记录改了持仓,通知父组件刷新。 */
   onChanged?: () => void
 }) {
@@ -205,7 +206,9 @@ export default function HistoryList({
         </p>
       )
     }
-    return <>{statusNote}<p className="drawer-empty">暂无交易记录</p></>
+    return <>{statusNote}<p className="drawer-empty">暂无交易记录</p>
+      {hasHoldingDays && <p className="drawer-empty">持有天数可按持仓登记日期计算，未录入买入流水时也会显示。</p>}
+    </>
   }
 
   const start = page * PAGE_SIZE

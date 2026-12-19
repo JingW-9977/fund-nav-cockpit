@@ -89,7 +89,8 @@ export function renderFundIdentity(f: FundsRow, pos: Position | undefined, deps:
           <span className="col-status">
             {badges.map((badge) => badge.riskKey ? (
               <button key={badge.kind} type="button" className={`tag ${badge.cls} riskbadge${deps.riskFilter === badge.riskKey ? ' on' : ''}`}
-                title={badge.title} onClick={(e) => { e.stopPropagation(); deps.toggleRisk(badge.riskKey!) }}>{badge.label}</button>
+                aria-pressed={deps.riskFilter === badge.riskKey}
+                title={`${badge.title} · 点击${deps.riskFilter === badge.riskKey ? '取消筛选' : '筛选同类基金'}`} onClick={(e) => { e.stopPropagation(); deps.toggleRisk(badge.riskKey!) }}>{badge.label}</button>
             ) : <span key={badge.kind} className={`tag ${badge.cls}`} title={badge.title}>{badge.label}</span>)}
           </span>
         ) : null}
@@ -173,7 +174,7 @@ function renderCellInner(k: DataColumn, f: FundsRow, pos: Position | undefined, 
         <button
           type="button"
           className={`tag ${dailyPnlTagClass(td)} tag-btn`}
-          title={dailyPnlTooltip(pos)}
+          title={`${dailyPnlTooltip(pos)} · 点击查看我的收益`}
           onClick={(e) => { e.stopPropagation(); deps.onOpenDailyPnl?.(f) }}
         >{tagText}</button>
       ) : td.kind ? (

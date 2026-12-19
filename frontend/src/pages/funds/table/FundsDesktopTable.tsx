@@ -51,13 +51,24 @@ export default function FundsDesktopTable(p: Props) {
     const wrap = wrapRef.current
     const table = wrap?.querySelector('table')
     if (!wrap || !table) return
-    const measure = () => setOverflowing(wrap.clientWidth > 0 && table.scrollWidth > wrap.clientWidth + 1)
+    const updateEdge = () => {
+      wrap.toggleAttribute('data-more-right', wrap.scrollLeft + wrap.clientWidth + 1 < table.scrollWidth)
+    }
+    const measure = () => {
+      setOverflowing(wrap.clientWidth > 0 && table.scrollWidth > wrap.clientWidth + 1)
+      updateEdge()
+    }
     measure()
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
     observer?.observe(wrap)
     observer?.observe(table)
     window.addEventListener('resize', measure)
-    return () => { observer?.disconnect(); window.removeEventListener('resize', measure) }
+    wrap.addEventListener('scroll', updateEdge)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', measure)
+      wrap.removeEventListener('scroll', updateEdge)
+    }
   }, [])
   const numberStyle = useMemo(() => moneyColumnStyle(p.posMap, p.profitAmt, p.mask), [p.posMap, p.profitAmt, p.mask])
   const sortAvailability = p.sortAvailability ?? {}

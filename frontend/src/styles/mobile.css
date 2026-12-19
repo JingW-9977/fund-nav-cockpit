@@ -122,7 +122,7 @@
   .returns-overview-total { flex-direction: column; align-items: stretch; gap: 1px; overflow: hidden; }
   .returns-overview-total strong { font-size: 23px; }
   .returns-overview-actions { gap: 4px; }
-  .returns-detail-link { min-height: var(--tap-sm); padding: 4px 2px 4px 10px; }
+  .returns-detail-link { min-height: var(--tap); padding: 4px 2px 4px 10px; }
   .returns-overview-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .returns-overview-metrics > div { flex-direction: column; align-items: flex-start; gap: 2px; }
   .returns-overview-metrics strong { font-size: 15px; }
@@ -266,7 +266,7 @@
   .asset-bar { padding: 8px 12px; margin-bottom: 10px; }
   .asset-bar-full { height: 214px; padding: 12px 14px; }
   .asset-kv { font-size: 13px; }
-  .asset-k { font-size: 11px; }   /* v1.6.47 fold #3:10→11,辅助字号下限(v1.6.4 密度推到 10 过小) */
+  .asset-k { font-size: var(--fs-sm); }
   .asset-status { padding: 2px 8px; font-size: var(--fs-sm); }
   .acc-chip { padding: 1px 7px; font-size: var(--fs-sm); }
   /* tab + 搜索栏间距:从默认 12/14px 收紧到 6/8px,让基金列表早进首屏 */
@@ -302,10 +302,10 @@
   /* v1.8.7: mixed 今日收益副行信息量变大,720x450 高缩放视口下需继续压缩资产条,
      保持首条基金完整进首屏;正常高度桌面不受影响。 */
   .asset-kv { align-items: flex-start; font-size: 13px; }
-  .asset-k { font-size: 11px; }
+  .asset-k { font-size: var(--fs-sm); }
   .asset-val-sm { font-size: 16px; }
-  .asset-sub { max-width: 360px; font-size: 11px; line-height: 1.15; text-align: left; white-space: nowrap; }
-  .asset-status { padding: 2px 8px; font-size: 11px; }
+  .asset-sub { max-width: 360px; font-size: var(--fs-sm); line-height: 1.15; text-align: left; white-space: nowrap; }
+  .asset-status { padding: 2px 8px; font-size: var(--fs-sm); }
   .searchadd { margin-bottom: 8px; }
   .vtabs { margin-bottom: 6px; }
   .toolbar { margin-bottom: 8px; }

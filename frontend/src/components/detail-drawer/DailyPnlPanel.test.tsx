@@ -205,7 +205,7 @@ describe('DailyPnlPanel', () => {
     expect(text).not.toContain('1,100')
     expect(text).toContain('••••')
     const sharesRow = screen.getByText('持仓份额').closest('.drawer-row')!
-    expect(within(sharesRow as HTMLElement).getByText('1000.00')).toBeTruthy()
+    expect(within(sharesRow as HTMLElement).getByText('1,000.00')).toBeTruthy()
     expect(text).toContain('+0.10%')
   })
 
@@ -254,7 +254,8 @@ describe('DailyPnlPanel', () => {
   })
 
   it('v1.12.59 已收现金分红:记录不全提示原因，正常时显示已计入的合计与对应日期', () => {
-    const recorded = { ...basePosition, pnl_method: 'recorded_dividend', cash_dividend: 82.50, cash_dividend_date: '2026-07-08' }
+    // 份额也带千分位后，使用与原始投入不同的数，避免误把公开份额当成金额泄露。
+    const recorded = { ...basePosition, shares: 1234.56, pnl_method: 'recorded_dividend', cash_dividend: 82.50, cash_dividend_date: '2026-07-08' }
     const { rerender } = render(<DailyPnlPanel position={{ ...recorded, pnl_fallback_reason: 'dividend_records_missing' } as Position} />)
     expect(screen.getByTestId('holding-pnl-method').textContent)
       .toBe('含已收现金分红 82.50 元(截至 2026-07-08),之后的官方分红记录暂未取到、暂未计入')
