@@ -11,6 +11,8 @@ FC_REFRESH_URL=http://127.0.0.1:8766/internal/refresh
 # 美股收盘后捕尾盘:夏令时收盘 04:00 / 冬令时 05:00(周二~六 = 美股周一~五 session)
 2 4 * * 2-6 root /opt/fund-cockpit/scripts/cron_run.sh scheduled_refresh /var/log/fund-cockpit/scheduled_refresh.log -- /opt/fund-cockpit/scripts/prod_scheduled_refresh.sh
 2 5 * * 2-6 root /opt/fund-cockpit/scripts/cron_run.sh scheduled_refresh /var/log/fund-cockpit/scheduled_refresh.log -- /opt/fund-cockpit/scripts/prod_scheduled_refresh.sh
+# 美股记账台首轮收盘采样后刷新，夏、冬令时各留五分钟，赶在境内报价换日前。
+37 4,5 * * 2-6 root /opt/fund-cockpit/scripts/cron_run.sh scheduled_refresh /var/log/fund-cockpit/scheduled_refresh.log -- /opt/fund-cockpit/scripts/prod_scheduled_refresh.sh
 # A股收盘定格(工作日 15:05)
 5 15 * * 1-5 root /opt/fund-cockpit/scripts/cron_run.sh scheduled_refresh /var/log/fund-cockpit/scheduled_refresh.log -- /opt/fund-cockpit/scripts/prod_scheduled_refresh.sh
 # 港股收市竞价(16:00~16:10)后定格(工作日 16:20):港股指数锚基金的展示值在 15:05 仍随港股
