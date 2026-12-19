@@ -1,6 +1,8 @@
 """互认份额参照指数回测的纯计算部分。只用虚构净值与行情。"""
 from datetime import date, timedelta
 
+from decimal import Decimal
+
 import pytest
 
 from scripts import mutual_anchor_probe as probe
@@ -133,8 +135,10 @@ def test_evaluate_compares_candidates_on_common_days_and_reports_attribution():
     full, partial = report["candidates"]["usNDX:no_fx"], report["candidates"]["usINX:no_fx"]
     assert full["n"] == 24 and full["coverage"] == 1 and full["excluded"] == {}
     assert partial["n"] == 22 and partial["excluded"] == {probe.MISSING_QUOTE: 2}
-    # 没有行情的候选不参与比较，单列原因。
-    assert report["skipped"] == {"usDJI:no_fx": {probe.NO_QUOTE: 24}}
+    # 没有行情的候选不参与比较，单列原因；要叠的汇率没给的也写明，不悄悄消失。
+    assert report["skipped"] == {
+        "usDJI:no_fx": {probe.NO_QUOTE: 24},
+        **{f"{anchor}:with_fx": {probe.FX_UNAVAILABLE: 24} for anchor in ("usNDX", "usINX", "usDJI")}}
     # 共同净值日 = 两个候选都有估算、且「沿用上一日」基准也有读数的日子（少掉第一天）。
     assert report["common_days"] == 21
     assert full["common"]["n"] == partial["common"]["n"] == 21
@@ -192,6 +196,9 @@ def offline_main(monkeypatch):
     monkeypatch.setattr(hk_mutual, "profile", lambda row: {})
     monkeypatch.setattr(probe, "_fetch_kline", lambda session, symbol, start, end: closes)
     monkeypatch.setattr(probe, "_fetch_fx", lambda session, secid, start, end: {})
+    # 副源：累计净值恒等于单价（没有分红台阶），整段都有读数。
+    state["secondary"] = ({day: (Decimal(nav), Decimal(nav)) for day, nav in prices.items()}, 0)
+    monkeypatch.setattr(probe, "_fetch_secondary", lambda session, code, days: state["secondary"])
     return state
 
 
@@ -213,6 +220,24 @@ def test_available_dividend_table_runs_normally(offline_main, capsys, tmp_path):
     assert probe.main(["968998", "--candidates", "usNDX", "--data-dir", str(tmp_path)]) == 0
     text = capsys.readouterr().out
     assert "净值日与运行时日历：对得上" in text and "当天那一场更小" in text and "只能初筛" not in text
+    # 历史最早一天没有前值，本来就不在 24 天里；第二天落在边界上不计入，其余 23 天两处来源都对得上。
+    assert "分红核对：23 / 24 个净值日两处来源对得上" in text and "历史最早 1 天" in text
+
+
+def test_unavailable_secondary_source_stops_the_run(offline_main, capsys, tmp_path):
+    offline_main["events"] = []
+    offline_main["secondary"] = ({}, 12)
+    assert probe.main(["968998", "--candidates", "usNDX", "--data-dir", str(tmp_path)]) == 3
+    captured = capsys.readouterr()
+    assert "副源累计净值取不到" in captured.err and "候选" not in captured.out
+    # 明确只做初筛时才继续：不核对分红，结果标明。
+    out = tmp_path / "report.json"
+    assert probe.main(["968998", "--candidates", "usNDX", "--data-dir", str(tmp_path),
+                       "--allow-missing-dividends", "--json", str(out)]) == 0
+    assert "没有对照副源累计净值核对分红" in capsys.readouterr().out
+    import json
+    check = json.loads(out.read_text(encoding="utf-8"))["dividend_check"]
+    assert check["cross_checked"] is False and check["secondary_failed_chunks"] == 12
 
 
 def test_unreachable_fx_source_skips_only_the_fx_variant(offline_main, monkeypatch, capsys, tmp_path):
@@ -230,3 +255,114 @@ def test_unreachable_fx_source_skips_only_the_fx_variant(offline_main, monkeypat
     import json
     report = json.loads(out.read_text(encoding="utf-8"))
     assert set(report["candidates"]) == {"usNDX:no_fx"} and report["unavailable"] == ["USDCNH 汇率（ConnectionError）"]
+    assert report["skipped"] == {"usNDX:with_fx": {probe.FX_UNAVAILABLE: report["nav_days"]}}
+
+
+# ── 接口限流：空数据不当成「没有」 ───────────────────────────────────────────────
+
+class _Reply:
+    def __init__(self, payload, status=200):
+        self.payload, self.status_code = payload, status
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            import requests
+            raise requests.HTTPError(str(self.status_code))
+
+    def json(self):
+        return self.payload
+
+
+class _Session:
+    def __init__(self, reply):
+        self.reply, self.calls = reply, 0
+
+    def get(self, *args, **kwargs):
+        self.calls += 1
+        return self.reply
+
+
+@pytest.mark.parametrize("reply, error", [
+    (_Reply({"rc": 0, "data": None}), ValueError),                      # 限流时回 200，不带数据
+    (_Reply({"rc": 0, "data": {"klines": []}}), ValueError),
+    (_Reply({}, status=502), Exception),
+])
+def test_empty_or_failed_fx_reply_is_an_error_and_is_not_retried(reply, error):
+    session = _Session(reply)
+    with pytest.raises(error):
+        probe._fetch_fx(session, "133.USDCNH", "2025-01-01", "2025-02-01")
+    assert session.calls == 1
+
+
+def test_empty_or_failed_kline_reply_is_an_error(monkeypatch):
+    monkeypatch.setattr(probe.time, "sleep", lambda seconds: None)
+    with pytest.raises(ValueError):
+        probe._fetch_kline(_Session(_Reply({"data": {"us.NDX": {"day": []}}})), "us.NDX", "2025-01-01", "2025-02-01")
+    with pytest.raises(Exception):
+        probe._fetch_kline(_Session(_Reply({}, status=503)), "us.NDX", "2025-01-01", "2025-02-01")
+    rows = {"data": {"us.NDX": {"day": [["2025-01-02", "1", "100.5"]]}}}
+    assert probe._fetch_kline(_Session(_Reply(rows)), "us.NDX", "2025-01-01", "2025-02-01") == {"2025-01-02": 100.5}
+
+
+def test_probe_session_never_retries():
+    session = probe._plain_session()
+    assert all(adapter.max_retries.total == 0 for adapter in session.adapters.values())
+    assert session.headers.get("User-Agent")
+
+
+# ── 分红核对：与运行时同一判据 ─────────────────────────────────────────────────
+
+def _distribution_month():
+    """每天净值不变的 25 个净值日，第 12 天除息 0.0100（单价从 1.0000 掉到 0.9900）。"""
+    days, _closes, _prices = _synthetic_month()
+    prices = {day: ("1.0000" if index < 12 else "0.9900") for index, day in enumerate(days)}
+    # 副源的累计净值一直是 1.0500：单价掉了 0.0100，累计净值没跟着掉，差出来的就是那笔分红。
+    stepped = {day: (Decimal(nav), Decimal("1.0500")) for day, nav in prices.items()}
+    flat = {day: 100.0 for day in days}
+    return days, prices, stepped, flat
+
+
+def test_cross_check_drops_ex_dividend_days_the_primary_table_does_not_list():
+    days, prices, stepped, flat = _distribution_month()
+    # 主源分红表是空的（停更）：不核对的话，除息那天被算成净值跌了 1%。
+    naive = probe.evaluate(prices, [], {"usNDX": flat}, {})
+    assert naive["dividend_check"]["cross_checked"] is False
+    assert naive["candidates"]["usNDX:no_fx"]["max"] == pytest.approx(1.0)
+    # 对照副源：累计净值没跟着掉，说明有一笔主源没有的分红。除息日前后存疑的日子剔除并计数，误差不再虚高。
+    checked = probe.evaluate(prices, [], {"usNDX": flat}, {}, secondary=stepped, cross_check=True)
+    check = checked["dividend_check"]
+    assert check["cross_checked"] is True and days[12] in check["disputed_days"]
+    assert check["unverified"]["dividend"] == len(check["disputed_days"]) >= 1
+    assert check["unverified"]["boundary"] == 1 and checked["nav_days_total"] == 24
+    assert checked["nav_days"] == 24 - sum(check["unverified"].values())
+    assert checked["candidates"]["usNDX:no_fx"]["max"] == pytest.approx(0.0)
+    assert checked["baselines"]["zero"]["mae"] == pytest.approx(0.0)
+
+
+def test_cross_check_keeps_dividend_days_both_sources_agree_on():
+    days, prices, stepped, flat = _distribution_month()
+    official, unverified = probe.checked_returns(prices, [(days[12], "0.0100")], stepped)
+    assert official[days[12]] == pytest.approx(0.0) and days[12] not in unverified
+    assert unverified == {days[1]: "boundary"}
+    # 副源缺一段读数：那几天和紧随其后的一天只算证据不全，不出数。
+    holes = {day: value for day, value in stepped.items() if day not in days[5:8]}
+    _official, unverified = probe.checked_returns(prices, [(days[12], "0.0100")], holes)
+    assert {unverified[day] for day in days[5:9]} == {"coverage"}
+    # 主源分红表不可用时无从核对：全部剔除，由调用方退回初筛。
+    assert probe.checked_returns(prices, None, stepped)[0] == {}
+
+
+def test_secondary_history_is_fetched_in_chunks_and_tolerates_gaps(monkeypatch):
+    from core import hk_mutual
+
+    asked = []
+
+    def window(session, code, first, last, on_request):
+        asked.append((first, last))
+        return None if first == "2025-01-30" else {first: (Decimal("1"), Decimal("1"))}
+
+    monkeypatch.setattr(hk_mutual, "_secondary_window", window)
+    monkeypatch.setattr(probe.time, "sleep", lambda seconds: None)
+    got, failed = probe._fetch_secondary(None, "968998", ["2025-01-02", "2025-03-10"])
+    assert asked == [("2025-01-02", "2025-01-29"), ("2025-01-30", "2025-02-26"), ("2025-02-27", "2025-03-10")]
+    assert failed == 1 and sorted(got) == ["2025-01-02", "2025-02-27"]

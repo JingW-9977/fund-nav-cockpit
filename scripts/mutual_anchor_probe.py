@@ -8,7 +8,11 @@
 读数的边界：
 - 缺行情不拿上一笔收盘价顶替。交易所日历说开市却没有这一场的，受影响的净值日不出估算，计入
   「行情缺失」；日历没有覆盖、分不清是休市还是缺数的，计入「日历未知」，同样不出估算。
-- 分红表取不到时不能按没有分红算：默认直接退出；加 --allow-missing-dividends 才继续，结果标明只能初筛。
+- 官方含息涨幅与运行时同一判据逐日核对：主源分红表和副源累计净值两边说得通的净值日才计入。主源分红表
+  停更或是空表的份额，副源台阶对不上的除息日前后会被剔除并单独计数，不按没加回分红的净值跌幅算进误差。
+- 分红表或副源取不到时不能按没有分红算：默认直接退出；加 --allow-missing-dividends 才继续，
+  这时不做上面的核对，结果标明只能初筛。
+- 行情、汇率接口返回错误或空数据都算取不到：不重试、不拿空表顶替，相关候选写明没有读数。
 - 各候选与两个简单基准另给一组「共同净值日」上的读数，候选之间只在这组读数上比较。
 - 港股指数作参照时页面估值只带最新一场，多场日的读数与页面不可比，看「单场日」那一组。
 
@@ -49,6 +53,7 @@ MISSING_QUOTE = "missing_quote"          # 交易所开市，却没有这一场�
 CALENDAR_UNKNOWN = "calendar_unknown"    # 没有行情的工作日，日历没有覆盖，分不清休市还是缺数
 FX_MISSING = "fx_missing"                # 这一场当天没有汇率，或汇率前一笔不是上一个工作日
 NO_QUOTE = "no_quote"                    # 行情序列还没开始
+FX_UNAVAILABLE = "fx_unavailable"        # 这个候选要叠的汇率整段没取到
 # 两种归属各自的单场样本少于这个数时不下「哪种更小」的结论。
 _ALIGN_MIN_SAMPLES = 20
 
@@ -66,6 +71,30 @@ def official_returns(prices: dict, events) -> dict:
         base = Decimal(str(prices[previous]))
         out[day] = float(((Decimal(str(prices[day])) + bonus.get(day, 0)) / base - 1) * 100)
     return out
+
+
+def checked_returns(prices: dict, events, secondary) -> tuple[dict, dict]:
+    """与运行时同一判据逐日核对 → ({净值日: 含息涨幅 %}, {净值日: 没核实的原因})。
+
+    判据就是运行时那一个（``core.hk_mutual._judge``）：主源分红表与副源累计净值的台阶两边说得通才算核实。
+    没核实的原因：``dividend`` 两处来源在分红上对不上（含同日单价不一致），``coverage`` 副源这一天或前一天
+    没有读数，``boundary`` 历史最早两天。运行时按 21 个净值日的滚动窗口判，这里对整段历史判一次，
+    窗口边界只落在最早两天。
+    """
+    from core import hk_mutual
+
+    if len(prices) < 2:
+        return {}, {}
+    normal = {day: str(value) for day, value in prices.items()}
+    days, bonus, states = hk_mutual._judge(normal, events, secondary)
+    official, unverified = {}, {}
+    for previous, day in zip(days, days[1:]):
+        if states[day] != "verified":
+            unverified[day] = states[day]
+            continue
+        base = Decimal(normal[previous])
+        official[day] = float(((Decimal(normal[day]) + bonus.get(day, 0)) / base - 1) * 100)
+    return official, unverified
 
 
 def anchor_family(anchor: str) -> str:
@@ -257,14 +286,29 @@ def _alignment(official, days, same, shifted) -> dict:
             "same_day_better": same_mae < shifted_mae if enough else None}
 
 
-def evaluate(prices, events, closes_by_anchor, fx_by_pair, *, since=None) -> dict:
-    """纯计算入口：各候选与两个简单基准的读数，另给共同净值日上的读数与净值归属日证据。"""
+def evaluate(prices, events, closes_by_anchor, fx_by_pair, *, since=None, secondary=None,
+             cross_check=False) -> dict:
+    """纯计算入口：各候选与两个简单基准的读数，另给共同净值日上的读数与净值归属日证据。
+
+    ``cross_check`` 为真时官方含息涨幅先按运行时的判据对照副源（``secondary``）逐日核对，没核实的净值日
+    不计入任何读数，按原因计数写在 ``dividend_check`` 里；为假时只按主源分红表加回，结果只能初筛。
+    """
     from core.valuation.constants import _ANCHOR_CURRENCY
 
-    official = official_returns(prices, events)
-    days = [day for day in sorted(official) if since is None or day >= since]
-    report = {"nav_days": len(days), "candidates": {}, "baselines": {}, "skipped": {}, "common_days": 0,
-              "nav_day_evidence": nav_day_evidence(sorted(prices), since)}
+    in_range = [day for day in sorted(prices)[1:] if since is None or day >= since]
+    if cross_check:
+        official, unverified = checked_returns(prices, events, secondary)
+    else:
+        official, unverified = official_returns(prices, events), {}
+    days = [day for day in in_range if day in official]
+    reasons: dict = {}
+    for day in in_range:
+        if day in unverified:
+            reasons[unverified[day]] = reasons.get(unverified[day], 0) + 1
+    report = {"nav_days": len(days), "nav_days_total": len(in_range), "candidates": {}, "baselines": {},
+              "skipped": {}, "common_days": 0, "nav_day_evidence": nav_day_evidence(sorted(prices), since),
+              "dividend_check": {"cross_checked": bool(cross_check), "unverified": reasons,
+                                 "disputed_days": [day for day in in_range if unverified.get(day) == "dividend"]}}
     if not days:
         return report
     all_days = sorted(official)
@@ -280,6 +324,9 @@ def evaluate(prices, events, closes_by_anchor, fx_by_pair, *, since=None) -> dic
         variants = {"no_fx": None}
         if pair and fx_by_pair.get(pair):
             variants["with_fx"] = fx_by_pair[pair]
+        elif pair:
+            # 要叠的汇率没取到：写明这个候选没有读数，不让它悄悄从结果里消失。
+            report["skipped"][f"{anchor}:with_fx"] = {FX_UNAVAILABLE: len(days)}
         for label, fx in variants.items():
             name = f"{anchor}:{label}"
             problems: dict = {}
@@ -317,28 +364,71 @@ def evaluate(prices, events, closes_by_anchor, fx_by_pair, *, since=None) -> dic
     return report
 
 
+def _plain_session():
+    """回测自己的会话：不自动重试。接口限流、断连时重试只会雪上加霜，取不到就写明取不到。"""
+    import requests
+
+    from core import config
+
+    session = requests.Session()
+    session.headers.update(config.HEADERS)
+    for prefix in ("https://", "http://"):
+        session.mount(prefix, requests.adapters.HTTPAdapter(max_retries=0))
+    return session
+
+
 def _fetch_kline(session, symbol, start, end):
+    """指数日线收盘价 {行情日: 收盘}。接口报错或整段没有数据都抛错，由调用方记成取不到。"""
     closes = {}
     year = int(start[:4])
     while year <= int(end[:4]):
         lo, hi = max(start, f"{year}-01-01"), min(end, f"{year + 1}-12-31")
         url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param="
                f"{symbol},day,{lo},{hi},640,qfq")
-        data = session.get(url, timeout=10).json().get("data", {}).get(symbol, {})
+        response = session.get(url, timeout=10)
+        response.raise_for_status()
+        data = (response.json().get("data") or {}).get(symbol) or {}
         for row in data.get("day") or data.get("qfqday") or []:
             closes[row[0]] = float(row[2])
         year += 2
         time.sleep(0.4)
+    if not closes:
+        raise ValueError("行情接口没有返回数据")
     return closes
 
 
 def _fetch_fx(session, secid, start, end):
+    """汇率日线 {日期: 汇率}。限流时接口可能回 200 却不带数据：同样抛错，不当成「这段时间没有汇率」。"""
     url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     params = {"secid": secid, "klt": 101, "fqt": 0, "beg": start.replace("-", ""), "end": end.replace("-", ""),
               "lmt": 4000, "fields1": "f1,f2,f3", "fields2": "f51,f53"}
-    payload = session.get(url, params=params, headers={"Referer": "https://quote.eastmoney.com/"}, timeout=10).json()
-    rows = (payload.get("data") or {}).get("klines") or []
+    response = session.get(url, params=params, headers={"Referer": "https://quote.eastmoney.com/"}, timeout=10)
+    response.raise_for_status()
+    rows = (response.json().get("data") or {}).get("klines") or []
+    if not rows:
+        raise ValueError("汇率接口没有返回数据")
     return {line.split(",")[0]: float(line.split(",")[1]) for line in rows}
+
+
+def _fetch_secondary(session, code, days, *, span=28, pause=0.3) -> tuple[dict, int]:
+    """副源在整段历史上每个净值日的 (单位净值, 累计净值)，四周一段地取 → (窗口, 没取到的段数)。
+
+    取数与校验用运行时同一个函数；某一段取不到就缺着，那些日子在核对时按证据不全剔除。
+    """
+    from core import hk_mutual
+
+    window, failed = {}, 0
+    cursor, last = date.fromisoformat(days[0]), date.fromisoformat(days[-1])
+    while cursor <= last:
+        end = min(cursor + timedelta(days=span - 1), last)
+        part = hk_mutual._secondary_window(session, code, cursor.isoformat(), end.isoformat(), None)
+        if part is None:
+            failed += 1
+        else:
+            window.update(part)
+        cursor = end + timedelta(days=1)
+        time.sleep(pause)
+    return window, failed
 
 
 def _mae_text(value) -> str:
@@ -350,6 +440,18 @@ def print_report(report) -> None:
           f"共同净值日 {report['common_days']} 个")
     if not report["dividend_table_available"]:
         print("  ★ 分红表取不到：除息日的官方涨幅没有加回分红，下面的读数只能初筛，不能作登记依据")
+    check = report["dividend_check"]
+    if not check["cross_checked"]:
+        print("  ★ 没有对照副源累计净值核对分红：主源分红表不全的份额，除息日会被算成净值下跌。只能初筛")
+    else:
+        left = check["unverified"]
+        print(f"  分红核对：{report['nav_days']} / {report['nav_days_total']} 个净值日两处来源对得上；剔除"
+              f" 分红对不上 {left.get('dividend', 0)} 天、证据不全 {left.get('coverage', 0)} 天、"
+              f"历史最早 {left.get('boundary', 0)} 天（副源有 {check['secondary_days']} 天读数，"
+              f"{check['secondary_failed_chunks']} 段没取到）")
+        if check["disputed_days"]:
+            shown = check["disputed_days"]
+            print(f"    分红对不上的净值日：{', '.join(shown[:10])}{' …' if len(shown) > 10 else ''}")
     if report.get("unavailable"):
         print(f"  ★ 取不到：{'；'.join(report['unavailable'])}。相关候选没有读数，不代表它们不合适")
     evidence = report["nav_day_evidence"]
@@ -416,22 +518,32 @@ def main(argv=None) -> int:
         print("分红表取不到：无法判断哪些天有分红，不出读数。稍后重试，或加 --allow-missing-dividends 只做初筛",
               file=sys.stderr)
         return 3
+    plain = _plain_session()
+    # 与运行时同一判据核对分红：主源分红表之外还要副源的累计净值。分红表取不到时无从核对。
+    secondary, failed_chunks = ({}, 0) if events is None else _fetch_secondary(plain, args.code, sorted(prices))
+    cross_check = bool(secondary)
+    if events is not None and not cross_check and not args.allow_missing_dividends:
+        print("副源累计净值取不到：无法核对分红，不出读数。稍后重试，或加 --allow-missing-dividends 只做初筛",
+              file=sys.stderr)
+        return 3
     start, end = min(prices), date.today().isoformat()
-    # 行情或汇率取不到（接口限流、断连）时不重试、不拿空表顶替：这个候选不出数，并在结果里写明。
+    # 行情或汇率取不到（接口限流、断连、返回空数据）时不重试、不拿空表顶替：这个候选不出数，并在结果里写明。
     closes, fx, unavailable = {}, {}, []
     for anchor in anchors:
         try:
-            closes[anchor] = _fetch_kline(FETCHER.session, KLINE_SYMBOL.get(anchor, anchor), start, end)
+            closes[anchor] = _fetch_kline(plain, KLINE_SYMBOL.get(anchor, anchor), start, end)
         except Exception as exc:  # noqa: BLE001 — 单个候选取数失败不连累其它候选
             unavailable.append(f"{anchor} 行情（{type(exc).__name__}）")
     for pair in sorted({pair for anchor in closes if (pair := _ANCHOR_CURRENCY.get(anchor)) in FX_SECID}):
         try:
-            fx[pair] = _fetch_fx(FETCHER.session, FX_SECID[pair], start, end)
+            fx[pair] = _fetch_fx(plain, FX_SECID[pair], start, end)
         except Exception as exc:  # noqa: BLE001
             unavailable.append(f"{pair} 汇率（{type(exc).__name__}）")
     for item in unavailable:
         print(f"取不到 {item}：相关候选不出数", file=sys.stderr)
-    report = evaluate(prices, [(item[1], item[3]) for item in events or ()], closes, fx, since=args.since)
+    report = evaluate(prices, None if events is None else [(item[1], item[3]) for item in events], closes, fx,
+                      since=args.since, secondary=secondary, cross_check=cross_check)
+    report["dividend_check"].update(secondary_days=len(secondary), secondary_failed_chunks=failed_chunks)
     report.update(code=args.code, share_class=hk_mutual.profile(row), since=args.since,
                   dividend_events=len(events or ()), dividend_table_available=events is not None,
                   unavailable=unavailable)
