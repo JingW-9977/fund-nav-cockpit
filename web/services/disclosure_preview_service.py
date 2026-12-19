@@ -15,6 +15,7 @@ from core.valuation.constants import _DISPLAY_POLICY_VERSION, _DISPLAY_STATUS_RE
 from web.services.daily_pnl_service import (
     _holding_runtime_source_allowed,
     _is_overnight,
+    _mutual_unverified_day,
     _no_estimate,
     _overseas_display_estimate,
     _shares_asof_nav_date,
@@ -128,10 +129,7 @@ def build_preview(fund_list, positions, cache, row_map, booked, nav_log, profile
                                 and "replaces" not in e and not e.get("gap_from") for e in events)
                     act = actual_of(cache.get(code), code) or {}
                     known = known or act.get("date") == target
-                    facts = act.get("mutual_days") if is_mutual(code) else None
-                    target_fact = facts.get(target) if isinstance(facts, dict) else None
-                    waiting = (isinstance(target_fact, dict) and target_fact.get("state") != "verified"
-                               or is_mutual(code) and act.get("date") == target and act.get("rate_pending"))
+                    waiting = _mutual_unverified_day(code, act, target)
                     if waiting and target not in dates and shares != 0:
                         # 净值单价先到、分红仍待核，不能判成已入账的零收益。
                         reason = "official_pending"

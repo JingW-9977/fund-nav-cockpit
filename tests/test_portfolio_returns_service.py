@@ -472,6 +472,7 @@ def test_mutual_gap_limits_one_day_without_stopping_cumulative_or_preview(monkey
     assert overseas["summary"]["period_return"] == 5
     assert overseas["preview"]["daily_pnl"] == 1
     assert mixed["quality"]["mutual_gap_dates"] == [DAY_2.isoformat()]
+    assert mixed["quality"]["mutual_gap_codes"] == [code]
     assert mixed["quality"]["degraded_reasons"] == {code: "mutual_return_unverified"}
     gap = mixed["points"][1]
     assert gap["coverage_pct"] == weight
@@ -483,6 +484,30 @@ def test_mutual_gap_limits_one_day_without_stopping_cumulative_or_preview(monkey
     assert mixed["summary"]["period_pnl"] == float(expected)
     assert mixed["preview"]["base_date"] == DAY_3.isoformat()
     assert mixed["preview"]["cumulative_pnl"] == float(expected + 3)
+
+
+def test_cash_flow_nav_missing_survives_an_earlier_mutual_gap(monkeypatch):
+    code = "968998"
+    mutual = _fund(code, shares="10", market_group="海外")
+    mutual["history"].append({"date": DAY_4.isoformat(), "type": "buy", "shares": D(5)})
+    mutual["shares"] = D(15)
+    navs = {
+        "000001": _nav(*[(day, 1, {}) for day in (DAY_1, DAY_2, DAY_3, DAY_4)]),
+        code: nav_series_from_total_return_rows([
+            {"date": DAY_1.isoformat(), "_nav_decimal": D(1), "wealth": D(1), "_segment": 0},
+            {"date": DAY_2.isoformat(), "_nav_decimal": D(".90"), "wealth": D(1), "_segment": 1},
+            {"date": DAY_3.isoformat(), "_nav_decimal": D(".99"), "wealth": D("1.10"), "_segment": 1},
+        ]),
+    }
+    _patch_inputs(monkeypatch, [_fund(), mutual], navs, {"positions": []}, today=DAY_4)
+    data = service.get_portfolio_returns_payloads(days=7, store=STORE)
+    for scope in (SCOPE_ALL, SCOPE_OVERSEAS):
+        quality = data[scope]["quality"]
+        assert quality["degraded_reasons"] == {code: "cash_flow_nav_missing"}
+        assert quality["mutual_gap_codes"] == [code]
+        assert quality["mutual_gap_dates"] == [DAY_2.isoformat()]
+        assert data[scope]["points"][-1]["cumulative_pnl"] is None
+    assert data[SCOPE_A_SHARE]["quality"]["mutual_gap_codes"] == []
 
 
 def test_preview_after_latest_mutual_gap_keeps_covered_ordinary_contribution_once(monkeypatch):
@@ -507,6 +532,13 @@ def test_preview_after_latest_mutual_gap_keeps_covered_ordinary_contribution_onc
     assert mixed["preview"]["deduplicated_count"] == 1
     assert mixed["preview"]["daily_pnl"] == 1
     assert mixed["preview"]["cumulative_pnl"] == 10
+
+    # 持仓接口先于历史抓取，旧预估若恰好属于这个待核日，历史曲线不将它接回。
+    positions["positions"][1] = _position(code, preview_pnl="999", preview_date=DAY_2)
+    mixed = service.get_portfolio_returns_payloads(days=7, store=STORE)[SCOPE_ALL]
+    assert mixed["preview"]["daily_pnl"] is mixed["preview"]["cumulative_pnl"] is None
+    assert mixed["preview"]["missing_count"] == 1
+    assert "mutual_gap_days_by_code" not in str(mixed)
 
 
 def test_preview_extends_last_partial_point_without_dropping_or_double_counting(monkeypatch):

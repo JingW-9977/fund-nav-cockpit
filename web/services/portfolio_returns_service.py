@@ -168,7 +168,7 @@ def get_portfolio_returns_cache_token(*, user: str, store) -> dict:
     codes = dashboard_identity.fund_codes(resolved)
     sources = {
         "business_date": today_bjt().isoformat(),
-        "mutual_history": "verified_dividend_v2",
+        "mutual_history": "verified_dividend_v3",
         "funds": _file_content_token(resolved.funds_file),
         "history": _file_content_token(resolved.history_file),
         # 账户相关分片的 actual、买入累计净值与入账账本共同构成官方金额依据；
@@ -599,6 +599,7 @@ def _serialize_official(result: Mapping) -> dict:
         "degraded_codes": list(result.get("degraded_codes") or ()),
         "degraded_reasons": dict(result.get("degraded_reasons") or {}),
         "mutual_gap_dates": list(result.get("mutual_gap_dates") or ()),
+        "mutual_gap_codes": list(result.get("mutual_gap_codes") or ()),
     }
 
 
@@ -757,6 +758,9 @@ def _preview_payload(
     missing_count = 0
     real_position_codes = set()
 
+    # 持仓预览先于历史取数。其后历史确认该只当日含息收益存疑时，不能再用旧预览补回。
+    gaps = official_result.get("mutual_gap_days_by_code") or {}
+
     def already_covered(code: str, target_day: date | None) -> bool:
         covered_through = covered_through_by_code.get(code)
         return bool(
@@ -777,7 +781,7 @@ def _preview_payload(
             # 该 code 的目标日已进入当前可见累计基点；partial 点未覆盖的 code 不会误删。
             duplicate_count += 1
             continue
-        if raw_value is None:
+        if raw_value is None or (target_day and target_day.isoformat() in gaps.get(code, ())):
             if not position.get("cleared_today"):
                 missing_count += 1
             continue
@@ -821,6 +825,9 @@ def _preview_payload(
             target_day = parse_ymd(contribution.get("nav_date"))
             if already_covered(code, target_day):
                 duplicate_count += 1
+                continue
+            if target_day and target_day.isoformat() in gaps.get(code, ()):
+                missing_count += 1
                 continue
             try:
                 value = Decimal(str(contribution.get("amount")))
@@ -1013,6 +1020,7 @@ def _project_returns_payloads(
                 "degraded_codes": all_degraded,
                 "degraded_reasons": degraded_reasons,
                 "mutual_gap_dates": serialized["mutual_gap_dates"],
+                "mutual_gap_codes": serialized["mutual_gap_codes"],
                 "nav_unavailable_codes": sorted(nav_degraded),
                 "earnings_degraded_codes": sorted(earnings_degraded),
             },

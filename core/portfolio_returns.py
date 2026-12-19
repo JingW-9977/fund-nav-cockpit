@@ -781,6 +781,7 @@ def build_portfolio_return_series(
             "points": [],
             "preview_covered_through_by_code": {},
             "mutual_gap_dates": [],
+            "mutual_gap_codes": [],
             "degraded_codes": [],
             "degraded_reasons": {},
         }
@@ -811,6 +812,7 @@ def build_portfolio_return_series(
             "points": [],
             "preview_covered_through_by_code": {},
             "mutual_gap_dates": [],
+            "mutual_gap_codes": [],
             "degraded_codes": sorted(degraded),
             "degraded_reasons": degraded,
         }
@@ -855,6 +857,7 @@ def build_portfolio_return_series(
     }]
 
     mutual_gap_dates: list[str] = []
+    mutual_gap_days_by_code: dict[str, list[str]] = {}
     cumulative_factor = ONE
     cumulative_pnl = ZERO
     chain_valid = True
@@ -913,7 +916,10 @@ def build_portfolio_return_series(
             if current_nav is None or previous_nav is None:
                 continue
             if current_nav.segment != previous_nav.segment:
-                degraded[state.code] = "mutual_return_unverified"
+                # 先前已发现的流水缺口可能使后续所有日期无法计算，保留这个原因。
+                # 含息缺口单独列出，允许同一只基金同时有两种问题。
+                degraded.setdefault(state.code, "mutual_return_unverified")
+                mutual_gap_days_by_code.setdefault(state.code, []).append(current_day.isoformat())
                 # 期初市值已进入完整分母。跨段不计该只贡献，也不按单位净值涨跌代替含息收益。
                 # 后段只计段内可核实的区间，缺口留在覆盖率和累计收益提示里。
                 mutual_gap = True
@@ -1037,6 +1043,9 @@ def build_portfolio_return_series(
         "period_start": baseline_day.isoformat(),
         "period_complete": requested_start is None or baseline_day <= requested_start,
         "mutual_gap_dates": mutual_gap_dates,
+        "mutual_gap_codes": sorted(mutual_gap_days_by_code),
+        # 仅用于按基金、净值日排除历史含息证据已经否定的旧估算，HTTP 不投影本字段。
+        "mutual_gap_days_by_code": mutual_gap_days_by_code,
         "official_as_of": official_as_of,
         "summary": {
             "period_return": official_period_return,

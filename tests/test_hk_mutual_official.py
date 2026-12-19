@@ -534,6 +534,64 @@ def test_unregistered_share_shows_official_change_without_estimate(store, feed, 
     assert info["nav_only"] is False and info["daily_ready"] is False
 
 
+@pytest.mark.parametrize("sale", [0, 4000, 10000])
+def test_latest_pending_dividend_with_old_snapshot_is_missing_in_rows_and_summaries(store, monkeypatch, sale):
+    from datetime import datetime
+    from core import disclosure_timing
+    from core.timeutil import BJT
+
+    day = "2026-07-22"
+    now = datetime(2026, 7, 22, 18, 30, tzinfo=BJT)
+    monkeypatch.setattr(fund_ops, "now_bjt", lambda: now)
+    monkeypatch.setattr(disclosure_timing, "mode", lambda: "auto")
+    monkeypatch.setattr(disclosure_timing, "read_profiles", lambda codes, d: {
+        code: {"lag": 0, "status": "identified", "sample_count": 12} for code in codes})
+    prices = {"2026-07-17": "1.00", "2026-07-20": "1.00", "2026-07-21": "1.00", day: "0.99"}
+    rows = hk_mutual.official_rows(prices, [(day, "0.01")], window({d: (v, v) for d, v in prices.items()}))
+    act = official_fetch.parse_official_records(rows, today=now.date(), mutual=True)[0]
+    assert act["rate_pending"] == "dividend" and act["rate"] is None
+    strategy = {"anchor": "hkHSI", "algo_id": "INDEX", "fx_hedged": True, "anchor_source": "manual"}
+    snapshot = {"date": "20260722", "est_nav": "1.012", "est_rate": 1.2, "daily_est_pnl": "120"}
+    cache = {CNY: {"actual": act, "strategy": strategy, "intraday_pnl_snapshot": snapshot}}
+    fund = {"code": CNY, "name": "示例人民币", "shares": 10000 - sale, "cost": 1, "total_cost": 10000 - sale,
+            "created": "2026-07-20", "cash_dividend": "0", "cash_dividend_date": "2026-07-21"}
+    if sale:
+        fund["pending_sells"] = [{"sell_date": day, "sell_shares": sale, "allocated_cost": sale}]
+    row = {"code": CNY, "name": fund["name"], "official_rate_unusable": True, "is_today_real": False,
+           "est_rate": 0, "est_source": "官方"}
+    monitor = {"results": [row], "_nav_log_view": {}}
+    page = api_service.portfolio_from_positions(fund_ops._build_positions_from_cache(cache, [fund], monitor))
+    pos, summary = page["positions"][0], page["summary"]
+    assert pos["booking_preview"]["reason"] == "official_pending"
+    assert pos["booking_preview"]["amount"] is summary["booking_preview"]["amount"] is None
+    assert pos["preview_daily_pnl"] is pos["estimated_daily_pnl"] is pos["official_daily_pnl"] is None
+    assert summary["preview_daily_pnl"] is summary["estimated_daily_pnl"] is None
+    assert summary["total_rate"] is None
+    assert pos["daily_ready"] is True and pos["official_pending"] == "dividend"
+    if sale < 10000:
+        assert pos["pnl_method"] == "unavailable" and pos["preview_kind"] == "missing"
+        assert summary["preview_missing_count"] == 1
+    if sale:
+        return
+
+    # 下一日有独立实时行情，按除息后已公布的 0.99 元估算，昨日待核不阻断今天；
+    # 入账日这边仍等昨日核实，持有收益也不将今日估算或公告分红计入。
+    monkeypatch.setattr(fund_ops, "now_bjt", lambda: datetime(2026, 7, 23, 14, 15, tzinfo=BJT))
+    monkeypatch.setattr(disclosure_timing, "read_profiles", lambda codes, d: {
+        CNY: {"lag": 1, "status": "identified", "sample_count": 12}})
+    live = {"code": CNY, "name": fund["name"], "is_today_real": True, "est_rate": 1, "est_source": "拟合"}
+    next_day = fund_ops._build_positions_from_cache(cache, [fund], {"results": [live], "_nav_log_view": {}})
+    position = next_day["positions"][0]
+    assert position["preview_nav_date"] == "2026-07-23"
+    assert position["preview_daily_pnl"] == next_day["preview_daily_pnl"] == 99
+    assert position["booking_preview"]["reason"] == "official_pending"
+    assert next_day["booking_preview"]["amount"] is next_day["total_rate"] is None
+    assert position["pnl_method"] == "unavailable"
+    live.pop("est_rate")
+    incomplete = fund_ops._build_positions_from_cache(cache, [fund], {"results": [live], "_nav_log_view": {}})
+    assert incomplete["preview_daily_pnl"] is None
+
+
 def test_daily_total_includes_ready_share_and_explains_excluded_one(store, feed, overrides, monkeypatch):
     from datetime import datetime
     from core.timeutil import BJT
