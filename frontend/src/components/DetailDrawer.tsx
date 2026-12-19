@@ -157,7 +157,7 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
 
         )}
         {/* 刷新失败仅替换展示区，保留编辑草稿、已提交请求的回执及提示。 */}
-        <DrawerActions unavailable={holdingUnavailable} onRetry={onRetry} costReview={costReview} code={fund.code} name={fund.name} position={position ?? null} pendingNote={pendingDeleteNote ?? null} currentAnchor={fund.anchor_code ?? ''} onChanged={handleChanged} onDeleted={onDeleted} groups={groups} officialNav={officialNavOf(fund)} />
+        <DrawerActions unavailable={holdingUnavailable} onRetry={onRetry} costReview={costReview} code={fund.code} name={fund.name} position={position ?? null} pendingNote={pendingDeleteNote ?? null} currentAnchor={fund.anchor_code ?? ''} mutualProfile={fund.mutual_profile} onChanged={handleChanged} onDeleted={onDeleted} groups={groups} officialNav={officialNavOf(fund)} />
 
         {!holdingUnavailable ? (
         <div className="drawer-scroll">

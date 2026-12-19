@@ -424,7 +424,10 @@ export default function SetPositionModal({ code, name, position: livePosition, c
     }
     if (receiptOnly && current) {
       if (!official?.date || dividend === null) return { error: '核对收款需要实收合计和官方净值日' }
-      return { target: { shares: current.shares, totalCost: current.totalCost, dividend, dividendAsOf: official.date } }
+      if (dividendSame && current.storedAsOf !== official.date && !renewed) {
+        return { error: '实收合计未变，核对渠道记录后勾选确认，才会更新核对日' }
+      }
+      return { target: { shares: current.shares, totalCost: current.totalCost, dividend, dividendAsOf } }
     }
     if (current && kept && sameEntry(unitText, current.unitText, true)) {
       // 成本价没动(含只改写法):按原始单位成本(摊薄成本 ÷ 份额,不取 4 位)换算;份额也没动就是原值。
@@ -719,10 +722,13 @@ export default function SetPositionModal({ code, name, position: livePosition, c
             只核对分红，保持份额、原始投入和建仓日不变
           </label> : null}
           <label className="form-label" htmlFor={`${uid}-dividend`}>已收现金分红(元)</label>
-          <input id={`${uid}-dividend`} className="input" value={dividendText} onChange={(e) => setDividendInput(e.target.value)} placeholder={mutual ? "没有填 0，待核对留空" : "没有可留空"} inputMode="decimal" />
+          <input id={`${uid}-dividend`} className="input" value={dividendText} onChange={(e) => { setDividendInput(e.target.value); setConfirmedDay('') }} placeholder={mutual ? "没有填 0，待核对留空" : "没有可留空"} inputMode="decimal" />
           {mutual ? <>
             <div className="form-note">填写截至{official?.date ?? '官方净值日'}的实收现金分红合计，确认没有分红时填 0。连续核实无分红时会自动续算。已除息未到账时等到账后再核对，金额按税后实际收到的合计填写。{!receiptOnly && '成本价填渠道摊薄成本价。'}</div>
-            {!receiptOnly && official?.date && current?.dividend != null && current.storedAsOf !== official.date &&
+            {position?.mutual_cash?.status === 'receipt_pending' && <div role="alert" className="form-note">
+              {position.mutual_cash.last_ex_date} 已除息，实收待核对。尚未到账时保留原核对日，到账后再核对合计。
+            </div>}
+            {official?.date && current?.dividend != null && current.storedAsOf !== official.date &&
               sameEntry(dividendText, current.dividendText) ? (
                 <label className="form-label form-label-check">
                   <input type="checkbox" checked={confirmedDay === official.date}

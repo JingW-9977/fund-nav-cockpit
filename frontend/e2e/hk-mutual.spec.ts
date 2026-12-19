@@ -225,6 +225,55 @@ test('互认份额官方涨跌幅缺失时写明原因：分红待核、证据�
   await expect(drawer.getByText(/香港互认基金 · 分红待核：两处官方来源在分红上对不上/)).toBeVisible()
 })
 
+test('互认卖出缺净值按回单更正，不重复扣份额', async ({ page }, info) => {
+  const code = '968998'
+  const name = '示例互认分派'
+  const correctionId = 'b'.repeat(64)
+  const sent: unknown[] = []
+  await mockApi(page)
+  const row = fund(code, name, {
+    region: 'MRF', market_group: '海外', daily_ready: true, nav_only: false,
+    actual: { date: '2026-07-03', nav: 1.23, rate: 1, ljjz: null, official_source: 'hk_mutual' },
+  })
+  const holding = position(code, name, { shares: 60, total_cost: 60, failed_pending_count: 1 })
+  await page.route('**/api/dashboard*', route => route.fulfill({ json: {
+    ...dashboardPayload,
+    valuation: { ...dashboardPayload.valuation, funds: [row] },
+    watchlist: { funds: [{ code, name, has_position: true, market_group: '海外', tags: [] }] },
+    portfolio: { ...dashboardPayload.portfolio, positions: [holding] },
+  } }))
+  await page.route('**/api/funds/*/history', route => route.fulfill({ json: {
+    code, name, history: [sent.length
+      ? { date: '2026-07-03', type: 'sell', shares: '40', nav: '1.23', mutual_original_date: '2026-07-02' }
+      : { date: '2026-07-02', type: 'sell', shares: '40', pending: true, stage: 'failed',
+          stage_label: '成交日缺少官方净值', correction_id: correctionId }],
+  } }))
+  await page.route('**/api/funds/*/mutual-pending/correct', route => {
+    sent.push(route.request().postDataJSON())
+    return route.fulfill({ json: { ok: true, message: '已按回单核对成交日' } })
+  })
+  await page.goto('/')
+  if (info.project.name === 'mobile-chrome') {
+    await page.locator('.mrow').filter({ hasText: name }).click()
+  } else {
+    await page.getByRole('button', { name: '示例互认分派 详情' }).click()
+  }
+  const drawer = page.getByRole('dialog', { name: '基金估值详情' })
+  await drawer.locator('summary').filter({ hasText: '交易记录' }).click()
+  await drawer.getByRole('button', { name: '核对成交日' }).click()
+  const dialog = page.getByRole('dialog', { name: '核对实际成交日' })
+  await expect(dialog.getByText(/不会重复扣减/)).toBeVisible()
+  const submit = dialog.getByRole('button', { name: '按回单恢复结算' })
+  await dialog.getByLabel('回单成交日').fill('2026-07-03')
+  await expect(submit).toBeDisabled()
+  await dialog.getByLabel('实际赎回费率（小数）').fill('0')
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+  await submit.click()
+  await expect(dialog).toBeHidden()
+  await expect(drawer.getByText(/回单更正/)).toBeVisible()
+  expect(sent).toEqual([{ correction_id: correctionId, date: '2026-07-03', redeem_fee_rate: '0' }])
+})
+
 test('互认目录可继续加载并选择下一页份额', async ({ page }) => {
   await mockApi(page)
   await page.route('**/api/fund-search*', (route) => {

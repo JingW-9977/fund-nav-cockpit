@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { ApiError, api } from '../../api/client'
-import { dirClass, fmtDate, fmtNav, fmtNum, fmtSignedNum, feePercent, isMutualFund, toNum } from '../../format'
+import { dirClass, fmtDate, fmtNav, fmtNum, fmtSignedNum, feePercent, feeRateConversion, isMutualFund, toNum } from '../../format'
 import { maskMoney, useMask } from '../MaskContext'
 import { useAuth } from '../AuthContext'
 import { useConfirmDialog } from '../useConfirmDialog'
+import Modal from '../Modal'
+import { bjtToday } from '../tradeCutoff'
 
 /** v1.6.37:本基金交易流水(buy / sell / ⏳ 待结算赎回)。
  *  后端 /api/funds/{code}/history 已 sort(date desc)+ 把 pending_sells 注入条目
@@ -53,6 +55,8 @@ interface HistoryItem {
   expected_trade_date?: string | null
   stage?: 'waiting_nav' | 'retrying' | 'failed'
   retry_id?: string
+  correction_id?: string
+  mutual_original_date?: string
   stage_label?: string
   next_action?: string
   /** v1.14.3:原定成交日。有值 = 那天这只基金没有净值，结算顺延到 date(其后最早的净值日)。 */
@@ -81,6 +85,8 @@ export default function HistoryList({
   const mutual = isMutualFund(code)
   const canWrite = useAuth().canWrite
   const { confirm, dialog } = useConfirmDialog()
+  const uid = useId()
+  const [correction, setCorrection] = useState<{ id: string; date: string; fee: string } | null>(null)
   const [dcaBusy, setDcaBusy] = useState<string | null>(null)
   const [dcaNote, setDcaNote] = useState<{ text: string; masked?: string } | null>(null)
   const [page, setPage] = useState(0)
@@ -201,10 +207,66 @@ export default function HistoryList({
   const pendingRead = loading || error !== null
   // refreshVersion 触发的重拉失败:旧表保留,顶部带 stale 提示 + 重试入口(对齐 FundErrorHistory)
   const showStaleError = error !== null
+  const target = correction && mutual && canWrite && data?.code === code
+    ? history.find(h => h.pending && h.stage === 'failed' && h.correction_id === correction.id)
+    : undefined
+  const canCorrect = target && correction && !pendingRead && !dcaBusy
+    && correction.date && correction.date <= bjtToday()
+    && (target.type !== 'sell' || (correction.fee.trim() && Number(correction.fee) >= 0 && Number(correction.fee) <= 1))
+
+  const submitCorrection = async () => {
+    if (!canCorrect || !correction || !target) return
+    setDcaBusy(correction.id)
+    setDcaNote(null)
+    try {
+      const result = await api.post<{ message: string }>(`/api/funds/${code}/mutual-pending/correct`, {
+        correction_id: correction.id, date: correction.date,
+        ...(target.type === 'sell' ? { redeem_fee_rate: correction.fee } : {}),
+      })
+      setDcaNote({ text: result.message })
+      onChanged?.()
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 401)) {
+        setDcaNote({ text: e instanceof ApiError && [400, 409].includes(e.status)
+          ? e.message : '核对结果未确认，查看最新交易记录后再操作' })
+      }
+    } finally {
+      setCorrection(null)
+      setDcaBusy(null)
+      setLoading(true)
+      retry()
+    }
+  }
 
   return (
     <>
       {dialog}
+      {target && correction && active && (
+        <Modal title="核对实际成交日" busy={!!dcaBusy} onClose={() => setCorrection(null)}
+          onSubmit={() => void submitCorrection()} footer={<>
+            <button type="button" className="btn" disabled={!!dcaBusy} onClick={() => setCorrection(null)}>取消</button>
+            <button type="submit" className="btn btn-primary" disabled={!canCorrect}>按回单恢复结算</button>
+          </>}>
+          <p className="form-note">{data?.name}（{code}）原定 {target.date}
+            {target.type === 'sell' ? ` 卖出 ${mm(fmtNum(target.shares, 2))} 份，份额已扣，不会重复扣减。`
+              : ` 买入 ¥${mm(fmtNum(target.amount, 2))}，按原扣款金额和费率核对。`}
+            只记录渠道已成交的交易，按填写日期的官方净值结算。原日补发净值后也能填写原日。
+          </p>
+          <div className="form-row">
+            <label className="form-label" htmlFor={`${uid}-day`}>回单成交日</label>
+            <input className="input" id={`${uid}-day`} type="date" required max={bjtToday()} value={correction.date}
+              onChange={e => setCorrection({ ...correction, date: e.target.value })} />
+          </div>
+          {target.type === 'sell' && (
+            <div className="form-row">
+              <label className="form-label" htmlFor={`${uid}-rate`}>实际赎回费率（小数）</label>
+              <input className="input" id={`${uid}-rate`} type="number" required inputMode="decimal" min="0" max="1"
+                step="any" value={correction.fee} onChange={e => setCorrection({ ...correction, fee: e.target.value })} />
+              <div className="form-hint" aria-live="polite">{feeRateConversion(correction.fee, '0.005')}，免手续费填 0</div>
+            </div>
+          )}
+        </Modal>
+      )}
       {statusNote}
       {showStaleError ? (
         <p className="drawer-empty">
@@ -229,6 +291,7 @@ export default function HistoryList({
               const pnlNum = toNum(h.pnl)
               const showPnl = h.type === 'sell' && !h.pending && pnlNum !== null
               const applied = h.pending ? '' : appliedDateText(h.applied_date)
+              const original = mutual && typeof h.mutual_original_date === 'string' ? h.mutual_original_date : null
               // key 用 date+type+shares+i:同一天多笔(DCA 自动补录场景)date+type 会撞,
               // shares 进一步降碰撞概率;index 做最终兜底防止后端字段同值
               return (
@@ -238,6 +301,12 @@ export default function HistoryList({
                       <div className="pending-date">
                         <span>{h.order_date_inferred ? '记录' : '下单'} {fmtDate(h.order_date ?? h.date) || '—'}</span>
                         <span>预计成交 {fmtDate(h.expected_trade_date ?? h.date) || '—'}</span>
+                        {original && original !== h.date && <span>原定 {fmtDate(original)}</span>}
+                      </div>
+                    ) : original && original !== h.date ? (
+                      <div className="pending-date">
+                        <span>{fmtDate(h.date) || '—'}</span>
+                        <span>回单更正，原定 {fmtDate(original)}</span>
                       </div>
                     ) : applied ? (
                       <div className="pending-date" title="原定成交日当天这只基金没有净值，按其后最早的净值日成交">
@@ -267,6 +336,12 @@ export default function HistoryList({
                     {h.type === 'sell' && h.cost_review_pending ? (
                       <div className="dca-check"><span className="tag tag-pending">卖出收益待核对</span></div>
                     ) : null}
+                    {canWrite && mutual && h.pending && h.stage === 'failed' && h.correction_id && (
+                      <button type="button" className="acc-chip" disabled={pendingRead || dcaBusy !== null || data?.code !== code}
+                        onClick={() => h.correction_id && setCorrection({ id: h.correction_id, date: '', fee: '' })}>
+                        核对成交日
+                      </button>
+                    )}
                     {canWrite && h.pending && h.type === 'buy' && h.stage === 'failed' && h.retry_id && !h.dca_status ? (
                       <button type="button" className="acc-chip" disabled={pendingRead || dcaBusy !== null || data?.code !== code}
                         onClick={() => void retryBuy(h)}>重试结算</button>
@@ -279,9 +354,9 @@ export default function HistoryList({
                         {h.dca_status === 'unchecked' && canWrite && !h.mutual_legacy ? (
                           <>
                             <button type="button" className="acc-chip" disabled={dcaBusy !== null || pendingRead}
-                              onClick={() => void dcaAction(h.date, 'check', !!h.pending)}>核对无误</button>
+                              onClick={() => void dcaAction(original ?? h.date, 'check', !!h.pending)}>核对无误</button>
                             <button type="button" className="acc-chip" disabled={dcaBusy !== null || pendingRead}
-                              onClick={() => void dcaAction(h.date, 'void', !!h.pending)}>撤销这笔</button>
+                              onClick={() => void dcaAction(original ?? h.date, 'void', !!h.pending)}>撤销这笔</button>
                           </>
                         ) : null}
                       </div>

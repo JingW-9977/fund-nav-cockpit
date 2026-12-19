@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { ApiError, api } from '../../api/client'
+import type { MutualProfile } from '../../api/types'
 import { isMutualFund } from '../../format'
 import { useAuth } from '../AuthContext'
 import MutualBenchmarkControl from './MutualBenchmarkControl'
@@ -11,9 +12,10 @@ import MutualBenchmarkControl from './MutualBenchmarkControl'
  *  ★ v1.9.24:这里改出来的新锚若没登记进 `core/engine/monitor.py::_ANCHOR_DESC`,
  *  详情页「跟踪锚」会兜底显示 f"{qt_code} 拟合" —— 换锚后记得补那张表(历史漏了三轮,
  *  2026-07-27 扫出 10 个锚缺文案、影响 5 只持仓)。 */
-export default function AnchorEditControl({ code, currentAnchor, onChanged, onSavingChange }: {
+export default function AnchorEditControl({ code, currentAnchor, mutualProfile, onChanged, onSavingChange }: {
   code: string
   currentAnchor: string
+  mutualProfile?: MutualProfile
   onChanged?: () => void
   /** 外层弹窗同步在途状态，避免提交期间被关闭。 */
   onSavingChange?: (saving: boolean) => void
@@ -28,6 +30,16 @@ export default function AnchorEditControl({ code, currentAnchor, onChanged, onSa
   // 名称写明的由后端按目录判断；没写明时管理员在这里说明，否则后端拒绝登记。
   const mutual = isMutualFund(code)
   const [family, setFamily] = useState('')
+  const [familyEdited, setFamilyEdited] = useState(false)
+  const openEditor = () => {
+    const active = mutual && mutualProfile?.anchor === currentAnchor ? mutualProfile : undefined
+    setDraft(currentAnchor)
+    setFamily(active?.family ?? '')
+    setFamilyEdited(false)
+    setHedge(active?.fx_hedged == null ? '' : active.fx_hedged ? 'hedged' : 'unhedged')
+    setConfirmAnchor(null)
+    setEditing(true)
+  }
   const [hedge, setHedge] = useState<'' | 'hedged' | 'unhedged'>('')
   // 只有已确认的管理员身份可见；身份缺失不沿用旧的管理员兼容。
   const { isAdmin } = useAuth()
@@ -45,7 +57,7 @@ export default function AnchorEditControl({ code, currentAnchor, onChanged, onSa
       await api.put(`/api/funds/${code}`, {
         anchor,
         ...mutual && anchor && !currencyNeutral && hedge ? { anchor_fx_hedge: hedge } : {},
-        ...mutual && anchor && family ? { anchor_family: family } : {},
+        ...mutual && anchor && familyEdited ? { anchor_family: family || null } : {},
       })
       setEditing(false)
       setConfirmAnchor(null)
@@ -65,7 +77,7 @@ export default function AnchorEditControl({ code, currentAnchor, onChanged, onSa
   }
   if (!editing) {
     return (<>
-      <button type="button" className="anchor-edit-btn" onClick={() => { setDraft(currentAnchor); setFamily(''); setHedge(''); setConfirmAnchor(null); setEditing(true) }}>
+      <button type="button" className="anchor-edit-btn" onClick={openEditor}>
         改锚
       </button>
       {mutual && <button type="button" className="anchor-edit-btn" onClick={() => setBenchmark(true)}>核对业绩基准</button>}
@@ -75,7 +87,7 @@ export default function AnchorEditControl({ code, currentAnchor, onChanged, onSa
     <span className="anchor-edit">
       {mutual && <select className="input" aria-label="估值方法" disabled={saving || confirmAnchor !== null}
         value={mean ? 'mean' : 'index'}
-        onChange={(e) => { setDraft(e.target.value === 'mean' ? 'mutual_mean' : ''); setHedge(''); setFamily('') }}>
+        onChange={(e) => { setDraft(e.target.value === 'mean' ? 'mutual_mean' : ''); setHedge(''); setFamily(''); setFamilyEdited(true) }}>
         <option value="index">登记参照指数</option>
         <option value="mean">近五期均值（债券等）</option>
       </select>}
@@ -84,7 +96,7 @@ export default function AnchorEditControl({ code, currentAnchor, onChanged, onSa
         onChange={(e) => setDraft(e.target.value)} placeholder={mutual ? '如 usNDX、hkHSI 或 sh000300' : '如 sh000300'} aria-label="手动锚代码"
       />}
       {mutual && <select className="input" aria-label="核实的候选类别" disabled={saving || confirmAnchor !== null}
-        value={family} onChange={(e) => setFamily(e.target.value)}>
+        value={family} onChange={(e) => { setFamily(e.target.value); setFamilyEdited(true) }}>
         <option value="">候选类别待核（只记录，不晋升）</option>
         {mean ? <option value="fixed_income">固收型</option> : <>
           <option value="tracking">跟踪型</option>

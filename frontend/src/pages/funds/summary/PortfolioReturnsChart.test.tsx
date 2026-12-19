@@ -1032,6 +1032,7 @@ describe('PortfolioReturnsChart', () => {
       const next = payload(scope)
       next.quality.degraded_codes = ['968998']
       next.quality.degraded_reasons = { '968998': 'mutual_return_unverified' }
+      next.quality.mutual_gap_dates = ['2026-08-27']
       next.range.period_complete = false
       return next
     })
@@ -1040,7 +1041,10 @@ describe('PortfolioReturnsChart', () => {
     await waitFor(() => expect(within(overview).getByText('+2.31%')).toBeTruthy())
     const chart = openDetails()
     fireEvent.click(within(chart).getByRole('button', { name: /数据说明/ }))
-    expect(within(chart).getByText(/累计收益会在缺口处中断/)).toBeTruthy()
+    expect(within(overview).getByText(/累计只计已核实部分/)).toBeTruthy()
+    expect(within(chart).getByText(/2026-08-27 覆盖 90.00%/)).toBeTruthy()
+    expect(within(chart).getByText(/后续已核实的收益继续计入/)).toBeTruthy()
+    expect(within(chart).getByText(/所选起点早于当前可用官方历史/)).toBeTruthy()
     expect(within(chart).queryByText(/交易流水或公司行动需要推断/)).toBeNull()
   })
 

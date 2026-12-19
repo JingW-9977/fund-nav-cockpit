@@ -22,6 +22,11 @@ describe('sellFeeClause', () => {
       .toBe(' · 赎回费率 0.876%（依据：本基金费率表·先进先出）')
   })
 
+  it('互认按渠道阶梯加权，不显示境内基金费率表', () => {
+    expect(sellFeeClause({ fee_rate: '0.005', fee_basis: 'channel_schedule_fifo' }))
+      .toBe(' · 赎回费率 0.5%（依据：渠道阶梯费率·先进先出）')
+  })
+
   it('非精确依据：附上后端说明', () => {
     expect(sellFeeClause({
       fee_rate: '0.0025', fee_basis: 'generic_first_buy',

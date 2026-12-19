@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, api } from '../../api/client'
-import type { CostReview, Position } from '../../api/types'
+import type { CostReview, MutualProfile, Position } from '../../api/types'
 import PositionBasis from '../PositionBasis'
 import { useAuth } from '../AuthContext'
 import BuyModal from '../BuyModal'
@@ -29,12 +29,13 @@ interface Props {
   groups?: string[]
   /** 管理员在更多操作中维护的当前系统级跟踪基准。 */
   currentAnchor?: string
+  mutualProfile?: MutualProfile
   /** 页面数据里的最新官方单位净值:持仓表单按持有金额折算份额直接用。 */
   officialNav?: { nav: string; date: string } | null
 }
 
 /** 基金详情底部记账操作与弹窗；系统级基准维护仅向已确认的管理员开放。 */
-export default function DrawerActions({ code, name, position, unavailable, onRetry, costReview, pendingNote = null, onChanged, onDeleted, groups, currentAnchor = '', officialNav }: Props) {
+export default function DrawerActions({ code, name, position, unavailable, onRetry, costReview, pendingNote = null, onChanged, onDeleted, groups, currentAnchor = '', mutualProfile, officialNav }: Props) {
   // v1.9.4 #3:read_only 隐藏全部写操作(后端 web/auth.py 一律 403,入口留着是死路)
   const { canWrite, ready, isAdmin } = useAuth()
   const [action, setAction] = useState<'buy' | 'sell' | 'adjust' | 'delete' | 'edit' | 'anchor' | null>(null)
@@ -163,7 +164,7 @@ export default function DrawerActions({ code, name, position, unavailable, onRet
       {action === 'anchor' && isAdmin ? (
         <Modal title="维护跟踪基准" onClose={() => setAction(null)} busy={anchorSaving}>
           <p>{name}（{code}） · 当前基准 {currentAnchor || '未设置'}</p>
-          <AnchorEditControl code={code} currentAnchor={currentAnchor} onChanged={() => handleDone('✓ 已更新系统级跟踪基准')} onSavingChange={setAnchorSaving} />
+          <AnchorEditControl code={code} currentAnchor={currentAnchor} mutualProfile={mutualProfile} onChanged={() => handleDone('✓ 已更新系统级跟踪基准')} onSavingChange={setAnchorSaving} />
         </Modal>
       ) : null}
       {action === 'delete' ? (

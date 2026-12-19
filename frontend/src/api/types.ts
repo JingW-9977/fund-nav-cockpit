@@ -887,6 +887,7 @@ export interface PortfolioReturnsPayload {
     precision: PortfolioReturnPrecision
     degraded_codes: string[]
     degraded_reasons: Record<string, string>
+    mutual_gap_dates?: string[]
     nav_unavailable_codes: string[]
     earnings_degraded_codes: string[]
   }

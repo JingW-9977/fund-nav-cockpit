@@ -400,6 +400,50 @@ describe('HistoryList', () => {
 })
 
 
+it.each(['buy', 'sell'])('互认缺日 %s 按回单恢复原单，卖出需重新确认实际赎回费率', async type => {
+  const correction_id = 'e'.repeat(64)
+  const entry = {
+    date: '2026-07-02', type, stage: 'failed', stage_label: '成交日缺少官方净值', pending: true,
+    amount: '125.00', shares: '40', fee_rate: '0.01', correction_id,
+  }
+  apiGet.mockResolvedValueOnce({ code: '968998', name: '示例', history: [entry] })
+    .mockResolvedValue({ code: '968998', name: '示例', history: [
+      { type, date: '2026-07-03', mutual_original_date: '2026-07-02', shares: '40', nav: '1.25' },
+    ] })
+  apiPost.mockResolvedValue({ message: '已按回单核对成交日' })
+  const changed = vi.fn()
+  render(<HistoryList code="968998" onChanged={changed} />)
+  fireEvent.click(await screen.findByRole('button', { name: '核对成交日' }))
+  expect(screen.queryByText('重试结算')).toBeNull()
+  const submit = screen.getByRole('button', { name: '按回单恢复结算' }) as HTMLButtonElement
+  expect(submit.disabled).toBe(true)
+  fireEvent.change(screen.getByLabelText('回单成交日'), { target: { value: '2026-07-03' } })
+  if (type === 'sell') {
+    expect(submit.disabled).toBe(true)
+    fireEvent.change(screen.getByLabelText('实际赎回费率（小数）'), { target: { value: '0' } })
+  } else expect(screen.queryByLabelText('实际赎回费率（小数）')).toBeNull()
+  expect(submit.disabled).toBe(false)
+  fireEvent.click(submit)
+  await screen.findByText('已按回单核对成交日')
+  expect(apiPost).toHaveBeenCalledWith('/api/funds/968998/mutual-pending/correct', {
+    correction_id, date: '2026-07-03', ...(type === 'sell' ? { redeem_fee_rate: '0' } : {}),
+  })
+  expect(changed).toHaveBeenCalledTimes(1)
+  await screen.findByText(/回单更正/)
+})
+
+it('两笔定投同日成交时，按原排期定位更正过的那一笔', async () => {
+  const row = { date: '2026-07-03', type: 'buy', pending: true, amount: '125.00', dca_status: 'unchecked' }
+  apiGet.mockResolvedValueOnce({ code: '968998', name: '示例', history: [
+    { ...row, mutual_original_date: '2026-07-02' }, row,
+  ] }).mockResolvedValue({ code: '968998', name: '示例', history: [] })
+  apiPost.mockResolvedValue({ message: '核对完成' })
+  render(<HistoryList code="968998" />)
+  fireEvent.click((await screen.findAllByRole('button', { name: '核对无误' }))[0])
+  await screen.findByText('核对完成')
+  expect(apiPost).toHaveBeenCalledWith('/api/funds/968998/dca-records/check', { date: '2026-07-02' })
+})
+
 it('仅手工失败申购有重试入口，确认后只交回原记录标识并刷新', async () => {
   const entry = { date: '2024-03-12', type: 'buy', stage: 'failed', pending: true, amount: '125.00' }
   apiGet.mockResolvedValueOnce({ code: '990885', name: '示例', history: [
