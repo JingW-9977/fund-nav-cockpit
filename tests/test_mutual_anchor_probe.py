@@ -213,3 +213,20 @@ def test_available_dividend_table_runs_normally(offline_main, capsys, tmp_path):
     assert probe.main(["968998", "--candidates", "usNDX", "--data-dir", str(tmp_path)]) == 0
     text = capsys.readouterr().out
     assert "净值日与运行时日历：对得上" in text and "当天那一场更小" in text and "只能初筛" not in text
+
+
+def test_unreachable_fx_source_skips_only_the_fx_variant(offline_main, monkeypatch, capsys, tmp_path):
+    offline_main["events"] = []
+
+    def refused(session, secid, start, end):
+        raise ConnectionError("remote closed")
+
+    monkeypatch.setattr(probe, "_fetch_fx", refused)
+    out = tmp_path / "report.json"
+    assert probe.main(["968998", "--candidates", "usNDX", "--json", str(out)]) == 0
+    captured = capsys.readouterr()
+    # 汇率取不到：只有不叠汇率的候选出数，结果里写明，不拿空表当成「汇率没变」。
+    assert "取不到 USDCNH 汇率" in captured.err and "不代表它们不合适" in captured.out
+    import json
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert set(report["candidates"]) == {"usNDX:no_fx"} and report["unavailable"] == ["USDCNH 汇率（ConnectionError）"]

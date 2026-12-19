@@ -350,6 +350,8 @@ def print_report(report) -> None:
           f"共同净值日 {report['common_days']} 个")
     if not report["dividend_table_available"]:
         print("  ★ 分红表取不到：除息日的官方涨幅没有加回分红，下面的读数只能初筛，不能作登记依据")
+    if report.get("unavailable"):
+        print(f"  ★ 取不到：{'；'.join(report['unavailable'])}。相关候选没有读数，不代表它们不合适")
     evidence = report["nav_day_evidence"]
     verdict = {True: "对得上", False: "对不上", None: "日历没有覆盖，无法判断"}[evidence["consistent"]]
     print(f"  净值日与运行时日历：{verdict}（核对 {evidence['checked']} 天，日历未覆盖的工作日 "
@@ -415,12 +417,24 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return 3
     start, end = min(prices), date.today().isoformat()
-    closes = {anchor: _fetch_kline(FETCHER.session, KLINE_SYMBOL.get(anchor, anchor), start, end) for anchor in anchors}
-    pairs = {pair for anchor in anchors if (pair := _ANCHOR_CURRENCY.get(anchor))}
-    fx = {pair: _fetch_fx(FETCHER.session, FX_SECID[pair], start, end) for pair in pairs if pair in FX_SECID}
+    # 行情或汇率取不到（接口限流、断连）时不重试、不拿空表顶替：这个候选不出数，并在结果里写明。
+    closes, fx, unavailable = {}, {}, []
+    for anchor in anchors:
+        try:
+            closes[anchor] = _fetch_kline(FETCHER.session, KLINE_SYMBOL.get(anchor, anchor), start, end)
+        except Exception as exc:  # noqa: BLE001 — 单个候选取数失败不连累其它候选
+            unavailable.append(f"{anchor} 行情（{type(exc).__name__}）")
+    for pair in sorted({pair for anchor in closes if (pair := _ANCHOR_CURRENCY.get(anchor)) in FX_SECID}):
+        try:
+            fx[pair] = _fetch_fx(FETCHER.session, FX_SECID[pair], start, end)
+        except Exception as exc:  # noqa: BLE001
+            unavailable.append(f"{pair} 汇率（{type(exc).__name__}）")
+    for item in unavailable:
+        print(f"取不到 {item}：相关候选不出数", file=sys.stderr)
     report = evaluate(prices, [(item[1], item[3]) for item in events or ()], closes, fx, since=args.since)
     report.update(code=args.code, share_class=hk_mutual.profile(row), since=args.since,
-                  dividend_events=len(events or ()), dividend_table_available=events is not None)
+                  dividend_events=len(events or ()), dividend_table_available=events is not None,
+                  unavailable=unavailable)
     if args.json:
         Path(args.json).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print_report(report)

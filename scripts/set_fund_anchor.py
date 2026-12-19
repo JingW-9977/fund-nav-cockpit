@@ -1,4 +1,7 @@
-"""根据显式 JSON 计划核对基金锚。缺省预演，执行前校验旧值、行情和账户范围。"""
+"""根据显式 JSON 计划核对基金锚。缺省预演，执行前校验旧值、行情和账户范围。
+
+香港互认份额（968 开头）不走本脚本：参照指数的登记、改对冲方式和撤销都在页面的参照指数入口完成。
+"""
 import argparse
 from contextlib import ExitStack
 from datetime import datetime
@@ -13,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from core import anchor_overrides, config, quant_cache_store  # noqa: E402
+from core import anchor_overrides, config, mutual_identity, quant_cache_store  # noqa: E402
 import core.engine.anchor_resolver as anchor_resolver  # noqa: E402
 from core.data import FETCHER  # noqa: E402
 from core.config import is_valid_anchor  # noqa: E402
@@ -421,6 +424,12 @@ def load_plan_file(path):
             raise PlanFileError(f"{where}.code 须为六位数字串")
         if code in plan:
             raise PlanFileError(f"{where}.code {code} 重复")
+        if mutual_identity.is_mutual(code):
+            # 互认份额的登记要同时写明对冲方式，撤销靠专门的恢复标记，旧策略为空也过不了下面「旧值必须一致」
+            # 的守门。这些都只在页面的参照指数入口里有完整的核对和确认，这里明说不支持，不让它落到
+            # 「旧 strategy 偏离」那条看不出原因的拒绝上。
+            raise PlanFileError(f"{code} 是香港互认份额：登记要写明对冲方式、撤销另有标记，本脚本不支持，"
+                                "请在页面的参照指数入口登记或撤销")
         target = entry["target"]
         if not _valid_anchor(target):
             raise PlanFileError(f"{code} 目标锚非法：{target!r}")
