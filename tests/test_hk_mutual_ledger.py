@@ -202,6 +202,44 @@ def test_revised_history_without_verification_leaves_gap_then_restores():
     assert restored["nav_date"] == d2 and restored["catchup"] is True and ledger.total() == D("0")
 
 
+def test_late_revision_at_window_edge_keeps_booking_instead_of_losing_the_day():
+    days = nav_days(26)
+    navs = [format(D("1.0000") + D("0.01") * i, "f") for i in range(26)]
+    ledger = Ledger()
+    for upto in range(2, 24):
+        ledger.see(record(window(days, navs, {}, upto), asof=upto), days[upto])
+    assert ledger.total() == D("2100")
+    # 披露近一个月后上游才改了第 6 个净值日的单价（1.05 → 1.0505），这一天此时是窗口里第二早的：
+    # 改了净值的日子取数层没法沿用落盘结论，只能给「边界」，而且再也核实不出来。
+    late = list(navs)
+    late[5] = "1.0505"
+    rows = window(days, late, {days[5]: "boundary"}, 24)
+    assert [row[0] for row in rows[:2]] == [days[4], days[5]]
+    added = ledger.see(record(rows, asof=24), days[24])
+    # 不冲销：账上这一天仍是 +100 元（实际 +105），第 7 天按新前值更正成 +95 元，两天合计不变。
+    assert [item["nav_date"] for item in added if "revision_of" in item] == [days[6]]
+    assert ledger.day_total(days[5]) == D("100") and ledger.day_total(days[6]) == D("95")
+    # 再过一个净值日它成了窗口里最早的一天、随后滚出窗口：这一天的收益还在，不是永远少一整天。
+    for upto in (25,):
+        added = ledger.see(record(window(days, late, {}, upto), asof=upto), days[upto])
+        assert not any("revision_of" in item for item in added)
+    assert ledger.day_total(days[5]) == D("100") and ledger.total() == D("2295")
+
+
+def test_unverified_revision_inside_window_is_still_reversed():
+    days = nav_days(8)
+    navs = [format(D("1.0000") + D("0.01") * i, "f") for i in range(8)]
+    ledger = Ledger()
+    for upto in range(2, 7):
+        ledger.see(record(window(days, navs, {}, upto), asof=upto), days[upto])
+    late = list(navs)
+    late[4] = "1.0405"
+    # 窗口里面的日子还有机会重新核实：照旧先冲销，核实后再按新事实入账。
+    added = ledger.see(record(window(days, late, {days[4]: "coverage"}, 7), asof=7), days[7])
+    undone = [item for item in added if item.get("revision_of") == days[4]]
+    assert len(undone) == 1 and "nav" not in undone[0] and ledger.day_total(days[4]) == D("0")
+
+
 # ── 已核实的分红按金额加回：补记、小额都不漏 ─────────────────────────────────
 
 def test_catchup_day_keeps_verified_dividend():

@@ -224,6 +224,44 @@ def test_doubtful_day_invalidates_saved_evidence():
     assert days[6] not in after and days[9] in after
 
 
+def test_overturned_evidence_is_not_revived_when_dividend_table_expires():
+    days = workdays(10)
+    prices, secondary = flat(days)
+    for day in days[5:]:                       # 单价 1.0000 → 0.9900，两处来源当时都还没有这笔分红
+        prices[day] = "0.9900"
+        secondary[day] = (D("0.9900"), D("1.0400"))
+    known = hk_mutual.evidence_after({}, prices, [], secondary)
+    assert known[days[5]] == ["0.9900", days[4], "1.0000", "0"]
+    # 主源分红表补上了这一天的 0.0100，当轮副源超时：这一天只算证据没取全，但落盘的「没有分红」已被推翻。
+    paid = [(days[5], "0.0100")]
+    assert states(hk_mutual.official_rows(prices, paid, None, known))[days[5]] == "coverage"
+    known = hk_mutual.evidence_after(known, prices, paid, None)
+    assert days[5] not in known and days[4] in known and days[6] in known
+    # 之后分红表缓存过期、副源仍没恢复：不能把「没有分红、跌 1%」再拿出来（1 万份会凭空多亏 100 元）。
+    expired = {row["FSRQ"]: row for row in hk_mutual.official_rows(prices, None, None, known)}
+    assert expired[days[5]]["JZZZL"] == "" and expired[days[5]]["PENDING"] == "coverage"
+    assert expired[days[6]]["JZZZL"] == "0.0000"
+    # 两处来源都恢复后按含息涨幅核实。
+    stepped = {**secondary, **{day: (D("0.9900"), D("1.0500")) for day in days[5:]}}
+    final = {row["FSRQ"]: row for row in hk_mutual.official_rows(prices, paid, stepped, known)}
+    assert final[days[5]]["JZZZL"] == "0.0000" and final[days[5]]["FHFCZ"] == "0.0100"
+
+
+def test_revised_nav_drops_saved_evidence_even_without_secondary():
+    days = workdays(10)
+    prices, secondary = flat(days)
+    known = hk_mutual.evidence_after({}, prices, [], secondary)
+    # 副源缺数的一轮里 days[4] 的单价被修订：它自己和后一天（前值变了）的落盘结论都不再成立。
+    revised = {**prices, days[4]: "1.0010"}
+    after = hk_mutual.evidence_after(known, revised, [], None)
+    assert days[4] not in after and days[5] not in after
+    assert {day: after[day] for day in after} == {day: known[day] for day in known if day not in (days[4], days[5])}
+    # 单价又改回去时不凭旧结论直接给涨幅，等两处来源重新核实。
+    assert states(hk_mutual.official_rows(prices, [], None, after))[days[5]] == "coverage"
+    # 分红表不可用的一轮不比金额：事实没变的日子照常保留。
+    assert hk_mutual.evidence_after(known, prices, None, None) == known
+
+
 def test_earliest_day_never_reused():
     days = workdays(10)
     prices, secondary = flat(days)

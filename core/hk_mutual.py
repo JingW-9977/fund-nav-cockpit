@@ -649,6 +649,11 @@ def _fact(days, prices, bonus, index):
     return [prices[day], previous, prices[previous], "0" if paid is None else format(paid, "f")]
 
 
+def _same_fact(saved, fact, events) -> bool:
+    """落盘结论说的还是不是本次取到的这笔事实：净值、前值日、前值都没变，主源分红金额也一致（分红表不可用时不比）。"""
+    return saved[:3] == fact[:3] and (events is None or Decimal(saved[3]) == Decimal(fact[3]))
+
+
 def official_rows(prices, events, secondary, known=None):
     """把核过身份的单位净值整理成与普通基金净值接口同形的记录（新 → 旧）。纯函数。
 
@@ -676,8 +681,7 @@ def official_rows(prices, events, secondary, known=None):
         record = {"FSRQ": day, "DWJZ": prices[day], "LJJZ": "", "JZZZL": ""}
         fact = _fact(days, prices, bonus, index) if index else None
         saved = (known or {}).get(day)
-        if (fact and state in ("coverage", "boundary") and saved is not None and saved[:3] == fact[:3]
-                and (events is None or Decimal(saved[3]) == Decimal(fact[3]))):
+        if fact and state in ("coverage", "boundary") and saved is not None and _same_fact(saved, fact, events):
             state, fact = "verified", saved
         if state == "verified":
             nav, _base_day, base, paid = fact
@@ -694,7 +698,10 @@ def official_rows(prices, events, secondary, known=None):
 def evidence_after(known, prices, events, secondary):
     """本次新鲜判断更新后的已核实结论。纯函数，供主流程落盘。
 
-    verified 的日子写入或覆盖，dividend 的日子作废，其余（证据不足、窗口边界）不动；只留最近若干个净值日。
+    verified 的日子写入或覆盖，dividend 的日子作废。其余（证据不足、窗口边界）的日子，落盘结论和本次取到的事实
+    仍是同一笔就不动；已经对不上的（净值或前值被修订，或主源分红表这次给出了不同的金额）同样作废：
+    这一轮它本来就不会被沿用，留着的话，以后分红表过期、没法再比金额时会被重新拿出来，给出一笔已被推翻的涨幅。
+    只留最近若干个净值日。
     """
     result = dict(known or {})
     if len(prices) >= 2:
@@ -703,6 +710,8 @@ def evidence_after(known, prices, events, secondary):
             if states[day] == "verified":
                 result[day] = _fact(days, prices, bonus, index)
             elif states[day] == "dividend":
+                result.pop(day, None)
+            elif index and day in result and not _same_fact(result[day], _fact(days, prices, bonus, index), events):
                 result.pop(day, None)
     return dict(sorted(result.items())[-_EVIDENCE_DAYS:])
 

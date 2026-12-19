@@ -388,6 +388,8 @@ def _plan_mutual(original, act: dict, today: str) -> tuple[dict | None, list]:
     - 已入账、证据未核实 → 不动。存疑、覆盖不足、窗口边界都不是推翻旧账的证据；
     - 已入账、官方公布的净值或前值已经和账上不同（证据未核实），或这一天从官方列表里消失
       → 冲销，那笔事实已不成立；等核实后按新事实重新入账；
+      官方列表最早两天例外：它们的分红证据落在列表以外，改了净值也没法再核实，再过一个净值日就滚出列表，
+      冲销了永远补不回来。这两天净值、前值变了而没核实时不动旧账，账上只差修订的那一点，而不是丢掉一整天；
     - 未入账、晚于首见日、已核实 → 入账。不是作为最新一天入账的带 ``catchup``；
     - 未入账、未核实 → 留缺口。
 
@@ -415,6 +417,7 @@ def _plan_mutual(original, act: dict, today: str) -> tuple[dict | None, list]:
         return None, []
     floor = original["mutual_floor"]
     first = min(days)
+    edge = set(sorted(days)[:2])        # 最早两天：这次取到的证据不可能再把它们核实出来
     added = []
     for (day, gap_from), state in sorted(_booked_states(events).items(), key=lambda item: item[0][0]):
         if gap_from is not None:
@@ -427,8 +430,8 @@ def _plan_mutual(original, act: dict, today: str) -> tuple[dict | None, list]:
         if info["state"] == "verified":
             if not _mutual_same(state, info):
                 added.append(_revision_event(day, today, _mutual_fact(info), state))
-        elif _nav_changed(state.get("nav"), info["nav"]) or (
-                info.get("base_nav") is not None and _nav_changed(state.get("base_nav"), info["base_nav"])):
+        elif day not in edge and (_nav_changed(state.get("nav"), info["nav"]) or (
+                info.get("base_nav") is not None and _nav_changed(state.get("base_nav"), info["base_nav"]))):
             added.append(_revision_event(day, today, None, state))
     live = _booked_states([*events, *added])
     for day in sorted(days):
