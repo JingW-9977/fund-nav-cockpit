@@ -17,6 +17,7 @@ from web.services.fund_service import (
     sell_fund_entry as sell_fund_entry,
     update_fund_entry as update_fund_entry,
     void_dca_record_entry as void_dca_record_entry,
+    void_mutual_pending_entry as void_mutual_pending_entry,
 )
 from web.services.monitor_service import (
     get_funds_payload as get_funds_payload,

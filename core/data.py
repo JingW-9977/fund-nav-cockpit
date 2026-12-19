@@ -1144,9 +1144,10 @@ class DataFetcher:
                 return None
             if date_str in prices:
                 return date_str, Decimal(prices[date_str])
-            if report_mutual_gap and date_str < (latest := max(prices)):
+            # 首个可用净值之前可能是历史被截短，末日之后可能尚未披露，都不能据此判定缺日。
+            if report_mutual_gap and (first := min(prices)) < date_str < (latest := max(prices)):
                 from core.mutual_trades import MissingNav
-                return MissingNav(date_str, latest, Decimal(prices[latest]))
+                return MissingNav(date_str, first, latest, Decimal(prices[latest]))
             return None
         url = "https://api.fund.eastmoney.com/f10/lsjz"
         http = self.session if session is None else session

@@ -18,7 +18,8 @@ from core.user_store import UserStore
 from scripts import dca_reconcile
 from tests.test_multi_user_e2e import env  # noqa: F401
 from web.schemas import (
-    BuyPayload, DcaRecordPayload, FundUpdatePayload, MutualPendingCorrectionPayload, RetryFailedBuyPayload, SellPayload,
+    BuyPayload, DcaRecordPayload, FundUpdatePayload, MutualPendingCorrectionPayload, MutualPendingVoidPayload,
+    RetryFailedBuyPayload, SellPayload,
 )
 from web.services import fund_service as svc
 from web import fund_ops
@@ -293,12 +294,312 @@ def test_mutual_gap_route_rejects_readonly_and_extra_fields_and_audits(monkeypat
     url = f"/api/funds/{CODE}/mutual-pending/correct"
     assert viewer.post(url, headers=readonly, json=body).status_code == 403
     assert client.post(url, headers=headers, json={**body, "buy_amount": 1}).status_code == 422
+    assert client.post(url, headers=headers, json={**body, "redeem_fee_rate": 1}).status_code == 422
     audits = []
     monkeypatch.setattr("web.routes.fund_routes.audit", lambda *a, **k: audits.append((a, k.get("ok", True))))
     assert client.post(url, headers=headers, json=body).status_code == 200
     assert client.post(url, headers=headers, json=body).status_code == 409
     assert [ok for _, ok in audits] == [True, False]
     assert audits[0][0][2]["original_date"] == DAY
+    corrected, = client.get(f"/api/funds/{CODE}/history").json()["history"]
+    body = {"void_id": corrected["void_id"], "mode": corrected["void_mode"]}
+    url = f"/api/funds/{CODE}/mutual-pending/void"
+    assert viewer.post(url, headers=readonly, json=body).status_code == 403
+    assert client.post(url, headers=headers, json={**body, "amount": 10}).status_code == 422
+    assert client.post(url, headers=headers, json=body).status_code == 200
+    assert client.post(url, headers=headers, json=body).status_code == 409
+    assert [a[1] for a, _ in audits[-2:]] == ["void_mutual_pending", "void_mutual_pending"]
+    assert [ok for _, ok in audits[-2:]] == [True, False]
+
+
+
+def _void_payload(row):
+    return MutualPendingVoidPayload(void_id=row["void_id"], mode=row["void_mode"])
+
+
+def _pending_orders(store):
+    return [r for r in svc.get_fund_history_payload(CODE, store)["history"] if r.get("pending")]
+
+
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("sell", [False, True])
+def test_void_manual_pending_or_gap_is_single_use_and_releases_calendar(store, monkeypatch, failed, sell):
+    from web.services.earnings_service import _unsettled_buy_starts
+
+    initial, = store.load_funds()
+    if failed:
+        _gap_order(store, monkeypatch, sell)
+    else:
+        _queue(store, sell)
+    order, = _pending_orders(store)
+    assert order["stage"] == ("failed" if failed else "waiting_nav")
+    assert order["void_mode"] == ("restore" if sell else "remove")
+    assert bool(_unsettled_buy_starts(store.load_funds())) == (not sell)
+    token = _void_payload(order)
+    wrong = token.model_copy(update={"mode": "confirm_holding"})
+    with pytest.raises(HTTPException, match="已变化"):
+        svc.void_mutual_pending_entry(CODE, wrong, store)
+    receipt = svc.void_mutual_pending_entry(CODE, token, store)
+    assert receipt["date"] == DAY and receipt["type"] == order["type"]
+    fresh = UserStore(store.username)
+    assert not _pending_orders(fresh)
+    assert not _unsettled_buy_starts(fresh.load_funds())
+    final, = fresh.load_funds()
+    assert not final.get("history")
+    for key in ("shares", "cost", "total_cost", "cash_dividend", "cash_dividend_date"):
+        assert final[key] == initial[key]
+    saved = fresh.funds_file.read_bytes()
+    with pytest.raises(HTTPException, match="已变化"):
+        svc.void_mutual_pending_entry(CODE, token, fresh)
+    assert fresh.funds_file.read_bytes() == saved
+
+
+@pytest.mark.parametrize("sell_all", [False, True])
+@pytest.mark.parametrize("dividend", [None, "0", "5.00000001"])
+def test_sale_restores_original_precision_and_cash_state_after_restart(store, sell_all, dividend):
+    row, = store.load_funds()
+    row.update(shares="100.001", total_cost="125.43829991", cost="1.2544")
+    if dividend is None:
+        row.pop("cash_dividend")
+        row.pop("cash_dividend_date")
+    else:
+        row["cash_dividend"] = dividend
+    store.save_funds([row])
+    initial, = store.load_funds()
+    payload = SellPayload(date=DAY, redeem_fee_rate="0.01", **({"all": True} if sell_all else {"shares": "45.1"}))
+    svc.sell_fund_entry(CODE, payload, store)
+    fresh = UserStore(store.username)
+    order, = _pending_orders(fresh)
+    assert order["void_mode"] == "restore"
+    svc.void_mutual_pending_entry(CODE, _void_payload(order), fresh)
+    row, = store.load_funds()
+    for name in ("shares", "total_cost", "cost", "cash_dividend", "cash_dividend_date"):
+        assert row.get(name) == initial.get(name)
+    assert ("cash_dividend" in row) == (dividend is not None)
+
+
+@pytest.mark.parametrize("change", ["shares", "total_cost", "dividend", "as_of", "sale", "buy", "missing", "damaged"])
+def test_later_change_or_unproven_sale_requires_confirming_current_balances(store, change):
+    _queue(store, True)
+    old, = _pending_orders(store)
+    assert old["void_mode"] == "restore"
+    if change == "buy":
+        svc.buy_fund_entry(CODE, BuyPayload(date=DAY, shares=10, nav=NAV, fee_rate=0), store)
+    elif change == "sale":
+        _queue(store, True)
+    else:
+        row, = store.load_funds()
+        if change == "missing":
+            row["pending_sells"][0].pop("mutual_restore")
+        elif change == "damaged":
+            row["pending_sells"][0]["mutual_restore"]["before"]["cash_dividend"] = "9.6"
+        elif change == "dividend":
+            row["cash_dividend"] = "6.4"
+        elif change == "as_of":
+            row["cash_dividend_date"] = DAY
+        else:
+            row[change] = "61"
+        store.save_funds([row])
+    with pytest.raises(HTTPException, match="已变化"):
+        svc.void_mutual_pending_entry(CODE, _void_payload(old), store)
+    first = _pending_orders(store)[0]
+    assert first["void_mode"] == "confirm_holding"
+    before, = store.load_funds()
+    for field in ("shares", "total_cost", "cash_dividend", "cash_dividend_date"):
+        assert first["void_holding"][field] == str(before[field])
+    svc.void_mutual_pending_entry(CODE, _void_payload(first), store)
+    after, = store.load_funds()
+    for field in ("shares", "cost", "total_cost", "cash_dividend", "cash_dividend_date"):
+        assert after[field] == before[field]
+    assert len(_pending_orders(store)) == int(change == "sale")
+
+
+def test_sale_with_unreadable_cash_cannot_be_confirmed(store):
+    _queue(store, True)
+    row, = store.load_funds()
+    row.pop("cash_dividend_date")
+    store.save_funds([row])
+    order, = _pending_orders(store)
+    assert "void_id" not in order and "先在调整持仓" in order["void_blocked_reason"]
+
+
+def test_void_racing_requests_do_not_double_restore_and_stale_settlement_cannot_revive_order(store):
+    _queue(store, True)
+    old = store.load_funds()
+    token = _void_payload(_pending_orders(store)[0])
+    barrier = Barrier(2)
+
+    def void():
+        barrier.wait(timeout=5)
+        try:
+            svc.void_mutual_pending_entry(CODE, token, store)
+            return 200
+        except HTTPException as exc:
+            return exc.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = list(pool.map(lambda _: void(), range(2)))
+    assert sorted(statuses) == [200, 409]
+    assert not LiveMonitorEngine()._try_settle_pending(old, cached(), store)
+    final, = store.load_funds()
+    assert final["shares"] == 100 and final["total_cost"] == 100
+    assert not final.get("history") and not _pending_orders(store)
+
+
+@pytest.mark.parametrize("dca", [False, True])
+def test_before_oldest_nav_stays_active_with_receipt_exit_for_checked_orders(store, monkeypatch, dca):
+    _queue(store, False)
+    if dca:
+        row, = store.load_funds()
+        row["pending_buys"][0].update(src="dca_prediction", dca_checked=LATER)
+        store.save_funds([row])
+    monkeypatch.setattr(hk_mutual, "history", lambda *a, **k: ({LATER: "1.25"}, False))
+    assert FETCHER.get_settle_nav(CODE, DAY, report_mutual_gap=True) is None
+    engine = LiveMonitorEngine()
+    assert not engine._try_settle_pending(store.load_funds(), _later_cache(), store)
+    row, = _pending_orders(store)
+    assert row["stage"] == "waiting_nav" and "缺少" not in row["stage_label"]
+    assert ("void_id" in row) == (not dca)
+    payload = MutualPendingCorrectionPayload(correction_id=row["correction_id"], date=LATER)
+    svc.correct_mutual_pending_entry(CODE, payload, store)
+    assert len(engine._try_settle_pending(store.load_funds(), _later_cache(), store)) == 1
+    assert store.load_funds()[0]["history"][0]["date"] == LATER
+
+
+def test_correction_cannot_backdate_buy_across_sale(store, monkeypatch):
+    _queue(store, False)
+    _queue(store, True)
+    engine = LiveMonitorEngine()
+    monkeypatch.setattr(hk_mutual, "history", lambda *a, **k: ({**GAP, DAY: "1.25"}, False))
+    with store.lock:
+        rows = store.load_funds()
+        assert engine._settle_pending_sells(rows, cached(), engine._prefetch_settle_navs(rows, cached()))[1]
+        store.save_funds(rows)
+    order, = _pending_orders(store)
+    payload = MutualPendingCorrectionPayload(correction_id=order["correction_id"], date="2026-06-30")
+    before = store.funds_file.read_bytes()
+    with pytest.raises(HTTPException, match="已分摊成本") as exc:
+        svc.correct_mutual_pending_entry(CODE, payload, store)
+    assert exc.value.status_code == 409 and before == store.funds_file.read_bytes()
+
+
+def test_correction_ref_tracks_order_not_account_revision_and_bounds_never_slide(store, monkeypatch):
+    row, = store.load_funds()
+    row["created"] = "2026-05-20"
+    store.save_funds([row])
+    _queue(store, False)
+    old, = _pending_orders(store)
+    assert old["correction_min_date"] == "2026-06-18" and old["correction_max_date"] == LATER
+    _queue(store, False)
+    one, two = _pending_orders(store)
+    assert one["correction_ref"] == old["correction_ref"] == two["correction_ref"]
+    assert len({one["correction_id"], two["correction_id"], old["correction_id"]}) == 3
+    assert one["void_id"] != two["void_id"]
+    monkeypatch.setattr(hk_mutual, "history", lambda *a, **k: ({"2026-06-18": "1.0", "2026-06-17": "1.1"}, False))
+    payload = MutualPendingCorrectionPayload(correction_id=one["correction_id"], date="2026-06-18")
+    svc.correct_mutual_pending_entry(CODE, payload, store)
+    corrected, = [r for r in _pending_orders(store) if r["date"] != DAY]
+    assert corrected["correction_min_date"] == "2026-06-18"
+    assert corrected["correction_ref"] != one["correction_ref"]
+    with pytest.raises(HTTPException, match="14 天"):
+        svc.correct_mutual_pending_entry(CODE, MutualPendingCorrectionPayload(
+            correction_id=corrected["correction_id"], date="2026-06-17"), store)
+
+
+
+@pytest.mark.parametrize("sell", [False, True])
+def test_replay_matches_exact_order_after_replacement_and_settlement(store, monkeypatch, sell):
+    monkeypatch.setattr(svc, "normalize_fund", lambda item, **kw: fund_ops.normalize_fund(item, cache={}))
+    payload = (SellPayload(date=DAY, shares=40, redeem_fee_rate="0.005") if sell
+               else BuyPayload(date=DAY, amount=125, fee_rate=0))
+    submit = svc.sell_fund_entry if sell else svc.buy_fund_entry
+    old_key = "mutual-original-pending"
+    new_key = "mutual-new-pending-item"
+
+    def replay(key):
+        return submit(CODE, payload, store, request_key=key, request_retry=True)
+
+    def assert_internal_only(value):
+        assert "mutual_order_id" not in str(value) and "mutual_restore" not in str(value)
+
+    initial = submit(CODE, payload, store, request_key=old_key)
+    assert_internal_only(initial)
+    assert old_key not in store.funds_file.read_text()
+    assert replay(old_key)["replayed"]
+    order, = _pending_orders(store)
+    svc.void_mutual_pending_entry(CODE, _void_payload(order), store)
+    submit(CODE, payload, store, request_key=new_key)
+    before = store.funds_file.read_bytes()
+    with pytest.raises(HTTPException) as exc:
+        replay(old_key)
+    assert exc.value.status_code == 409 and store.funds_file.read_bytes() == before
+    assert_internal_only(replay(new_key))
+    monkeypatch.setattr(hk_mutual, "history", lambda *a, **k: (GAP, False))
+    engine = LiveMonitorEngine()
+    assert not engine._try_settle_pending(store.load_funds(), _later_cache(), store)
+    delayed, = _pending_orders(store)
+    assert delayed["stage"] == "failed" and replay(new_key)["replayed"]
+    assert_internal_only(delayed)
+    service_result = replay(new_key)
+    assert_internal_only(service_result)
+    corrected = MutualPendingCorrectionPayload(correction_id=delayed["correction_id"], date=LATER,
+                                                redeem_fee_rate="0.01" if sell else None)
+    svc.correct_mutual_pending_entry(CODE, corrected, store)
+    if sell:
+        assert _pending_orders(store)[0]["void_mode"] == "restore"
+    assert len(engine._try_settle_pending(store.load_funds(), _later_cache(), store)) == 1
+    assert_internal_only(svc.get_fund_history_payload(CODE, store))
+    assert replay(new_key)["replayed"]
+    assert_internal_only(replay(new_key))
+    assert len(store.load_funds()[0]["history"]) == 1
+    with pytest.raises(HTTPException):
+        replay(old_key)
+
+
+def test_legacy_single_sale_can_only_be_removed_after_checking_holdings(store):
+    row, = store.load_funds()
+    row["pending_sell"] = {"sell_date": DAY, "sell_shares": "30", "old_cost": "1"}
+    store.save_funds([row])
+    order, = _pending_orders(store)
+    assert order["mutual_legacy"] and order["void_mode"] == "confirm_holding"
+    assert order["void_holding"]["shares"] == "100"
+    assert "correction_id" not in order
+    svc.void_mutual_pending_entry(CODE, _void_payload(order), store)
+    fresh, = store.load_funds()
+    assert "pending_sell" not in fresh and not _pending_orders(store)
+    assert fresh["shares"] == 100 and fresh["total_cost"] == 100 and Decimal(fresh["cash_dividend"]) == 5
+
+
+def test_manual_position_confirmation_does_not_let_an_older_order_restore_again(store):
+    _queue(store, True)
+    original, = _pending_orders(store)
+    assert original["void_mode"] == "restore"
+    svc.update_fund_entry(CODE, FundUpdatePayload(shares="60", total_cost="60"), store=store)
+    reviewed, = _pending_orders(store)
+    assert reviewed["void_mode"] == "confirm_holding"
+    with pytest.raises(HTTPException):
+        svc.void_mutual_pending_entry(CODE, _void_payload(original), store)
+    svc.void_mutual_pending_entry(CODE, _void_payload(reviewed), store)
+    assert store.load_funds()[0]["shares"] == 60
+
+
+def test_void_is_unavailable_when_identity_or_ownership_is_wrong(store, monkeypatch):
+    _queue(store, False)
+    order, = _pending_orders(store)
+    other = UserStore("other")
+    other.ensure_dirs()
+    other.save_funds(store.load_funds())
+    from web.services import api_service
+    monkeypatch.setattr(api_service, "funds_revision_of", lambda _: "same-version")
+    token = _void_payload(_pending_orders(store)[0])
+    with pytest.raises(HTTPException):
+        svc.void_mutual_pending_entry(CODE, token, other)
+    assert len(_pending_orders(other)) == 1
+    monkeypatch.setattr(api_service, "funds_revision_of", lambda _: None)
+    latest, = _pending_orders(store)
+    assert "void_id" not in latest and "correction_id" not in latest
+    with pytest.raises(HTTPException):
+        svc.void_mutual_pending_entry(CODE, _void_payload(order), store)
 
 
 def test_shadow_exact_nav_limits_requests_and_never_writes(tmp_path, monkeypatch):

@@ -1319,6 +1319,8 @@ def normalize_fund(item, cache=None, weighted_navs=None, store=None):
     # 合法行返回的就是原 name,零行为变化。只修展示投影,不回写磁盘。
     out["name"] = display_name_or_code(item)
     out.update(_mutual_row_fields(code, cache))
+    if hk_mutual.is_mutual(code):
+        mutual_trades.project_orders(out)
     # `{**item}` 会把 sanitizer 的**内存投影内部标记**(缺 name 兜底行,见
     # core/fund_sanitizer.NAME_REPAIRED_FLAG)一并透出到 /api/funds。它只服务于引擎侧
     # 「这个 name 不是真名、别拿去推锚」的判断,不是对外契约,出门前剥掉。
@@ -2107,6 +2109,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
                 # 虚拟行 builder 里的 `pending` 仍是旧「只看赎回」口径,且缺三个计数(builder 在
                 # daily_pnl_service,反向 import 本模块会成环,故在调用点摊入)。
                 virtual.update(_row_pending_fields(item))
+                virtual.update(_mutual_row_fields(item.get("code"), cache))
                 positions.append(virtual)
             continue
         code = item["code"]

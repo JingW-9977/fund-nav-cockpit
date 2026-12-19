@@ -20,7 +20,7 @@ from core.money import stored_decimal, strict_decimal
 from core.funds_schema import FundViews
 from core.safe_num import safe_finite
 from core.user_store import require_store
-from core.timeutil import today_bjt, ymd_sort_key
+from core.timeutil import parse_ymd, today_bjt, ymd_sort_key
 from web.fund_ops import _row_pending_fields
 from web.fund_sanitizer import history_rows
 from web.services.monitor_service import get_monitor_result
@@ -190,11 +190,14 @@ def export_funds_csv(store) -> tuple[str, bytes]:
 def export_transactions_csv(store) -> tuple[str, bytes]:
     """全部交易记录(buy + sell)CSV。按日期升序。"""
     fund_list = _funds_view(store, "export_transactions")
-    header = ["日期", "代码", "名称", "类型", "份额", "净值", "费率", "盈亏", "申购金额"]
+    header = ["日期", "代码", "名称", "类型", "份额", "净值", "费率", "盈亏", "申购金额", "原定日期"]
     rows = []
     for item in fund_list:
         # v1.9.23:history 为 dict 时裸迭代会拿到 key 字符串 → h.get() AttributeError
         for h in history_rows(item):
+            # 互认回单更正保留最初日期；普通基金顺延使用记录的原定日期。不可解析时不猜。
+            original = parse_ymd(h.get("mutual_original_date") if hk_mutual.is_mutual(item.get("code"))
+                                 else h.get("applied_date"))
             rows.append([
                 h.get("date", ""),
                 item.get("code", ""),
@@ -205,6 +208,7 @@ def export_transactions_csv(store) -> tuple[str, bytes]:
                 _fmt_decimal(h.get("fee_rate"), 8),
                 _fmt_decimal(h.get("pnl"), 2),
                 _fmt_decimal(stored_decimal(h.get("amount"), "amount")[0], 2) if h.get("type") == "buy" else "",
+                original.isoformat() if original else "",
             ])
     # R19-P1#3:交易导出按日历排序(r[0] 是原始日期串,混格式字典序与日历序相反;
     # 日期是 int 时原写法 TypeError 打挂导出)。同日再按 code 稳定排。

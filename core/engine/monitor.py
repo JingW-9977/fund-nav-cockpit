@@ -1613,7 +1613,8 @@ class LiveMonitorEngine:
                     history_row = {"type": "sell", "date": trade_date_dash, "shares": sell_shares_d,
                                    "nav": sell_nav, "pnl": pnl, "fee_rate": fee_rate}
                     if hk_mutual.is_mutual(code):
-                        history_row.update(mutual_hk=ps["mutual_hk"], allocated_cost=allocated_cost)
+                        history_row.update(mutual_hk=ps["mutual_hk"], allocated_cost=allocated_cost,
+                                           **mutual_trades.order_identity(ps))
                         if parse_ymd(ps.get("mutual_original_date")):
                             history_row["mutual_original_date"] = ps["mutual_original_date"]
                         if "mutual_fee_schedule" in ps:
@@ -1944,7 +1945,8 @@ class LiveMonitorEngine:
                          # v1.15.3(Review R1):定投预判结算时记下实际扣款总额(撤销时按它精确减回成本),
                          # 在途时已做的「核对无误」标记随之带进流水,不因结算丢失。
                          **({"amount": buy_amount} if history_src == BUY_ORIGIN_DCA_PREDICTION or hk_mutual.is_mutual(code) else {}),
-                         **({"mutual_hk": pb["mutual_hk"]} if hk_mutual.is_mutual(code) else {}),
+                         **({"mutual_hk": pb["mutual_hk"], **mutual_trades.order_identity(pb)}
+                            if hk_mutual.is_mutual(code) else {}),
                          **({"mutual_original_date": pb["mutual_original_date"]}
                             if hk_mutual.is_mutual(code) and parse_ymd(pb.get("mutual_original_date")) else {}),
                          **({dca_records.CHECKED_KEY: pb[dca_records.CHECKED_KEY]}
