@@ -232,6 +232,7 @@ _ANCHOR_CURRENCY = {
     "usXOP": "USDCNH",  # 美元计价的同指数 ETF 代理，仍须叠合格汇率。
     "usIEO": "USDCNH",
     # v1.12.27：海外行业 / 单一市场 / 黄金 QDII 的美元 ETF 代理，同样叠合格汇率。
+    "usVGK": "USDCNH", "usKWEB": "USDCNH", "usEWG": "USDCNH", "usEWQ": "USDCNH",
     "usIBB": "USDCNH", "usXBI": "USDCNH", "usRSPH": "USDCNH", "usIXJ": "USDCNH",
     "usXLY": "USDCNH", "usEWU": "USDCNH", "usEEM": "USDCNH", "usRWR": "USDCNH",
     "usREET": "USDCNH", "usINDA": "USDCNH", "usGLD": "USDCNH",

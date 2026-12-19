@@ -192,6 +192,7 @@ INDICES_GLOBAL = {
     "IBB_ETF": "us.IBB", "XBI_ETF": "us.XBI", "RSPH_ETF": "us.RSPH", "IXJ_ETF": "us.IXJ",
     "XLY_ETF": "us.XLY", "EWU_ETF": "us.EWU", "EEM_ETF": "us.EEM", "RWR_ETF": "us.RWR",
     "REET_ETF": "us.REET", "INDA_ETF": "us.INDA", "GLD_ETF": "us.GLD",
+    "VGK_ETF": "us.VGK", "KWEB_ETF": "us.KWEB", "EWG_ETF": "us.EWG", "EWQ_ETF": "us.EWQ",
     # v1.12.28：原油 / 全球石油 QDII 的美元 ETF 代理(证据见 2026-10-16-problem-anchors-evidence.md)。
     "DBO_ETF": "us.DBO", "USL_ETF": "us.USL", "IXC_ETF": "us.IXC",
     "HSI": "hkHSI", "HSTECH": "hkHSTECH",
@@ -226,6 +227,7 @@ IDX_TO_QT = {
     "IBB_ETF": "usIBB", "XBI_ETF": "usXBI", "RSPH_ETF": "usRSPH", "IXJ_ETF": "usIXJ",
     "XLY_ETF": "usXLY", "EWU_ETF": "usEWU", "EEM_ETF": "usEEM", "RWR_ETF": "usRWR",
     "REET_ETF": "usREET", "INDA_ETF": "usINDA", "GLD_ETF": "usGLD",
+    "VGK_ETF": "usVGK", "KWEB_ETF": "usKWEB", "EWG_ETF": "usEWG", "EWQ_ETF": "usEWQ",
     "DBO_ETF": "usDBO", "USL_ETF": "usUSL", "IXC_ETF": "usIXC",
     "HSI": "hkHSI", "HSTECH": "hkHSTECH", "HSCEI": "hkHSCEI", "HSFIN": "hkHSF",
 }

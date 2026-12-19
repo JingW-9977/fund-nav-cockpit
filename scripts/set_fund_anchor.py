@@ -26,6 +26,8 @@ from core.money import usable_decimal  # noqa: E402
 US_ETF_TICKERS = {
     "usXOP": ("XOP", "XOP.AM"), "usIEO": ("IEO", "IEO.AM"),
     # v1.12.27 行情池新增的美元 ETF 代理；腾讯 ticker 第 2 段带交易所后缀(IBB 在纳斯达克为 .OQ)。
+    "usVGK": ("VGK", "VGK.AM"), "usKWEB": ("KWEB", "KWEB.AM"),
+    "usEWG": ("EWG", "EWG.AM"), "usEWQ": ("EWQ", "EWQ.AM"),
     "usIBB": ("IBB", "IBB.OQ"), "usXBI": ("XBI", "XBI.AM"), "usRSPH": ("RSPH", "RSPH.AM"),
     "usIXJ": ("IXJ", "IXJ.AM"), "usXLY": ("XLY", "XLY.AM"), "usEWU": ("EWU", "EWU.AM"),
     "usEEM": ("EEM", "EEM.AM"), "usRWR": ("RWR", "RWR.AM"), "usREET": ("REET", "REET.AM"),
