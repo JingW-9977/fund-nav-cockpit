@@ -863,6 +863,8 @@ class LiveMonitorEngine:
         "usINX": "标普跟踪", "usDJI": "道指跟踪",
         "usXOP": "标普油气上游ETF代理", "usIEO": "道琼斯石油开发与生产ETF代理",
         "usIBB": "纳斯达克生物科技ETF代理", "usXBI": "标普生物科技ETF代理",
+        "usVGK": "欧洲股票ETF代理", "usKWEB": "中国海外互联网ETF代理",
+        "usEWG": "德国股票ETF代理", "usEWQ": "法国股票ETF代理",
         "usRSPH": "标普500医疗保健等权重ETF代理", "usIXJ": "标普全球医疗保健ETF代理",
         "usXLY": "标普500可选消费ETF代理", "usEWU": "MSCI英国ETF代理", "usEEM": "MSCI新兴市场ETF代理",
         "usRWR": "道琼斯美国REIT ETF代理", "usREET": "富时全球REITs ETF代理",

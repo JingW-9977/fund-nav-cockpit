@@ -292,6 +292,76 @@ def _build(**overrides):
     return entries[0][1], {body["code"]: body for kind, body in entries[1:]}, entries
 
 
+@pytest.mark.parametrize("price", [1.231, 1.232, 1.233])
+def test_small_etf_distribution_survives_one_tick_either_way(price):
+    """虚构昨收下调 0.96%，三档成交价让价差跨过 1 个百分点，判定应一致。"""
+    code = "sh999901"
+    quote = _quotes([_qt_line(code, price=price, prev=1.238, pct=round((price / 1.238 - 1) * 100, 2),
+                              sec_type="ETF", iopv="1.2313", ref_nav="1.25")])[code]
+    source, rate = capture.anchor_input(quote)
+    assert source == "iopv" and rate == -1.496
+    assert capture.etf_gap(quote, rate)
+    assert capture.etf_basis_risk(quote, rate, 1.25)
+
+
+@pytest.mark.parametrize("prev, rate, expected", [
+    (1.991, -0.8, False), (1.990, -0.5, True), (1.985, -0.75, True), (1.981, -0.95, True),
+    (1.990, -0.25, False), (1.990, -0.2501, True), (1.990, 0.5, False),
+    (1.920, -1.1, True), (1.920, -0.9, False),
+])
+def test_etf_guard_needs_minimum_adjustment_and_matching_gap(prev, rate, expected):
+    quote = {"sec_type": "ETF", "prev_close": prev, "change_pct": 0.0}
+    assert capture.etf_basis_risk(quote, rate, 2.0) is expected
+
+
+def test_etf_gap_is_directional_and_does_not_correct_cash():
+    quote = {"sec_type": "ETF", "prev_close": 1.96, "change_pct": 0.1}
+    assert not capture.etf_basis_risk(quote, -0.9, 2.0)
+    assert not capture.etf_basis_risk(quote, 1.5, 2.0)
+    assert capture.etf_basis_risk(quote, -0.9001, 2.0)
+    for bad in (None, 0, float("nan"), True, "2.0"):
+        assert not capture.etf_basis_risk({**quote, "prev_close": bad}, -2, 2.0)
+    assert not capture.etf_basis_risk({**quote, "sec_type": "LOF"}, -2, 2.0)
+
+
+@pytest.mark.parametrize("change", [
+    {"price": 4.0}, {"price": None}, {"price": True}, {"price": 10.0}, {"price": 4.001},
+    {"problem": "dead_quote"}, {"volume": 0}, {"volume": None}, {"time": "1459"},
+    {"date": "20261116"}, {"sec_type": "LOF"},
+])
+def test_etf_guard_needs_two_independent_signals(change):
+    old = dict(price=4.2, date="20261117", time="1500", volume=100, problem="",
+               sec_type="ETF", change_pct=0.1)
+    prior = {"target_date": "2026-11-17", "contract_digest": contract.contract_digest(),
+             "quotes": {"sh510300": {**old, **change}}}
+    _, quotes, _, _ = _batch_inputs()
+    quotes["sh510300"].update(iopv=3.90)
+    _, rows, _ = _build(quotes=quotes, previous_batch=prior)
+    assert not capture.etf_guarded(rows["100001"])
+    prior["quotes"]["sh510300"] = old
+    assert capture.etf_guarded(_build(quotes=quotes, previous_batch=prior)[1]["100001"])
+    assert not capture.etf_guarded(_build(previous_batch=prior)[1]["100001"])
+    assert not capture.etf_guarded(_build(quotes=quotes, previous_batch={**prior, "target_date": "2026-11-16"})[1]["100001"])
+
+
+def test_etf_guard_replay_uses_original_basis_without_rewriting_old_batches(monkeypatch):
+    _, quotes, funds, _ = _batch_inputs()
+    quotes["sh510300"].update(iopv=3.90)
+    prior = {"target_date": "2026-11-17", "contract_digest": contract.contract_digest(),
+             "quotes": {"sh510300": dict(price=4.2, date="20261117", time="1500", volume=100,
+                                         sec_type="ETF", change_pct=0.1)}}
+    batch, rows, _ = _build(quotes=quotes, previous_batch=prior)
+    row = rows["100001"]
+    assert capture.etf_guarded(row)
+    row["facts"].pop("etf_guard")
+    monkeypatch.setattr(universe, "trading_days_before", lambda *_: pytest.fail("重放不应查询交易日历"))
+    replay = capture.recompute(batch, row, funds)
+    assert capture.etf_guarded(replay)
+    assert row["preds"] == replay["preds"] and not capture.etf_guarded(row)
+    batch.pop("etf_prior")
+    assert "facts" not in capture.recompute(batch, row, funds)
+
+
 def test_build_batch_freezes_predictions_that_can_be_recomputed_from_the_batch():
     batch, funds, entries = _build()
     assert [kind for kind, _ in entries] == ["batch", "fund_prediction", "fund_prediction", "fund_prediction"]

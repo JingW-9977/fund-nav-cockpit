@@ -25,6 +25,10 @@ _spec.loader.exec_module(sfa)
 
 # 逻辑码 → (INDICES_GLOBAL / IDX_TO_QT 键, 腾讯 ticker, 展示文案)
 NEW_ETFS = {
+    "usVGK": ("VGK_ETF", "VGK.AM", "欧洲股票ETF代理"),
+    "usKWEB": ("KWEB_ETF", "KWEB.AM", "中国海外互联网ETF代理"),
+    "usEWG": ("EWG_ETF", "EWG.AM", "德国股票ETF代理"),
+    "usEWQ": ("EWQ_ETF", "EWQ.AM", "法国股票ETF代理"),
     "usIBB": ("IBB_ETF", "IBB.OQ", "纳斯达克生物科技ETF代理"),
     "usXBI": ("XBI_ETF", "XBI.AM", "标普生物科技ETF代理"),
     "usRSPH": ("RSPH_ETF", "RSPH.AM", "标普500医疗保健等权重ETF代理"),
@@ -93,9 +97,10 @@ def test_nasdaq_listed_ticker_parses_like_amex():
     assert _parse_price_line('v_usIBB="' + "~".join(fields) + '";') == ("usIBB", _quote())
 
 
-def test_new_etf_fit_adds_fx_on_same_us_session():
-    strategy = {"algo_id": "INDEX", "anchor": "usGLD", "desc": "SPDR黄金ETF代理", "anchor_source": "manual"}
-    prices = {"usGLD": _quote()}
+@pytest.mark.parametrize("anchor", sorted(NEW_ETFS))
+def test_new_etf_fit_adds_fx_on_same_us_session(anchor):
+    strategy = {"algo_id": "INDEX", "anchor": anchor, "desc": NEW_ETFS[anchor][2], "anchor_source": "manual"}
+    prices = {anchor: _quote()}
     assert candidates.calc_fit_rate(strategy, "20260910", prices) == 0.5
     with fx_at_session({"USDCNH": {"change_pct": 0.2}}, SESSION) as fx:
         assert candidates.calc_fx_adjustment(strategy, "20260910", prices, fx) == (0.2, "USDCNH")

@@ -400,9 +400,13 @@ def cmd_capture(args, *, clock=_utc_now, session=None) -> int:
         if write:
             _ensure_ledger(ledger)
         registered = {}
+        previous_batch = None
+        prior_day = universe.trading_days_before(target, 1)[0]
         for row in ledger.iter_records(kinds=("batch", "snapshot")):
             if row["kind"] == "snapshot":
                 registered[row["body"]["generation"]] = row["body"]["digest"]
+            elif row["body"]["target_date"] == prior_day:
+                previous_batch = row["body"]
             elif row["body"]["target_date"] == target.isoformat():
                 _emit({**summary, "result": "already_captured", "batch_seq": row["seq"]})
                 return EXIT_OK
@@ -426,7 +430,7 @@ def cmd_capture(args, *, clock=_utc_now, session=None) -> int:
         entries = capture.build_batch(
             target=target, now=frozen, profiles=profiles, nav_history=store.load_nav_history(),
             quotes=quotes, snapshot=snapshot, snapshot_note=note, registered_snapshots=registered,
-            known_official=known, fetch_meta=fetch_meta,
+            known_official=known, fetch_meta=fetch_meta, previous_batch=previous_batch,
         )
         batch = entries[0][1]
         predictions = sum(len(body["preds"]) for kind, body in entries if kind == "fund_prediction")

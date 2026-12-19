@@ -111,6 +111,19 @@ def test_scheduled_refresh_captures_fx_before_us_summer_close():
     assert '[ "$code" = "200" ]' in trigger
 
 
+def test_scheduled_refresh_after_us_capture():
+    """两个季节都保留尾盘刷新，另在收盘采样后刷新同一回环入口。"""
+    cron = (ROOT / "scripts" / "scheduled-refresh.cron").read_text(encoding="utf-8")
+    daily = [line.split(maxsplit=6) for line in cron.splitlines() if "cron_run.sh scheduled_refresh " in line]
+    early = [row for row in daily if row[4] == "2-6"]
+    assert sorted(row[:6] for row in early) == [
+        [minute, hour, "*", "*", "2-6", "root"]
+        for minute, hour in (("2", "4"), ("2", "5"), ("37", "4,5"))
+    ]
+    assert len({row[6] for row in early}) == 1
+    assert early[0][6].endswith("/scripts/prod_scheduled_refresh.sh")
+
+
 def test_cron_task_name_is_shared_only_by_identical_commands():
     """同名任务共用一个 .last:只允许同一命令的不同时段共用(如 scheduled_refresh),
     命令或环境不同的时段(如 a1 固定收益的 15:20 与 23:50)必须用不同任务名,否则最近结果互相覆盖。"""

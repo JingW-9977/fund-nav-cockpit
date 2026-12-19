@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from core.candidate_lab import contract, models, universe
+from core.candidate_lab import capture, contract, models, universe
 from core.mutual_identity import actual_of, is_mutual
 from core.valuation import champion_model, official_sanity, official_window
 
@@ -279,8 +279,11 @@ def build_pair(prediction: dict, *, official: float, label_source: str, current,
             continue
         errors[name] = round(value - official, contract.RATE_DIGITS)
         spec = contract.CANDIDATE_BY_NAME.get(name)
-        if spec is not None and spec.family == "tracking" and check in ("mismatch", "unavailable"):
-            excluded[name] = f"base_check_{check}"
+        if spec is not None and spec.family == "tracking":
+            if check in ("mismatch", "unavailable"):
+                excluded[name] = f"base_check_{check}"
+            elif capture.etf_guarded(body):
+                excluded[name] = capture.ETF_BASIS_GUARD
         if isinstance(exclusions, dict) and name in exclusions:
             excluded[name] = str(exclusions[name])
     return {

@@ -37,7 +37,7 @@ DECISIONS = (DECISION_NONE, DECISION_PENDING, DECISION_CONSTANT, DECISION_TRACKI
              DECISION_FIXED_INCOME)
 # 冠军管理里能晋升记账台候选的三类;判定结果就是允许晋升的候选类别。
 CANDIDATE_FAMILIES = (DECISION_TRACKING, DECISION_COMBINATION, DECISION_FIXED_INCOME)
-RULES_VERSION = "profile_rules_v1"
+RULES_VERSION = "profile_rules_v2"
 
 # 「以股票为主」「以债券为主」的界线(方案 4.2 留给分支三冻结):用最近一期季报的资产配置占净值比。
 STOCK_MAJOR_MIN_PCT = 50.0          # 股票占比 ≥ 50% → 以股票为主
@@ -249,12 +249,25 @@ def _type_dimensions(ftype: str, name: str, major: str) -> dict:
     return out
 
 
+def _tracks_sp500(facts: dict) -> bool:
+    """只认正式全称和同管理人的正式简称，排除增强、对冲及主动配置等相似名称。"""
+    full = _text(facts.get("full_name"))
+    short = _text(facts.get("short_name"))
+    match = re.fullmatch(r"([\u4e00-\u9fff]{2,8})标普500发起式证券投资基金[(（]QDII-FOF[)）]", full)
+    if not match or not re.fullmatch(match[1] + r"标普500发起[(（]QDII-FOF[)）][AC]", short):
+        return False
+    index = _text(facts.get("index_name"))
+    return not index or index in {"标普500", "标普500指数", "S&P 500", "S&P 500 Index"}
+
+
 def dimensions(facts: dict, as_of: date) -> dict:
     """事实 → 画像各维度。取不到的一律是 ``unknown``。"""
     name, ftype = _text(facts.get("name")), _text(facts.get("ftype"))
     major = allocation_major(facts.get("allocation"), as_of)
     typed = _type_dimensions(ftype, name, major) if ftype else {
         "asset_class": UNKNOWN, "styles": set(), "major": UNKNOWN, "valuation_method": UNKNOWN}
+    if ftype == "QDII-FOF" and _tracks_sp500(facts):
+        typed["styles"] = {STYLE_PASSIVE}
     purchase, redeem = _text(facts.get("sgzt")), _text(facts.get("shzt"))
     latest = _day(facts.get("latest_nav_date"))
     if any(token in purchase or token in redeem for token in _CLOSING_TOKENS):
@@ -337,6 +350,11 @@ def classify(facts: dict, as_of: date) -> dict:
         # 10. 其余 → 待核
         return done(DECISION_PENDING, 10, "allocation_unclear")
     # 行情放在定出算法之后核:跟踪型、组合型要有对口的锚;固收型用固定的债券因子,不需要锚。
+    # 无对应报价的境内被动债指，只有记账台确实提供固收候选才可按固收参评。
+    if (decision == DECISION_TRACKING and dims["asset_class"] == ASSET_BOND
+            and dims["region"] == "cn" and facts.get("has_anchor") is False
+            and facts.get("fixed_income_available") is True):
+        return done(DECISION_FIXED_INCOME, 8, "bond_index_without_anchor")
     if decision in (DECISION_TRACKING, DECISION_COMBINATION) and not dims["has_anchor"]:
         return done(DECISION_PENDING, step, "no_matching_quote")
     return done(decision, step)

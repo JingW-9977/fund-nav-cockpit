@@ -745,6 +745,27 @@ class TestFrozenOverseasCandidate:
         vr = self._overseas_run(eng, _cache())                         # 槽里没有章
         assert vr.est_source == "拟合(海外)" and eng._champion_state[CODE] == "no_frozen_batch:unreadable:ChainError"
 
+    def test_post_capture_refresh_preserves_prior_day_when_domestic_quote_rolls(self, lab, monkeypatch):
+        """境内代理锚与美股预测同日才接管。次日开盘后仍用昨晨的展示章对账。"""
+        _pin(CODE, "lab_ov_combo_core", lab_name="us")
+        self._batch(lab, target="2026-10-20")
+        eng, cache = LiveMonitorEngine(), _cache()
+        zone = timezone(timedelta(hours=8))
+        now = datetime(2026, 10, 22, 4, 2, tzinfo=zone)
+        monkeypatch.setattr(monitor_module, "_bjt_now_aware", lambda: now)
+        assert self._overseas_run(eng, cache).est_source == "拟合(海外)"
+        self._batch(lab)
+        now = now.replace(minute=37)
+        assert self._overseas_run(eng, cache).est_rate == pytest.approx(0.85)
+        assert _slot(cache)["display_policy_version"] == self.US_IDENTITY
+        now = now.replace(hour=9, minute=35)
+        with patch.object(eng, "_detect_overseas", return_value=True):
+            _run(eng, cache, prices=_prices(sh000300={"date": "20261022"}))
+        assert eng._champion_state[CODE] == "frozen_batch_other_day"
+        assert _slot(cache)["display_model"] == self.US_MODEL
+        assert _slot(cache)["display_rate"] == pytest.approx(0.85)
+        assert "display_model" not in cache[CODE]["pending_estimates"]["20261022"]
+
     def test_a_batch_for_another_day_is_not_used(self, lab):
         _pin(CODE, "lab_ov_combo_core", lab_name="us")
         self._batch(lab, target="2026-10-20")
@@ -937,6 +958,45 @@ class TestCandidateMaturity:
             [0.05, -0.04, 0.06, -0.05, 0.03, -0.02])
         seasoned = _run(LiveMonitorEngine(), cache)
         assert seasoned.error_history_n == 6 and seasoned.confidence == "medium"
+
+    def test_etf_guard_falls_back_under_the_actual_base_identity(self, lab):
+        from core.candidate_lab import capture, contract
+
+        _pin(CODE, "lab_track_unit")
+        anchor = "sh999902"
+        prior = {"target_date": HISTORY_END, "session": f"cn:{HISTORY_END}",
+                 "contract_digest": contract.contract_digest(),
+                 "quotes": {anchor: _quote(0.0, date="20261020", time="1500", sec_type="ETF")}}
+        LabStore(lab).ledger().append([("batch", prior)], now=CREATED)
+        cache = _cache()
+        cache[CODE]["strategy"]["anchor"] = anchor
+        prices = {anchor: _quote(0.0, price=3.97, time="1000", etf_prev_close=3.97, iopv=3.97, ref_nav=3.97)}
+        assert cd.is_champion_source(_run(LiveMonitorEngine(), cache, prices).est_source)
+        assert _slot(cache)["display_model"]["candidate"] == "lab_track_unit"
+
+        # 参考基准异常时，展示和待配记录都只留下原算法的身份与数值。
+        prices[anchor]["ref_nav"] = 4.0
+        cd.reset_cache()
+        eng = LiveMonitorEngine()
+        vr = _run(eng, cache, prices)
+        assert eng._champion_state[CODE] == capture.ETF_BASIS_GUARD
+        assert vr.est_source == _slot(cache)["display_source"] == "拟合"
+        assert vr.est_rate == _slot(cache)["display_rate"] == 0.0
+        assert _slot(cache)["display_policy_version"] == _DISPLAY_POLICY_VERSION
+        assert "display_model" not in _slot(cache)
+
+    def test_tracking_keeps_band_and_maturity_from_before_the_etf_guard(self):
+        _pin(CODE, "lab_track_beta")
+        model = {**COMBO_MODEL, "candidate": "lab_track_beta", "formula_version": "lab_track_beta_w120_l10_v1"}
+        identity = f"{_DISPLAY_POLICY_VERSION}+lab.cn.lab_track_beta@lab_track_beta_w120_l10_v1#s1"
+        rows = TestSwitchOn()._candidate_history([0.05, -0.04, 0.06, -0.05] * 3, model=model)
+        for row in rows:
+            row.update(display_policy_version=identity, display_source="记账台·跟踪")
+        cache = _cache(error_history=rows)
+        vr = _run(LiveMonitorEngine(), cache)
+        assert vr.error_history_n == 12 and vr.confidence != "low"
+        assert vr.est_rate_band_source.startswith("champion_resid")
+        assert _slot(cache)["display_policy_version"] == identity
 
     def test_the_current_algorithm_keeps_its_own_count(self):
         assert _run(LiveMonitorEngine(), _cache()).error_history_n == 12
