@@ -119,7 +119,8 @@ def anchor_input(quote: dict):
 
 ETF_BASIS_GUARD = "etf_reference_basis_v1"
 # 单独的价差可能来自折溢价或涨跌停；同时看到交易所昨收下调才隔离参考净值。
-_ETF_GAP_PP = Decimal("1.0")
+_ETF_MIN_ADJUSTMENT_PP = Decimal("0.5")
+_ETF_MAX_GAP_THRESHOLD_PP = Decimal("1.0")
 
 
 def etf_closes(batch: dict) -> dict:
@@ -140,19 +141,20 @@ def etf_closes(batch: dict) -> dict:
     return closes
 
 
-def etf_gap(quote, reference_rate) -> bool:
-    """只筛查方向相符的大幅偏离，不能凭这一个信号判除息。"""
+def etf_gap(quote, reference_rate, *, adjustment_pp: Decimal = _ETF_MIN_ADJUSTMENT_PP) -> bool:
+    """偏离需超过昨收下调幅度的一半，门槛最高 1 个百分点。读盘前按最小下调幅度预筛。"""
     if not isinstance(quote, dict) or quote.get("sec_type") != "ETF":
         return False
     pct = strict_finite(quote.get("change_pct"))
     rate = strict_finite(reference_rate)
+    threshold = min(adjustment_pp / 2, _ETF_MAX_GAP_THRESHOLD_PP)
     return (pct is not None and rate is not None
-            and Decimal(str(pct)) - Decimal(str(rate)) > _ETF_GAP_PP)
+            and Decimal(str(pct)) - Decimal(str(rate)) > threshold)
 
 
 def etf_basis_risk(quote, reference_rate, previous_close) -> bool:
     """昨收下调 + 参考净值明显偏低。只决定是否回退，不推算分红，也不修改预测。"""
-    if not etf_gap(quote, reference_rate):
+    if not isinstance(quote, dict):
         return False
     raw = (previous_close, quote.get("prev_close"))
     if any(strict_finite(v) is None or v <= 0 for v in raw):
@@ -160,7 +162,8 @@ def etf_basis_risk(quote, reference_rate, previous_close) -> bool:
     close, base = (Decimal(str(v)) for v in raw)
     # 小于半个百分点的昨收变化不足以解释大幅偏离；大比例折算也不当作普通现金除息。
     adjustment = (close - base) * 100 / close
-    return Decimal("0.5") <= adjustment <= Decimal("20")
+    return (_ETF_MIN_ADJUSTMENT_PP <= adjustment <= Decimal("20")
+            and etf_gap(quote, reference_rate, adjustment_pp=adjustment))
 
 
 def etf_guarded(prediction: dict) -> bool:
@@ -290,7 +293,8 @@ def recompute(batch: dict, fund: dict, snapshot_funds) -> dict:
         facts.pop("etf_guard", None)
         prior = batch["etf_prior"]
         anchor = fund["anchor"]
-        if (source == "iopv" and prior["date"] == universe.trading_days_before(date.fromisoformat(fund["date"]), 1)[0]
+        # 相邻交易日已在采样时核过。重放只用冻结证据，避免日历更新改变历史判断。
+        if (source == "iopv" and prior["date"] < fund["date"]
                 and etf_basis_risk(quotes[anchor], anchor_rate, prior["closes"].get(anchor))):
             facts["etf_guard"] = ETF_BASIS_GUARD
         result["facts"] = facts
