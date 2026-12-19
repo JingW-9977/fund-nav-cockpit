@@ -10,9 +10,12 @@
   「行情缺失」；日历没有覆盖、分不清是休市还是缺数的，计入「日历未知」，同样不出估算。
 - 官方含息涨幅与运行时同一判据逐日核对：主源分红表和副源累计净值两边说得通的净值日才计入。主源分红表
   停更或是空表的份额，副源台阶对不上的除息日前后会被剔除并单独计数，不按没加回分红的净值跌幅算进误差。
-- 分红表或副源取不到时不能按没有分红算：默认直接退出；加 --allow-missing-dividends 才继续，
-  这时不做上面的核对，结果标明只能初筛。
-- 行情、汇率接口返回错误或空数据都算取不到：不重试、不拿空表顶替，相关候选写明没有读数。
+- 分红表或副源取不到、统计区间里副源一天读数都没有、或没有一天两处来源对得上时，不能按没有分红算：
+  默认直接退出（退出码 3）；加 --allow-missing-dividends 才继续，这时不做上面的核对，结果标明只能初筛。
+- 行情、汇率接口返回错误或空数据都算取不到：不重试、不拿空表顶替，相关候选写明没有读数；
+  分段取行情时某一段空着，写明是哪一段。
+- 退出码：0 有可用读数（结果里的 status 为 ok，或明确要求下的 screening）；2 参数或份额不对；
+  3 没有可用读数（缺数据、统计区间没有净值日、没有候选出得了数），原因写在标准错误和结果的 status 里。
 - 各候选与两个简单基准另给一组「共同净值日」上的读数，候选之间只在这组读数上比较。
 - 港股指数作参照时页面估值只带最新一场，多场日的读数与页面不可比，看「单场日」那一组。
 
@@ -26,7 +29,7 @@
 
 输出每个候选（指数 × 是否叠加汇率）的样本数、覆盖率、平均绝对误差、偏差、九成分位、最大误差，
 以及「当作没涨没跌」「沿用上一日官方涨幅」两个简单基准的读数。结果只是登记依据，
-登记本身仍由管理员在页面或换锚脚本里完成。
+登记本身由管理员在页面的参照指数入口逐只完成（批量换参照指数的脚本不支持互认份额）。
 """
 from __future__ import annotations
 
@@ -54,6 +57,26 @@ CALENDAR_UNKNOWN = "calendar_unknown"    # 没有行情的工作日，日历没�
 FX_MISSING = "fx_missing"                # 这一场当天没有汇率，或汇率前一笔不是上一个工作日
 NO_QUOTE = "no_quote"                    # 行情序列还没开始
 FX_UNAVAILABLE = "fx_unavailable"        # 这个候选要叠的汇率整段没取到
+
+# 结果的 status：这次回测算不算数。
+STATUS_OK = "ok"                              # 分红逐日核对过，有候选出数
+STATUS_SCREENING = "screening"                # 没做分红核对（明确要求下才继续），只能初筛
+STATUS_NO_NAV_DAYS = "no_nav_days"            # 统计区间里没有净值日
+STATUS_NO_SECONDARY = "no_secondary_in_range"  # 统计区间里副源一天读数都没有，无从核对
+STATUS_NO_VERIFIED = "no_verified_days"       # 副源有读数，但没有一天两处来源对得上
+STATUS_NO_CANDIDATES = "no_candidates"        # 没有一个候选出得了数（行情都没取到等）
+_STATUS_TEXT = {
+    STATUS_NO_NAV_DAYS: "统计区间里没有净值日",
+    STATUS_NO_SECONDARY: "统计区间里副源累计净值一天读数都没有，无法核对分红",
+    STATUS_NO_VERIFIED: "统计区间里没有一天两处来源对得上",
+    STATUS_NO_CANDIDATES: "没有一个候选出得了数",
+}
+# 分段取行情时，比这更长的一段空着不可能只是恰好没有交易日（最长的假期也短于它）。
+_EMPTY_SEGMENT_DAYS = 12
+
+
+class ProbeDataError(ValueError):
+    """接口给不出这一段数据；说明文字直接写进结果的「取不到」。"""
 # 两种归属各自的单场样本少于这个数时不下「哪种更小」的结论。
 _ALIGN_MIN_SAMPLES = 20
 
@@ -309,13 +332,25 @@ def evaluate(prices, events, closes_by_anchor, fx_by_pair, *, since=None, second
               "skipped": {}, "common_days": 0, "nav_day_evidence": nav_day_evidence(sorted(prices), since),
               "dividend_check": {"cross_checked": bool(cross_check), "unverified": reasons,
                                  "disputed_days": [day for day in in_range if unverified.get(day) == "dividend"]}}
+    check = report["dividend_check"]
+    check["secondary_days_in_range"] = sum(1 for day in in_range if day in (secondary or {}))
+    if not in_range:
+        report["status"] = STATUS_NO_NAV_DAYS
+    elif cross_check and not check["secondary_days_in_range"]:
+        report["status"] = STATUS_NO_SECONDARY
+    elif cross_check and not days:
+        report["status"] = STATUS_NO_VERIFIED
+    else:
+        report["status"] = STATUS_OK if cross_check else STATUS_SCREENING
     if not days:
         return report
-    all_days = sorted(official)
+    nav_order = sorted(prices)
+    before = dict(zip(nav_order[1:], nav_order))
     baselines = {
         "zero": {day: 0.0 for day in days},
-        "previous_official": {day: official[all_days[index - 1]]
-                              for index, day in enumerate(all_days) if index and day in set(days)},
+        # 上一日基准用紧挨着的前一个净值日的官方涨幅。前一天的涨幅没核实（被剔除）或它是历史第一天时留缺口，
+        # 不越过它去拿更早一天的。
+        "previous_official": {day: official[before[day]] for day in days if before.get(day) in official},
     }
     estimates_by_name = {}
     for anchor, closes in closes_by_anchor.items():
@@ -361,6 +396,8 @@ def evaluate(prices, events, closes_by_anchor, fx_by_pair, *, since=None, second
             report["baselines"][name]["common"] = _brief([(day, series[day], official[day]) for day in ordered])
     for name, series in estimates_by_name.items():
         report["candidates"][name]["common"] = _brief([(day, series[day], official[day]) for day in ordered])
+    if not report["candidates"]:
+        report["status"] = STATUS_NO_CANDIDATES
     return report
 
 
@@ -388,12 +425,16 @@ def _fetch_kline(session, symbol, start, end):
         response = session.get(url, timeout=10)
         response.raise_for_status()
         data = (response.json().get("data") or {}).get(symbol) or {}
-        for row in data.get("day") or data.get("qfqday") or []:
+        rows = data.get("day") or data.get("qfqday") or []
+        if not rows and (date.fromisoformat(hi) - date.fromisoformat(lo)).days > _EMPTY_SEGMENT_DAYS:
+            # 前面几段有数据也不能当成取到了：这一段的净值日都会缺行情。
+            raise ProbeDataError(f"{lo}～{hi} 没有数据")
+        for row in rows:
             closes[row[0]] = float(row[2])
         year += 2
         time.sleep(0.4)
     if not closes:
-        raise ValueError("行情接口没有返回数据")
+        raise ProbeDataError(f"{start}～{end} 没有数据")
     return closes
 
 
@@ -406,7 +447,7 @@ def _fetch_fx(session, secid, start, end):
     response.raise_for_status()
     rows = (response.json().get("data") or {}).get("klines") or []
     if not rows:
-        raise ValueError("汇率接口没有返回数据")
+        raise ProbeDataError(f"{start}～{end} 没有数据")
     return {line.split(",")[0]: float(line.split(",")[1]) for line in rows}
 
 
@@ -442,13 +483,15 @@ def print_report(report) -> None:
         print("  ★ 分红表取不到：除息日的官方涨幅没有加回分红，下面的读数只能初筛，不能作登记依据")
     check = report["dividend_check"]
     if not check["cross_checked"]:
-        print("  ★ 没有对照副源累计净值核对分红：主源分红表不全的份额，除息日会被算成净值下跌。只能初筛")
+        why = _STATUS_TEXT.get(check.get("fallback_from"))
+        print("  ★ 没有对照副源累计净值核对分红" + (f"（{why}）" if why else "")
+              + "：主源分红表不全的份额，除息日会被算成净值下跌。只能初筛")
     else:
         left = check["unverified"]
         print(f"  分红核对：{report['nav_days']} / {report['nav_days_total']} 个净值日两处来源对得上；剔除"
               f" 分红对不上 {left.get('dividend', 0)} 天、证据不全 {left.get('coverage', 0)} 天、"
-              f"历史最早 {left.get('boundary', 0)} 天（副源有 {check['secondary_days']} 天读数，"
-              f"{check['secondary_failed_chunks']} 段没取到）")
+              f"历史最早 {left.get('boundary', 0)} 天（统计区间内副源有 {check['secondary_days_in_range']} 天读数，"
+              f"整段历史 {check['secondary_days']} 天，{check['secondary_failed_chunks']} 段没取到）")
         if check["disputed_days"]:
             shown = check["disputed_days"]
             print(f"    分红对不上的净值日：{', '.join(shown[:10])}{' …' if len(shown) > 10 else ''}")
@@ -489,7 +532,8 @@ def main(argv=None) -> int:
     parser.add_argument("--json", default=None, help="把完整结果写到这个文件")
     parser.add_argument("--data-dir", default=None, help="目录与净值缓存改放这里，不碰运行中的数据目录")
     parser.add_argument("--allow-missing-dividends", action="store_true",
-                        help="分红表取不到时仍然继续（除息日读数会偏，结果只能初筛）")
+                        help="分红表或副源累计净值取不到、统计区间内没有可核对的读数时仍然继续："
+                             "不核对分红，除息日读数会偏，结果只能初筛")
     args = parser.parse_args(argv)
 
     from core import config, hk_mutual
@@ -533,24 +577,40 @@ def main(argv=None) -> int:
         try:
             closes[anchor] = _fetch_kline(plain, KLINE_SYMBOL.get(anchor, anchor), start, end)
         except Exception as exc:  # noqa: BLE001 — 单个候选取数失败不连累其它候选
-            unavailable.append(f"{anchor} 行情（{type(exc).__name__}）")
+            unavailable.append(f"{anchor} 行情（{_why(exc)}）")
     for pair in sorted({pair for anchor in closes if (pair := _ANCHOR_CURRENCY.get(anchor)) in FX_SECID}):
         try:
             fx[pair] = _fetch_fx(plain, FX_SECID[pair], start, end)
         except Exception as exc:  # noqa: BLE001
-            unavailable.append(f"{pair} 汇率（{type(exc).__name__}）")
+            unavailable.append(f"{pair} 汇率（{_why(exc)}）")
     for item in unavailable:
         print(f"取不到 {item}：相关候选不出数", file=sys.stderr)
-    report = evaluate(prices, None if events is None else [(item[1], item[3]) for item in events], closes, fx,
-                      since=args.since, secondary=secondary, cross_check=cross_check)
+    pairs = None if events is None else [(item[1], item[3]) for item in events]
+    report = evaluate(prices, pairs, closes, fx, since=args.since, secondary=secondary, cross_check=cross_check)
+    fallback_from = None
+    if report["status"] in (STATUS_NO_SECONDARY, STATUS_NO_VERIFIED) and args.allow_missing_dividends:
+        # 核对不出一天：明确要求只做初筛时退回不核对的算法，结果照样标明。
+        fallback_from = report["status"]
+        report = evaluate(prices, pairs, closes, fx, since=args.since, secondary=secondary, cross_check=False)
+        report["dividend_check"]["fallback_from"] = fallback_from
     report["dividend_check"].update(secondary_days=len(secondary), secondary_failed_chunks=failed_chunks)
     report.update(code=args.code, share_class=hk_mutual.profile(row), since=args.since,
                   dividend_events=len(events or ()), dividend_table_available=events is not None,
                   unavailable=unavailable)
     if args.json:
         Path(args.json).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    if report["status"] not in (STATUS_OK, STATUS_SCREENING):
+        hint = "。稍后重试，或加 --allow-missing-dividends 只做初筛" if report["status"] in (
+            STATUS_NO_SECONDARY, STATUS_NO_VERIFIED) else ""
+        print(f"{_STATUS_TEXT[report['status']]}：不出读数{hint}", file=sys.stderr)
+        return 3
     print_report(report)
     return 0
+
+
+def _why(exc) -> str:
+    """取不到的原因：接口给不出数据时写明是哪一段，其余只写异常类别（不带上游返回的内容）。"""
+    return str(exc) if isinstance(exc, ProbeDataError) else type(exc).__name__
 
 
 if __name__ == "__main__":

@@ -366,3 +366,97 @@ def test_secondary_history_is_fetched_in_chunks_and_tolerates_gaps(monkeypatch):
     got, failed = probe._fetch_secondary(None, "968998", ["2025-01-02", "2025-03-10"])
     assert asked == [("2025-01-02", "2025-01-29"), ("2025-01-30", "2025-02-26"), ("2025-02-27", "2025-03-10")]
     assert failed == 1 and sorted(got) == ["2025-01-02", "2025-02-27"]
+
+
+# ── 上一日基准、有效覆盖与退出码 ───────────────────────────────────────────────
+
+def test_previous_day_baseline_never_reaches_past_an_excluded_day():
+    days = _weekdays("2026-12-07", 6)
+    prices = dict(zip(days, ["1.0000", "1.0000", "1.0200", "1.0200", "1.0200", "1.0200"]))
+    # 副源缺 12-10 这一天：它和后一天（12-11）都没法核对，被剔除；12-09 涨 2%，12-14 没有涨跌。
+    secondary = {day: (Decimal(nav), Decimal(nav)) for day, nav in prices.items() if day != days[3]}
+    report = probe.evaluate(prices, [], {"usNDX": {day: 100.0 for day in days}}, {}, secondary=secondary,
+                            cross_check=True)
+    assert report["dividend_check"]["unverified"] == {"boundary": 1, "coverage": 2} and report["nav_days"] == 2
+    # 12-14 的前一个净值日是被剔除的 12-11：这个基准没有读数，不拿更早的 12-09 的 +2% 顶替。
+    assert report["baselines"]["previous_official"] is None and report["common_days"] == 0
+    assert report["baselines"]["zero"]["n"] == 2 and report["status"] == probe.STATUS_OK
+    # 不做核对时每个净值日都有前一天：只有历史第二天没有这个基准（它的前一天没有涨幅）。
+    plain = probe.evaluate(prices, [], {"usNDX": {day: 100.0 for day in days}}, {})
+    assert plain["baselines"]["previous_official"]["n"] == 4 and plain["status"] == probe.STATUS_SCREENING
+
+
+def run_main(tmp_path, *extra):
+    import json
+    out = tmp_path / "report.json"
+    code = probe.main(["968998", "--candidates", "usNDX", "--data-dir", str(tmp_path), "--json", str(out), *extra])
+    return code, json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
+
+
+def test_no_secondary_reading_inside_the_window_is_not_a_success(offline_main, capsys, tmp_path):
+    offline_main["events"] = []
+    window, _failed = offline_main["secondary"]
+    early = sorted(window)[:4]
+    offline_main["secondary"] = ({day: window[day] for day in early}, 3)
+    since = sorted(window)[10]
+    # 副源只有统计起点之前的几天：区间内一天都核对不了。默认不算成功。
+    code, report = run_main(tmp_path, "--since", since)
+    captured = capsys.readouterr()
+    assert code == 3 and "一天读数都没有" in captured.err and "候选" not in captured.out
+    assert report["status"] == probe.STATUS_NO_SECONDARY and report["candidates"] == {}
+    assert report["dividend_check"]["secondary_days_in_range"] == 0 and report["nav_days"] == 0
+    # 明确只做初筛：退回不核对的算法，结果写明没有核对、为什么。
+    code, report = run_main(tmp_path, "--since", since, "--allow-missing-dividends")
+    out = capsys.readouterr().out
+    assert code == 0 and report["status"] == probe.STATUS_SCREENING and report["candidates"]
+    check = report["dividend_check"]
+    assert check["cross_checked"] is False and check["fallback_from"] == probe.STATUS_NO_SECONDARY
+    assert "只能初筛" in out and "一天读数都没有" in out
+
+
+def test_window_where_nothing_verifies_is_not_a_success(offline_main, capsys, tmp_path):
+    offline_main["events"] = []
+    window, _failed = offline_main["secondary"]
+    # 副源每天都有读数，但单价和主源对不上：没有一天核实得了。
+    offline_main["secondary"] = ({day: (nav + Decimal("0.01"), total) for day, (nav, total) in window.items()}, 0)
+    code, report = run_main(tmp_path)
+    assert code == 3 and "没有一天两处来源对得上" in capsys.readouterr().err
+    assert report["status"] == probe.STATUS_NO_VERIFIED and report["dividend_check"]["unverified"] == {"dividend": 24}
+
+
+def test_empty_window_and_missing_quotes_are_reported_as_failures(offline_main, monkeypatch, capsys, tmp_path):
+    offline_main["events"] = []
+    code, report = run_main(tmp_path, "--since", "2030-01-01")
+    assert code == 3 and report["status"] == probe.STATUS_NO_NAV_DAYS and "没有净值日" in capsys.readouterr().err
+
+    def down(session, symbol, start, end):
+        raise probe.ProbeDataError("2026-01-01～2026-12-19 没有数据")
+
+    monkeypatch.setattr(probe, "_fetch_kline", down)
+    code, report = run_main(tmp_path)
+    assert code == 3 and report["status"] == probe.STATUS_NO_CANDIDATES
+    assert report["unavailable"] == ["usNDX 行情（2026-01-01～2026-12-19 没有数据）"]
+    assert "没有一个候选出得了数" in capsys.readouterr().err
+
+
+def test_empty_later_kline_segment_is_reported_with_its_range(monkeypatch):
+    monkeypatch.setattr(probe.time, "sleep", lambda seconds: None)
+
+    class Segments:
+        def __init__(self, replies):
+            self.replies = list(replies)
+
+        def get(self, url, **kwargs):
+            return _Reply({"data": {"us.NDX": {"day": self.replies.pop(0)}}})
+
+    first = [["2025-06-02", "1", "100.0"]]
+    # 前一段有数据、后一段回 200 却是空的：不能只拿前一段当成取到了。
+    with pytest.raises(probe.ProbeDataError, match="2027-01-01～2027-03-01 没有数据"):
+        probe._fetch_kline(Segments([first, []]), "us.NDX", "2025-01-01", "2027-03-01")
+    # 新的一段刚开头、还没有交易日（元旦假期）：空着是正常的。
+    assert probe._fetch_kline(Segments([first, []]), "us.NDX", "2025-01-01", "2027-01-03") == {"2025-06-02": 100.0}
+
+
+def test_tool_text_points_to_the_page_for_registration():
+    assert "换锚脚本里完成" not in probe.__doc__ and "页面的参照指数入口" in probe.__doc__
+    assert "退出码" in probe.__doc__
