@@ -740,17 +740,30 @@ def _generation(snap):
     return snap.get("ts", 0), snap.get("seq", 0)
 
 
+class _CommitReadError(ValueError):
+    """仅包含本地文件名和固定原因，可供主流程和影子直接记录。"""
+
+
 def _read_commit(path, now):
-    """排序用的快照不能把未来时间或读不懂的文件当成空文件覆盖。"""
-    raw = config.load_json_file(path, None)
-    if raw is None and not path.exists():
+    """顺序记录只有确实不存在时才按空处理，读取失败不覆盖原件。"""
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
         return {}
+    except (ValueError, RecursionError) as exc:
+        raise _CommitReadError(f"{path.name} 的 JSON 损坏，需核对备份") from exc
+    except OSError as exc:
+        raise _CommitReadError(f"{path.name} 读取失败（{type(exc).__name__}）") from exc
     if not isinstance(raw, dict):
-        raise ValueError("互认取数记录损坏")
+        raise _CommitReadError(f"{path.name} 的顺序记录格式异常，需核对备份")
     ts, seq = _generation(raw)
-    if (isinstance(ts, bool) or not isinstance(ts, (int, float)) or not 0 < ts <= now
-            or type(seq) is not int or seq < 0):
-        raise ValueError("互认取数时间或顺序异常")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not 0 < ts < float("inf"):
+        raise _CommitReadError(f"{path.name} 时间戳无效，需核对备份")
+    if type(seq) is not int or seq < 0:
+        raise _CommitReadError(f"{path.name} 取数序号无效，需核对备份")
+    if ts > now:
+        raise _CommitReadError(f"{path.name} 时间戳晚于当前时钟，待时钟追上后重试")
     return raw
 
 
@@ -838,6 +851,9 @@ def latest(session, code, on_request=None):
         return []
     try:
         return _official(session, row, on_request)
+    except _CommitReadError as exc:
+        logger.warning("香港基金 %s 暂停本次取数，%s", code, exc)
+        return []
     except _ERRORS as exc:
         logger.warning("香港基金单位净值暂不可用 %s (%s)", code, type(exc).__name__)
         return []
@@ -850,6 +866,9 @@ def shadow_latest(session, code, on_request):
         if code not in rows:
             return []
         return _official(session, rows[code], on_request, shadow=True)
+    except _CommitReadError as exc:
+        logger.warning("香港基金 %s 影子核对中断，%s", code, exc)
+        return []
     except _ERRORS:
         return []
 

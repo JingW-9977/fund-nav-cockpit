@@ -611,3 +611,62 @@ def test_equal_clock_ticks_use_request_order(source, monkeypatch):
     monkeypatch.setattr(hk_mutual.time, "time", lambda: now)
     interleaved(source, monkeypatch, late_window=source["secondary"], newer_secondary=None)
     assert json.loads(source["path"].read_text())["seq"] == 1
+
+
+@pytest.mark.parametrize("filename, bad, reason", [
+    ("evidence", b'{"secret-data":', "JSON"),
+    ("secondary", b'\xff', "JSON"),
+    ("evidence.request", b'{"ts":1,"seq":-1}', "序号"),
+    ("evidence", b'{"ts":true}', "时间戳"),
+    ("secondary", b'{"ts":99999999999}', "时钟"),
+])
+def test_unreadable_order_record_reports_what_to_check_without_overwriting(
+        source, monkeypatch, caplog, filename, bad, reason):
+    monkeypatch.setattr(hk_mutual, "catalog", lambda *a: {CNY: ROW})
+    good = hk_mutual.latest(None, CNY)
+    assert good
+    path = source["path"].with_name(f"{CNY}.{filename}.json")
+    saved = path.read_bytes()
+    path.write_bytes(bad)
+    for _ in range(3):
+        restart(monkeypatch)
+        assert hk_mutual.latest(None, CNY) == []
+        assert path.read_bytes() == bad
+    assert path.name in caplog.text and reason in caplog.text
+    assert "secret-data" not in caplog.text and str(path.parent) not in caplog.text
+    # 用本次测试留存的同批原件恢复，副源断数也能继续沿用，既有结论不会被覆盖为空。
+    path.write_bytes(saved)
+    source["secondary"] = None
+    restart(monkeypatch)
+    assert rates(hk_mutual.latest(None, CNY))[source["days"][5]] == "0.0000"
+
+
+def test_shadow_explains_corrupt_record_and_leaves_it_untouched(source, monkeypatch, caplog):
+    monkeypatch.setattr(hk_mutual, "_local_catalog", lambda *a: ({CNY: ROW}, None))
+    hk_mutual._official(None, ROW, None)
+    path = source["path"]
+    path.write_bytes(b"{")
+    assert hk_mutual.shadow_latest(None, CNY, None) == []
+    assert path.name in caplog.text and "JSON" in caplog.text and path.read_bytes() == b"{"
+
+
+def test_order_record_read_error_is_distinct_from_corruption(source, monkeypatch, caplog):
+    from pathlib import Path
+
+    monkeypatch.setattr(hk_mutual, "catalog", lambda *a: {CNY: ROW})
+    assert hk_mutual.latest(None, CNY)
+    path = source["path"]
+    saved = path.read_bytes()
+    original = Path.open
+
+    def deny(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError("secret-data")
+        return original(self, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "open", deny)
+        assert hk_mutual.latest(None, CNY) == []
+    assert path.name in caplog.text and "PermissionError" in caplog.text
+    assert "损坏" not in caplog.text and "secret-data" not in caplog.text
+    assert path.read_bytes() == saved and hk_mutual.latest(None, CNY)
