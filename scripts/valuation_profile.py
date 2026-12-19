@@ -246,6 +246,7 @@ def local_facts(code: str, name: str, entry, nav_rows, today) -> dict:
     return {
         "name": name,
         "session_family": prof["session_family"],
+        "fixed_income_available": any(spec.family == "fixed_income" for spec in universe.applicable(prof)),
         "has_anchor": bool(isinstance(anchor, str) and core_config.is_valid_anchor(anchor)
                            and strategy.get("algo_id") != "BOND"),
         "daily_disclosure": daily_disclosure(nav_rows, today),

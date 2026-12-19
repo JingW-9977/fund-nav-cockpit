@@ -63,6 +63,29 @@ class TestTenSteps:
     def test_formal_type_decides(self, ftype, name, expected):
         assert decide(ftype, name) == expected
 
+    @pytest.mark.parametrize("share", ["A", "C"])
+    def test_passive_sp500_requires_official_identity(self, share):
+        formal = dict(full_name="示例标普500发起式证券投资基金(QDII-FOF)",
+                      short_name="示例标普500发起(QDII-FOF)" + share, session_family="us")
+        assert decide("QDII-FOF", "自定义", **formal) == ("tracking", 5)
+        for change in ({"full_name": ""}, {"full_name": "示例全球策略基金(QDII-FOF)"},
+                       {"short_name": "示例标普500增强(QDII-FOF)A"}, {"index_name": "其它指数"},
+                       {"short_name": "示例标普500发起(QDII-FOF)美元A"}):
+            assert decide("QDII-FOF", "标普500指数", **{**formal, **change}) == ("pending", 2)
+        assert decide("QDII-FOF", **formal, has_anchor=False) == ("pending", 5)
+
+    def test_fixed_income_requires_unanchored_domestic_passive_bond_index(self):
+        opts = dict(has_anchor=False, fixed_income_available=True)
+        assert decide("指数型-固收", **opts) == ("fixed_income", 8)
+        assert decide("指数型-固收", has_anchor=False) == ("pending", 5)
+        assert decide("指数型-固收", fixed_income_available=True) == ("tracking", 5)
+        assert decide("指数型-固收", session_family="qdii", **opts) == ("pending", 5)
+        assert decide("指数型-固收", "债券指数增强", **opts) == ("pending", 6)
+        assert decide("指数型-股票", **opts) == ("pending", 5)
+        local = vp.local_facts("990098", "示例债券指数", {"strategy": {"algo_id": "BOND", "anchor": "NONE"}},
+                               {}, AS_OF)
+        assert local["fixed_income_available"] is True and local["has_anchor"] is False
+
     def test_closing_funds_are_not_estimated(self):
         assert decide("股票型", sgzt="暂停申购", shzt="基金清盘") == ("none", 1)
         assert decide("股票型", sgzt="已终止") == ("none", 1)
