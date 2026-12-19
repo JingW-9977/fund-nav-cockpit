@@ -1,17 +1,27 @@
 #!/usr/bin/env python3
 """香港互认份额参照指数回测（只读）：登记参照指数之前，用历史数据说明该用哪个指数、要不要叠加汇率。
 
-做法与页面估值同一口径：每个净值日的估算 = 映射到这一天的各场指数涨跌复利（非对冲再乘汇率变动），
-与官方含息涨幅比较。估算只用到当天及以前的行情，没有需要训练的参数，所以不存在用未来数据的问题。
-净值日取自份额自己的历史（只在沪深与香港都开市的日子出净值），某场行情映射到「不早于它的第一个
-净值日」；一个净值日对应多场时照常复利并单独统计。
+算式与页面估值相同：每场行情的估算 = 这一场指数涨跌 + 同一天汇率涨跌（直接相加；对冲份额不叠汇率，
+对应 no_fx 这一组），一个净值日对应多场时按场次复利。某场行情归到「不早于它的第一个净值日」，净值日
+取自份额自己的历史。估算只用到当天及以前的行情，没有需要训练的参数，所以不存在用未来数据的问题。
+
+读数的边界：
+- 缺行情不拿上一笔收盘价顶替。交易所日历说开市却没有这一场的，受影响的净值日不出估算，计入
+  「行情缺失」；日历没有覆盖、分不清是休市还是缺数的，计入「日历未知」，同样不出估算。
+- 分红表取不到时不能按没有分红算：默认直接退出；加 --allow-missing-dividends 才继续，结果标明只能初筛。
+- 各候选与两个简单基准另给一组「共同净值日」上的读数，候选之间只在这组读数上比较。
+- 港股指数作参照时页面估值只带最新一场，多场日的读数与页面不可比，看「单场日」那一组。
+
+另出两项「净值归属日」证据，说明这只份额是否适用运行时的同日规则（mutual_same_day）：
+- 净值日与运行时日历（沪深与香港都开市才有净值）逐日对照，对不上的日子逐条列出；
+- 同一候选按「净值日当天那一场」和「前一场」两种归属各算一遍误差，当天那一场更小才算对上。
 
 用法（联网，只读；目录、净值和分红表缓存写在数据目录的 hk_mutual/ 下，可用 --data-dir 另指一处）：
     .venv/bin/python scripts/mutual_anchor_probe.py 968998 --since 2025-01-01
     .venv/bin/python scripts/mutual_anchor_probe.py 968998 --candidates usNDX,usINX --json out.json
 
 输出每个候选（指数 × 是否叠加汇率）的样本数、覆盖率、平均绝对误差、偏差、九成分位、最大误差，
-以及「当作没涨没跌」「沿用上一日官方涨幅」两个简单基准的同窗读数。结果只是登记依据，
+以及「当作没涨没跌」「沿用上一日官方涨幅」两个简单基准的读数。结果只是登记依据，
 登记本身仍由管理员在页面或换锚脚本里完成。
 """
 from __future__ import annotations
@@ -20,8 +30,8 @@ import argparse
 import json
 import sys
 import time
-from bisect import bisect_left, bisect_right
-from datetime import date
+from bisect import bisect_left
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -33,6 +43,14 @@ if str(ROOT) not in sys.path:
 KLINE_SYMBOL = {"usINX": "us.INX", "usNDX": "us.NDX", "usDJI": "us.DJI", "usIXIC": "us.IXIC"}
 FX_SECID = {"USDCNH": "133.USDCNH", "HKDCNH": "133.HKDCNH"}
 DEFAULT_CANDIDATES = ("usNDX", "usINX", "usIXIC", "hkHSI", "hkHSTECH", "sh000300")
+
+# 净值日不出估算的原因。
+MISSING_QUOTE = "missing_quote"          # 交易所开市，却没有这一场行情
+CALENDAR_UNKNOWN = "calendar_unknown"    # 没有行情的工作日，日历没有覆盖，分不清休市还是缺数
+FX_MISSING = "fx_missing"                # 这一场当天没有汇率，或汇率前一笔不是上一个工作日
+NO_QUOTE = "no_quote"                    # 行情序列还没开始
+# 两种归属各自的单场样本少于这个数时不下「哪种更小」的结论。
+_ALIGN_MIN_SAMPLES = 20
 
 
 def official_returns(prices: dict, events) -> dict:
@@ -50,33 +68,161 @@ def official_returns(prices: dict, events) -> dict:
     return out
 
 
-def session_estimates(nav_days, closes: dict, fx: dict | None = None) -> dict:
-    """{净值日: (估算涨幅 %, 场次数)}。每场行情归到不早于它的第一个净值日，多场复利。
+def anchor_family(anchor: str) -> str:
+    """参照指数所在的交易所日历：us / hk，其余按沪深。"""
+    return "us" if anchor.startswith("us") else "hk" if anchor.startswith("hk") else "cn"
 
-    ``closes`` 为 {行情日: 收盘价}；``fx`` 为 {日期: 汇率}，给了就把同期汇率变动乘进去。
-    两个相邻净值日之间没有新行情（对应市场休市）时估算为 0、场次数 0。
+
+def session_open(family: str, day: str):
+    """这家交易所这一天有没有开市：True / False；日历没有覆盖这一年返回 None。"""
+    from core import trading_calendar
+    from core.valuation import session_schedule
+
+    if family == "cn":
+        try:
+            return bool(trading_calendar.is_trading_day(date.fromisoformat(day)))
+        except NotImplementedError:
+            return None
+    return session_schedule.is_session_day(family, day.replace("-", ""))
+
+
+def _between(start: str, end: str):
+    """(start, end) 之间的日历日，两端都不含。"""
+    day = date.fromisoformat(start) + timedelta(days=1)
+    last = date.fromisoformat(end)
+    while day < last:
+        yield day.isoformat()
+        day += timedelta(days=1)
+
+
+def _gap_reason(family, have, start: str, end: str):
+    """(start, end) 之间没有行情的工作日里，最要紧的那个原因；都是休市返回 None。"""
+    reason = None
+    for day in _between(start, end):
+        if day in have or date.fromisoformat(day).weekday() >= 5:
+            continue
+        opened = session_open(family, day) if family else None
+        if opened:
+            return MISSING_QUOTE
+        if opened is None:
+            reason = CALENDAR_UNKNOWN
+    return reason
+
+
+def session_changes(closes: dict, family: str | None = None) -> tuple[dict, dict]:
+    """逐场涨跌 ({行情日: %}, {行情日: 不可用的原因})。
+
+    每场的涨跌相对上一笔行情计算。两笔之间夹着开市日却没有行情（或分不清）时，这个涨跌跨了不止一场，
+    不能当一场用，记入第二个返回值。第一笔没有前值。``family`` 不给时不查日历，只认序列自己的相邻两笔。
+    """
+    ordered = sorted(closes)
+    changes, broken = {}, {}
+    for previous, day in zip(ordered, ordered[1:]):
+        base = closes[previous]
+        if not base or base <= 0:
+            broken[day] = MISSING_QUOTE
+            continue
+        reason = _gap_reason(family, closes, previous, day) if family else None
+        if reason:
+            broken[day] = reason
+            continue
+        changes[day] = (closes[day] / base - 1) * 100
+    if ordered:
+        broken[ordered[0]] = NO_QUOTE
+    return changes, broken
+
+
+def fx_changes(fx: dict) -> dict:
+    """汇率逐日涨跌 {日期: %}。
+
+    汇率每个工作日都有报价：前一笔不是上一个工作日时，这个涨跌跨了不止一天，不出数
+    （元旦等少数没有报价的日子之后那一天因此也不出数，宁可少一天）。
+    """
+    ordered = sorted(fx)
+    out = {}
+    for previous, day in zip(ordered, ordered[1:]):
+        skipped = any(date.fromisoformat(item).weekday() < 5 for item in _between(previous, day))
+        if fx[previous] and fx[previous] > 0 and not skipped:
+            out[day] = (fx[day] / fx[previous] - 1) * 100
+    return out
+
+
+def session_estimates(nav_days, closes: dict, fx: dict | None = None, *, family: str | None = None,
+                      lag: int = 0, problems: dict | None = None) -> dict:
+    """{净值日: (估算涨幅 %, 场次数)}，算式与页面估值相同。
+
+    每场行情归到不早于它的第一个净值日；``lag=1`` 改成归到晚于它的第一个净值日（只用来对照归属）。
+    每场 = 指数涨跌 + 当天汇率涨跌（``fx`` 为 {日期: 汇率}，不给就不叠），多场按场次复利。
+    两个相邻净值日之间交易所确实休市时估算为 0、场次数 0。缺行情、缺汇率、日历分不清的净值日不出数，
+    原因写进 ``problems``（{净值日: 原因}）。
     """
     nav_days = sorted(nav_days)
     sessions = sorted(closes)
-    fx_days = sorted(fx) if fx else []
-
-    def level(series, ordered, day):
-        index = bisect_right(ordered, day)       # 不晚于这一天的最后一笔
-        return series[ordered[index - 1]] if index else None
-
+    changes, broken = session_changes(closes, family)
+    fx_rates = fx_changes(fx) if fx else None
+    if problems is None:
+        problems = {}
     out = {}
     for previous, day in zip(nav_days, nav_days[1:]):
-        start, end = level(closes, sessions, previous), level(closes, sessions, day)
-        if start is None or end is None or start <= 0:
+        if not sessions or previous < sessions[0]:
+            problems[day] = NO_QUOTE
             continue
-        growth = end / start
-        count = bisect_right(sessions, day) - bisect_right(sessions, previous)
-        if fx:
-            before, after = level(fx, fx_days, previous), level(fx, fx_days, day)
-            if before is None or after is None or before <= 0:
-                continue
-            growth *= after / before
-        out[day] = ((growth - 1) * 100, count)
+        if lag:
+            rows = [s for s in sessions if previous <= s < day]
+            span = ((date.fromisoformat(previous) - timedelta(days=1)).isoformat(), day)
+        else:
+            rows = [s for s in sessions if previous < s <= day]
+            span = (previous, (date.fromisoformat(day) + timedelta(days=1)).isoformat())
+        reason = next((broken[s] for s in rows if s in broken), None)
+        if reason is None and family:
+            reason = _gap_reason(family, closes, *span)
+        growth = 1.0
+        for session in rows if reason is None else ():
+            rate = changes[session]
+            if fx_rates is not None:
+                if session not in fx_rates:
+                    reason = FX_MISSING
+                    break
+                rate += fx_rates[session]
+            growth *= 1 + rate / 100
+        if reason:
+            problems[day] = reason
+            continue
+        out[day] = ((growth - 1) * 100, len(rows))
+    return out
+
+
+def nav_day_evidence(nav_days, since: str | None = None) -> dict:
+    """净值日与运行时日历逐日对照（评审第 12 项）。
+
+    运行时的同日规则假定这类份额只在沪深与香港都开市的日子出净值。日历覆盖到的日子里，不该有净值却出了
+    净值、该有却没有的，逐条列出；``consistent`` 为真才说明这只份额的净值日与运行时日历对得上。
+    日历没有覆盖的工作日只计数，不能当成对上或对不上。
+    """
+    from core.valuation import regions
+
+    have = set(nav_days)
+    ordered = sorted(have)
+    out = {"checked": 0, "calendar_unknown": 0, "nav_on_closed_day": [], "open_day_without_nav": [],
+           "consistent": None}
+    if len(ordered) < 2:
+        return out
+    day = date.fromisoformat(max(ordered[0], since) if since else ordered[0])
+    last = date.fromisoformat(ordered[-1])
+    while day <= last:
+        iso = day.isoformat()
+        dealing = regions.is_mutual_dealing_day(day)
+        if dealing is None:
+            out["calendar_unknown"] += day.weekday() < 5
+        else:
+            out["checked"] += day.weekday() < 5
+            if iso in have and not dealing:
+                out["nav_on_closed_day"].append(iso)
+            elif dealing and iso not in have:
+                out["open_day_without_nav"].append(iso)
+        day += timedelta(days=1)
+    if out["checked"]:
+        out["consistent"] = not out["nav_on_closed_day"] and not out["open_day_without_nav"]
     return out
 
 
@@ -97,37 +243,77 @@ def summarize(pairs) -> dict | None:
     }
 
 
+def _brief(pairs) -> dict:
+    return {key: (summarize(pairs) or {}).get(key) for key in ("n", "mae", "bias")}
+
+
+def _alignment(official, days, same, shifted) -> dict:
+    """同一批单场净值日上，「当天那一场」与「前一场」两种归属的平均绝对误差。"""
+    both = [day for day in days if same.get(day, (0, 0))[1] == 1 and shifted.get(day, (0, 0))[1] == 1]
+    same_mae = _brief([(day, same[day][0], official[day]) for day in both])["mae"]
+    shifted_mae = _brief([(day, shifted[day][0], official[day]) for day in both])["mae"]
+    enough = len(both) >= _ALIGN_MIN_SAMPLES
+    return {"n": len(both), "same_day_mae": same_mae, "previous_day_mae": shifted_mae,
+            "same_day_better": same_mae < shifted_mae if enough else None}
+
+
 def evaluate(prices, events, closes_by_anchor, fx_by_pair, *, since=None) -> dict:
-    """纯计算入口：各候选与两个简单基准在同一批净值日上的读数。"""
+    """纯计算入口：各候选与两个简单基准的读数，另给共同净值日上的读数与净值归属日证据。"""
     from core.valuation.constants import _ANCHOR_CURRENCY
 
     official = official_returns(prices, events)
     days = [day for day in sorted(official) if since is None or day >= since]
-    report = {"nav_days": len(days), "candidates": {}, "baselines": {}}
+    report = {"nav_days": len(days), "candidates": {}, "baselines": {}, "skipped": {}, "common_days": 0,
+              "nav_day_evidence": nav_day_evidence(sorted(prices), since)}
     if not days:
         return report
-    report["baselines"]["zero"] = summarize([(day, 0.0, official[day]) for day in days])
     all_days = sorted(official)
-    echo = [(day, official[all_days[index - 1]], official[day])
-            for index, day in enumerate(all_days) if index and day in set(days)]
-    report["baselines"]["previous_official"] = summarize(echo)
+    baselines = {
+        "zero": {day: 0.0 for day in days},
+        "previous_official": {day: official[all_days[index - 1]]
+                              for index, day in enumerate(all_days) if index and day in set(days)},
+    }
+    estimates_by_name = {}
     for anchor, closes in closes_by_anchor.items():
+        family = anchor_family(anchor)
         pair = _ANCHOR_CURRENCY.get(anchor)
         variants = {"no_fx": None}
         if pair and fx_by_pair.get(pair):
             variants["with_fx"] = fx_by_pair[pair]
         for label, fx in variants.items():
-            estimates = session_estimates(sorted(prices), closes, fx)
+            name = f"{anchor}:{label}"
+            problems: dict = {}
+            estimates = session_estimates(sorted(prices), closes, fx, family=family, problems=problems)
             pairs = [(day, estimates[day][0], official[day]) for day in days if day in estimates]
+            excluded: dict = {}
+            for day in days:
+                if day in problems:
+                    excluded[problems[day]] = excluded.get(problems[day], 0) + 1
             entry = summarize(pairs)
             if entry is None:
+                report["skipped"][name] = excluded
                 continue
             entry["coverage"] = round(len(pairs) / len(days), 4)
-            single = [(day, estimates[day][0], official[day]) for day in days
-                      if day in estimates and estimates[day][1] == 1]
-            entry["single_session"] = {key: (summarize(single) or {}).get(key) for key in ("n", "mae", "bias")}
-            entry["multi_session_days"] = sum(1 for day in days if day in estimates and estimates[day][1] > 1)
-            report["candidates"][f"{anchor}:{label}"] = entry
+            entry["excluded"] = excluded
+            entry["single_session"] = _brief([p for p in pairs if estimates[p[0]][1] == 1])
+            entry["multi_session_days"] = sum(1 for day, _e, _o in pairs if estimates[day][1] > 1)
+            entry["alignment"] = _alignment(
+                official, days, estimates, session_estimates(sorted(prices), closes, fx, family=family, lag=1))
+            report["candidates"][name] = entry
+            estimates_by_name[name] = {day: rate for day, (rate, _count) in estimates.items()}
+    # 共同净值日：每个出得了数的候选和两个基准都有读数的日子。候选之间只在这组读数上比。
+    common = set(days)
+    for series in (*estimates_by_name.values(), *baselines.values()):
+        common &= set(series)
+    ordered = sorted(common)
+    report["common_days"] = len(ordered)
+    for name, series in baselines.items():
+        own = [(day, series[day], official[day]) for day in days if day in series]
+        report["baselines"][name] = summarize(own)
+        if report["baselines"][name]:
+            report["baselines"][name]["common"] = _brief([(day, series[day], official[day]) for day in ordered])
+    for name, series in estimates_by_name.items():
+        report["candidates"][name]["common"] = _brief([(day, series[day], official[day]) for day in ordered])
     return report
 
 
@@ -155,6 +341,42 @@ def _fetch_fx(session, secid, start, end):
     return {line.split(",")[0]: float(line.split(",")[1]) for line in rows}
 
 
+def _mae_text(value) -> str:
+    return "—" if value is None else f"{value:.4f}"
+
+
+def print_report(report) -> None:
+    print(f"{report['code']} 净值日 {report['nav_days']} 个，分红事件 {report['dividend_events']} 次，"
+          f"共同净值日 {report['common_days']} 个")
+    if not report["dividend_table_available"]:
+        print("  ★ 分红表取不到：除息日的官方涨幅没有加回分红，下面的读数只能初筛，不能作登记依据")
+    evidence = report["nav_day_evidence"]
+    verdict = {True: "对得上", False: "对不上", None: "日历没有覆盖，无法判断"}[evidence["consistent"]]
+    print(f"  净值日与运行时日历：{verdict}（核对 {evidence['checked']} 天，日历未覆盖的工作日 "
+          f"{evidence['calendar_unknown']} 天）")
+    for key, label in (("nav_on_closed_day", "不该有净值却出了净值"), ("open_day_without_nav", "该有净值却没有")):
+        if evidence[key]:
+            print(f"    {label}：{', '.join(evidence[key][:10])}{' …' if len(evidence[key]) > 10 else ''}")
+    for name, entry in report["baselines"].items():
+        if entry:
+            print(f"  基准 {name:<18} n={entry['n']:<5} 平均绝对误差 {entry['mae']:.4f} 偏差 {entry['bias']:+.4f} "
+                  f"共同日 {_mae_text(entry['common']['mae'])}")
+    ranked = sorted(report["candidates"].items(),
+                    key=lambda item: (item[1]["common"]["mae"] is None, item[1]["common"]["mae"] or 0.0))
+    for name, entry in ranked:
+        align = entry["alignment"]
+        better = {True: "当天那一场更小", False: "前一场更小", None: "样本不足"}[align["same_day_better"]]
+        excluded = "、".join(f"{key} {count}" for key, count in sorted(entry["excluded"].items())) or "无"
+        print(f"  候选 {name:<18} 共同日 {_mae_text(entry['common']['mae'])} · 自身 n={entry['n']:<5} "
+              f"覆盖 {entry['coverage']:.1%} 平均绝对误差 {entry['mae']:.4f} 偏差 {entry['bias']:+.4f} "
+              f"九成分位 {entry['p90']:.4f} 最大 {entry['max']:.4f} 多场日 {entry['multi_session_days']}")
+        print(f"       单场日 n={entry['single_session']['n']} 平均绝对误差 {_mae_text(entry['single_session']['mae'])}"
+              f" · 归属对照（{align['n']} 天）当天 {_mae_text(align['same_day_mae'])} / 前一场 "
+              f"{_mae_text(align['previous_day_mae'])}：{better} · 不出估算：{excluded}")
+    for name, excluded in sorted(report["skipped"].items()):
+        print(f"  候选 {name:<18} 没有可比的净值日：{excluded}")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("code")
@@ -162,6 +384,8 @@ def main(argv=None) -> int:
     parser.add_argument("--since", default=None, help="只统计这一天及以后的净值日 YYYY-MM-DD")
     parser.add_argument("--json", default=None, help="把完整结果写到这个文件")
     parser.add_argument("--data-dir", default=None, help="目录与净值缓存改放这里，不碰运行中的数据目录")
+    parser.add_argument("--allow-missing-dividends", action="store_true",
+                        help="分红表取不到时仍然继续（除息日读数会偏，结果只能初筛）")
     args = parser.parse_args(argv)
 
     from core import config, hk_mutual
@@ -186,8 +410,10 @@ def main(argv=None) -> int:
         print("历史净值不完整，稍后重试", file=sys.stderr)
         return 3
     events = hk_mutual.dividends(session, row)
-    if events is None:
-        print("分红表取不到：按没有分红计算，除息日的读数会偏", file=sys.stderr)
+    if events is None and not args.allow_missing_dividends:
+        print("分红表取不到：无法判断哪些天有分红，不出读数。稍后重试，或加 --allow-missing-dividends 只做初筛",
+              file=sys.stderr)
+        return 3
     start, end = min(prices), date.today().isoformat()
     closes = {anchor: _fetch_kline(FETCHER.session, KLINE_SYMBOL.get(anchor, anchor), start, end) for anchor in anchors}
     pairs = {pair for anchor in anchors if (pair := _ANCHOR_CURRENCY.get(anchor))}
@@ -197,14 +423,7 @@ def main(argv=None) -> int:
                   dividend_events=len(events or ()), dividend_table_available=events is not None)
     if args.json:
         Path(args.json).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"{args.code} 净值日 {report['nav_days']} 个，分红事件 {report['dividend_events']} 次")
-    for name, entry in report["baselines"].items():
-        if entry:
-            print(f"  基准 {name:<18} n={entry['n']:<5} 平均绝对误差 {entry['mae']:.4f} 偏差 {entry['bias']:+.4f}")
-    for name, entry in sorted(report["candidates"].items(), key=lambda item: item[1]["mae"]):
-        print(f"  候选 {name:<18} n={entry['n']:<5} 覆盖 {entry['coverage']:.1%} 平均绝对误差 {entry['mae']:.4f} "
-              f"偏差 {entry['bias']:+.4f} 九成分位 {entry['p90']:.4f} 最大 {entry['max']:.4f} "
-              f"多场日 {entry['multi_session_days']}")
+    print_report(report)
     return 0
 
 

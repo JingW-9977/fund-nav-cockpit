@@ -330,6 +330,32 @@ def test_dealing_days_skip_hong_kong_holidays():
     assert overseas_sessions.multi_session_gate("20190702", mode) == "session_calendar_unknown"
 
 
+def test_mutual_same_day_rule_is_pinned_until_it_gets_a_contract_fingerprint():
+    """同日规则对全部互认份额统一生效，没有进净值适用日的契约指纹（首批没有存量估值样本要迁）。
+
+    改这条规则（换默认模式、改顺延口径、给某只份额单独配置）会让已经攒下的估值样本口径变掉，而指纹不变、
+    不会触发迁移：先给它补契约指纹和迁移，再改这里钉住的取值。逐只份额是否适用这条规则，登记前用
+    `scripts/mutual_anchor_probe.py` 的净值归属日证据核对。
+    """
+    mode = nav_alignment.NAV_DAY_MODE_MUTUAL_SAME
+    assert mode == "mutual_same_day" and mode in nav_alignment.NAV_DAY_MODES
+    # 不看逐只配置：任何互认代码都走这一条，指纹里也没有它们。
+    assert {nav_alignment.us_nav_day_mode(code) for code in ("968000", CNY, "968999")} == {mode}
+    payload = nav_alignment._us_nav_day_mode_contract_payload()
+    assert not any(hk_mutual.is_mutual(code) for code in payload["funds"])
+    assert not nav_alignment.has_explicit_us_nav_day_config(CNY)
+    expected = {
+        "20261209": "20261209",     # 两地都开市：当天
+        "20261126": "20261126",     # 只有美股休市：仍是当天（没有新场次，不顺延）
+        "20261212": "20261214",     # 周六 → 周一
+        "20261225": "20261228",     # 香港放假、内地开市 → 下一个两地都开市的日子
+        "20261019": "20261020",     # 香港重阳补假
+        "20260403": "20260408",     # 香港耶稣受难节连内地清明
+        "20261002": "20261008",     # 内地国庆长假、香港开市 → 节后首日
+    }
+    assert {day: nav_alignment.us_session_nav_date(day, mode) for day in expected} == expected
+
+
 # ── 参照指数与估值 ───────────────────────────────────────────────────────────
 
 @pytest.fixture()
