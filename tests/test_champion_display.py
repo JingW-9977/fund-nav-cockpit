@@ -768,6 +768,34 @@ def test_domestic_candidate_shows_the_frozen_prediction_once_the_capture_window_
     assert _shown(_pin("lab_combo_core"), {}, _at(20, 35))[:2] == (1.31, ""), "换了候选:取同一条记录里它的那个预测"
 
 
+def test_live_etf_guard_uses_only_confirmed_prior_close_when_tail_is_short(lab, monkeypatch):
+    choice = _pin("lab_track_beta")
+    ledger = LabStore(lab).ledger()
+    prior = {"target_date": "2026-11-17", "session": "cn:2026-11-17", "contract_digest": contract.contract_digest(),
+             "quotes": {"sh510300": _quote(0, day="20261117", time="1500", price=4.0, sec_type="ETF")}}
+    ledger.append([("batch", prior)], now=_at(15, 5, day=17))
+    quotes = {"sh510300": _quote(0, price=3.97, iopv=3.97, ref_nav=4.0, etf_prev_close=3.97)}
+    blocked = (None, capture.ETF_BASIS_GUARD, None)
+    assert _shown(choice, quotes, NOW) == blocked
+
+    # 尾部读不全，两个链头仍确认昨天的收盘批次。它只提供前收，不能当作今天的预测。
+    ledger.append([("nav_obs", {"rows": ["x" * 3000]})], now=_at(8, 30))
+    monkeypatch.setattr(cd, "_FROZEN_TAIL_STEPS", (1000,))
+    memo = {}
+    assert cd.batch_state("cn", TARGET, memo) == (cd.BATCH_UNKNOWN, None)
+    assert _shown(choice, quotes, NOW, batches=memo) == blocked
+
+    # 有新批次时，不能拿未获确认的旧收盘当证据，也不能放行异常的现算值。
+    ledger.append([("batch", {**prior, "target_date": "2026-11-18", "session": "cn:2026-11-18"}),
+                   ("nav_obs", {"rows": ["y" * 3000]})], now=_at(15, 5))
+    assert _shown(choice, quotes, _at(15, 10)) == (None, cd.REASON_LEDGER_UNKNOWN, None)
+    cd.reset_cache()
+    assert _shown(choice, quotes, _at(15, 10)) == (None, cd.REASON_LEDGER_UNKNOWN, None)
+    slot = _stamped(choice, rate=0.12)
+    assert _shown(choice, quotes, _at(15, 10), slot=slot, policy_version=_DISPLAY_POLICY_VERSION) == (
+        0.12, cd.REASON_HELD, TRACK_MODEL)
+
+
 def test_normal_quote_does_not_read_ledger_before_capture_window_ends(lab, monkeypatch):
     """无需 ETF 昨收核对时，采样窗口结束前一律现算，不读冻结记录。"""
     choice = _pin("lab_track_beta")

@@ -33,6 +33,8 @@
 记账台取完行情时还在窗口里才会写这一批(``scripts/candidate_lab.py`` 的 ``cmd_capture``),定时任务的三次又都排在
 窗口结束前十分钟以上(``scripts/candidate-lab.cron``),窗口结束时这一天的批次早已落定,换班之后读到的不会再变。
 窗口结束之前一律现算。ETF 参考净值异常时只查本地相邻收盘证据，不提前使用冻结预测。
+读不全时仅采用主备链头都确认的批次，否则沿用同一候选的有效展示章，没有章时回退现行算法。
+正常接管仍沿用原展示身份，回退日按实际展示来源记账。
 收盘后、净值基期更换前的现算值也可与官方净值配对。批次万一在窗口结束之后
 才落盘(记账台自己的异常),下一遍读到就换上。
 
@@ -282,7 +284,7 @@ def _live_problem(quote, target_compact: str, quote_is_live) -> str:
 
 
 def _lab_quote(quote: dict) -> dict:
-    """主服务行情 → 记账台预测函数认的报价形状。没有昨收,涨跌幅退回行情自带的两位小数。"""
+    """主服务行情 → 记账台预测函数认的报价形状。昨收仅用于核验，因子涨幅仍用行情自带的两位小数。"""
     shaped = {
         "price": quote.get("price"), "change_pct": quote.get("change_pct"), "date": quote.get("date"),
         "time": quote.get("time"), "volume": quote.get("volume"), "prev_close": None, "sec_type": "",
@@ -309,22 +311,23 @@ def live_closed(target_compact: str, now: datetime) -> bool:
     return _wall_clock(now) >= (target_compact, contract.CAPTURE_WINDOW_END_HHMM)
 
 
-def _live_etf_guard(anchor, prices, target, reference_rate, batches):
-    """仅在 ETF 参考净值偏低时查本地相邻收盘记录，整轮共用一次读盘。"""
+def _live_etf_guard(anchor, prices, target, reference_rate, batches) -> str:
+    """仅在 ETF 参考净值偏低时查本地相邻收盘记录。返回回退原因，空串表示通过。"""
     from core.candidate_lab import capture, universe
     quote = prices.get(anchor)
     if not isinstance(quote, dict) or "etf_prev_close" not in quote:
-        return False
+        return ""
     q = {**quote, "sec_type": "ETF", "prev_close": quote["etf_prev_close"]}
     if not capture.etf_gap(q, reference_rate):
-        return False
+        return ""
     try:
         prev = universe.trading_days_before(target, 1)[0]
     except (NotImplementedError, ValueError, OverflowError, RuntimeError):
-        return False
-    batch, _note = _round_batch("cn", target.isoformat(), batches)
+        return ""
+    # 核验昨收可用已确认的前日批次。不能用仅供排除旧目标、未经当前链头确认的 known。
+    batch, note, _known = _round_read("cn", batches)
     if batch is None:
-        return False
+        return REASON_LEDGER_UNKNOWN if note.startswith("unreadable") else ""
     if batch["target_date"] == prev:
         closes = batch.get("etf_closes")
     elif batch["target_date"] == target.isoformat():
@@ -332,8 +335,10 @@ def _live_etf_guard(anchor, prices, target, reference_rate, batches):
         prior = batch.get("etf_prior")
         closes = prior.get("closes") if isinstance(prior, dict) and prior.get("date") == prev else None
     else:
-        return False
-    return isinstance(closes, dict) and capture.etf_basis_risk(q, reference_rate, closes.get(anchor))
+        return ""
+    if isinstance(closes, dict) and capture.etf_basis_risk(q, reference_rate, closes.get(anchor)):
+        return capture.ETF_BASIS_GUARD
+    return ""
 
 
 def live_rate(code, choice: Choice, *, anchor, prices, target_compact: str, now: datetime, quote_is_live,
@@ -388,9 +393,10 @@ def live_rate(code, choice: Choice, *, anchor, prices, target_compact: str, now:
     )
     rate = safe_finite(preds.get(choice.candidate))
     if rate is not None:
-        if (spec.family == "tracking" and _source == "iopv"
-                and _live_etf_guard(anchor, prices, target, _anchor_rate, batches)):
-            return None, capture.ETF_BASIS_GUARD, None
+        if spec.family == "tracking" and _source == "iopv":
+            guard = _live_etf_guard(anchor, prices, target, _anchor_rate, batches)
+            if guard:
+                return None, guard, None
         generation = snapshot["generation"] if spec.needs_params else 0
         return rate, "", display_model(choice, generation)
     reason = skipped.get(choice.candidate) or "no_prediction"
@@ -409,8 +415,10 @@ def live_rate(code, choice: Choice, *, anchor, prices, target_compact: str, now:
         )
         value = safe_finite(more.get(name))
         if value is not None:
-            if _source == "iopv" and _live_etf_guard(anchor, prices, target, _anchor_rate, batches):
-                return None, capture.ETF_BASIS_GUARD, None
+            if _source == "iopv":
+                guard = _live_etf_guard(anchor, prices, target, _anchor_rate, batches)
+                if guard:
+                    return None, guard, None
             degraded = Choice(choice.lab, name, fallback.family, fallback.formula_version,
                               choice.segment, choice.mode)
             generation = snapshot["generation"] if fallback.needs_params else 0
@@ -539,16 +547,18 @@ def _load_batch(lab: str):
         return batch, note, known
 
 
-def _round_batch(lab: str, target: str, batches):
-    """这一遍看到的最近一批采样(``_load_batch`` 的结果)。``batches`` 是调用方给的一遍一份的备忘表:同一遍里
-    只读一次,之后都用记下的那一份;不给就每次现读。"""
+def _round_read(lab: str, batches):
+    """整轮共用同一份读取结果，供前收核验和冻结预测分别选择日期。无备忘表时每次现读。"""
     if batches is None:
-        result = _load_batch(lab)
-    else:
-        if lab not in batches:
-            batches[lab] = _load_batch(lab)
-        result = batches[lab]
-    batch, note, known = result
+        return _load_batch(lab)
+    if lab not in batches:
+        batches[lab] = _load_batch(lab)
+    return batches[lab]
+
+
+def _round_batch(lab: str, target: str, batches):
+    """冻结预测在读不全时只接受已确认的目标日批次，已知更晚的批次仅作排除依据。"""
+    batch, note, known = _round_read(lab, batches)
     if note.startswith("unreadable"):
         if known is not None and known["target_date"] > target:
             return known, note  # 已见过的较晚净值日足以排除旧目标,无需重读。
@@ -696,7 +706,7 @@ def display_value(code, choice: Choice, *, anchor, prices, target_compact: str, 
     ``batches`` 就每次现读);``slot`` 是目标净值日现有的待配对槽、``policy_version`` 是全局展示策略版本
     (只在读不到记录时用)。
 
-    境内实例:净值恒定型、以及目标日的收盘采样窗口结束之前 → 现算,不读记录。窗口结束之后看记账台有没有采下
+    境内实例:净值恒定型、以及目标日的收盘采样窗口结束之前 → 现算，ETF 异常时另核前收。窗口结束之后看记账台有没有采下
     这一天(``batch_state``):采过 → 取冻结的预测(没有合格预测就返回 None,不现算);确实没采 → None 与
     ``REASON_LIVE_CLOSED``;最近一批已是更晚的净值日 → None 与 ``frozen_batch_other_day``;
     说不准 → 沿用槽里的章,没有就返回 None 与 ``REASON_LEDGER_UNKNOWN``。
@@ -728,8 +738,11 @@ def display_value(code, choice: Choice, *, anchor, prices, target_compact: str, 
                 held = held_display(slot, choice, policy_version, anchor=anchor)
                 return held if held is not None else (None, REASON_LEDGER_UNKNOWN, None)
             # 确实没采:落到现算那条路上,它核过候选与日期之后给出 REASON_LIVE_CLOSED
-        return live_rate(code, choice, anchor=anchor, prices=prices, target_compact=target_compact,
-                         now=now, quote_is_live=quote_is_live, batches=batches)
+        shown = live_rate(code, choice, anchor=anchor, prices=prices, target_compact=target_compact,
+                          now=now, quote_is_live=quote_is_live, batches=batches)
+        if shown[1] == REASON_LEDGER_UNKNOWN:
+            return held_display(slot, choice, policy_version, anchor=anchor) or shown
+        return shown
     if choice.lab in FROZEN_LABS:
         shown = frozen_rate(code, choice, target_compact=target_compact, anchor=anchor, batches=batches,
                             **({"mutual_strategy": mutual_strategy} if mutual_strategy is not None else {}))

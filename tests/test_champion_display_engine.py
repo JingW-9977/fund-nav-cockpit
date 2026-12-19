@@ -959,6 +959,32 @@ class TestCandidateMaturity:
         seasoned = _run(LiveMonitorEngine(), cache)
         assert seasoned.error_history_n == 6 and seasoned.confidence == "medium"
 
+    def test_etf_guard_falls_back_under_the_actual_base_identity(self, lab):
+        from core.candidate_lab import capture, contract
+
+        _pin(CODE, "lab_track_unit")
+        anchor = "sh999902"
+        prior = {"target_date": HISTORY_END, "session": f"cn:{HISTORY_END}",
+                 "contract_digest": contract.contract_digest(),
+                 "quotes": {anchor: _quote(0.0, date="20261020", time="1500", sec_type="ETF")}}
+        LabStore(lab).ledger().append([("batch", prior)], now=CREATED)
+        cache = _cache()
+        cache[CODE]["strategy"]["anchor"] = anchor
+        prices = {anchor: _quote(0.0, price=3.97, time="1000", etf_prev_close=3.97, iopv=3.97, ref_nav=3.97)}
+        assert cd.is_champion_source(_run(LiveMonitorEngine(), cache, prices).est_source)
+        assert _slot(cache)["display_model"]["candidate"] == "lab_track_unit"
+
+        # 参考基准异常时，展示和待配记录都只留下原算法的身份与数值。
+        prices[anchor]["ref_nav"] = 4.0
+        cd.reset_cache()
+        eng = LiveMonitorEngine()
+        vr = _run(eng, cache, prices)
+        assert eng._champion_state[CODE] == capture.ETF_BASIS_GUARD
+        assert vr.est_source == _slot(cache)["display_source"] == "拟合"
+        assert vr.est_rate == _slot(cache)["display_rate"] == 0.0
+        assert _slot(cache)["display_policy_version"] == _DISPLAY_POLICY_VERSION
+        assert "display_model" not in _slot(cache)
+
     def test_tracking_keeps_band_and_maturity_from_before_the_etf_guard(self):
         _pin(CODE, "lab_track_beta")
         model = {**COMBO_MODEL, "candidate": "lab_track_beta", "formula_version": "lab_track_beta_w120_l10_v1"}
