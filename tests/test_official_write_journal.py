@@ -116,6 +116,9 @@ def test_unchanged_fence_block_does_not_rewrite(journal):
 
 @pytest.mark.parametrize("mutate", [
     lambda d: d.pop("writer"),
+    lambda d: d.update(settle_notify={"000001": "alice"}),
+    lambda d: d.update(settle_notify={"000001": ["alice", None]}),
+    lambda d: d.update(settle_notify={"": ["alice"]}),
     lambda d: d["writer"].pop("stopped_at"),
     lambda d: d["tasks"]["000001|1"].update(settling=[None]),
     lambda d: d["tasks"]["000001|1"].update(funds_changed="alice"),

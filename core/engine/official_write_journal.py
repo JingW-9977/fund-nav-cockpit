@@ -17,6 +17,7 @@
 - **读不出来不覆盖**:文件存在但读不出、版本不认识或内部结构不合法时抛 `JournalUnreadable`,原件保留,调用方停写
   并报警。空启动(文件不存在)从空表开始,不会清掉任何已有记录。
 - **结算重试**:逐账户、逐订单记下一次重试的墙钟时刻和次数,恢复时按墙钟重建,不沿用上一进程的单调时钟。
+- **结算刷新**:没有可续做事件的资金变更按基金合并账户，通知发出后才撤销，重启只补通知。
 - **停机缺口**:停机期间没看到的只记缺口,不补造。
 """
 from __future__ import annotations
@@ -348,6 +349,12 @@ def _validate(data, previous, checked) -> None:
             _fail(f"事件 {tid!r} 的序号超出该基金登记")
     for key, item in data["settle"].items():
         _validate_item(key, item)
+    notices = data.get("settle_notify", {})  # 旧待办无此键
+    if not isinstance(notices, dict):
+        _fail("结算通知表")
+    for code, owners in notices.items():
+        if not _str(code) or not isinstance(owners, list) or not owners or not all(_str(o) for o in owners):
+            _fail("结算通知账户")
     if not all(isinstance(gap, dict) for gap in data["gaps"]):
         _fail("缺口记录")
     if not _num(data.get("pruned_at"), optional=True):

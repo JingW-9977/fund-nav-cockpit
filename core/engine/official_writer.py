@@ -401,13 +401,16 @@ class OfficialWriter:
         data = self._read_journal()
         if data is None:
             return 0
-        codes = sorted({task["code"] for task in owj.open_tasks(data)})
+        codes = sorted({task["code"] for task in owj.open_tasks(data)} | set(data.get("settle_notify", {})))
         resumed = 0
         for code in codes:
             with self._code_lock(code):
                 data = self._read_journal()
                 if data is None:
                     return resumed
+                pending = data.get("settle_notify", {}).get(code)
+                if pending:
+                    self._deliver_settle(code, pending)
                 head = owj.head_task(data, code)
                 stale = [t["id"] for t in owj.open_tasks(data, code) if head is None or t["id"] != head["id"]]
                 if stale:
@@ -419,13 +422,23 @@ class OfficialWriter:
 
     def _supersede(self, task_ids, *, reason) -> None:
         now = self._wall()
+        notices = {}
         with self._fenced() as data:
             for tid in task_ids:
                 task = data["tasks"].get(tid)
                 if task is None or owj.finished(task):
                     continue
+                # 直接作废时未必有新事件承接。将资金通知与作废回执一起转存，绝不再发布旧官净。
+                owners = set(task.get("funds_changed", ())) | set(task.get("settling", ()))
+                if owners:
+                    code = task["code"]
+                    self._queue_settle(data, code, owners)
+                    notices.setdefault(code, set()).update(owners)
+                    task["funds_changed"], task["settling"] = [], []
                 self._skip_rest(task, reason, now)
                 self._count("tasks_superseded")
+        for code, owners in notices.items():
+            self._deliver_settle(code, owners)
 
     # ── 步骤 ────────────────────────────────────────────────────────
     @staticmethod
@@ -725,8 +738,12 @@ class OfficialWriter:
             def skip_orders(fresh, allowed=due):
                 return {id(entry) for row in fresh for key, entry, _ in _order_keys(row) if key not in allowed}
 
-            if task is not None:
-                with self._fenced() as data:
+            with self._fenced() as data:
+                if task is None:
+                    # 补扫没有官净事件可托管回执，先持久登记，保存结果明确后再去掉未变的账户。
+                    already_pending = owner in data.get("settle_notify", {}).get(code, ())
+                    self._queue_settle(data, code, {owner})
+                else:
                     record = self._check_head(data, task)
                     self._verify_disk_is(code, task)
                     # 写前记下本次可能改变的账户，保证资金已写、回执没写的崩溃窗口能补通知。
@@ -739,6 +756,9 @@ class OfficialWriter:
                     record = self._check_head(data, task)
                     self._verify_disk_is(code, task)
                     record["settling"].remove(owner)
+                elif not already_pending:
+                    # 本围栏失败时撤销操作也会回滚，之前的写前登记仍在。
+                    self._ack_settle(data, code, {owner})
                 # 沿用取价时的分片视图，settle_codes 进缓存锁后会再次核对该版本。
                 if not self._facts_confirmed(data, code, act):
                     self._wait_rows(data, owner, code, rows, today8, now, event_sig, reason="facts_unconfirmed",
@@ -750,6 +770,8 @@ class OfficialWriter:
                     changed.add(owner)
                     if task is not None:
                         record["funds_changed"] = sorted(set(record.get("funds_changed", ())) | {owner})
+                    else:
+                        self._queue_settle(data, code, {owner})
                 nav_day = (_ymd((act or {}).get("date")) or "").replace("-", "")
                 if outcome.status != SETTLE_OK or code in outcome.deferred:
                     self._wait_rows(data, owner, code, rows, today8, now, event_sig,
@@ -858,8 +880,8 @@ class OfficialWriter:
         for code, owners in sorted(by_code.items()):
             with self._code_lock(code):
                 changed = self._settle_code(code, only_owners=owners)
-            if changed:
-                self._notify_settle(code, changed)
+                if changed:
+                    self._deliver_settle(code, changed)
 
     def sweep_settlements(self, *, reason: str, only_owners: set | None = None) -> None:
         """全账户扫一遍有待结算项的基金并尝试结算(北京零点、启动、资金表变化)。"""
@@ -883,6 +905,33 @@ class OfficialWriter:
                 if isinstance(row, dict) and isinstance(row.get("code"), str) and _has_pending(row):
                     by_code.setdefault(row["code"], set()).add(owner)
         self._settle_owners(by_code)
+
+    @staticmethod
+    def _queue_settle(data, code, owners):
+        pending = data.setdefault("settle_notify", {})
+        pending[code] = sorted(set(pending.get(code, ())) | set(owners))
+
+    @staticmethod
+    def _ack_settle(data, code, owners):
+        pending = data["settle_notify"]
+        remaining = set(pending[code]) - set(owners)
+        if remaining:
+            pending[code] = sorted(remaining)
+        else:
+            del pending[code]
+        if not pending:
+            del data["settle_notify"]
+
+    def _deliver_settle(self, code, owners):
+        """调用方按基金串行。通知在待办锁外发，发出后才核代次清回执；中断最多多刷新一次。"""
+        try:
+            self._notify_settle(code, owners)
+        except Exception as exc:  # noqa: BLE001 — 资金已落盘，通知由定时续做重试
+            self._count("notify_errors")
+            logger.warning("结算刷新 %s 暂未发出，留待补发: %s", code, exc)
+            return
+        with self._fenced() as data:
+            self._ack_settle(data, code, owners)
 
     def _notify_settle(self, code, owners) -> None:
         self._publish(official_events.OfficialWritten(

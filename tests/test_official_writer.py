@@ -1116,3 +1116,57 @@ def test_unreadable_account_first_sweep_backs_off(data_root, monkeypatch):
     clock.now += 90
     writer.tick()
     assert len(store.load_funds_table().rows[0]["history"]) == 1
+
+
+@pytest.mark.parametrize("stage", ["discard", "scan_save", "scan_notify", "retry_notify"])
+def test_settlement_refresh_survives_discard_and_sweep_crashes(data_root, monkeypatch, stage):
+    clock, seen = Clock(), []
+    event = stage == "discard"
+    _seed(prev=_act(**PREV) if event else _act())
+    sell = _sell("2026-10-08") if stage == "retry_notify" else _sell()
+    store = _store("alice", [_row(pending_sells=[sell])])
+
+    def start():
+        return _writer(clock, seen, stores=lambda: [store], fetch_settle_nav=lambda *a: None)
+
+    writer = start()
+    if event:
+        monkeypatch.setattr(writer, "_step_pair", _fail)
+        assert writer.handle(CODE, _act())["status"] == "pending"
+        _seed(prev=_act(nav="1.11"), ledger=False)
+    elif stage == "scan_save":
+        real = writer._engine.settle_codes
+
+        def after_save(*args, **kwargs):
+            assert real(*args, **kwargs).saved
+            raise OSError("已写资金，回执中断")
+
+        monkeypatch.setattr(writer._engine, "settle_codes", after_save)
+        writer.tick()
+    else:
+        if stage == "retry_notify":
+            writer.tick()
+            assert not _journal().get("settle_notify")
+            clock.now += 61
+            writer._fetch_settle_nav = lambda code, day: (day, D("0.9990"))
+        monkeypatch.setattr(writer, "_notify_settle", _fail)
+        writer.tick()
+    assert not seen
+    assert len(store.load_funds_table().rows[0]["history"]) == 1
+    writer.stop()
+    if event:
+        # 作废和登记补发要在同一次原子写里；此时既没有后继事件，页面又暂时不可用。
+        writer = start()
+        monkeypatch.setattr(writer, "_notify_settle", _fail)
+        writer.resume_all()
+        assert not owj.open_tasks(_journal())
+        writer.stop()
+    fresh = start()
+    fresh.resume_all()
+    fresh.tick()
+    fresh.resume_all()
+    assert len(seen) == 1
+    assert seen[0].owners == seen[0].funds_changed == frozenset({"alice"})
+    assert seen[0].kinds == frozenset({"settle"}) and seen[0].nav_dates == {}
+    assert not _journal().get("settle_notify")
+    assert len(store.load_funds_table().rows[0]["history"]) == 1
