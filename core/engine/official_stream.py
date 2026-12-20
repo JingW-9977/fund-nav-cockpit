@@ -61,6 +61,9 @@ UNPREDICTED_MAX = 500
 # 逐披露日汇总保留的天数(验收要求至少 10 个披露日;决定明细只够两天多,见 `_fold_days`)。
 DAYS_MAX = 45
 SEEN_DATES_MAX = 8
+# 旧槽自动归类的证据:每个净值日最多记几版「之后看到的较新版本」。
+SLOT_LATER_MAX = 4
+STALE_SLOT = "stale_slot"
 # 落后时长样本的口径版本:1 = v1.13.9(混入首次启动的基线样本),2 = v1.15.5(基线决定不计)。
 LATE_SAMPLES_VERSION = 2
 SCHEMA_VERSION = 1
@@ -239,6 +242,24 @@ def _ttl_flags(raw, code) -> dict:
 def _dated(rows, day: str) -> bool:
     """表里有没有这个净值日(`YYYYMMDD`)的行。"""
     return isinstance(rows, list) and any(isinstance(r, Mapping) and _ymd(r.get("date")) == day for r in rows)
+
+
+def _est4(value):
+    """估值 → 与误差行 `est_raw` 同精度(四位小数)的数;不是有限数 → None。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return round(number, 4) if number == number and abs(number) != float("inf") else None
+
+
+def _slot_version(slot, seq, at) -> dict:
+    """待配对估值槽某一版的身份:整槽签名 + 估值 + 写入时刻(`updated_at`),以及影子在第几轮、什么时候看到它。"""
+    updated = slot.get("updated_at") if isinstance(slot, Mapping) else None
+    return {"sig": _sig(slot), "rate": _est4(slot.get("rate")) if isinstance(slot, Mapping) else None,
+            "updated_at": updated if isinstance(updated, str) else None, "seq": seq, "at": at}
 
 
 def _percentile(values, pct) -> float:
@@ -548,6 +569,9 @@ class _CodeState:
     accepted_ledger: dict = field(default_factory=dict)  # 事件签名 → 墙钟:漏记 / 不一致后按盘上接受进镜像的事件(落盘)
     pair_slots: dict = field(default_factory=dict)    # 净值日 → 上次抓取时盘上的待配对估值槽(pair 前态;落盘)
     pair_orphans: dict = field(default_factory=dict)  # 净值日 → 墙钟:正式流程已弹掉、影子还没决定的槽从何时起留着(落盘)
+    # 净值日 → {"sig": 前态那一版的签名, "seq"/"at": 最近一次在盘上看到这一版的轮次 / 墙钟, "later": [之后在盘上看到的较新版本]}
+    # (落盘,软信息)。只用来证明「影子手里那一版比正式流程配对时用的那一版旧」(见 `_stale_slot_check`),不参与任何预测。
+    pair_slot_seen: dict = field(default_factory=dict)
     missed_days: dict = field(default_factory=dict)   # 已判 actual 漏记的净值日 → 墙钟(落盘;之后影子看到该日记「追上」)
     row_snapshots: dict = field(default_factory=dict)   # owner → 上次盘上行(settle 消失检测与底行模板;有待结算 / 补回项的落盘)
     settle_restored: dict = field(default_factory=dict)  # "owner|逐笔身份" → [(容器, 条目, since)] 已消失、尚未预测的补回项(24 h 过期;落盘)
@@ -693,24 +717,39 @@ class OfficialStream:
             bucket = self._days.setdefault(day, {})
             bucket[key] = int(bucket.get(key) or 0) + n
 
-    def _day_mark(self, wall, code: str, kind: str, char: str, *, fold: bool = False) -> None:
+    def _day_mark(self, wall, code: str, kind: str, char: str, *, fold: bool = False, adj: str | None = None) -> None:
         """调用方持 `_lock`:把某披露日某基金某一类的结果记成 `char`。直接登记(`fold=False`)只升不降;
-        按现存决定汇总(`fold=True`)时,原先是「未结案」的位直接换成现状,已结案的位仍只升不降。"""
+        按现存决定汇总(`fold=True`)时,原先是「未结案」的位直接换成现状,已结案的位仍只升不降。
+
+        `adj`:扣除自动归类(配对旧槽)之后这一位该记什么(缺省 = 与 `char` 相同)。两者第一次不同时,当天这只基金
+        另起一份「扣除后」的标记 `codes_adj[code]`(从原始标记抄起),之后两份按同一规则各记各的;原始标记不受影响。"""
         day = _day_of(wall) if not isinstance(wall, str) else wall
         if not day or kind not in _KIND_POS or char not in _DAY_RANK:
             return
-        codes = self._days.setdefault(day, {}).setdefault("codes", {})
-        cur = codes.get(code)
-        if not isinstance(cur, str) or len(cur) != len(KINDS):
-            cur = "-" * len(KINDS)
-        pos = _KIND_POS[kind]
-        old = cur[pos] if cur[pos] in _DAY_RANK else "-"
-        if fold and old in _DAY_OPEN:
-            new = char
-        else:
-            new = char if _DAY_RANK.index(char) > _DAY_RANK.index(old) else old
-        if new != cur[pos]:
-            codes[code] = cur[:pos] + new + cur[pos + 1:]
+        if adj is None or adj not in _DAY_RANK:
+            adj = char
+        bucket = self._days.setdefault(day, {})
+        codes = bucket.setdefault("codes", {})
+        adjusted = bucket.get("codes_adj") if isinstance(bucket.get("codes_adj"), dict) else None
+        if adj != char and (adjusted is None or code not in adjusted):
+            if adjusted is None:
+                adjusted = bucket["codes_adj"] = {}
+            cur = codes.get(code)
+            adjusted[code] = cur if isinstance(cur, str) and len(cur) == len(KINDS) else "-" * len(KINDS)
+        for marks, value in ((codes, char), (adjusted, adj)):
+            if marks is None or (marks is adjusted and code not in marks):
+                continue
+            cur = marks.get(code)
+            if not isinstance(cur, str) or len(cur) != len(KINDS):
+                cur = "-" * len(KINDS)
+            pos = _KIND_POS[kind]
+            old = cur[pos] if cur[pos] in _DAY_RANK else "-"
+            if fold and old in _DAY_OPEN:
+                new = value
+            else:
+                new = value if _DAY_RANK.index(value) > _DAY_RANK.index(old) else old
+            if new != cur[pos]:
+                marks[code] = cur[:pos] + new + cur[pos + 1:]
 
     def _note_caught_up(self, code: str, st: _CodeState, date_key: str, now_wall: float) -> None:
         """调用方持 `_lock`:此前判过 actual 漏记的净值日,影子现在看到了 —— 记一次「追上」并在那条漏记上注明时刻
@@ -1801,6 +1840,10 @@ class OfficialStream:
                                                **copy.deepcopy(restore)}
         before_pending = set(entry_copy.get("pending_estimates") or {}) \
             if isinstance(entry_copy.get("pending_estimates"), dict) else set()
+        # 干跑用到的每个槽这一版的身份(配对时周期入口可能剥掉槽里的影子键,所以在配对之前取)。
+        versions = {day: _slot_version(slot, self._pass_seq, now_wall)
+                    for day, slot in entry_copy["pending_estimates"].items() if isinstance(slot, Mapping)} \
+            if before_pending else {}
         before_dates = {row.get("date") for row in entry_copy.get("error_history") or []
                         if isinstance(row, Mapping)}
         act_copy = copy.deepcopy(act)
@@ -1827,6 +1870,9 @@ class OfficialStream:
         decision = None
         if decided - set(st.pair_decided):
             decision = {"date": act_day, "rows": _jsonable(rows), "popped": popped}
+            evidence = self._slot_evidence(st, rows, versions, restore)
+            if evidence:
+                decision["slot_evidence"] = evidence
         # 新的槽记忆:盘上现有的槽(按最新内容)+ 这次补回、影子仍没决定的槽。
         slots = {day: _jsonable(slot) for day, slot in cur_pending.items() if isinstance(slot, Mapping)}
         kept = {}
@@ -1835,6 +1881,36 @@ class OfficialStream:
                 slots[day] = slot
                 kept[day] = orphans[day]
         return {"slots": slots, "orphans": kept, "decision": decision, "decided": decided, "expired": expired}
+
+    @staticmethod
+    def _slot_evidence(st: _CodeState, rows, versions: dict, restore: dict) -> dict:
+        """调用方持 `_lock`(只读 `st`):配对决定里每个出了结果行的净值日,影子用的是哪一版槽、之后又在盘上看到过哪些较新的版本。
+
+        - 槽取自这次读到的盘面(`from=disk`):用的就是此刻盘上的那一版,`seq` / `at` = 这一轮;较新的版本由之后的对账补记
+          (`_track_slot_versions`)。
+        - 槽取自上次抓取时的前态(`from=memory`,正式流程已先配对弹掉):`seq` / `at` = 影子最后一次在盘上看到这一版的轮次,
+          较新的版本是那之后的扫描在盘上看到的(`st.pair_slot_seen`)。前态与记下的那一版对不上、或没有记录(旧文件)时
+          只记用了哪一版,没有较新版本可作证据。"""
+        out = {}
+        for row in rows:
+            day = _ymd(row.get("date")) if isinstance(row, Mapping) else ""
+            version = versions.get(day)
+            if not day or version is None:
+                continue
+            used = dict(version)
+            later = []
+            if day in restore:
+                used["from"] = "memory"
+                seen = st.pair_slot_seen.get(day)
+                if isinstance(seen, Mapping) and seen.get("sig") == used["sig"]:
+                    used["seq"], used["at"] = seen.get("seq"), seen.get("at")
+                    later = copy.deepcopy([v for v in seen.get("later") or [] if isinstance(v, Mapping)])
+                else:
+                    used["seq"] = used["at"] = None
+            else:
+                used["from"] = "disk"
+            out[day] = {"used": used, "later": later}
+        return out
 
     # ── 决策簿(调用方持 `_lock`)──────────────────────────────────────
     def _add_decision(self, decision: dict) -> None:
@@ -1916,6 +1992,7 @@ class OfficialStream:
                        for d in self._decisions
                        if d["code"] == code and d["kind"] == "settle" and d["status"] in _OPEN and d.get("entries")}
         self._prune_handled(st, disk, disk_events, history, now_wall, open_claims, excluded)
+        self._observe_pair_slots(st, disk, now_wall, seq)
         resync = False
         for d in self._decisions:
             if d["code"] != code or d["status"] not in _OPEN:
@@ -1931,7 +2008,7 @@ class OfficialStream:
             elif kind == "settle":
                 self._reconcile_settle(d, disk.rows.get(d.get("owner")), st, now_wall, seq)
             elif kind == "pair":
-                self._reconcile_pair(d, disk.entry or {}, history, now_wall)
+                self._reconcile_pair(d, disk.entry or {}, history, now_wall, seq=seq if disk.entry is not None else None)
             if d["status"] == "pending" and d.get("seen_at") is not None \
                     and now_wall - d["seen_at"] >= UNCONFIRMED_AFTER_SECONDS:
                 self._resolve(d, "unconfirmed", now_wall)
@@ -2287,13 +2364,17 @@ class OfficialStream:
                 return True
         return False
 
-    def _reconcile_pair(self, d, entry, history, now_wall) -> None:
+    def _reconcile_pair(self, d, entry, history, now_wall, seq=None) -> None:
+        """`seq` = 本轮轮次号(本轮读到了缓存 entry 才给):顺带记下决定里还没配对的那几天盘上的槽有没有换成较新的版本
+        (`_track_slot_versions`)。判不一致时再看能否自动归类成「配对旧槽」(`_stale_slot_check`);归类只加标注与另计数,
+        状态、原始计数与明细照旧。"""
         by_date = {_ymd(r.get("date")): r for r in history}
         pending = entry.get("pending_estimates") if isinstance(entry.get("pending_estimates"), dict) else {}
         mutual = hk_mutual.is_mutual(d.get("code"))
         voided = entry.get(evaluation.LABEL_VOIDED_KEY) if mutual else None
         voided = voided if isinstance(voided, list) else []
-        matched = mismatched = waiting = 0
+        matched = mismatched = waiting = popped_differs = 0
+        differs = []
         row_dates = set()
         for row in d.get("rows") or []:
             day = _ymd(row.get("date"))
@@ -2311,6 +2392,9 @@ class OfficialStream:
                 matched += 1
             else:
                 mismatched += 1
+                differs.append((row, disk_row))
+        if seq is not None:
+            self._track_slot_versions(d, pending, by_date, now_wall, seq)
         # 互认份额：主流程写过标签、之后因分红存疑把整行移进了作废记录的日子。表里看不到这一行，但它确实写过。
         voided_days = {_ymd(item["row"].get("date")) for item in voided
                        if isinstance(item, Mapping) and item.get("table") == "error_history"
@@ -2320,15 +2404,132 @@ class OfficialStream:
                 continue
             if day in by_date or day in voided_days:
                 mismatched += 1          # 影子判「弹槽不入表」,周期却写了标签(含写过之后又作废的)
+                popped_differs += 1
             elif day in pending:
                 waiting += 1
             else:
                 matched += 1
         if mismatched:
+            stale = None
+            if d["status"] == "pending":         # 只有这一次会真的转成不一致(见 `_resolve`)
+                stale, skip = self._stale_slot_check(d, differs, popped_differs, waiting)
+                if stale:
+                    d["auto_class"] = STALE_SLOT
+                    d["stale_slot"] = _jsonable(stale)
+                else:
+                    d["auto_class_skip"] = skip
             self._resolve(d, "mismatch", now_wall, reason="pair_differs",
                           disk=[by_date.get(_ymd(r.get("date"))) for r in d.get("rows") or []])
+            if stale:
+                # 原始计数(mismatch_pair)与不一致明细照旧;自动归类另计 `stale_slot_pair`(是 mismatch_pair 的一部分,不另加),
+                # 逐披露日汇总另记一份「扣除后」的标记(见 `_fold_days`)。
+                self._count(f"{STALE_SLOT}_pair")
+                bucket = self._days.setdefault(d.get("day") or _day_of(now_wall), {})
+                bucket[STALE_SLOT] = int(bucket.get(STALE_SLOT) or 0) + 1
         elif not waiting and (matched or d.get("popped")):
             self._resolve(d, "match", now_wall)
+            if d["status"] == "match":
+                d.pop("slot_evidence", None)     # 对上了就用不着槽版本证据,不让它占着影子文件
+
+    def _observe_pair_slots(self, st: _CodeState, disk: _DiskView, now_wall: float, seq: int) -> None:
+        """调用方持 `_lock`:对照前态 `st.pair_slots`(上次抓取时盘上的槽)记下这次在盘上看到的槽版本(`st.pair_slot_seen`)。
+
+        盘上仍是前态那一版 → 记下最近一次看到它的轮次,之前记的较新版本作废(槽又回到了那一版);盘上已换成别的版本 →
+        按看到的先后追加(同一版不重复记,最多 `SLOT_LATER_MAX` 个)。盘上已没有这一天的槽(正式流程已配对弹掉)→ 原样留着,
+        影子下次抓取用前态补回时据此作证。只记不判,不影响任何预测与对账。这次没读到缓存 entry 时不动。"""
+        if disk.entry is None:
+            return
+        pending = disk.entry.get("pending_estimates") if isinstance(disk.entry.get("pending_estimates"), dict) else {}
+        seen = {}
+        for day, mem in st.pair_slots.items():
+            if not isinstance(mem, Mapping):
+                continue
+            mem_sig = _sig(mem)
+            rec = st.pair_slot_seen.get(day)
+            if not isinstance(rec, dict) or rec.get("sig") != mem_sig:
+                rec = {"sig": mem_sig, "seq": None, "at": None, "later": []}
+            slot = pending.get(day)
+            if isinstance(slot, Mapping):
+                version = _slot_version(slot, seq, now_wall)
+                if version["sig"] == mem_sig:
+                    rec = {"sig": mem_sig, "seq": seq, "at": now_wall, "later": []}
+                elif not rec["later"] or rec["later"][-1].get("sig") != version["sig"]:
+                    rec = {**rec, "later": [*rec["later"], version][-SLOT_LATER_MAX:]}
+            seen[day] = rec
+        st.pair_slot_seen = seen
+
+    def _track_slot_versions(self, d, pending, by_date, now_wall, seq) -> None:
+        """调用方持 `_lock`:未结案的配对决定里,盘上还没有结果行、槽还挂着的那几天(槽取自当时盘面 `from=disk` 的就是这种),
+        这次盘上的槽若已换成别的版本就记进 `later`(同一版不重复记,最多 `SLOT_LATER_MAX` 个);又看到影子用的那一版时
+        清空 `later` 并注明再次看到的轮次 —— `later` 里永远只有「影子最后一次看到它用的那一版之后」出现的版本。"""
+        evidence = d.get("slot_evidence")
+        if not isinstance(evidence, dict):
+            return
+        for day, item in evidence.items():
+            used = item.get("used") if isinstance(item, dict) else None
+            slot = pending.get(day)
+            if day in by_date or not isinstance(used, dict) or not isinstance(slot, Mapping):
+                continue
+            version = _slot_version(slot, seq, now_wall)
+            later = item.get("later") if isinstance(item.get("later"), list) else []
+            if version["sig"] == used.get("sig"):
+                if later:
+                    item["later"] = []
+                    used["reseen_seq"], used["reseen_at"] = seq, now_wall
+                    self._dirty = True
+            elif not later or not isinstance(later[-1], Mapping) or later[-1].get("sig") != version["sig"]:
+                item["later"] = [*later, version][-SLOT_LATER_MAX:]
+                self._dirty = True
+
+    @staticmethod
+    def _stale_slot_check(d, differs, popped_differs, waiting):
+        """配对不一致能否自动归类成「配对旧槽」(大哥拍板的口径,全部满足才归类):→ (逐行证据, None) 或 (None, 不归类的原因)。
+
+        对不上的每一行都必须是:同一基金(决定本身)、同一净值日、两边用的官方涨幅相同、只有估值不同(两边都有估值),
+        且有记下的证据证明影子用的那一版槽比正式流程配对时用的那一版旧 —— 影子最后一次看到它用的那一版之后,又在盘上
+        (那一天还没配对时)看到过一个较新的版本,正式流程写下的估值正是那一版的估值(槽的写入时刻倒退的版本不算)。
+        不按任务结束时刻推断先后。证据不足、两边估值有一边为空、官方涨幅被修订、弹槽结果不同、还有行没配对 → 不归类。"""
+        if popped_differs:
+            return None, "popped_differs"
+        if waiting:
+            return None, "rows_waiting"
+        evidence = d.get("slot_evidence") if isinstance(d.get("slot_evidence"), dict) else {}
+        out = []
+        for row, disk_row in differs:
+            day = _ymd(row.get("date"))
+            if not day or _ymd(disk_row.get("date")) != day:
+                return None, "date_differs"
+            if not _same(row.get("official"), disk_row.get("official")):
+                return None, "official_differs"
+            est_shadow, est_disk = _est4(row.get("est_raw")), _est4(disk_row.get("est_raw"))
+            if est_shadow is None or est_disk is None:
+                return None, "estimate_missing"
+            if est_shadow == est_disk:
+                return None, "estimate_same"
+            item = evidence.get(day) if isinstance(evidence.get(day), dict) else {}
+            used = item.get("used") if isinstance(item.get("used"), dict) else None
+            if used is None:
+                return None, "no_slot_evidence"
+            if _est4(used.get("rate")) != est_shadow:
+                return None, "used_slot_differs"
+            later = [v for v in item.get("later") or [] if isinstance(v, Mapping)]
+            paired = None
+            for version in reversed(later):
+                if version.get("sig") == used.get("sig") or _est4(version.get("rate")) != est_disk:
+                    continue
+                u0, u1 = used.get("updated_at"), version.get("updated_at")
+                if isinstance(u0, str) and isinstance(u1, str) and u1 < u0:
+                    continue
+                paired = version
+                break
+            if paired is None:
+                return None, "no_later_version" if not later else "later_version_differs"
+            out.append({"date": day, "official_shadow": row.get("official"), "official_disk": disk_row.get("official"),
+                        "est_shadow": row.get("est_raw"), "est_disk": disk_row.get("est_raw"),
+                        "used": dict(used), "paired": dict(paired)})
+        if not out:
+            return None, "no_row_differs"
+        return out, None
 
     def _noticed_before(self, st: _CodeState, key, now_wall, fetch_started) -> bool:
         """登记首次看到的时刻;这次抓取开始时它已被看到满 `MISSED_GRACE_SECONDS`、且还没判过,才返回 True。"""
@@ -2473,18 +2674,22 @@ class OfficialStream:
     def _fold_days(self) -> None:
         """调用方持 `_lock`:把现存决定汇进逐披露日汇总(每只基金四类各一位,同一天同一类多条取最重的)。
         在淘汰决定之前做,所以明细只够两天多也不影响:每个披露日每只基金「有没有预测、对上没有」保留 `DAYS_MAX` 天。"""
-        live = {}
+        live, live_adj = {}, {}
         for d in self._decisions:
             day = d.get("day") or _day_of(d.get("seen_at")) or _day_of(d.get("resolved_at"))
             kind = d.get("kind")
             if not day or kind not in _KIND_POS:
                 continue
             char = "b" if d["status"] == "match" and d.get("baseline") else _STATUS_CHAR.get(d["status"], "p")
+            # 扣除后的标记:自动归类成「配对旧槽」的不一致按「被取代」记(不是例外,也不是对上),其余与原始标记相同。
+            adj = "s" if char == "x" and d.get("auto_class") == STALE_SLOT else char
             key = (day, d["code"], kind)
             if _DAY_RANK.index(char) > _DAY_RANK.index(live.get(key, "-")):
                 live[key] = char
+            if _DAY_RANK.index(adj) > _DAY_RANK.index(live_adj.get(key, "-")):
+                live_adj[key] = adj
         for (day, code, kind), char in live.items():
-            self._day_mark(day, code, kind, char, fold=True)
+            self._day_mark(day, code, kind, char, fold=True, adj=live_adj.get((day, code, kind), char))
         for day in sorted(self._days)[:-DAYS_MAX]:
             del self._days[day]
 
@@ -2574,7 +2779,7 @@ class OfficialStream:
             out["reported"] = sorted((list(key) for key in st.reported), key=lambda item: json.dumps(item))
         if st.mirror_wm:
             out["mirror_wm"] = st.mirror_wm
-        for name in ("accepted_ledger", "pair_slots", "pair_orphans", "missed_days", "min_pending"):
+        for name in ("accepted_ledger", "pair_slots", "pair_orphans", "missed_days", "min_pending", "pair_slot_seen"):
             value = getattr(st, name)
             if value:
                 out[name] = dict(value)
@@ -2601,7 +2806,7 @@ class OfficialStream:
         hard["counters"] = {k: v for k, v in (payload.get("counters") or {}).items() if k not in _SOFT_COUNTERS}
         codes = {}
         for code, row in (payload.get("codes") or {}).items():
-            slim = {k: v for k, v in row.items() if k not in ("next_due_wall", "fetched_wall", "pair_slots")}
+            slim = {k: v for k, v in row.items() if k not in ("next_due_wall", "fetched_wall", "pair_slots", "pair_slot_seen")}
             if row.get("pair_slots"):
                 slim["pair_slot_days"] = sorted(row["pair_slots"])
             codes[code] = slim
@@ -2699,11 +2904,12 @@ class OfficialStream:
             self._days = {str(day): dict(bucket) for day, bucket in days.items()
                           if isinstance(bucket, dict) and len(str(day)) == 10}
             for bucket in self._days.values():
-                if not isinstance(bucket.get("codes"), dict):
-                    bucket.pop("codes", None)
-                else:
-                    bucket["codes"] = {key: v for key, v in bucket["codes"].items()
-                                       if isinstance(v, str) and len(v) == len(KINDS)}
+                for name in ("codes", "codes_adj"):
+                    if not isinstance(bucket.get(name), dict):
+                        bucket.pop(name, None)
+                    else:
+                        bucket[name] = {key: v for key, v in bucket[name].items()
+                                        if isinstance(v, str) and len(v) == len(KINDS)}
         pass_seq = data.get("pass_seq")
         if isinstance(pass_seq, int) and not isinstance(pass_seq, bool) and pass_seq > self._pass_seq:
             self._pass_seq = pass_seq
@@ -2844,6 +3050,13 @@ class OfficialStream:
         slots = raw.get("pair_slots")
         if isinstance(slots, dict):
             st.pair_slots = {str(day): slot for day, slot in slots.items() if isinstance(slot, dict)}
+        slot_seen = raw.get("pair_slot_seen")
+        if isinstance(slot_seen, dict):
+            st.pair_slot_seen = {
+                str(day): {"sig": rec["sig"], "seq": rec.get("seq") if num(rec.get("seq")) else None,
+                           "at": rec.get("at") if num(rec.get("at")) else None,
+                           "later": [v for v in rec.get("later") or [] if isinstance(v, dict)][-SLOT_LATER_MAX:]}
+                for day, rec in slot_seen.items() if isinstance(rec, dict) and isinstance(rec.get("sig"), str)}
         rows = raw.get("row_snapshots")
         if isinstance(rows, dict):
             st.row_snapshots = {str(owner): config._decimalize_fund_record(row)

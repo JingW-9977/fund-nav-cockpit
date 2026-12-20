@@ -4145,3 +4145,310 @@ def test_shadow_mutual_uses_one_token_and_never_fetches_directory(data_root, mon
     h.gen.stop_event.set()
     assert not h.stream._fetch_raw(code, h.gen)
     fake.get.assert_called_once()
+
+
+# ── 配对旧槽自动归类 ─────────────────────────────────────────────────────────────
+_SLOT_A = {"rate": 0.4, "nav_date": "20261012", "source": "拟合", "updated_at": "2026-10-12 14:50"}
+_SLOT_B = {"rate": 0.45, "nav_date": "20261012", "source": "拟合", "updated_at": "2026-10-12 14:58"}
+
+
+def _slot_disk(slot, *, ledger=True):
+    """盘上:净值停在 10-09,挂着 10-12 估值槽的给定版本(正式流程每轮重写槽 = 换一版)。"""
+    old = _disk_act("2026-10-09", **_OLD)
+    _save_cache({CODE: _cache_entry(old, pending_estimates={"20261012": copy.deepcopy(slot)})})
+    if ledger:
+        ncl.observe_batch({CODE: old}, TODAY)
+        ncl._reset_mem_cache()
+
+
+def _cycle_pairs_with(est_raw, official=0.5):
+    """正式流程拿到 10-12 官净:写净值、入账,按盘上当时那一版槽配对(弹槽、写误差行)。"""
+    row = {"date": "2026-10-12", "est_raw": est_raw, "official": official,
+           "diff": round(est_raw - official, 4), "source": "拟合"}
+    _save_cache({CODE: _cache_entry(_disk_act(), error_history=[row])})
+    act, _ = monitor_mod.official_fetch.parse_official_records(_records())
+    ncl.observe_batch({CODE: act}, TODAY)
+    ncl._reset_mem_cache()
+
+
+_EVIDENCE = {"20261012": {
+    "used": {"sig": "a" * 24, "rate": 0.4, "updated_at": "2026-10-12 14:50", "seq": 1, "at": 1.0, "from": "disk"},
+    "later": [{"sig": "b" * 24, "rate": 0.45, "updated_at": "2026-10-12 14:58", "seq": 2, "at": 2.0}],
+}}
+
+
+def _pair_row(est_raw, official=0.5, day="2026-10-12"):
+    return {"date": day, "est_raw": est_raw, "official": official,
+            "diff": None if est_raw is None or official is None else round(est_raw - official, 4), "source": "拟合"}
+
+
+class TestStaleSlotClassification:
+    """配对不一致里「影子用的槽比正式流程配对时用的旧」的自动归类(大哥拍板的口径):原始计数照旧,归类另计。"""
+
+    def _shadow_first(self, *, observe_later=True, paired_est=0.45, official=0.5):
+        """影子先拿到 10-12 官净,按盘上 A 版槽预测 → 正式流程(还没拿到官净)把槽重写成 B 版 →(影子扫描看到 B 版)
+        → 正式流程拿到官净,按盘上那一版配对。"""
+        _slot_disk(_SLOT_A)
+        h = Harness({CODE: _stale()})
+        h.fetch()
+        h.records[CODE] = _records()
+        h.clock.advance(60)
+        h.fetch()
+        _slot_disk(_SLOT_B, ledger=False)
+        if observe_later:
+            h.clock.advance(60)
+            h.scan()
+        _cycle_pairs_with(paired_est, official)
+        h.clock.advance(60)
+        h.scan()
+        return h
+
+    def test_shadow_used_older_disk_slot_is_auto_classified(self, data_root):
+        h = self._shadow_first()
+        d = h.decisions("pair")[0]
+        assert d["status"] == "mismatch" and d["reason"] == "pair_differs" and d["auto_class"] == osm.STALE_SLOT
+        c = h.counters()
+        assert c["mismatch_pair"] == 1 and c["stale_slot_pair"] == 1, "原始计数照旧,自动归类另计"
+        assert _bad(c) == ["mismatch_pair"], "归类计数不另算一次例外"
+        ev = d["stale_slot"][0]
+        assert (ev["date"], ev["official_shadow"], ev["official_disk"], ev["est_shadow"], ev["est_disk"]) \
+            == ("20261012", 0.5, 0.5, 0.4, 0.45)
+        assert (ev["used"]["from"], ev["used"]["rate"], ev["used"]["updated_at"]) == ("disk", 0.4, "2026-10-12 14:50")
+        assert (ev["paired"]["rate"], ev["paired"]["updated_at"]) == (0.45, "2026-10-12 14:58")
+        assert ev["paired"]["seq"] > ev["used"]["seq"] and ev["paired"]["at"] > ev["used"]["at"], "按看到的先后作证"
+        assert ev["used"]["sig"] == osm._sig(_SLOT_A) and ev["paired"]["sig"] == osm._sig(_SLOT_B)
+        detail = h.stream._mismatches[-1]
+        assert detail["auto_class"] == osm.STALE_SLOT and detail["stale_slot"] == d["stale_slot"]
+        bucket = h.stream.days()[d["day"]]
+        pos = osm._KIND_POS["pair"]
+        assert bucket["codes"][CODE] == "mm-x", "原始标记照旧是不一致"
+        assert bucket["codes_adj"][CODE] == "mm-s" and bucket[osm.STALE_SLOT] == 1
+        assert bucket["codes_adj"][CODE][:pos] == bucket["codes"][CODE][:pos]
+
+    def test_no_later_version_seen_is_not_classified(self, data_root):
+        """影子没在正式流程配对之前看到过较新的那一版:顺序无从证明(不按任务结束时刻推断),照旧算例外。"""
+        h = self._shadow_first(observe_later=False)
+        d = h.decisions("pair")[0]
+        assert d["status"] == "mismatch" and "auto_class" not in d and d["auto_class_skip"] == "no_later_version"
+        c = h.counters()
+        assert c["mismatch_pair"] == 1 and "stale_slot_pair" not in c
+        bucket = h.stream.days()[d["day"]]
+        assert bucket["codes"][CODE] == "mm-x" and "codes_adj" not in bucket and osm.STALE_SLOT not in bucket
+
+    def test_revised_official_is_not_classified(self, data_root):
+        h = self._shadow_first(official=0.51)
+        d = h.decisions("pair")[0]
+        assert d["status"] == "mismatch" and d["auto_class_skip"] == "official_differs"
+        assert "stale_slot_pair" not in h.counters()
+
+    def test_paired_estimate_must_be_a_version_seen_later(self, data_root):
+        h = self._shadow_first(paired_est=0.47)
+        d = h.decisions("pair")[0]
+        assert d["status"] == "mismatch" and d["auto_class_skip"] == "later_version_differs"
+
+    def test_slot_back_to_the_used_version_drops_earlier_later_versions(self, data_root):
+        """A → B → A:B 不再是「影子最后一次看到 A 之后」的版本;之后正式流程按没看到的 B 版配对 → 证据不足。"""
+        _slot_disk(_SLOT_A)
+        h = Harness({CODE: _records()})
+        h.fetch()
+        _slot_disk(_SLOT_B, ledger=False)
+        h.clock.advance(60)
+        h.scan()
+        assert [v["rate"] for v in h.decisions("pair")[0]["slot_evidence"]["20261012"]["later"]] == [0.45]
+        _slot_disk(_SLOT_A, ledger=False)
+        h.clock.advance(60)
+        h.scan()
+        item = h.decisions("pair")[0]["slot_evidence"]["20261012"]
+        assert item["later"] == [] and item["used"]["reseen_at"] == h.clock.w
+        _cycle_pairs_with(0.45)
+        h.clock.advance(60)
+        h.scan()
+        d = h.decisions("pair")[0]
+        assert d["status"] == "mismatch" and d["auto_class_skip"] == "no_later_version"
+
+    def test_restored_slot_older_than_the_paired_one_is_auto_classified(self, data_root):
+        """正式流程先配对:影子用上次抓取时的前态(A 版)补回预测;那之后扫描在盘上看到过 B 版,正式流程配的正是 B 版。"""
+        _slot_disk(_SLOT_A)
+        h = Harness({CODE: _stale()})
+        h.fetch()                                     # 影子还拿着旧净值:前态记下 A 版槽
+        assert h.st().pair_slot_seen["20261012"]["later"] == []
+        _slot_disk(_SLOT_B, ledger=False)
+        h.clock.advance(60)
+        h.scan()
+        seen = h.st().pair_slot_seen["20261012"]
+        assert seen["sig"] == osm._sig(_SLOT_A) and [v["rate"] for v in seen["later"]] == [0.45]
+        assert h.st().pair_slots["20261012"]["rate"] == 0.4, "只记证据,不改预测用的前态"
+        _cycle_pairs_with(0.45)
+        h.records[CODE] = _records()
+        h.clock.advance(60)
+        h.fetch()
+        d = h.decisions("pair")[0]
+        assert d["slot_evidence"]["20261012"]["used"]["from"] == "memory"
+        assert d["rows"][0]["est_raw"] == 0.4 and d["status"] == "mismatch" and d["auto_class"] == osm.STALE_SLOT
+        ev = d["stale_slot"][0]
+        assert ev["used"]["seq"] < ev["paired"]["seq"] and ev["paired"]["rate"] == 0.45
+        assert h.counters()["stale_slot_pair"] == 1
+
+    def test_evidence_survives_restart(self, data_root):
+        _slot_disk(_SLOT_A)
+        h = Harness({CODE: _stale()})
+        h.fetch()
+        _slot_disk(_SLOT_B, ledger=False)
+        h.clock.advance(60)
+        h.scan()
+        before = osm._jsonable(h.st().pair_slot_seen)
+        h2 = _restart(h, {CODE: _records()})
+        assert h2.st().pair_slot_seen == before
+        saved = json.loads(osm.shadow_file_path().read_text(encoding="utf-8"))
+        assert saved["codes"][CODE]["pair_slot_seen"] == before
+        _cycle_pairs_with(0.45)
+        h2.clock.advance(60)
+        h2.fetch()
+        d = h2.decisions("pair")[0]
+        assert d["status"] == "mismatch" and d["auto_class"] == osm.STALE_SLOT
+        h3 = _restart(h2)
+        d3 = h3.decisions("pair")[0]
+        assert d3["auto_class"] == osm.STALE_SLOT and d3["stale_slot"] == d["stale_slot"]
+        assert h3.stream._mismatches[-1]["auto_class"] == osm.STALE_SLOT
+        c = h3.counters()
+        assert c["mismatch_pair"] == 1 and c["stale_slot_pair"] == 1
+        bucket = h3.stream.days()[d["day"]]
+        assert bucket["codes"][CODE][-1] == "x" and bucket["codes_adj"][CODE][-1] == "s" and bucket[osm.STALE_SLOT] == 1
+
+    def test_open_decision_evidence_survives_restart(self, data_root):
+        _slot_disk(_SLOT_A)
+        h = Harness({CODE: _records()})
+        h.fetch()
+        h2 = _restart(h)
+        _slot_disk(_SLOT_B, ledger=False)
+        h2.clock.advance(60)
+        h2.scan()
+        h3 = _restart(h2)
+        assert [v["rate"] for v in h3.decisions("pair")[0]["slot_evidence"]["20261012"]["later"]] == [0.45]
+        _cycle_pairs_with(0.45)
+        h3.clock.advance(60)
+        h3.scan()
+        assert h3.decisions("pair")[0]["auto_class"] == osm.STALE_SLOT
+
+    def test_slot_observations_are_soft_content(self, data_root):
+        """槽版本证据和槽前态一样是「软」信息:只有它变了不值得每分钟重写整个影子文件。"""
+        _slot_disk(_SLOT_A)
+        h = Harness({CODE: _stale()})
+        h.fetch()
+        with h.stream._lock:
+            sig = h.stream._hard_sig(h.stream._snapshot(h.clock.w))
+        _slot_disk(_SLOT_B, ledger=False)
+        h.clock.advance(60)
+        h.scan()
+        with h.stream._lock:
+            assert h.stream._hard_sig(h.stream._snapshot(h.clock.w)) == sig
+            assert h.st().pair_slot_seen["20261012"]["later"]
+
+    # ── 逐条判据(直接对账一条构造的决定)────────────────────────────────────
+    def _judge(self, shadow_row, disk_rows, evidence=_EVIDENCE, popped=("20261012",)):
+        h = Harness()
+        with h.stream._lock:
+            decision = {"kind": "pair", "code": CODE, "date": "20261012", "rows": [shadow_row],
+                        "popped": list(popped), "seen_at": h.clock.w}
+            if evidence is not None:
+                decision["slot_evidence"] = copy.deepcopy(evidence)
+            h.stream._add_decision(decision)
+            d = h.stream._decisions[-1]
+            h.stream._reconcile_pair(d, {}, disk_rows, h.clock.w, seq=9)
+        return h, d
+
+    def test_evidence_is_dropped_once_matched(self, data_root):
+        _slot_disk(_SLOT_A)
+        h = Harness({CODE: _records()})
+        h.fetch()
+        assert "slot_evidence" in h.decisions("pair")[0]
+        _cycle_pairs_with(0.4)
+        h.clock.advance(60)
+        h.scan()
+        d = h.decisions("pair")[0]
+        assert d["status"] == "match" and "slot_evidence" not in d and "auto_class_skip" not in d
+
+    def test_rule_positive(self, data_root):
+        h, d = self._judge(_pair_row(0.4), [_pair_row(0.45)])
+        assert d["status"] == "mismatch" and d["auto_class"] == osm.STALE_SLOT
+        assert h.counters() == {"decisions_pair": 1, "mismatch_pair": 1, "stale_slot_pair": 1}
+
+    @pytest.mark.parametrize("shadow_est, disk_est", [(None, 0.45), (0.4, None)])
+    def test_rule_one_side_without_estimate(self, data_root, shadow_est, disk_est):
+        _h, d = self._judge(_pair_row(shadow_est), [_pair_row(disk_est)])
+        assert d["status"] == "mismatch" and d["auto_class_skip"] == "estimate_missing"
+
+    def test_rule_both_estimates_empty_stays_as_today(self, data_root):
+        """两边估值都为空:官方相同就是对上(与原先相同);官方不同仍是不一致,不归类。"""
+        h, d = self._judge(_pair_row(None), [_pair_row(None)])
+        assert d["status"] == "match" and "auto_class" not in d and "auto_class_skip" not in d
+        h, d = self._judge(_pair_row(None), [_pair_row(None, official=0.6)])
+        assert d["status"] == "mismatch" and "auto_class" not in d
+        assert "stale_slot_pair" not in h.counters()
+
+    def test_rule_revised_official(self, data_root):
+        _h, d = self._judge(_pair_row(0.4), [_pair_row(0.45, official=0.52)])
+        assert d["auto_class_skip"] == "official_differs"
+
+    def test_rule_without_recorded_evidence(self, data_root):
+        """旧版本记下的决定没有槽版本证据:按证据不足处理。"""
+        _h, d = self._judge(_pair_row(0.4), [_pair_row(0.45)], evidence=None)
+        assert d["status"] == "mismatch" and d["auto_class_skip"] == "no_slot_evidence"
+        no_later = copy.deepcopy(_EVIDENCE)
+        no_later["20261012"]["later"] = []
+        _h, d = self._judge(_pair_row(0.4), [_pair_row(0.45)], evidence=no_later)
+        assert d["auto_class_skip"] == "no_later_version"
+
+    def test_rule_write_time_going_backwards_is_not_proof(self, data_root):
+        backwards = copy.deepcopy(_EVIDENCE)
+        backwards["20261012"]["later"][0]["updated_at"] = "2026-10-12 14:40"
+        _h, d = self._judge(_pair_row(0.4), [_pair_row(0.45)], evidence=backwards)
+        assert d["auto_class_skip"] == "later_version_differs"
+
+    def test_rule_used_slot_must_be_the_one_the_shadow_predicted_from(self, data_root):
+        other = copy.deepcopy(_EVIDENCE)
+        other["20261012"]["used"]["rate"] = 0.41
+        _h, d = self._judge(_pair_row(0.4), [_pair_row(0.45)], evidence=other)
+        assert d["auto_class_skip"] == "used_slot_differs"
+
+    def test_rule_popped_slot_difference(self, data_root):
+        """影子判另一天「弹槽不入表」,正式流程却写了那一天的结果行:弹槽结果不同,不归类。"""
+        h, d = self._judge(_pair_row(0.4), [_pair_row(0.45), _pair_row(0.2, day="2026-10-09")],
+                           popped=("20261009", "20261012"))
+        assert d["status"] == "mismatch" and d["auto_class_skip"] == "popped_differs"
+        assert "stale_slot_pair" not in h.counters()
+
+    def test_rule_other_rows_still_waiting(self, data_root):
+        h = Harness()
+        with h.stream._lock:
+            h.stream._add_decision({"kind": "pair", "code": CODE, "date": "20261012", "seen_at": h.clock.w,
+                                    "rows": [_pair_row(0.4), _pair_row(0.3, day="2026-10-13")],
+                                    "popped": ["20261012", "20261013"], "slot_evidence": copy.deepcopy(_EVIDENCE)})
+            d = h.stream._decisions[-1]
+            h.stream._reconcile_pair(d, {}, [_pair_row(0.45)], h.clock.w, seq=9)
+        assert d["status"] == "mismatch" and d["auto_class_skip"] == "rows_waiting"
+
+    def test_days_adjusted_marks_keep_other_exceptions(self, data_root):
+        """同一天同一只基金另有真不一致 / 无预测:扣除后这一位仍是例外。"""
+        h = Harness()
+        day = "2026-10-12"
+        with h.stream._lock:
+            for auto in (True, False):
+                h.stream._add_decision({"kind": "pair", "code": CODE, "date": "20261012", "seen_at": 1.0, "day": day})
+                d = h.stream._decisions[-1]
+                if auto:
+                    d["auto_class"] = osm.STALE_SLOT
+                h.stream._resolve(d, "mismatch", 2.0)
+                h.stream._fold_days()
+                if auto:
+                    assert h.stream._days[day]["codes_adj"][CODE] == "---s"
+            assert h.stream._days[day]["codes"][CODE] == "---x" and h.stream._days[day]["codes_adj"][CODE] == "---x"
+            h.stream._add_decision({"kind": "pair", "code": CODE2, "date": "20261012", "seen_at": 1.0, "day": day})
+            d = h.stream._decisions[-1]
+            d["auto_class"] = osm.STALE_SLOT
+            h.stream._resolve(d, "mismatch", 2.0)
+            h.stream._fold_days()
+            assert h.stream._days[day]["codes_adj"][CODE2] == "---s"
+            h.stream._day_mark(day, CODE2, "pair", "u")
+            assert h.stream._days[day]["codes"][CODE2] == "---x" and h.stream._days[day]["codes_adj"][CODE2] == "---u"
+
