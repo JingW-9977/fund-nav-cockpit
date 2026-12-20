@@ -4452,3 +4452,187 @@ class TestStaleSlotClassification:
             h.stream._day_mark(day, CODE2, "pair", "u")
             assert h.stream._days[day]["codes"][CODE2] == "---x" and h.stream._days[day]["codes_adj"][CODE2] == "---u"
 
+
+# ── 模式切换边界(写权模式运行过之后再以影子模式启动)─────────────────────────────
+def _write_period(root, now, *, stop=True):
+    """用写权待办的真实接口登记一代写者(写权模式启动),`stop` 时正常收尾。返回代次。"""
+    from core.engine import official_write_journal as owj
+    journal = owj.Journal(lambda: root / owj.FILE_NAME)
+    gen = journal.claim(pid=4242, now=now)
+    if stop:
+        assert journal.release(gen, now=now + 60)
+    return gen
+
+
+def _journal_file(root):
+    from core.engine import official_write_journal as owj
+    return root / owj.FILE_NAME
+
+
+class TestModeBoundary:
+    def _shadow_ahead(self):
+        """影子先看到 10-12:净值 / 入账 / 配对三条决定都在等正式流程。"""
+        _old_disk()
+        h = Harness({CODE: _records()})
+        h.fetch()
+        opened = [d for d in h.decisions() if d["status"] in osm._OPEN]
+        assert {d["kind"] for d in opened} == {"actual", "ledger", "pair"}
+        assert h.stream._persist(h.gen, final=True)
+        return h, opened
+
+    def _written_in_write_mode(self):
+        """写权模式下官净流自己写下 10-12 的净值、入账与配对(估值与影子当时的预测不同)。"""
+        _cycle_pairs_with(0.33)
+
+    @pytest.mark.parametrize("write_period", [True, False])
+    def test_pre_boundary_decisions_are_closed_and_baseline_is_retaken(self, data_root, write_period):
+        h, opened = self._shadow_ahead()
+        gen = _write_period(data_root, h.clock.w) if write_period else None
+        self._written_in_write_mode()
+        h.clock.advance(3600)
+        h2 = _restart(h, persist=False)
+        h2.fetch()
+        c = h2.counters()
+        if not write_period:
+            # 对照:没有写权期间,同样的盘面照常核对 —— 估值不同就是配对不一致。
+            assert h2.stream._boundaries == [] and c["mismatch_pair"] == 1
+            return
+        ids = {d["id"] for d in opened}
+        closed = [d for d in h2.decisions() if d["id"] in ids]
+        assert len(closed) == 3 and all(d["status"] == "superseded" and d["reason"] == "mode_boundary" for d in closed)
+        assert _bad(c) == [], "写权期间写下的事实只当基线,不拿切换前的预测去核"
+        assert c["mode_boundaries"] == 1 and c["mode_boundary_closed"] == 3
+        boundary = h2.stream._boundaries[-1]
+        assert (boundary["reason"], boundary["writer_gen"], boundary["prev_gen"], boundary["closed"]) \
+            == ("write_period", gen, None, 3)
+        assert boundary["first_id"] == max(ids) + 1
+        fresh = [d for d in h2.decisions() if d["id"] >= boundary["first_id"]]
+        assert [(d["kind"], d.get("baseline"), d["status"]) for d in fresh] == [("actual", True, "match")]
+        assert c["baseline_actual"] == 1 and "late_actual" not in c
+        st = h2.st()
+        assert st.baseline_done and "20261012" in st.base_history_dates and st.last["date"] == "2026-10-12"
+        assert h2.stream._persist(h2.gen, final=True)
+        saved = json.loads(osm.shadow_file_path().read_text(encoding="utf-8"))
+        assert saved["write_gen"] == gen and saved["mode_boundaries"] == h2.stream._boundaries
+        assert {d["id"] for d in saved["decisions"]} >= ids, "切换前的决定与明细原样保留"
+        day = closed[0]["day"]
+        assert h2.stream.days()[day]["codes"][CODE][0] != "p"
+        assert all(ch in "-sbm" for ch in h2.stream.days()[day]["codes"][CODE])
+        h3 = _restart(h2, persist=False)
+        assert len(h3.stream._boundaries) == 1 and h3.counters()["mode_boundaries"] == 1, "同一代次不再切第二刀"
+        assert h3.st().baseline_done
+
+    def test_journal_is_only_read(self, data_root):
+        h, _opened = self._shadow_ahead()
+        gen = _write_period(data_root, h.clock.w)
+        before = _data_fingerprint(data_root)
+        loaded = osm.OfficialStream(fetch_raw=lambda code: _records())._load_file()
+        assert loaded[osm._WRITE_MARKER_KEY] == {"state": "ok", "gen": gen}, "只带回写者代次"
+        assert _data_fingerprint(data_root) == before
+        _journal_file(data_root).unlink()
+        assert osm.OfficialStream()._load_file()[osm._WRITE_MARKER_KEY] == {"state": "missing"}
+        assert not _journal_file(data_root).exists()
+
+    def test_marker_not_read_outside_shadow_mode(self, data_root, monkeypatch):
+        _write_period(data_root, time.time())
+        monkeypatch.setenv(osm.MODE_ENV, "1")
+        assert osm._WRITE_MARKER_KEY not in osm.OfficialStream()._load_file()
+
+    def test_unconfirmed_before_boundary_keeps_its_day_result(self, data_root):
+        h = Harness({CODE: _records()})
+        with h.stream._lock:
+            h.stream._add_decision({"kind": "pair", "code": CODE, "date": "20261012", "seen_at": 1.0, "day": "2026-10-12"})
+            h.stream._resolve(h.stream._decisions[-1], "unconfirmed", 2.0)
+        assert h.stream.days()["2026-10-12"]["codes"][CODE] == "---c"
+        assert h.stream._persist(h.gen, final=True)
+        _write_period(data_root, h.clock.w)
+        h2 = _restart(h, persist=False)
+        d = h2.decisions("pair")[0]
+        assert (d["status"], d["reason"], d["boundary_was"]) == ("superseded", "mode_boundary", "unconfirmed")
+        assert h2.stream.days()["2026-10-12"]["codes"][CODE] == "---c", "边界收口不改写切换前已有的例外"
+
+    def test_pre_boundary_prediction_does_not_vouch_for_later_rows(self, data_root):
+        """切换前影子对 10-12 出过配对预测;切换后正式流程写下的 10-12 结果行影子没有预测 → 照常记无预测。"""
+        h, _opened = self._shadow_ahead()
+        _write_period(data_root, h.clock.w)
+        _save_cache({CODE: _cache_entry(_disk_act("2026-10-09", **_OLD))})   # 写权期间槽被清掉,10-12 还没配对
+        h.clock.advance(3600)
+        h2 = _restart(h, {CODE: _stale()}, persist=False)
+        h2.fetch()                                      # 重新取基线:盘上没有 10-12 的结果行
+        _cycle_pairs_with(0.4)
+        h2.clock.advance(60)
+        h2.scan()
+        h2.clock.advance(GRACE)
+        h2.fetch()
+        assert h2.counters()["pair_unpredicted"] == 1
+        assert h2.stream._unpredicted[-1]["date"] == "20261012"
+
+    def test_unreadable_journal_rebaselines_conservatively(self, data_root, caplog):
+        h, opened = self._shadow_ahead()
+        path = _journal_file(data_root)
+        path.write_text("{not json", encoding="utf-8")
+        with caplog.at_level(logging.WARNING, logger=osm.logger.name):
+            h2 = _restart(h, persist=False)
+        assert any("读不出写权待办" in r.getMessage() for r in caplog.records)
+        boundary = h2.stream._boundaries[-1]
+        assert (boundary["reason"], boundary["writer_gen"]) == ("journal_unreadable", None)
+        assert all(d["status"] == "superseded" for d in h2.decisions() if d["id"] in {x["id"] for x in opened})
+        assert path.read_text(encoding="utf-8") == "{not json", "原件不动"
+        path.write_text(json.dumps({"schema": 99, "writer": None}), encoding="utf-8")
+        h3 = _restart(h2)
+        assert h3.stream._boundaries[-1]["reason"] == "journal_unreadable"
+
+    def test_missing_journal_is_a_plain_restart(self, data_root):
+        h, opened = self._shadow_ahead()
+        h2 = _restart(h, persist=False)
+        assert h2.stream._boundaries == [] and h2.stream._write_gen == 0
+        assert all(d["status"] == "pending" for d in h2.decisions() if d["id"] in {x["id"] for x in opened})
+        assert h2.st().baseline_done
+        assert h2.stream._persist(h2.gen, final=True)
+        saved = json.loads(osm.shadow_file_path().read_text(encoding="utf-8"))
+        assert "write_gen" not in saved and "mode_boundaries" not in saved, "从没切过的文件与原先相同"
+
+    def test_journal_gone_after_a_seen_write_period_is_a_boundary(self, data_root):
+        h, _opened = self._shadow_ahead()
+        _write_period(data_root, h.clock.w)
+        h2 = _restart(h, persist=False)
+        h2.fetch()
+        assert h2.stream._write_gen == 1
+        _journal_file(data_root).unlink()
+        h3 = _restart(h2)
+        assert [b["reason"] for b in h3.stream._boundaries] == ["write_period", "journal_missing"]
+        assert h3.stream._write_gen == 0 and h3.stream._boundaries[-1]["prev_gen"] == 1
+
+    def test_journal_generation_going_backwards_is_a_boundary(self, data_root):
+        """待办被重置(代次比影子记下的小):中间发生过什么说不清,按边界处理。"""
+        h, _opened = self._shadow_ahead()
+        _write_period(data_root, h.clock.w)
+        _write_period(data_root, h.clock.w)
+        h2 = _restart(h, persist=False)
+        assert h2.stream._write_gen == 2
+        _journal_file(data_root).write_text(json.dumps({"schema": 1, "version": 1, "writer": None, "tasks": {},
+                                                        "settle": {}, "gaps": []}), encoding="utf-8")
+        h3 = _restart(h2)
+        boundary = h3.stream._boundaries[-1]
+        assert (boundary["reason"], boundary["writer_gen"], boundary["prev_gen"]) == ("journal_reset", 0, 2)
+        assert h3.stream._write_gen == 0
+
+    def test_fresh_shadow_file_only_records_the_generation(self, data_root):
+        gen = _write_period(data_root, time.time())
+        h = Harness({CODE: _records()})
+        with h.stream._lock:
+            h.stream._install(h.stream._load_file())
+        assert h.stream._boundaries == [] and h.stream._write_gen == gen and h.stream._segment_floor == 0
+
+    def test_real_start_reads_marker_and_writes_only_shadow_file(self, data_root):
+        _h, _opened = self._shadow_ahead()
+        gen = _write_period(data_root, time.time())
+        before = _data_fingerprint(data_root)
+        stream = osm.OfficialStream(fetch_raw=lambda code: _records())
+        assert stream.start() is True
+        stream.stop(timeout=3.0)
+        after = _data_fingerprint(data_root)
+        changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
+        assert changed <= {osm.SHADOW_FILE_NAME, osm.SHADOW_FILE_NAME + ".lock"}, changed
+        saved = json.loads(osm.shadow_file_path().read_text(encoding="utf-8"))
+        assert saved["write_gen"] == gen and saved["mode_boundaries"][-1]["reason"] == "write_period"

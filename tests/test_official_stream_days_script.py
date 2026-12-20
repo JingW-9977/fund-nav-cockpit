@@ -137,6 +137,7 @@ def test_stale_slot_counts_raw_and_adjusted(tmp_path, capsys):
     assert rows["2026-12-04"]["kinds"]["配对"] == {"不一致": 2}, "结果分类照原始标记"
     assert (out["clean_streak"], out["clean_streak_adjusted"]) == (0, 2)
     assert (out["exceptions_total"], out["stale_slot_total"], out["exceptions_adjusted_total"]) == (4, 5, 1)
+    assert out["streak_since"] == "" and out["mode_boundaries"] == []
     assert mod.main(["--file", str(path), "--last", "0"]) == 0
     text = capsys.readouterr().out
     assert "例外(2): 000001 配对:不一致;000002 配对:不一致" in text and "配对旧槽自动归类 3 条" in text
@@ -156,5 +157,25 @@ def test_files_without_classification_are_unchanged(tmp_path, capsys):
         assert {"day", "funds", "verified", "settled", "kinds", "open", "bad", "late", "lag", "regress"} <= set(row)
     assert mod.main(["--file", str(_file(tmp_path)), "--last", "0"]) == 0
     text = capsys.readouterr().out
-    assert "扣除配对旧槽后" not in text
+    assert "扣除配对旧槽后" not in text and "模式切换边界" not in text
 
+
+def test_streak_does_not_cross_a_mode_boundary(tmp_path, capsys):
+    """写权模式运行过之后影子重新取了基线:连续天数(原始与扣除后)只从最近一次边界的起算日往后数。"""
+    days = {f"2026-12-0{d}": {"codes": {"000001": "mm-m"}} for d in range(1, 7)}
+    days["2026-12-06"] = {"codes": {"000001": "mm-x"}, "codes_adj": {"000001": "mm-s"}, "stale_slot": 1}
+    data = {"days": days, "mode_boundaries": [
+        {"at": 1.0, "day": "2026-12-02", "from_day": "2026-12-02", "reason": "write_period", "writer_gen": 1},
+        {"at": 2.0, "day": "2026-12-04", "from_day": "2026-12-05", "reason": "write_period", "writer_gen": 2},
+        "junk", {"day": "2026-12-09"},
+    ]}
+    assert mod.main(["--file", str(_file(tmp_path, data)), "--json", "--last", "0"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["streak_since"] == "2026-12-05" and len(out["mode_boundaries"]) == 2
+    assert (out["clean_streak"], out["clean_streak_adjusted"]) == (0, 2)
+    assert mod.main(["--file", str(_file(tmp_path, {"days": days})), "--json", "--last", "0"]) == 0
+    assert json.loads(capsys.readouterr().out)["clean_streak_adjusted"] == 6, "没有边界时照常往前数"
+    assert mod.main(["--file", str(_file(tmp_path, data)), "--last", "0"]) == 0
+    text = capsys.readouterr().out
+    assert "模式切换边界 2026-12-04(原因 write_period,写者代次 2),连续披露日从 2026-12-05 起重新累计" in text
+    assert "扣除后最近连续披露日:2 个" in text

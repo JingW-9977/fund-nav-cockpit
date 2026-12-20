@@ -61,9 +61,12 @@ UNPREDICTED_MAX = 500
 # 逐披露日汇总保留的天数(验收要求至少 10 个披露日;决定明细只够两天多,见 `_fold_days`)。
 DAYS_MAX = 45
 SEEN_DATES_MAX = 8
-# 旧槽自动归类的证据:每个净值日最多记几版「之后看到的较新版本」。
+# 旧槽自动归类的证据:每个净值日最多记几版「之后看到的较新版本」;模式切换边界最多保留几条。
 SLOT_LATER_MAX = 4
+MODE_BOUNDARIES_MAX = 20
 STALE_SLOT = "stale_slot"
+# `_load_file` 带回的写权待办写者代次(只在装回时用,不落盘)。
+_WRITE_MARKER_KEY = "_write_marker"
 # 落后时长样本的口径版本:1 = v1.13.9(混入首次启动的基线样本),2 = v1.15.5(基线决定不计)。
 LATE_SAMPLES_VERSION = 2
 SCHEMA_VERSION = 1
@@ -666,6 +669,11 @@ class OfficialStream:
         # v1.15.5:盘上有、影子没预测的配对明细(原先只有计数);逐披露日汇总(披露日 → 每只基金四类各一位 + 当日计数)。
         self._unpredicted: list[dict] = []
         self._days: dict[str, dict] = {}
+        # 模式切换边界(写权模式运行过之后再以影子模式启动):已见过的写权待办写者代次、已记下的边界、
+        # 本段第一条决定的序号(更早的决定不再为本段的漏记 / 无预测作证,见 `_apply_mode_boundary`)。
+        self._write_gen = 0
+        self._boundaries: list[dict] = []
+        self._segment_floor = 0
         self._written_sig = None                 # 上次写进文件的「硬」内容摘要(内容没变就不重写)
         self._last_write_m = None
         self._scan_ms = 0.0                      # 最近一轮全量扫描耗时
@@ -2561,7 +2569,8 @@ class OfficialStream:
                     st.missed_days[day] = now_wall
                     self._record_missed(code, "actual", disk_act.get("date"), now_wall,
                                         _actual_view(disk_act), "disk_date_never_seen")
-        predicted = {_sig(e) for d in self._decisions if d["code"] == code and d["kind"] == "ledger"
+        # 模式切换边界之前的决定不为本段作证(见 `_apply_mode_boundary`)。
+        predicted = {_sig(e) for d in self._decisions if d["code"] == code and d["kind"] == "ledger" and self._in_segment(d)
                      for e in d.get("events") or []} | set(st.handled_ledger)
         for event in disk_events:
             sig = _sig(event)
@@ -2610,7 +2619,8 @@ class OfficialStream:
                 for _ in range(extra):
                     self._record_missed(code, "settle", _pid_kind_day(pid)[1], now_wall,
                                         {"owner": owner, "pending_gone": pid}, "pending_gone_unpredicted")
-        pair_predicted = {_ymd(r.get("date")) for d in self._decisions if d["code"] == code and d["kind"] == "pair"
+        pair_predicted = {_ymd(r.get("date")) for d in self._decisions
+                          if d["code"] == code and d["kind"] == "pair" and self._in_segment(d)
                           for r in d.get("rows") or []} | set(st.pair_decided)
         covered = set()
         if isinstance(shadow_act, Mapping):
@@ -2681,6 +2691,8 @@ class OfficialStream:
             if not day or kind not in _KIND_POS:
                 continue
             char = "b" if d["status"] == "match" and d.get("baseline") else _STATUS_CHAR.get(d["status"], "p")
+            if d.get("boundary_was") == "unconfirmed":
+                char = "c"                   # 切换边界前已 24 小时未确认的:边界收口不改写它当天的结果
             # 扣除后的标记:自动归类成「配对旧槽」的不一致按「被取代」记(不是例外,也不是对上),其余与原始标记相同。
             adj = "s" if char == "x" and d.get("auto_class") == STALE_SLOT else char
             key = (day, d["code"], kind)
@@ -2737,6 +2749,9 @@ class OfficialStream:
             "next_id": self._next_id,
             "unpredicted": self._unpredicted,
             "days": self._days,
+            # 模式切换边界(只在见过写权模式之后才有;从没切过的文件与原先逐字相同)。
+            **({"write_gen": self._write_gen} if self._write_gen else {}),
+            **({"mode_boundaries": self._boundaries} if self._boundaries else {}),
         })
 
     @staticmethod
@@ -2858,6 +2873,35 @@ class OfficialStream:
             return True
 
     def _load_file(self) -> dict:
+        """读影子文件(`_read_file`)。影子模式下另带回写权待办里的写者代次(`_read_write_marker`,只读),
+        装回时据此判断上次运行之后有没有经过写权模式(`_apply_mode_boundary`)。"""
+        data = self._read_file()
+        if mode() == MODE_SHADOW:
+            data[_WRITE_MARKER_KEY] = self._read_write_marker()
+        return data
+
+    def _read_write_marker(self) -> dict:
+        """只读写权待办(`official_write_journal`,与影子文件同目录)的写者代次:不取它的锁、不写任何文件(待办是原子写的,
+        直接读到的就是某一次完整的提交)。只带回代次这一个边界标记,待办里的其它内容一律不进影子状态。
+        → `{"state": "ok", "gen": 代次}`(从没登记过写者 = 0)/ `{"state": "missing"}` / `{"state": "unreadable"}`。"""
+        from core.engine import official_write_journal as journal
+        path = self._path_fn().with_name(journal.FILE_NAME)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"state": "missing"}
+        except (OSError, ValueError) as exc:
+            logger.warning("官净流影子读不出写权待办 %s,按模式切换边界未知处理(重新取基线): %s", path.name, exc)
+            return {"state": "unreadable"}
+        writer = raw.get("writer") if isinstance(raw, dict) else None
+        gen = writer.get("gen") if isinstance(writer, dict) else None
+        if (not isinstance(raw, dict) or raw.get("schema") != journal.SCHEMA
+                or (writer is not None and (isinstance(gen, bool) or not isinstance(gen, int) or gen < 0))):
+            logger.warning("官净流影子读到的写权待办 %s 结构不认识,按模式切换边界未知处理(重新取基线)", path.name)
+            return {"state": "unreadable"}
+        return {"state": "ok", "gen": gen if writer is not None else 0}
+
+    def _read_file(self) -> dict:
         """读影子文件;不存在 → 空;损坏 → 改名 `.corrupt-<ts>` 备份后从空开始并 WARNING。"""
         path = self._path_fn()
         if not path.exists():
@@ -2986,6 +3030,79 @@ class OfficialStream:
         for st in self._codes.values():
             if st.seen_known_from is None:
                 st.seen_known_from = min(st.seen_dates) if st.seen_dates else ""
+        self._apply_mode_boundary(data, now_wall)
+
+    def _apply_mode_boundary(self, data: dict, now_wall: float) -> None:
+        """调用方持 `_lock`(`_install` 收尾):模式切换边界。
+
+        写权模式(`FC_OFFICIAL_STREAM=1`)运行期间,官方净值、入账、结算、配对由官净流自己写。之后再以影子模式启动时,
+        切换前影子手里的预测和前态不能拿来核这段时间写下的结果。启动时比对写权待办的写者代次与影子文件里记下的代次:
+        - 代次变大(其间有过写权模式)、变小(待办被重置)、原先见过待办现在没有了、或待办读不出来(边界未知)→ 在这里切一刀:
+          切换前还没结案的决定一律收口成「被取代」(原因 `mode_boundary`,不是例外;已 24 小时未确认的,当天的结果照旧),
+          每只基金的对账状态全部重置 —— 下次抓取按首次看到这只基金处理,从盘上重新取基线(净值那条记为基线核对);
+          决定、明细、计数与逐日汇总原样保留。记一条边界:时刻、写者代次、原因、本段第一条决定的序号(更早的决定不再为
+          本段的漏记 / 无预测作证,见 `_in_segment`)、从哪天起重新累计连续披露日(边界当天切换前已有结果则从次日起)。
+        - 影子文件本来就是空的(新装 / 损坏重建):没有可切的,只记下代次。
+        - 没有 `_load_file` 带回的标记(非影子模式,或直接装回):只装回已记下的边界,不判。
+        只认写者代次这一个标记,待办里的其它内容一律不进影子状态。"""
+        raw_gen = data.get("write_gen")
+        prev = raw_gen if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) and raw_gen > 0 else 0
+        loaded = data.get("mode_boundaries")
+        self._boundaries = [b for b in loaded if isinstance(b, dict)][-MODE_BOUNDARIES_MAX:] if isinstance(loaded, list) else []
+        self._write_gen = prev
+        floors = [b["first_id"] for b in self._boundaries
+                  if isinstance(b.get("first_id"), int) and not isinstance(b.get("first_id"), bool)]
+        self._segment_floor = max(floors) if floors else 0
+        marker = data.get(_WRITE_MARKER_KEY)
+        if not isinstance(marker, dict):
+            return
+        state, gen = marker.get("state"), marker.get("gen")
+        if state == "ok" and isinstance(gen, int) and not isinstance(gen, bool):
+            reason = "write_period" if gen > prev else ("journal_reset" if gen < prev else None)
+            new_gen = gen
+        elif state == "missing":
+            reason, new_gen = ("journal_missing" if prev else None), 0
+        else:
+            reason, new_gen = "journal_unreadable", prev
+        if new_gen != self._write_gen:
+            self._write_gen = new_gen
+            self._dirty = True
+        if reason is None or not (self._decisions or self._days or data.get("codes")):
+            return
+        day = _day_of(now_wall)
+        from_day = day
+        if day and day in self._days:
+            from_day = (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+        first_id = self._next_id
+        closed = 0
+        for d in self._decisions:
+            if d.get("status") not in _OPEN:
+                continue
+            if d["status"] == "unconfirmed":
+                d["boundary_was"] = "unconfirmed"
+            self._resolve(d, "superseded", now_wall, reason="mode_boundary", force=True)
+            closed += 1
+        for code in list(self._codes):
+            self._codes[code] = _CodeState()
+        self._boundaries = [*self._boundaries, {
+            "at": now_wall, "day": day, "from_day": from_day, "reason": reason,
+            "writer_gen": gen if state == "ok" else None, "prev_gen": prev or None,
+            "first_id": first_id, "closed": closed,
+        }][-MODE_BOUNDARIES_MAX:]
+        self._segment_floor = first_id
+        self._count("mode_boundaries")
+        if closed:
+            self._count("mode_boundary_closed", closed)
+        self._dirty = True
+        logger.warning("官净流影子:模式切换边界(%s,写者代次 %s → %s),收口切换前未结案的决定 %d 条,各基金从盘上重新取基线",
+                       reason, prev or None, gen if state == "ok" else "未知", closed)
+
+    def _in_segment(self, d) -> bool:
+        """决定是否属于当前这一段(最近一次模式切换边界之后记下的);从没切过 → 都属于。"""
+        if not self._segment_floor:
+            return True
+        ident = d.get("id")
+        return isinstance(ident, int) and not isinstance(ident, bool) and ident >= self._segment_floor
 
     @staticmethod
     def _install_extra(st: _CodeState, raw: dict, now_wall: float, now_m: float, code: str | None = None) -> None:
