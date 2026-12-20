@@ -154,6 +154,7 @@ def test_files_without_classification_are_unchanged(tmp_path, capsys):
     assert out["clean_streak"] == out["clean_streak_adjusted"] == 0
     for row in out["days"]:
         assert row["bad_adjusted"] == row["bad"] and row["stale_slot"] == 0
+        assert row["open_adjusted"] == row["open"] and row["verified_adjusted"] == row["verified"]
         assert {"day", "funds", "verified", "settled", "kinds", "open", "bad", "late", "lag", "regress"} <= set(row)
     assert mod.main(["--file", str(_file(tmp_path)), "--last", "0"]) == 0
     text = capsys.readouterr().out
@@ -179,3 +180,49 @@ def test_streak_does_not_cross_a_mode_boundary(tmp_path, capsys):
     text = capsys.readouterr().out
     assert "模式切换边界 2026-12-04(原因 write_period,写者代次 2),连续披露日从 2026-12-05 起重新累计" in text
     assert "扣除后最近连续披露日:2 个" in text
+
+
+def test_adjusted_pending_is_recomputed_from_adjusted_marks(tmp_path, capsys):
+    """Review P1-6:原始 `m--x`(不一致盖住了之后的待确认)、扣除后 `m--p` —— 扣除后那一天仍有待确认项,不算通过;
+    扣除后的待确认名单只从扣除后的标记重算,原始口径的名单与连续天数不变。"""
+    one = {"days": {"2026-12-02": {"codes": {"000001": "m--x"}, "codes_adj": {"000001": "m--p"}, "stale_slot": 1}}}
+    assert mod.main(["--file", str(_file(tmp_path, one)), "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    row = out["days"][0]
+    assert (row["open"], row["bad"]) == ([], ["000001 配对:不一致"]), "原始口径照旧"
+    assert (row["open_adjusted"], row["bad_adjusted"]) == (["000001 配对:待确认"], [])
+    assert (row["verified"], row["verified_adjusted"]) == (1, 1)
+    assert (out["clean_streak"], out["clean_streak_adjusted"]) == (0, 0)
+    assert mod.main(["--file", str(_file(tmp_path, one))]) == 0
+    text = capsys.readouterr().out
+    assert "扣除配对旧槽后待确认(1): 000001 配对:待确认" in text and "扣除配对旧槽后例外(0)" in text
+    assert "扣除后最近连续披露日:0 个" in text
+
+    two = {"days": {"2026-12-01": {"codes": {"000001": "mm-m"}}, **one["days"]}}
+    assert mod.main(["--file", str(_file(tmp_path, two)), "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert (out["clean_streak"], out["clean_streak_adjusted"]) == (0, 0), "最近一天扣除后仍待确认:不往前数"
+    two["days"]["2026-12-02"]["codes_adj"]["000001"] = "m--m"              # 后来那条待确认对上了
+    assert mod.main(["--file", str(_file(tmp_path, two)), "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert (out["clean_streak"], out["clean_streak_adjusted"]) == (0, 2)
+
+
+def test_adjusted_view_uses_adjusted_marks_alone(tmp_path, capsys):
+    """扣除后的核验只数也只看扣除后的标记;扣除后标记认不出时退回原始标记;只出现在扣除后标记里的基金也算。"""
+    data = {"days": {
+        "2026-12-01": {"codes": {"000001": "mm-m"}},
+        "2026-12-02": {"codes": {"000001": "mm-x", "000002": "mm-m"},
+                       "codes_adj": {"000001": "pm-s", "000002": "bad"}, "stale_slot": 1},
+        "2026-12-03": {"codes": {"000001": "mm-x"}, "codes_adj": {"000001": "mm-s", "000003": "--p-"}, "stale_slot": 1},
+    }}
+    assert mod.main(["--file", str(_file(tmp_path, data)), "--json", "--last", "0"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    rows = {row["day"]: row for row in out["days"]}
+    assert (rows["2026-12-02"]["verified"], rows["2026-12-02"]["verified_adjusted"]) == (2, 1)
+    assert rows["2026-12-02"]["open_adjusted"] == ["000001 净值:待确认"] and rows["2026-12-02"]["open"] == []
+    assert rows["2026-12-03"]["open_adjusted"] == ["000003 结算:待确认"] and rows["2026-12-03"]["funds"] == 1
+    assert (out["clean_streak"], out["clean_streak_adjusted"]) == (0, 0)
+    del data["days"]["2026-12-03"]["codes_adj"]["000003"]
+    assert mod.main(["--file", str(_file(tmp_path, data)), "--json", "--last", "0"]) == 0
+    assert json.loads(capsys.readouterr().out)["clean_streak_adjusted"] == 1, "12-02 扣除后有待确认,打断"

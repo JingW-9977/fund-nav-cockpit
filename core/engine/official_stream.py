@@ -267,6 +267,57 @@ def _slot_version(slot, seq, at) -> dict:
             "updated_at": updated if isinstance(updated, str) else None, "seq": seq, "at": at}
 
 
+def _finite_official(value):
+    """误差行的官方涨幅 → 有限数(Decimal,按数值比较);None / 布尔 / NaN / 无穷 / 不是数(含数字串)→ None。
+    旧槽自动归类只认两边都是同一个有效数:缺值或认不出的官方值不能证明「官方涨幅相同」。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() else None
+
+
+# 估值槽 `updated_at` 的写法(monitor 写 `%Y-%m-%d %H:%M`;带秒的旧写法也认)。
+_SLOT_TIME_FORMATS = ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S")
+
+
+def _slot_time(value):
+    """槽的写入时刻 → datetime;不是串或认不出 → None。"""
+    if not isinstance(value, str):
+        return None
+    for fmt in _SLOT_TIME_FORMATS:
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _pass_no(value):
+    """记下的轮次号 → 非负整数;缺失 / 布尔 / 不是整数 / 负数 → None。"""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _slot_order(version):
+    """槽版本的先后证据 →(轮次号, 写入时刻);任一缺失或认不出 → None(证据不足)。
+
+    影子又看到过它用的那一版时(`reseen_seq`,见 `_track_slot_versions`),轮次号取较晚的那一轮 —— 较新的版本必须
+    出现在影子最后一次看到它用的那一版之后;`reseen_seq` 在但认不出同样按证据不足处理。"""
+    if not isinstance(version, Mapping):
+        return None
+    seq, at = _pass_no(version.get("seq")), _slot_time(version.get("updated_at"))
+    if seq is None or at is None:
+        return None
+    if "reseen_seq" in version:
+        reseen = _pass_no(version.get("reseen_seq"))
+        if reseen is None:
+            return None
+        seq = max(seq, reseen)
+    return seq, at
+
+
 def _percentile(values, pct) -> float:
     ordered = sorted(values)
     if not ordered:
@@ -2597,10 +2648,17 @@ class OfficialStream:
     def _stale_slot_check(d, differs, popped_differs, waiting):
         """配对不一致能否自动归类成「配对旧槽」(大哥拍板的口径,全部满足才归类):→ (逐行证据, None) 或 (None, 不归类的原因)。
 
-        对不上的每一行都必须是:同一基金(决定本身)、同一净值日、两边用的官方涨幅相同、只有估值不同(两边都有估值),
-        且有记下的证据证明影子用的那一版槽比正式流程配对时用的那一版旧 —— 影子最后一次看到它用的那一版之后,又在盘上
-        (那一天还没配对时)看到过一个较新的版本,正式流程写下的估值正是那一版的估值(槽的写入时刻倒退的版本不算)。
-        不按任务结束时刻推断先后。证据不足、两边估值有一边为空、官方涨幅被修订、弹槽结果不同、还有行没配对 → 不归类。"""
+        对不上的每一行都必须是:同一基金(决定本身)、同一净值日、两边用的官方涨幅是同一个有效数、只有估值不同(两边都有
+        估值),且有记下的证据证明影子用的那一版槽比正式流程配对时用的那一版旧 —— 影子最后一次看到它用的那一版之后,又在
+        盘上(那一天还没配对时)看到过一个较新的版本,正式流程写下的估值正是那一版的估值。先后只认记下的证据:较新的那一版
+        必须是在更晚的一轮看到的(轮次号严格更大),槽的写入时刻(`updated_at`)也不能倒退;轮次号或写入时刻缺失、认不出的
+        版本不算证据(`_slot_order`)。不按任务结束时刻推断先后。
+
+        不归类的原因:`popped_differs` 弹槽结果不同 / `rows_waiting` 还有行没配对 / `date_differs` 净值日不同 /
+        `official_invalid` 有一边官方涨幅为空或不是有效数 / `official_differs` 官方涨幅被修订 / `estimate_missing` 有一边估值
+        为空 / `estimate_same` 估值相同 / `no_slot_evidence` 没有槽版本证据 / `used_slot_differs` 记下的那一版不是影子预测
+        用的 / `no_later_version` 没看到过较新的版本 / `used_order_missing` 用的那一版缺先后证据 / `later_order_missing`
+        估值对得上的较新版本缺先后证据 / `later_version_differs` 较新的版本估值对不上或先后不成立。"""
         if popped_differs:
             return None, "popped_differs"
         if waiting:
@@ -2611,7 +2669,10 @@ class OfficialStream:
             day = _ymd(row.get("date"))
             if not day or _ymd(disk_row.get("date")) != day:
                 return None, "date_differs"
-            if not _same(row.get("official"), disk_row.get("official")):
+            off_shadow, off_disk = _finite_official(row.get("official")), _finite_official(disk_row.get("official"))
+            if off_shadow is None or off_disk is None:
+                return None, "official_invalid"
+            if off_shadow != off_disk:
                 return None, "official_differs"
             est_shadow, est_disk = _est4(row.get("est_raw")), _est4(disk_row.get("est_raw"))
             if est_shadow is None or est_disk is None:
@@ -2625,17 +2686,25 @@ class OfficialStream:
             if _est4(used.get("rate")) != est_shadow:
                 return None, "used_slot_differs"
             later = [v for v in item.get("later") or [] if isinstance(v, Mapping)]
-            paired = None
+            if not later:
+                return None, "no_later_version"
+            used_order = _slot_order(used)
+            if used_order is None:
+                return None, "used_order_missing"
+            paired, unordered = None, False
             for version in reversed(later):
                 if version.get("sig") == used.get("sig") or _est4(version.get("rate")) != est_disk:
                     continue
-                u0, u1 = used.get("updated_at"), version.get("updated_at")
-                if isinstance(u0, str) and isinstance(u1, str) and u1 < u0:
+                order = _slot_order(version)
+                if order is None:
+                    unordered = True             # 估值对得上,但先后证据缺失 / 认不出:不算证据
                     continue
+                if order[0] <= used_order[0] or order[1] < used_order[1]:
+                    continue                     # 不是在更晚的一轮看到的,或写入时刻倒退
                 paired = version
                 break
             if paired is None:
-                return None, "no_later_version" if not later else "later_version_differs"
+                return None, "later_order_missing" if unordered else "later_version_differs"
             out.append({"date": day, "official_shadow": row.get("official"), "official_disk": disk_row.get("official"),
                         "est_shadow": row.get("est_raw"), "est_disk": disk_row.get("est_raw"),
                         "used": dict(used), "paired": dict(paired)})

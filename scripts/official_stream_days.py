@@ -14,7 +14,9 @@
 配对旧槽自动归类(大哥拍板的口径):配对不一致里,同一基金、同一净值日、两边官方涨幅相同、只有估值不同,且有记下的
 证据证明影子用的估值槽比正式流程配对时用的那一版旧的,影子把它另记为「配对旧槽」。原始例外数与原始连续天数照旧
 (这类不一致仍算例外);另外给出每天自动归类了几条(`days[披露日]["stale_slot"]`)、扣除它们之后的例外数和连续天数
-(扣除后的标记在 `days[披露日]["codes_adj"]`,只列与原始标记不同的基金)。
+(扣除后的标记在 `days[披露日]["codes_adj"]`,只列与原始标记不同的基金)。扣除后的口径只看扣除后的标记:例外、待确认
+名单和是否有新净值被核验都从扣除后的标记单独重算,不沿用原始口径的名单 —— 原始标记里被「不一致」盖住的待确认项,
+扣除后会重新露出来(例如原始 `m--x`、扣除后 `m--p`),那一天扣除后仍不算通过。
 
 模式切换边界(`mode_boundaries`):写权模式运行过之后影子重新取了基线,连续天数(原始与扣除后)都不跨边界累计,
 从最近一次边界的 `from_day` 起算。
@@ -42,11 +44,12 @@ SETTLE_POS = [key for key, _name in KINDS].index("settle")
 
 def summarize(data: dict, last: int) -> list[dict]:
     """→ [{day, funds, verified, settled, kinds: {名: {结果: 只数}}, open: [...], bad: [...], late, lag, regress,
-    exceptions, stale_slot, bad_adjusted, exceptions_adjusted}],
+    exceptions, stale_slot, bad_adjusted, exceptions_adjusted, open_adjusted, verified_adjusted}],
     按披露日升序。`verified` = 当天新净值被核验并对上的基金只数(净值那一位是「对上」;入账、配对跟着新净值走,
     结算是旧订单的事,都不能单独证明当天有新披露);`settled` = 当天结算对上的基金只数,单独统计。
     `exceptions` = 原始例外项数(即 `bad` 的条数);`stale_slot` = 当天自动归类成「配对旧槽」的配对不一致条数;
-    `bad_adjusted` / `exceptions_adjusted` = 扣除这类不一致之后的例外。"""
+    `bad_adjusted` / `exceptions_adjusted` / `open_adjusted` / `verified_adjusted` = 扣除这类不一致之后的例外、待确认项
+    与新净值核验只数,只从扣除后的标记重算(见 `_adjusted_view`),不沿用原始口径的名单。"""
     days = data.get("days")
     if not isinstance(days, dict):
         return []
@@ -56,7 +59,7 @@ def summarize(data: dict, last: int) -> list[dict]:
         codes = bucket.get("codes") if isinstance(bucket.get("codes"), dict) else {}
         adjusted = bucket.get("codes_adj") if isinstance(bucket.get("codes_adj"), dict) else {}
         kinds = {name: Counter() for _key, name in KINDS}
-        open_items, bad_items, bad_adjusted = [], [], []
+        open_items, bad_items = [], []
         verified = settled = 0
         for code in sorted(codes):
             marks = codes[code]
@@ -72,11 +75,7 @@ def summarize(data: dict, last: int) -> list[dict]:
                     open_items.append(f"{code} {name}:{CHARS[char]}")
                 elif char in BAD:
                     bad_items.append(f"{code} {name}:{CHARS[char]}")
-            adj = adjusted.get(code)
-            if not isinstance(adj, str) or len(adj) != len(KINDS):
-                adj = marks
-            bad_adjusted.extend(f"{code} {name}:{CHARS[char]}" for (_key, name), char in zip(KINDS, adj)
-                                if char in BAD and char in CHARS)
+        bad_adjusted, open_adjusted, verified_adjusted = _adjusted_view(codes, adjusted)
         late = bucket.get("late") if isinstance(bucket.get("late"), list) and len(bucket.get("late")) == 3 else None
         out.append({"day": day, "funds": len(codes), "verified": verified, "settled": settled,
                     "kinds": {name: dict(c) for name, c in kinds.items() if c},
@@ -85,8 +84,33 @@ def summarize(data: dict, last: int) -> list[dict]:
                              if late else None),
                     "lag": int(bucket.get("lag") or 0), "regress": int(bucket.get("regress") or 0),
                     "exceptions": len(bad_items), "stale_slot": _count(bucket.get("stale_slot")),
-                    "bad_adjusted": bad_adjusted, "exceptions_adjusted": len(bad_adjusted)})
+                    "bad_adjusted": bad_adjusted, "exceptions_adjusted": len(bad_adjusted),
+                    "open_adjusted": open_adjusted, "verified_adjusted": verified_adjusted})
     return out
+
+
+def _adjusted_view(codes: dict, adjusted: dict) -> tuple[list[str], list[str], int]:
+    """扣除配对旧槽之后的口径 →(例外, 待确认, 新净值被核验的基金只数),全部只从扣除后的标记逐位重算。
+
+    每只基金的扣除后标记 = `codes_adj` 里认得出的那一份,没有(或认不出)时才用原始标记。原始标记里一位「不一致」会盖住
+    同一位之后的「待确认」(只升不降);扣除后那一位换成「被取代」,之后的待确认就照实记在扣除后的标记里(原始 `m--x`、
+    扣除后 `m--p`)—— 所以待确认名单不能沿用原始口径的。"""
+    bad, pending, verified = [], [], 0
+    for code in sorted(set(codes) | set(adjusted)):
+        marks = adjusted.get(code)
+        if not isinstance(marks, str) or len(marks) != len(KINDS):
+            marks = codes.get(code)
+        if not isinstance(marks, str) or len(marks) != len(KINDS):
+            continue
+        verified += marks[ACTUAL_POS] == "m"
+        for (_key, name), char in zip(KINDS, marks):
+            if char not in CHARS:
+                continue
+            if char in OPEN:
+                pending.append(f"{code} {name}:{CHARS[char]}")
+            elif char in BAD:
+                bad.append(f"{code} {name}:{CHARS[char]}")
+    return bad, pending, verified
 
 
 def _count(value) -> int:
@@ -109,14 +133,18 @@ def streak_since(data: dict) -> str:
 def clean_streak(rows: list[dict], *, adjusted: bool = False, since: str = "") -> int:
     """从最近一天往前数,连续没有例外(未确认 / 无预测 / 漏记 / 不一致)且没有待确认项的披露日数。
     当天没有任何新净值被核验并对上(`verified` 为 0)的日子不是披露日:不计入,也不打断。
-    `adjusted` = 扣除自动归类成「配对旧槽」的不一致之后再数;`since` = 模式切换边界的起算日,更早的日子不数(不跨边界累计)。"""
+    `adjusted` = 扣除自动归类成「配对旧槽」的不一致之后再数:例外、待确认与核验只数全用扣除后的那一套
+    (`bad_adjusted` / `open_adjusted` / `verified_adjusted`),不与原始口径混用;
+    `since` = 模式切换边界的起算日,更早的日子不数(不跨边界累计)。"""
+    bad_key, open_key, verified_key = (("bad_adjusted", "open_adjusted", "verified_adjusted") if adjusted
+                                       else ("bad", "open", "verified"))
     streak = 0
     for row in reversed(rows):
         if since and row["day"] < since:
             break
-        if row["bad_adjusted" if adjusted else "bad"] or row["open"]:
+        if row[bad_key] or row[open_key]:
             break
-        if row["verified"] > 0:
+        if row[verified_key] > 0:
             streak += 1
     return streak
 
@@ -140,10 +168,11 @@ def render(rows: list[dict], data: dict) -> str:
         for label, items in (("例外", row["bad"]), ("待确认", row["open"])):
             if items:
                 lines.append(f"    {label}({len(items)}): " + ";".join(items[:40]) + (" …" if len(items) > 40 else ""))
-        if row["bad_adjusted"] != row["bad"]:
-            items = row["bad_adjusted"]
-            lines.append(f"    扣除配对旧槽后例外({len(items)})" + (": " + ";".join(items[:40]) if items else "")
-                         + (" …" if len(items) > 40 else ""))
+        for label, key, raw_key in (("例外", "bad_adjusted", "bad"), ("待确认", "open_adjusted", "open")):
+            items = row[key]
+            if items != row[raw_key]:
+                lines.append(f"    扣除配对旧槽后{label}({len(items)})" + (": " + ";".join(items[:40]) if items else "")
+                             + (" …" if len(items) > 40 else ""))
     disclosure_days = sum(1 for row in rows if row["verified"])
     lines.append(f"最近连续没有例外、也没有待确认项的披露日:{clean_streak(rows, since=since)} 个"
                  f"(共列出 {len(rows)} 天,其中有新净值被核验的 {disclosure_days} 天)")
