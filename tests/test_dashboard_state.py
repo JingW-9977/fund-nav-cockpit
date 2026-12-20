@@ -343,6 +343,7 @@ class TestOverlay:
         assert entry.completed == 1000.0 and entry.overlay_rendered_at == 1000.0 and entry.base_value is base_value
         assert entry.overlay_rendered_wall > 0.0
         assert state.displayed.quotes_seq == 2 and world["recorded"] == [[0.45], [1.35]]
+        assert entry.value.market_version == (2, state.displayed.fx_as_of, state.displayed.gold_as_of)
         assert manager.stats()["overlays_published"] == 1
 
     def test_base_inputs_are_not_mutated_by_overlays(self, world):

@@ -373,7 +373,9 @@ def test_notify_prebuild_from_older_facts_cannot_overwrite_cron_prebuild(monkeyp
 
     def cron_publishes_correction():
         disk["nav"] = "1.11"
-        cron.append(ops_routes._prebuild_dashboard(store, {"nav": "1.11"}, "user"))
+        data = {"nav": "1.11", "quote_snapshot": {"source": "stream", "seq": 8},
+                "_cycle_inputs": {"fx_as_of": 4.0, "gold_as_of": 9.0}}
+        cron.append(ops_routes._prebuild_dashboard(store, data, "user"))
 
     hooks.append(cron_publishes_correction)
     try:
@@ -381,6 +383,7 @@ def test_notify_prebuild_from_older_facts_cannot_overwrite_cron_prebuild(monkeyp
             ops_routes._prebuild_owner_page(store, {"nav": "1.10"}, ops_routes._NOTIFY_LABEL)
         assert cron == [True]
         assert pages._entries[key].value.payload == {"nav": "1.11"}
+        assert pages._entries[key].value.market_version == (8, 4.0, 9.0)
         assert any("首页预建未发布" in r.getMessage() for r in caplog.records)
         assert evidence == []                                   # 被拒不是失败:不退回展示证据采集
     finally:

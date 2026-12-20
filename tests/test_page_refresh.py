@@ -3165,3 +3165,46 @@ def test_prebuild_concurrent_publishers_never_move_displayed_facts_backwards(qui
         watch.result()
     assert observed, "至少发布过一次"
     assert observed == sorted(observed), f"可见官净事实倒退: {observed}"
+
+
+def test_prebuild_disk_changes_without_another_publisher(quiet_pages, prebuild_disk):
+    pages, _clock = quiet_pages
+    disk, store, saved = prebuild_disk
+    old = _pb_page("1.10", 2.0)
+    disk["on_identity"] = lambda: disk.update(identity=_pb_facts("1.11"))
+    assert not pages.publish_dashboard(store, old, source=_PB_TOKEN)
+    assert _PB_KEY not in pages._entries and not saved
+
+
+@pytest.mark.parametrize(("incoming", "accepted"), [
+    ((4, 11.0, 21.0), False), ((6, 9.0, 21.0), False), ((6, 11.0, 19.0), False),
+    ((6, 11.0, 21.0), True), (None, False),
+])
+def test_prebuild_keeps_newer_overlay_of_same_facts(quiet_pages, prebuild_disk, incoming, accepted):
+    pages, clock = quiet_pages
+    disk, store, saved = prebuild_disk
+    base = _pb_page("1.10", 1.0)
+    with pages._lock:
+        pages._entries[_PB_KEY] = service._Entry(
+            token=_PB_TOKEN, persistent_token=base.facts, value=base, base_value=base,
+            completed=clock["now"], completed_wall=1_700_000_000.0, built_at=base.built_at)
+    overlay = dashboard("overlay")
+    overlay.market_version = (5, 10.0, 20.0)
+    disk["on_identity"] = lambda: pages.publish_overlay(_PB_KEY, base, overlay)
+    page = _pb_page("1.10", 2.0)
+    page.market_version = incoming
+    assert pages.publish_dashboard(store, page, source=_PB_TOKEN) is accepted
+    assert pages._entries[_PB_KEY].value is (page if accepted else overlay)
+    assert saved == ([page] if accepted else [])
+
+
+def test_prebuild_quote_sequence_without_state_seed(quiet_pages, prebuild_disk):
+    pages, _clock = quiet_pages
+    _disk, store, saved = prebuild_disk
+    new = _pb_page("1.10", 1.0)
+    new.quote_meta = {"source": "stream", "seq": 12}
+    old = _pb_page("1.10", 2.0)
+    old.quote_meta = {"source": "stream", "seq": 10}
+    assert pages.publish_dashboard(store, new, source=_PB_TOKEN)
+    assert not pages.publish_dashboard(store, old, source=_PB_TOKEN)
+    assert saved == [new] and pages._entries[_PB_KEY].value is new

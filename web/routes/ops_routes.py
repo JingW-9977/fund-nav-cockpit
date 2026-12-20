@@ -251,6 +251,8 @@ def _prebuild_dashboard(store: UserStore, monitor_data: dict, role: str) -> bool
                 _quote_meta=quote_meta,
             ),
         )
+    built.market_version = page_refresh.market_version(monitor_data.get("quote_snapshot"),
+                                                       monitor_data.get("_cycle_inputs"))
     return page_refresh.PAGES.publish_dashboard(
         store, built, source=source, variant=variant,
     )

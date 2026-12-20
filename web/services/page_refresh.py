@@ -164,6 +164,24 @@ class BuiltPage:
     # P1-5:页面内容算完的时刻(`_build_clock`,全机单调)。只用来给「同一份盘上事实」的两次构建排先后 ——
     # 事实不同时以发布那一刻重读的盘上身份为准。None = 不参与排序(恢复出来的快照 / 状态机重算的页面)。
     built_at: float | None = field(default=None, compare=False)
+    # 可见值使用的行情序号、汇率与金价时刻。仅供进程内同事实的发布比较，不加到响应或快照。
+    market_version: tuple[int, float, float] | None = field(default=None, compare=False)
+
+
+def market_version(quote, inputs):
+    """与首页状态机共用。非行情流的序号不可与流序号混用。"""
+    quote = quote if isinstance(quote, dict) else {}
+    inputs = inputs if isinstance(inputs, dict) else {}
+    seq = int(quote.get("seq") or 0) if quote.get("source") == "stream" else 0
+    return seq, float(inputs.get("fx_as_of") or 0.0), float(inputs.get("gold_as_of") or 0.0)
+
+
+def _visible_market(page):
+    if page.market_version is not None:
+        return page.market_version
+    if page.quote_meta:
+        return market_version(page.quote_meta, None)
+    return None
 
 
 class StaleBuild(RuntimeError):
@@ -802,17 +820,21 @@ class PageRefresh:
 
         快照 = (页面后台代次, 条目对象, 条目基底, 条目 token, 条目周期完成时刻)。换条目(硬失效 / 软写入保留 /
         资金写入登记 / 另一次预建 / 淘汰 / 恢复)、完整周期发布与资金事件发布(都会换基底)、停服重启(代次)
-        都会让它变;只换行情的覆盖不换基底，不让它变。"""
+        都会让它变。只换行情不换基底，但每次检查都重新比对可见行情版本。"""
         if self._executor is None or key in self._running:
             return None
         entry = self._entries.get(key)
         if entry is None:
             return (self._generation, None, None, None, None)
-        if (entry.value is not None and entry.persistent_token is not None
-                and entry.persistent_token == value.facts
-                and entry.built_at is not None and value.built_at is not None
-                and entry.built_at > value.built_at):
-            return None
+        if entry.value is not None and entry.persistent_token is not None and entry.persistent_token == value.facts:
+            if entry.built_at is not None and value.built_at is not None and entry.built_at > value.built_at:
+                return None
+            # 同样的盘上事实，较晚算完的页面也可能用的是旧行情。不能只比基底或构建时刻。
+            shown, incoming = _visible_market(entry.value), _visible_market(value)
+            if entry.layer == LAYER_OVERLAY and (shown is None or incoming is None):
+                return None
+            if shown is not None and (incoming is None or any(a < b for a, b in zip(incoming, shown))):
+                return None
         ref = entry.base_value if entry.base_value is not None else entry.value
         return (self._generation, entry, ref, entry.token, entry.completed)
 
@@ -826,12 +848,12 @@ class PageRefresh:
 
         P1-5(2026-12 审查):身份核对与换值必须一体，拒绝时原页面与状态机基底一律不动。乐观并发三步:
         ① `_lock` 内取条目快照(`_prebuild_mark_locked`),并做版本顺序预检(同一份事实不倒退);
-        ② 不持任何锁重读来源 token 与盘上身份，必须与这一页的事实相同(IO 不进锁，不拖慢读取与状态机);
-        ③ 账户发布锁内先再核一次来源 token(资金写入 / 读缓存失效 / 跨日在这里截住),再在 `_lock` 内确认
+        ② 不持锁预检来源 token 与盘上身份，旧页面不占账户发布锁;
+        ③ 账户发布锁内再核一次盘上身份和来源 token(不在全局页面锁里做 IO)，再在 `_lock` 内确认
            ① 的快照原样未变、该页没有在构建、页面后台没有换代，才换条目并放弃状态机基底。
         ② 到 ③ 之间若有任何发布(完整周期、资金事件、另一次预建、换条目),快照失配，回到 ① 重来(有界);
         旧事实重来时 ② 就过不去。由此「后换值的一方，核对盘上身份的时刻一定晚于前一方换值」:构建自较旧
-        事实的页面永远盖不住已发布的较新页面;同一份事实按 `built_at` 先后，较早的构建不覆盖较晚的。
+        事实的页面盖不住已发布的较新页面;同一份事实同时比较构建时刻与各项行情版本。
 
         返回是否换上了内存页面。快照落盘是附带工作，落盘失败只记日志，不改变返回值(内存已换就答 True)。"""
         if not isinstance(value, BuiltPage) or value.facts is None:
@@ -854,6 +876,11 @@ class PageRefresh:
             # v1.13.0 阶段 A:预建换条目也在账户发布锁内进行,并放弃该账户的基底(覆盖停到下一次完整周期),
             # 让状态机「预检 → 记证据 → 换可见值」之间不会被别的基底替换插进来。
             with _state_publish_lock(key):
+                try:
+                    if _dashboard_disk_identity(store) != identity:
+                        return False
+                except dashboard_identity.IdentityDrift:
+                    return False
                 if source_token(store) != source:
                     return False
                 with self._lock:
