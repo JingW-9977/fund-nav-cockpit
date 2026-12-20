@@ -1,4 +1,5 @@
 'v1.9.12 入账账本(core/nav_confirm_log)+ 入账口径聚合(compute_booked_daily_pnl)。'
+import copy
 import json
 import os
 from decimal import Decimal
@@ -1150,3 +1151,208 @@ def test_corrected_predecessor_does_not_inherit_old_non_dividend_marker(log_file
     revision = ncl.load_log()["funds"]["A"]["events"][-2]
     assert ncl._per_share_delta(revision) == 0
     assert ncl._per_share_delta(revision["replaces"]) == Decimal("0.01")
+
+
+class TestBookedDayAttribution:
+    """官净流按「首次具备入账条件的北京日期」归属入账日(`observe_codes` / `plan_events(booked_days=...)`)。
+
+    数据均为虚构;D 当晚可入账、D+1 才写入的一笔记在 D,官方净值日、持有收益与两日合计不变。"""
+
+    D, D1, D2 = "2026-12-17", "2026-12-18", "2026-12-19"
+
+    @staticmethod
+    def _seed(code="000001", nav_date="2026-12-16", today="2026-12-16"):
+        """首见只记基线,不产事件。"""
+        result = ncl.observe_codes({code: _act(nav_date, "1.00", "0.99")}, today_iso=today,
+                                   booked_days={code: today})
+        assert result.appended == 0
+
+    def _advance(self, nav="1.10", rate=10.0):
+        return {"000001": _act(self.D, nav, "1.00", rate=rate, base_date="2026-12-16")}
+
+    def test_eligible_before_midnight_written_after_is_booked_on_the_eligible_day(self, log_file):
+        self._seed()
+        # 12-17 的净值 23:32 已可入账,服务重启后次日 00:05 才写入
+        result = ncl.observe_codes(self._advance(), today_iso=self.D1, booked_days={"000001": self.D})
+        assert result.appended == 1
+        assert result.events_by_code["000001"][0]["booked_date"] == self.D
+        events = ncl.load_log()["funds"]["000001"]["events"]
+        assert [(e["nav_date"], e["booked_date"], e.get("written_date")) for e in events] == [
+            (self.D, self.D, self.D1)]
+        # 重启后重放同一批:不重复入账,文件不重写
+        before = log_file.read_bytes()
+        again = ncl.observe_codes(self._advance(), today_iso=self.D1, booked_days={"000001": self.D})
+        assert (again.appended, again.events_by_code) == (0, {})
+        assert log_file.read_bytes() == before
+
+    def test_next_day_headline_excludes_the_backdated_booking_and_previous_day_includes_it(self, log_file):
+        for code in ("000001", "000002"):
+            self._seed(code)
+        self._seed("000003", nav_date=self.D, today=self.D)
+        ncl.observe_codes({"000002": _act(self.D, "1.05", "1.00", rate=5.0, base_date="2026-12-16")},
+                          today_iso=self.D, booked_days={"000002": self.D})                  # 12-17 当晚正常入账
+        ncl.observe_codes(self._advance(), today_iso=self.D1, booked_days={"000001": self.D})  # 跨零点补写
+        funds = [{"code": code, "shares": "100"} for code in ("000001", "000002", "000003")]
+        morning = compute_booked_daily_pnl(funds, ncl.load_log(), self.D1)
+        assert morning["booked_date"] == self.D, "次日还没有新入账:最新入账日仍是前一天,首页不当成今日入账"
+        # 次日 20:00 000003 当天入账
+        ncl.observe_codes({"000003": _act(self.D1, "0.98", "1.00", rate=-2.0, base_date=self.D)},
+                          today_iso=self.D1, booked_days={"000003": self.D1})
+        evening = compute_booked_daily_pnl(funds, ncl.load_log(), self.D1)
+        assert evening["booked_date"] == self.D1
+        assert {code: v["amount"] for code, v in evening["per_code"].items()} == {"000003": Decimal("-2.00")}
+        previous = compute_booked_daily_pnl(funds, ncl.load_log(), self.D)
+        assert previous["booked_date"] == self.D
+        assert {code: v["amount"] for code, v in previous["per_code"].items()} == {
+            "000001": Decimal("10.00"), "000002": Decimal("5.00")}
+        # 两日合计与「写入当天入账」的旧归属相同:10 + 5 − 2
+        assert sum(v["amount"] for r in (previous, evening) for v in r["per_code"].values()) == Decimal("13.00")
+
+    @pytest.mark.parametrize("given,expected,written", [
+        ("2026-12-19", "2026-12-18", None),            # 晚于写入当天 → 今天
+        ("2026-12-10", "2026-12-17", "2026-12-18"),    # 早于净值日 → 净值日
+        ("2026-12-17", "2026-12-17", "2026-12-18"),
+        ("2026-12-18", "2026-12-18", None),
+    ])
+    def test_attribution_day_is_clamped_between_nav_date_and_today(self, given, expected, written):
+        funds = {"000001": {"last_seen_date": "2026-12-16", "last_seen_nav": "1.00", "last_seen_rate": None,
+                            "events": []}}
+        plan = ncl.plan_events(funds, self._advance(), self.D1, booked_days={"000001": given})
+        (event,) = plan.events_by_code["000001"]
+        assert event["booked_date"] == expected
+        assert event.get("written_date") == written
+        assert ("written_date" in event) == (written is not None), "当天入账的事件结构与旧版逐字相同"
+
+    def test_same_day_attribution_and_unlisted_codes_match_the_legacy_plan(self):
+        funds = {code: {"last_seen_date": "2026-07-15", "last_seen_nav": "1.0", "last_seen_rate": None, "events": []}
+                 for code in ("A", "B")}
+        acts = {code: _act("2026-07-17", "1.2", "1.1", rate=9.09, base_date="2026-07-16") for code in ("A", "B")}
+        legacy = ncl.plan_events(copy.deepcopy(funds), copy.deepcopy(acts), "2026-07-20")
+        same = ncl.plan_events(copy.deepcopy(funds), copy.deepcopy(acts), "2026-07-20",
+                               booked_days={"A": "2026-07-20", "B": "2026-07-20"})
+        assert same == legacy
+        mixed = ncl.plan_events(copy.deepcopy(funds), copy.deepcopy(acts), "2026-07-20",
+                                booked_days={"A": "2026-07-17"})
+        assert [e["booked_date"] for e in mixed.events_by_code["A"]] == ["2026-07-17", "2026-07-17"]
+        assert mixed.events_by_code["B"] == legacy.events_by_code["B"], "没给归属日的基金照旧记写入当天"
+
+    @pytest.mark.parametrize("bad,error", [
+        ({"000001": "2026-13-01"}, ValueError), ({"000001": "2026-W51-4"}, ValueError),
+        ({"000001": None}, ValueError), ({1: "2026-12-17"}, ValueError), (["000001"], TypeError),
+    ])
+    def test_unreadable_attribution_days_are_rejected(self, bad, error):
+        with pytest.raises(error):
+            ncl.plan_events({}, self._advance(), self.D1, booked_days=bad)
+
+    @pytest.mark.parametrize("given", ["2026-07-17", "2026-07-16", "2026-07-15"])
+    def test_bridge_and_main_event_share_the_attribution_day(self, log_file, given):
+        ncl.observe_batch({"000001": _act("2026-07-15", "1.0", "0.99")}, today_iso="2026-07-16")
+        result = ncl.observe_codes(
+            {"000001": _act("2026-07-17", "1.2", "1.1", rate=9.09, base_date="2026-07-16")},
+            today_iso="2026-07-20", booked_days={"000001": given})
+        assert result.appended == 2
+        events = ncl.load_log()["funds"]["000001"]["events"]
+        # 下限取这次观测的净值日(07-17),不按桥接自己的净值日拆成两天
+        assert [(e["nav_date"], e.get("gap_from"), e["booked_date"], e["written_date"]) for e in events] == [
+            ("2026-07-16", "2026-07-15", "2026-07-17", "2026-07-20"),
+            ("2026-07-17", None, "2026-07-17", "2026-07-20")]
+        r = compute_booked_daily_pnl([{"code": "000001", "shares": "50"}], ncl.load_log(), "2026-07-20")
+        assert r["booked_date"] == "2026-07-17"
+        assert r["per_code"]["000001"]["amount"] == Decimal("50") * Decimal("0.2")
+
+    def test_realigned_predecessor_and_revision_share_the_attribution_day(self, log_file):
+        ncl.observe_batch({"000001": _act("2026-10-15", "1.1117", "1.1411", rate=-2.58)}, today_iso="2026-10-15")
+        ncl.observe_batch({"000001": _act("2026-10-16", "1.1234", "1.1117", rate=1.05, base_date="2026-10-15")},
+                          today_iso="2026-10-16")
+        ncl.observe_batch({"000001": _act("2026-10-21", "1.0932", "1.1234", rate=-1.22, base_date="2026-10-16")},
+                          today_iso="2026-10-21")
+        # 上游补出 10-20 一行:10-21 当晚已可入账,次日才写入
+        result = ncl.observe_codes(
+            {"000001": _act("2026-10-21", "1.0932", "1.1067", rate=-1.22, base_date="2026-10-20")},
+            today_iso="2026-10-22", booked_days={"000001": "2026-10-21"})
+        assert result.appended == 2
+        tail = ncl.load_log()["funds"]["000001"]["events"][-2:]
+        assert [(e["nav_date"], e.get("revision_of"), e.get("gap_from"), e["booked_date"], e["written_date"])
+                for e in tail] == [
+            ("2026-10-20", None, "2026-10-16", "2026-10-21", "2026-10-22"),
+            ("2026-10-21", "2026-10-21", None, "2026-10-21", "2026-10-22")]
+
+    def test_revision_uses_its_own_attribution_day(self, log_file):
+        self._seed()
+        ncl.observe_codes(self._advance(), today_iso=self.D, booked_days={"000001": self.D})
+        # 上游把 12-17 改成 1.08:修订后的一笔 12-18 首次可入账,12-19 才写入
+        result = ncl.observe_codes(self._advance(nav="1.08", rate=8.0), today_iso=self.D2,
+                                   booked_days={"000001": self.D1})
+        assert result.appended == 1
+        events = ncl.load_log()["funds"]["000001"]["events"]
+        assert [(e["booked_date"], e.get("revision_of"), e.get("written_date")) for e in events] == [
+            (self.D, None, None), (self.D1, self.D, self.D2)]
+        r = compute_booked_daily_pnl([{"code": "000001", "shares": "100"}], ncl.load_log(), self.D2)
+        assert r["booked_date"] == self.D1
+        assert r["per_code"]["000001"]["amount"] == Decimal("-2.00")
+
+    def test_strict_entry_raises_on_write_failure_and_keeps_the_old_file(self, log_file, monkeypatch):
+        from core import config
+        self._seed()
+        before = log_file.read_bytes()
+        original = config._replace_with_retry
+
+        def broken(src, dst, attempts=()):
+            raise OSError("模拟写盘失败")
+
+        monkeypatch.setattr(config, "_replace_with_retry", broken)
+        with pytest.raises(OSError):
+            ncl.observe_codes(self._advance(), today_iso=self.D1, booked_days={"000001": self.D})
+        assert log_file.read_bytes() == before
+        assert [p.name for p in log_file.parent.iterdir() if p.name.endswith(".tmp")] == [], "不留半份临时文件"
+        # 旧入口语义不变:失败只记日志、返回 0
+        assert ncl.observe_batch(self._advance(), today_iso=self.D1) == 0
+        assert log_file.read_bytes() == before
+        monkeypatch.setattr(config, "_replace_with_retry", original)
+        retried = ncl.observe_codes(self._advance(), today_iso=self.D1, booked_days={"000001": self.D})
+        assert retried.appended == 1
+        assert ncl.load_log()["funds"]["000001"]["events"][0]["booked_date"] == self.D
+
+    @pytest.mark.parametrize("kwargs", [
+        {"today_iso": "2026-12-18", "booked_days": {}},                         # 缺归属日
+        {"today_iso": "2026-12-18", "booked_days": {"000001": "bad"}},
+        {"today_iso": "20261218", "booked_days": {"000001": "2026-12-17"}},
+    ])
+    def test_strict_entry_rejects_bad_arguments_without_writing(self, log_file, kwargs):
+        self._seed()
+        before = log_file.read_bytes()
+        with pytest.raises(ValueError):
+            ncl.observe_codes(self._advance(), **kwargs)
+        assert log_file.read_bytes() == before
+
+    def test_strict_entry_raises_on_a_broken_ledger(self, log_file):
+        log_file.write_bytes(b'{"funds":')
+        with pytest.raises(RuntimeError):
+            ncl.observe_codes(self._advance(), today_iso=self.D1, booked_days={"000001": self.D})
+        assert log_file.read_bytes() == b'{"funds":'
+
+    def test_strict_write_clears_the_legacy_fast_path_mirror(self, log_file):
+        ncl.observe_batch({"000001": _act("2026-12-16", "1.00", "0.99")}, today_iso="2026-12-16")
+        assert "000001" in ncl._MEM_LAST_SEEN
+        ncl.observe_codes(self._advance(), today_iso=self.D1, booked_days={"000001": self.D})
+        assert "000001" not in ncl._MEM_LAST_SEEN, "切回旧流程后第一次观测按盘上账本重判"
+
+    def test_events_already_outside_retention_are_not_reported_as_written(self, log_file):
+        self._seed(nav_date="2026-10-01", today="2026-10-01")
+        result = ncl.observe_codes({"000001": _act("2026-10-02", "1.01", "1.00", rate=1.0, base_date="2026-10-01")},
+                                   today_iso=self.D1, booked_days={"000001": "2026-10-02"})
+        assert (result.appended, result.events_by_code) == (0, {})
+        entry = ncl.load_log()["funds"]["000001"]
+        assert entry["last_seen_date"] == "2026-10-02" and entry["events"] == []
+
+
+def test_booking_pairs_count_backdated_events_from_the_day_after_writing():
+    """跨零点补写的一笔(带 written_date)在写入当天不改变更新档位,次日起按入账日计入。"""
+    data = {"funds": {"000001": {"events": [
+        {"nav_date": "2026-12-16", "booked_date": "2026-12-16"},
+        {"nav_date": "2026-12-17", "booked_date": "2026-12-17", "written_date": "2026-12-18"},
+        {"nav_date": "2026-12-15", "booked_date": "2026-12-15", "written_date": "bad"},   # 写入日不明:不计
+    ]}}}
+    assert ncl.booking_pairs_from(data, "2026-12-18") == {"000001": [("2026-12-16", "2026-12-16")]}
+    assert ncl.booking_pairs_from(data, "2026-12-19") == {
+        "000001": [("2026-12-16", "2026-12-16"), ("2026-12-17", "2026-12-17")]}

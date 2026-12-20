@@ -205,6 +205,23 @@ def test_booking_pairs_from_drops_revisions_bridges_today_and_expired():
     assert nav_confirm_log.booking_pairs_from([], "2026-11-17") == {}
 
 
+def test_backdated_booking_changes_the_profile_only_from_the_next_day(world):
+    """官净流跨零点补写的一笔(入账日早于写入当天)在写入当天不改档,次日起计入,且间隔按入账日算。"""
+    world.ledger({"270042": booked_events(FRI, 4, 0)})                  # 4 条当天档:还不够单独定档
+    # 周一的净值周一 23:40 已可入账,周二 00:05 才写入
+    result = nav_confirm_log.observe_codes(
+        {"270042": {"date": MON.isoformat(), "nav": "1.01", "base_nav": "1.00", "rate": 1.0,
+                    "base_date": FRI.isoformat()}},
+        today_iso=TUE.isoformat(), booked_days={"270042": MON.isoformat()})
+    assert result.appended == 1
+    same_day = timing.read_profiles(("270042",), TUE)["270042"]
+    assert (same_day["status"], same_day["sample_count"]) == ("learning", 4), "写入当天不改档"
+    world.new_process()
+    next_day = timing.read_profiles(("270042",), TUE + timedelta(days=1))["270042"]
+    assert (next_day["lag"], next_day["status"], next_day["source"], next_day["sample_count"]) == (
+        0, "identified", "ledger", 5)
+
+
 def test_retention_floor_matches_the_ledger_prune():
     """账本剪旧事件用的下限与读取用的下限相同:剪掉的本来就不看,剪不剪结果一样。"""
     floor = (TUE - timedelta(days=nav_confirm_log._RETENTION_DAYS)).isoformat()
