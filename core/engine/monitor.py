@@ -8044,7 +8044,12 @@ class LiveMonitorEngine:
         }
         # Only already-paired official rows are offered to the sidecar.  Pairing there
         # happens before current observations merge, adding a second same-cycle guard.
-        ledger_official_rates = evidence_ledger.official_rates_from_cache(cache)
+        # 写权模式(任务书 §8.1 第 5 项):证据配对归官净流(`pair_official_outcomes`,用已提交的官方值),
+        # 周期不再给官方涨幅、只追加观测。
+        ledger_write_mode = official_mode.write_mode()
+        ledger_official_rates = (
+            {} if ledger_write_mode else evidence_ledger.official_rates_from_cache(cache)
+        )
         try:
             ledger_target_families = (
                 evidence_ledger.target_market_families_for_portfolio(
@@ -8079,15 +8084,30 @@ class LiveMonitorEngine:
             )
             # 锁外的旁路文件事务:它不进估值链,但确实占本次请求的墙钟,必须单独可见
             # (异常路径也计时 —— 见 stage 的 finally)。
+            ledger_unverified = 0
             with stage_timing.stage("monitor_ledger_flush"):
-                evidence_ledger.flush_observations(
-                    ledger_observations,
-                    ledger_official_rates,
-                    path=ledger_path,
-                    start_collector=True,
-                    producer_diagnostics=ledger_producer_diagnostics,
-                    migration_identity_fingerprint=ledger_migration_identity,
-                )
+                if ledger_write_mode:
+                    # 只追加观测。本轮视图可能落后于官净流：账本锁外按盘上原样官净核对，目标日官净已落盘的
+                    # 观测不收、不覆盖早先的同 id 观测(迟到数据不补造官净前预测)。
+                    ledger_unverified = evidence_ledger.append_observations(
+                        ledger_observations,
+                        committed_official_dates=evidence_ledger.committed_official_dates_reader(
+                            _core_config.load_cache_raw_view,
+                        ),
+                        path=ledger_path,
+                        start_collector=True,
+                        producer_diagnostics=ledger_producer_diagnostics,
+                        migration_identity_fingerprint=ledger_migration_identity,
+                    )["unverified_dropped"]
+                else:
+                    evidence_ledger.flush_observations(
+                        ledger_observations,
+                        ledger_official_rates,
+                        path=ledger_path,
+                        start_collector=True,
+                        producer_diagnostics=ledger_producer_diagnostics,
+                        migration_identity_fingerprint=ledger_migration_identity,
+                    )
             hard_discard_reasons = evidence_ledger.producer_hard_discard_counts(
                 ledger_producer_diagnostics,
             )
@@ -8108,6 +8128,11 @@ class LiveMonitorEngine:
                         hard_discard_reasons,
                     )
                     _EVIDENCE_PRODUCER_LAST_WARN_TS = now_ts
+            if ledger_unverified:
+                # 读不出盘上官净的基金本轮未收(下一轮同 id 重采);借下面的限频告警报出来，不静默丢样本。
+                raise evidence_ledger.LedgerError(
+                    f"写权周期 {ledger_unverified} 条观测无法核对盘上官净，本轮未收",
+                )
         except Exception as exc:  # noqa: BLE001 — evidence sidecar must never break main output
             global _EVIDENCE_LEDGER_LAST_WARN_TS
             now_ts = time.monotonic()
