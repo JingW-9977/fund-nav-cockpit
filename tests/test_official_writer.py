@@ -59,15 +59,21 @@ def data_root(tmp_path, monkeypatch):
 
 @pytest.fixture
 def ledger_calls(monkeypatch):
-    """记下入账调用的归日;账本本身用现有 `observe_batch` 的实现落盘。"""
+    """记下入账调用的归日;账本照常经严格入口 `observe_codes` 落盘。"""
     calls = []
+    real = ncl.observe_codes
 
     def observe_codes(acts, *, today_iso, booked_days):
         calls.append({"acts": dict(acts), "today": today_iso, "booked": dict(booked_days)})
-        return ncl._observe_batch_inner(acts, today_iso)
+        return real(acts, today_iso=today_iso, booked_days=booked_days)
 
-    monkeypatch.setattr(ncl, "observe_codes", observe_codes, raising=False)
+    monkeypatch.setattr(ncl, "observe_codes", observe_codes)
     return calls
+
+
+def _ledger_events(root, code=CODE):
+    log = json.loads((root / "nav_confirm_log.json").read_text(encoding="utf-8"))
+    return log["funds"][code].get("events") or []
 
 
 def _act(day="2026-10-12", nav="1.1000", rate=0.5, base_day="2026-10-09", base_nav="1.0945"):
@@ -132,8 +138,6 @@ class TestPipeline:
         assert [row["date"] for row in disk["error_history"]] == ["2026-10-12"]
         assert "20261012" not in (disk.get("pending_estimates") or {})
         assert ledger_calls[-1]["booked"] == {CODE: "2026-10-12"}
-        log = json.loads((data_root / "nav_confirm_log.json").read_text(encoding="utf-8"))
-        assert log["funds"][CODE]["last_seen_date"] == "2026-10-12" or log["funds"][CODE]
         (event,) = published
         assert event.owners == frozenset({"alice"}) and event.codes == frozenset({CODE})
         assert {"actual", "ledger", "pair"} <= set(event.kinds)
@@ -170,8 +174,10 @@ class TestPipeline:
 
 class TestCrashAndResume:
     def test_restart_after_partial_write_resumes_without_rewrite(self, data_root, ledger_calls, monkeypatch):
-        _seed(prev=_act("2026-10-09", "1.0945", 0.1, "2026-10-08", "1.0934"),
-              pending={"20261012": {"rate": 0.8, "nav_date": "20261012", "source": "拟合"}})
+        prev = _act("2026-10-09", "1.0945", 0.1, "2026-10-08", "1.0934")
+        _seed(prev=prev, pending={"20261012": {"rate": 0.8, "nav_date": "20261012", "source": "拟合"}})
+        # 账本已见过上一净值日(首见只记基线),这次前进才产入账事件。
+        ncl.observe_codes({CODE: prev}, today_iso="2026-10-09", booked_days={CODE: "2026-10-09"})
         clock, published = Clock("2026-10-12 23:32"), []
         writer = _writer(clock, published)
         real = ncl.observe_codes
@@ -191,6 +197,9 @@ class TestCrashAndResume:
         fresh = _writer(clock, published)
         assert fresh.resume_all() == 1
         assert ledger_calls[-1]["booked"] == {CODE: "2026-10-12"}, "跨午夜续做仍按首次可入账那天归日"
+        assert ledger_calls[-1]["today"] == TODAY
+        (event,) = [e for e in _ledger_events(data_root) if e.get("nav_date") == "2026-10-12"]
+        assert event["booked_date"] == "2026-10-12" and event.get("written_date") == "2026-10-13"
         disk = _disk_entry()
         assert [row["date"] for row in disk["error_history"]] == ["2026-10-12"]
         assert owj.Journal.open_tasks(owj.Journal().read()) == []
@@ -400,3 +409,76 @@ def test_events_publish_isolates_callback_failures():
     finally:
         official_events.unsubscribe(bad)
         official_events.unsubscribe(seen.append)
+
+
+class TestRecoveryAndRollback:
+    def test_cancelled_order_is_not_resurrected(self, data_root, ledger_calls):
+        _seed(prev=_act("2026-10-09", "1.0945", 0.1, "2026-10-08", "1.0934"))
+        sell = {"sell_date": "2026-10-12", "sell_shares": "10", "old_cost": "1.0000", "fee_rate": "0"}
+        store = _store("alice", [_row(pending_sells=[sell])])
+        clock, published = Clock(), []
+        writer = _writer(clock, published, stores=lambda: [store])
+        real_settle = writer._engine.settle_codes
+
+        def cancel_then_settle(st, codes, cache, exact, **kw):
+            # 取价之后、进锁之前用户撤了单:锁内重读的资金表里已没有这笔。
+            with st.lock:
+                st.save_funds([_row()])
+            return real_settle(st, codes, cache, exact, **kw)
+
+        writer._engine.settle_codes = cancel_then_settle
+        writer.handle(CODE, _act(), owners=["alice"])
+        (row,) = store.load_funds_table().rows
+        assert not row.get("history") and not row.get("pending_sells")
+        assert published[-1].funds_changed == frozenset()
+
+    def test_midnight_sweep_settles_without_new_official_event(self, data_root, ledger_calls):
+        _seed(prev=_act())
+        sell = {"sell_date": "2026-10-12", "sell_shares": "10", "old_cost": "1.0000", "fee_rate": "0"}
+        store = _store("alice", [_row(pending_sells=[sell])])
+        clock, published = Clock("2026-10-13 00:00"), []
+        writer = _writer(clock, published, stores=lambda: [store])
+        writer.tick([CODE])
+        (row,) = store.load_funds_table().rows
+        assert not row.get("pending_sells") and row["history"][-1]["type"] == "sell"
+        assert published and published[-1].kinds == frozenset({"settle"})
+
+    def test_notify_failure_is_resumed_once(self, data_root, ledger_calls):
+        _seed(prev=_act("2026-10-09", "1.0945", 0.1, "2026-10-08", "1.0934"))
+        clock, seen = Clock(), []
+        state = {"fail": True}
+
+        def publish(event):
+            if state["fail"]:
+                raise RuntimeError("页面暂不可用")
+            seen.append(event)
+
+        writer = ow.OfficialWriter(wall=clock, today=lambda: TODAY, publish=publish)
+        assert writer.start()
+        assert writer.handle(CODE, _act())["status"] == "pending"
+        (task,) = owj.Journal.open_tasks(owj.Journal().read())
+        assert [s for s, v in task["steps"].items() if v is None] == ["notify"]
+        state["fail"] = False
+        assert writer.resume_all() == 1 and len(seen) == 1
+        assert writer.resume_all() == 0 and len(seen) == 1
+
+    def test_rollback_to_cycle_does_not_duplicate_ledger_or_pairs(self, data_root, ledger_calls, monkeypatch):
+        from core.engine.monitor import LiveMonitorEngine
+        prev = _act("2026-10-09", "1.0945", 0.1, "2026-10-08", "1.0934")
+        _seed(prev=prev, pending={"20261012": {"rate": 0.8, "nav_date": "20261012", "source": "拟合"}})
+        ncl.observe_codes({CODE: prev}, today_iso="2026-10-09", booked_days={CODE: "2026-10-09"})
+        clock, published = Clock(), []
+        writer = _writer(clock, published)
+        writer.handle(CODE, _act(), owners=["alice"])
+        writer.stop()
+        events_before = _ledger_events(data_root)
+        history_before = _disk_entry()["error_history"]
+        # 回到旧流程:周期照常观测同一官净、跑配对,不得重复入账或重复计误差。
+        monkeypatch.setenv(official_mode.MODE_ENV, official_mode.MODE_SHADOW)
+        ncl._reset_mem_cache()
+        assert ncl.observe_batch({CODE: _act()}, today_iso=TODAY) == 0
+        view = config.load_cache_view((CODE,))
+        entry = view[CODE]
+        assert LiveMonitorEngine.pair_official(entry, code=CODE, name="测试基金", act=entry["actual"]) == []
+        assert _ledger_events(data_root) == events_before
+        assert entry["error_history"] == history_before
