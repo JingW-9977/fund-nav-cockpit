@@ -593,8 +593,11 @@ class OfficialStream:
     """官净流影子。`start()` / `stop()` 幂等,线程 daemon。时钟 / 抓取 / 今天可注入(测试用)。"""
 
     def __init__(self, *, fetch_raw=None, wall=time.time, mono=time.monotonic, today=None,
-                 path_fn=shadow_file_path):
+                 path_fn=shadow_file_path, writer_factory=None):
         self._fetch_raw_fn = fetch_raw
+        # 写权模式(W1 / W3):写入流水线 `official_writer.OfficialWriter`;影子模式下为 None。
+        self._writer_factory = writer_factory
+        self._writer = None
         self._wall = wall
         self._mono = mono
         self._today_fn = today
@@ -727,11 +730,40 @@ class OfficialStream:
 
     # ── 生命周期 ──────────────────────────────────────────────────────
     def start(self) -> bool:
-        """起影子线程。关闭 / builder / 已在跑 → False。`"shadow"` 下先同步读一次影子文件与代码集合。"""
-        if mode() != MODE_SHADOW or is_builder():
+        """起调度线程。关闭 / builder / 已在跑 → False。`"shadow"` 下先同步读一次影子文件与代码集合。
+
+        `"1"`(写权):先在持久待办里登记为唯一写者(读不出来或登记失败 → 报告不可用并返回 False,
+        不会退回影子去抢写);影子文件保留供审计,不装回。抓到可用官净交给写入流水线,定时做到期结算与续期。"""
+        current = mode()
+        if current not in (MODE_SHADOW, MODE_WRITE) or is_builder():
             return False
         with self._persist_lock:
+            if current == MODE_WRITE:
+                with self._lock:
+                    if self._thread is not None and self._thread.is_alive():
+                        return False
+                writer = self._make_writer()
+                if not writer.start():
+                    logger.error("官净流写权未启动:%s", writer.stats().get("unavailable"))
+                    return False
+                self._writer = writer
+                if not self._start_locked():
+                    writer.stop()
+                    self._writer = None
+                    return False
+                return True
+            self._writer = None
             return self._start_locked()
+
+    def _make_writer(self):
+        if self._writer_factory is not None:
+            return self._writer_factory(self)
+        from core.engine.official_writer import OfficialWriter
+        return OfficialWriter(before_request=lambda: self._wait_token(self._generation))
+
+    def _owners_of(self, code: str) -> list:
+        with self._lock:
+            return sorted(owner for owner, codes in self._owner_codes.items() if code in codes)
 
     def _start_locked(self) -> bool:
         with self._lock:
@@ -741,7 +773,8 @@ class OfficialStream:
             gen = _Generation(self._generation.index + 1)
             self._generation = gen
             self._reset_state()
-        loaded = self._load_file()
+        # 写权模式不装回影子状态(影子的补回项、待配槽、旧预测与镜像水位一律不导入写权),调度从空开始。
+        loaded = self._load_file() if self._writer is None else {}
         codes_exc = None
         with self._disk_lock:                      # 启动读代码集合与紧接着的 _apply_codes 在同一次串行读盘期间(见 _disk_lock 注释)
             try:
@@ -795,6 +828,9 @@ class OfficialStream:
             thread.join(timeout=timeout)
         if loaded:
             self._persist(gen, final=True)
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            writer.stop()
         if thread is not None and thread.is_alive():
             logger.warning("官净流影子线程未在 %.1fs 内退出(daemon);保留线程引用,拒绝重启", timeout)
             return
@@ -835,11 +871,15 @@ class OfficialStream:
             side = []
             if self._last_codeset_m is None or now - self._last_codeset_m >= CODESET_REFRESH_SECONDS:
                 side.append("codeset")
-            if self._last_scan_m is None or now - self._last_scan_m >= FULL_SCAN_SECONDS:
-                side.append("scan")
-            if self._dirty and (self._last_persist_m is None
-                                or now - self._last_persist_m >= PERSIST_MIN_INTERVAL_SECONDS):
-                side.append("persist")
+            if self._writer is not None:
+                # 写权模式:没有影子对账与影子文件;旁路改做续做、到期结算与续期(`OfficialWriter.tick` 自带节流)。
+                side.append("write")
+            else:
+                if self._last_scan_m is None or now - self._last_scan_m >= FULL_SCAN_SECONDS:
+                    side.append("scan")
+                if self._dirty and (self._last_persist_m is None
+                                    or now - self._last_persist_m >= PERSIST_MIN_INTERVAL_SECONDS):
+                    side.append("persist")
             due_at = {code: self._due_m(st) for code, st in self._codes.items() if not st.inflight}
             due = sorted((when, code) for code, when in due_at.items() if when <= now)
             for _due, code in due:
@@ -902,6 +942,13 @@ class OfficialStream:
                 self._full_scan(gen)
             elif job == "persist":
                 self._persist(gen)
+            elif job == "write":
+                writer = self._writer
+                if writer is not None:
+                    with self._lock:
+                        codes = list(self._codes) if self._live(gen) else []
+                    if codes:
+                        writer.tick(codes)
         except Exception:  # noqa: BLE001 — 旁路失败不影响调度,下个周期再来
             logger.exception("官净流影子旁路任务 %s 异常", job)
         finally:
@@ -1131,6 +1178,11 @@ class OfficialStream:
             prev_rows = dict(st.row_snapshots)
             restored_in = {k: list(v) for k, v in st.settle_restored.items()}
             active_in = dict(st.settle_active)
+        if self._writer is not None:
+            # 写权模式:上游回退与涨跌幅待补都不写(下一拍按短间隔重抓);其余交给写入流水线,锁外执行。
+            if not (regress or deferred):
+                self._writer.handle(code, act, owners=self._owners_of(code))
+            return
         if regress or deferred:
             self._reconcile_only(gen, code, now_wall, remember_inputs=deferred, observed_act=act)
             return
@@ -1838,6 +1890,8 @@ class OfficialStream:
 
     # ── 决策簿(调用方持 `_lock`)──────────────────────────────────────
     def _add_decision(self, decision: dict) -> None:
+        if self._writer is not None:
+            return                                # 写权模式没有影子对账,不攒决定
         decision = {"id": self._next_id, "status": "pending", **decision}
         decision.setdefault("day", _day_of(decision.get("seen_at")) or _day_of(self._wall()))
         self._next_id += 1
@@ -2611,6 +2665,8 @@ class OfficialStream:
     def _persist(self, gen: _Generation, *, final: bool = False) -> bool:
         """原子写影子文件(自带跨进程锁)。非 final 写入在本代关闭后一律放弃。"""
         path = self._path_fn()
+        if self._writer is not None:
+            return False                      # 写权模式不写影子文件(原件保留供审计)
         with self._persist_lock:
             with self._lock:
                 if not self._loaded or (not final and not self._live(gen)):
@@ -2898,10 +2954,13 @@ class OfficialStream:
             }
             counters = dict(self._counters)
             generation = self._generation.index
-        out = {"running": self.is_running(), "generation": generation}
+        out = {"running": self.is_running(), "generation": generation, "mode": mode()}
         for key, value in {**gauges, **counters}.items():
             if value:
                 out[key] = value
+        writer = self._writer
+        if writer is not None:
+            out["writer"] = {k: v for k, v in writer.stats().items() if v}
         return out
 
 
