@@ -33,9 +33,11 @@ from web.services.snapshot_service import invalidate_today_snapshot
 
 logger = logging.getLogger(__name__)
 
-DEBOUNCE_SECONDS = 2.0
-MAX_WAIT_SECONDS = 10.0
-MIN_GAP_SECONDS = 5.0
+# 晚间净值集中披露时事件接连不断,每次刷新都是一轮完整周期(大账户进构建子进程):同一账户最多约两分钟刷一次,
+# 控制 2 核小机的 CPU 与内存占用(接管观察期按同一进程峰值看,见任务书第 7 节⑤)。页面读取本身仍会按文件身份重建。
+DEBOUNCE_SECONDS = 10.0
+MAX_WAIT_SECONDS = 60.0
+MIN_GAP_SECONDS = 120.0
 STOP_TIMEOUT_SECONDS = 5.0
 THREAD_NAME = "fc-official-notify"
 
