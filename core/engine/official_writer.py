@@ -304,10 +304,16 @@ class OfficialWriter:
             return {"status": "unavailable"}
         head = owj.head_task(data, code)
         if canon(act) == canon(disk_raw):
-            # 与盘上相同(重复到达):最新事件还没做完就续做;否则核一次入账与配对是否已跟上(首次接管等)。
+            # 与盘上相同(重复到达):同一变化的最新事件还没做完就续做;上游又回到盘上这份(最新事件是别的值、还没写成)
+            # 就作废那个事件,不再续写。之后核一次入账与配对是否已跟上(首次接管等),并记下最后可信官净。
             if head is not None and not owj.finished(head):
-                ok = self._run_task(head, name=name, source=source)
-                return {"status": "written" if ok else "pending", "task": head["id"]}
+                if head["act_sig"] == owj.facts_sig(canon(act)):
+                    ok = self._run_task(head, name=name, source=source)
+                    return {"status": "written" if ok else "pending", "task": head["id"]}
+                self._supersede([head["id"]], reason="upstream_reverted")
+            trusted = (data["codes"].get(code) or {}).get("trusted")
+            if canon(trusted) != canon(disk_raw):
+                self._remember_trusted(code, disk_raw)
             if self._needs_repair(code, act):
                 task = self._register(code, act, prior=disk_raw, owners=owners, eligible_at=observed,
                                       shard=None, repair=True)
@@ -326,6 +332,14 @@ class OfficialWriter:
         task = self._register(code, act, prior=disk_raw, owners=owners, eligible_at=observed, shard=shard)
         ok = self._run_task(task, name=name, source=source)
         return {"status": "written" if ok else "pending", "task": task["id"]}
+
+    def _remember_trusted(self, code, actual) -> None:
+        """记下最后可信官净(首次接管时盘上已有、但待办里还没有):缓存里的官净以后即使缺失,日期守卫也有依据。"""
+        now = self._wall()
+        with self._fenced() as data:
+            entry = data["codes"].setdefault(code, {"seq": 0, "head": None, "trusted": None, "trusted_at": None})
+            entry["trusted"] = _jsonable(actual)
+            entry["trusted_at"] = now
 
     def _merge_disk_rate(self, disk, act, source):
         """涨跌幅待补宽限期结束仍缺涨幅时,沿用盘上同一笔净值的涨幅(与周期 `_poll_actual_nav` 同口径),

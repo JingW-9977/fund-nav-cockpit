@@ -241,6 +241,29 @@ class TestEventOrder:
         assert data["codes"][CODE]["seq"] == 1 and owj.open_tasks(data) == []
 
 
+    def test_upstream_revert_supersedes_unwritten_event(self, data_root, ledger_calls):
+        _seed(prev=_act())
+        clock, published = Clock(), []
+        writer = _writer(clock, published)
+        real = writer._step_actual
+        writer._step_actual = lambda task, source=None: _fail()
+        assert writer.handle(CODE, _act(nav="1.1100", rate=0.6))["status"] == "pending"
+        writer._step_actual = real
+        # 上游又回到盘上这份:未写成的 1.11 事件作废,之后的续做不得把它写回。
+        assert writer.handle(CODE, _act())["status"] == "unchanged"
+        writer.resume_all()
+        assert _disk_nav() == D("1.1")
+        task = _journal()["tasks"][f"{CODE}|1"]
+        assert task["extra"]["superseded_reason"] == "upstream_reverted"
+
+    def test_takeover_remembers_trusted_fact_from_disk(self, data_root, ledger_calls):
+        _seed(prev=_act())
+        clock, published = Clock(), []
+        writer = _writer(clock, published)
+        assert writer.handle(CODE, _act())["status"] == "unchanged"
+        assert _journal()["codes"][CODE]["trusted"]["date"] == "2026-10-12"
+
+
 class TestFullFacts:
     """重审 P0-4:按业务实际消费的全部字段判断官方事实是否变化。"""
 
