@@ -1036,3 +1036,83 @@ def test_new_event_resets_existing_backoff_even_when_table_unreadable(data_root,
     clock.now += 61
     writer.tick()
     assert len(store.load_funds_table().rows[0].get("history", [])) == 1
+
+
+@pytest.mark.parametrize("source,exact,expected", [
+    ({"nav_only": True}, ("2026-10-12", "1.10"), True),
+    ({"official_source": "hk_mutual"}, ("2026-10-12", "1.10"), True),
+    ({"official_source": "hk_mutual", "mutual_days": {"2026-10-09": {"state": "boundary", "nav": "1"}}},
+     ("2026-10-12", "1.10"), True),
+    ({"nav_only": True}, ("2026-10-12", "1.11"), False),
+    ({"nav_only": True}, ("2026-10-13", "1.10"), False),
+    ({}, ("2026-10-12", "1.10"), False),
+    ({"official_source": "hk_mutual", "mutual_days": {"2026-10-12": {"state": "boundary", "nav": "1.10"}}},
+     ("2026-10-12", "1.10"), False),
+])
+def test_mutual_exact_price_settles_without_inventing_bookings(data_root, monkeypatch, source, exact, expected):
+    code = "968998"
+    key = "9999999998"
+    act = {"date": "2026-10-12", "nav": D("1.10"), **source}
+    _save_cache({code: {"actual": act, "actual_ts": time.time()}})
+    monkeypatch.setattr(ow.hk_mutual, "local_profile", lambda _: {"currency": "CNY", "hk_code": key})
+    store = _store("alice", [_row(code, pending_sells=[dict(_sell(), mutual_hk=key)])])
+    writer = _writer(Clock(), [], stores=lambda: [store], fetch_settle_nav=lambda *a, **kw: (exact[0], D(exact[1])))
+    writer.tick()
+    row = store.load_funds_table().rows[0]
+    assert bool(row.get("history")) is expected
+    assert bool(row.get("pending_sells")) is not expected
+    if expected:
+        assert row["history"][0]["nav"] == D("1.10")
+    assert not (ncl.load_log_view((code,)).get("funds") or {}).get(code)
+
+
+def test_unreadable_table_advances_only_due_retries_across_restart(data_root, monkeypatch):
+    _seed(prev=_act(**PREV))
+    store = _store("alice", [_row(pending_sells=[_sell("2026-10-08")])])
+    clock = Clock()
+
+    def start():
+        return _writer(clock, [], stores=lambda: [store], fetch_settle_nav=lambda *a: None)
+
+    writer = start()
+    writer.handle(CODE, _act())
+    clock.now += 60
+    with monkeypatch.context() as patch:
+        patch.setattr(UserStore, "load_funds_table", _fail)
+        writer._settle_due_items(clock.now)
+        (waiting,) = _journal()["settle"].values()
+        assert waiting["next_at"] == clock.now + 120 and waiting["attempts"] == 2
+        clock.now += 31
+        writer.stop()
+        writer = start()
+        writer.tick()
+        assert list(_journal()["settle"].values()) == [waiting]
+        clock.now += 89
+        writer.tick()
+        (waiting,) = _journal()["settle"].values()
+        assert waiting["next_at"] == clock.now + 300 and waiting["attempts"] == 3
+    writer._fetch_settle_nav = lambda code, day: (day, D("0.9990"))
+    clock.now += 300
+    writer.tick()
+    assert len(store.load_funds_table().rows[0]["history"]) == 1
+
+
+def test_unreadable_account_first_sweep_backs_off(data_root, monkeypatch):
+    _seed(prev=_act())
+    store = _store("alice", [_row(pending_sells=[_sell()])])
+    clock, reads = Clock(), []
+    writer = _writer(clock, [], stores=lambda: [store])
+
+    def unreadable(*args):
+        reads.append(clock.now)
+        raise OSError("暂时不可读")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(UserStore, "load_funds_table", unreadable)
+        for elapsed in (0, 30, 30, 30):
+            clock.now += elapsed
+            writer.tick()
+        assert len(reads) == 2
+    clock.now += 90
+    writer.tick()
+    assert len(store.load_funds_table().rows[0]["history"]) == 1

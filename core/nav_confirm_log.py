@@ -394,7 +394,7 @@ _MUTUAL_STATES = ("verified", "dividend", "coverage", "boundary")
 _RATE_PLACES = Decimal("0.0001")
 
 
-def _mutual_days(act) -> dict:
+def mutual_booking_days(act) -> dict:
     """互认份额官方记录里的逐日事实 {净值日: {nav, base_date, base_nav, state, dividend}}。
 
     任何一项读不懂就整批不用：逐日对账会改已入账的金额，证据必须完整可信。
@@ -419,7 +419,8 @@ def _mutual_days(act) -> dict:
             if base_date is None or cash is None or cash < 0:
                 return {}
         days[day] = info
-    return days
+    # 入账与结算共用：窗口缺最新一天时没有可供核对的入账依据。
+    return days if act.get("date") == max(days) else {}
 
 
 def _mutual_fact(info: dict) -> dict:
@@ -516,8 +517,8 @@ def _plan_mutual(original, act: dict, today: str) -> tuple[dict | None, list]:
     （另一个进程手里的旧缓存）整笔忽略，免得把新结论改回去。
     """
     date = act["date"]
-    days = _mutual_days(act)
-    if not days or date != max(days):
+    days = mutual_booking_days(act)
+    if not days:
         return None, []         # 没有逐日事实的旧记录不能作入账依据（仅单价的记录调用方已剔除）
     asof = _finite_decimal(act.get(MUTUAL_ASOF_KEY)) or Decimal(0)
     stored_events = original.get("events") if isinstance(original, dict) else None

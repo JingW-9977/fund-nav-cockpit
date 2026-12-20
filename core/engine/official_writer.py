@@ -128,7 +128,7 @@ class OfficialWriter:
         self._last_prune = None
         self._sweep_day = None
         self._funds_identities: dict[str, object] | None = None
-        self._rescan_owners: set[str] = set()
+        self._rescan_owners: dict[str, dict] = {}
         self._evidence_swept = False
         self._counters: dict[str, int] = {}
 
@@ -662,6 +662,13 @@ class OfficialWriter:
         trusted = data["codes"].get(code, {}).get("trusted")
         if trusted and _ymd(act["date"]) < _ymd(trusted["date"]):
             return False
+        # 已核实身份的互认单价没有日收益可入账。仍由 can_settle 和 _resolve_settle_nav
+        # 在锁内核对同一份额、订单条款、成交日及精确价格，不把单价当成已入账的日收益。
+        if hk_mutual.is_mutual(code):
+            if mutual_identity.verified_actual(code, act) is None:
+                return False
+            if mutual_identity.price_only(code, act) or not nav_confirm_log.mutual_booking_days(act):
+                return True
         try:
             funds = nav_confirm_log.load_log_view((code,)).get("funds") or {}
             seen = funds.get(code) or {}
@@ -684,13 +691,17 @@ class OfficialWriter:
         changed: set = set()
         event_sig = task["id"] if task is not None else None
         today8 = self._today().replace("-", "")
+        # 同一基金已串行；每个账户只处理一次，锁外计划可共用这份重试快照，实际提交仍重新核对。
+        snapshot = self._read_journal()
+        if snapshot is None:
+            raise owj.JournalUnreadable("结算待办不可读")
         for store in self._stores():
             owner = getattr(store, "username", None)
             if not owner or (only_owners is not None and owner not in only_owners):
                 continue
             try:
                 peek = store.load_funds_table()
-            except Exception as exc:  # noqa: BLE001 — 读不出:保留已有重试项,下次按原计划续接
+            except Exception as exc:  # noqa: BLE001 — 读不出:保留订单并推进到期项的退避
                 logger.warning("官净流结算读取资金表失败 %s: %s", owner, exc)
                 self._keep_waiting(owner, code, event_sig, reason="table_unreadable")
                 continue
@@ -699,15 +710,12 @@ class OfficialWriter:
                 continue
             rows = [row for row in peek.writable if isinstance(row, dict) and row.get("code") == code]
             if not rows or not any(_has_pending(row) for row in rows):
-                self._close_items(owner, code)
+                self._close_items(owner, code, snapshot)
                 continue
-            data = self._read_journal()
-            if data is None:
-                raise owj.JournalUnreadable("结算待办不可读")
             now = self._wall()
             orders = {order: day for row in rows for order, _, day in _order_keys(row)}
             due = {order for order in orders if not self._waiting(
-                data["settle"].get(owj.settle_item_id(owner, code, order)), now, event_sig)}
+                snapshot["settle"].get(owj.settle_item_id(owner, code, order)), now, event_sig)}
             # 同一交易日的多笔可共用精确净值，尚未到期的仍原位保留。
             view = config.load_cache_view((code,))
             act = _cache_actual(view, code)
@@ -784,7 +792,7 @@ class OfficialWriter:
             owj.settle_item_failed(item, now, code_event_sig=event_sig, error=reason)
 
     def _keep_waiting(self, owner, code, event_sig, *, reason) -> None:
-        """保留已有订单的梯度；第一次就读不到订单时，另记该账户的补扫。"""
+        """只推进到期订单的退避；第一次就读不到订单时另记该账户的补扫。"""
         prefix = f"{owner}|{code}|"
         with self._fenced() as data:
             active = [v for k, v in data["settle"].items() if k.startswith(prefix) and v.get("done_at") is None]
@@ -795,18 +803,14 @@ class OfficialWriter:
                 active.append(item)
             now = self._wall()
             for item in active:
-                item["reason"] = reason
-                # 新官净即使恰遇读表失败，也不能继续等待上一份官净的长退避。
-                if ((event_sig is not None and item.get("reset_sig") != event_sig)
-                        or (item["order"] == "rescan" and owj.settle_item_due(item, now))):
+                if owj.settle_item_due(item, now, code_event_sig=event_sig):
+                    item["reason"] = reason
                     owj.settle_item_failed(item, now, code_event_sig=event_sig, error=reason)
 
-    def _close_items(self, owner, code) -> None:
+    def _close_items(self, owner, code, snapshot) -> None:
         """这个账户这只基金已没有待结算订单:关掉它的重试项。"""
-        data = self._read_journal()
         prefix = f"{owner}|{code}|"
-        if data is None or not any(k.startswith(prefix) and v.get("done_at") is None
-                                   for k, v in data["settle"].items()):
+        if not any(k.startswith(prefix) and v.get("done_at") is None for k, v in snapshot["settle"].items()):
             return
         now = self._wall()
         with self._fenced() as data:
@@ -866,13 +870,15 @@ class OfficialWriter:
                 continue
             try:
                 table = store.load_funds_table()
-            except Exception:  # noqa: BLE001 — 此时还不知道基金代码，下一拍重扫该账户。重启总会全扫。
-                self._rescan_owners.add(owner)
+            except Exception:  # noqa: BLE001 — 还不知道基金代码时，账户补扫也要退避。重启总会全扫。
+                table = None
+            if table is None or table.status != config.FUNDS_STATUS_OK:
+                retry = self._rescan_owners.setdefault(owner, {})
+                now = self._wall()
+                if owj.settle_item_due(retry, now):
+                    owj.settle_item_failed(retry, now, code_event_sig=None, error="table_unavailable")
                 continue
-            if table.status != config.FUNDS_STATUS_OK:
-                self._rescan_owners.add(owner)
-                continue
-            self._rescan_owners.discard(owner)
+            self._rescan_owners.pop(owner, None)
             for row in table.writable:
                 if isinstance(row, dict) and isinstance(row.get("code"), str) and _has_pending(row):
                     by_code.setdefault(row["code"], set()).add(owner)
@@ -931,7 +937,8 @@ class OfficialWriter:
             self._sweep_day = today
             self.sweep_settlements(reason="midnight_or_start")
         else:
-            changed = self._funds_changed_owners() | self._rescan_owners
+            changed = self._funds_changed_owners()
+            changed.update(owner for owner, item in self._rescan_owners.items() if owj.settle_item_due(item, now))
             if changed:
                 self.sweep_settlements(reason="funds_changed", only_owners=changed)
         self._settle_due_items(now)
