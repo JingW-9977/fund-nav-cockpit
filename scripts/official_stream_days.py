@@ -11,6 +11,14 @@
 `-` 无  `s` 被取代  `b` 首次看到时的基线核对  `m` 对上  `p` 待确认  `c` 24 小时未确认
 `u` 盘上有、影子没预测(配对)  `k` 漏记  `x` 不一致。
 
+配对旧槽自动归类(大哥拍板的口径):配对不一致里,同一基金、同一净值日、两边官方涨幅相同、只有估值不同,且有记下的
+证据证明影子用的估值槽比正式流程配对时用的那一版旧的,影子把它另记为「配对旧槽」。原始例外数与原始连续天数照旧
+(这类不一致仍算例外);另外给出每天自动归类了几条(`days[披露日]["stale_slot"]`)、扣除它们之后的例外数和连续天数
+(扣除后的标记在 `days[披露日]["codes_adj"]`,只列与原始标记不同的基金)。
+
+模式切换边界(`mode_boundaries`):写权模式运行过之后影子重新取了基线,连续天数(原始与扣除后)都不跨边界累计,
+从最近一次边界的 `from_day` 起算。
+
 只读契约:只打开影子文件读一次;不 import 应用模块、不写任何文件;输出只有基金代码、日期与结果,不含用户名与金额。
 退出码:0 = 已输出;2 = 文件读不了,或文件里没有逐日汇总(v1.15.5 之前写的)。
 """
@@ -33,9 +41,12 @@ SETTLE_POS = [key for key, _name in KINDS].index("settle")
 
 
 def summarize(data: dict, last: int) -> list[dict]:
-    """→ [{day, funds, verified, settled, kinds: {名: {结果: 只数}}, open: [...], bad: [...], late, lag, regress}],
+    """→ [{day, funds, verified, settled, kinds: {名: {结果: 只数}}, open: [...], bad: [...], late, lag, regress,
+    exceptions, stale_slot, bad_adjusted, exceptions_adjusted}],
     按披露日升序。`verified` = 当天新净值被核验并对上的基金只数(净值那一位是「对上」;入账、配对跟着新净值走,
-    结算是旧订单的事,都不能单独证明当天有新披露);`settled` = 当天结算对上的基金只数,单独统计。"""
+    结算是旧订单的事,都不能单独证明当天有新披露);`settled` = 当天结算对上的基金只数,单独统计。
+    `exceptions` = 原始例外项数(即 `bad` 的条数);`stale_slot` = 当天自动归类成「配对旧槽」的配对不一致条数;
+    `bad_adjusted` / `exceptions_adjusted` = 扣除这类不一致之后的例外。"""
     days = data.get("days")
     if not isinstance(days, dict):
         return []
@@ -43,8 +54,9 @@ def summarize(data: dict, last: int) -> list[dict]:
     for day in sorted(days)[-last:] if last > 0 else sorted(days):
         bucket = days[day] if isinstance(days[day], dict) else {}
         codes = bucket.get("codes") if isinstance(bucket.get("codes"), dict) else {}
+        adjusted = bucket.get("codes_adj") if isinstance(bucket.get("codes_adj"), dict) else {}
         kinds = {name: Counter() for _key, name in KINDS}
-        open_items, bad_items = [], []
+        open_items, bad_items, bad_adjusted = [], [], []
         verified = settled = 0
         for code in sorted(codes):
             marks = codes[code]
@@ -60,22 +72,49 @@ def summarize(data: dict, last: int) -> list[dict]:
                     open_items.append(f"{code} {name}:{CHARS[char]}")
                 elif char in BAD:
                     bad_items.append(f"{code} {name}:{CHARS[char]}")
+            adj = adjusted.get(code)
+            if not isinstance(adj, str) or len(adj) != len(KINDS):
+                adj = marks
+            bad_adjusted.extend(f"{code} {name}:{CHARS[char]}" for (_key, name), char in zip(KINDS, adj)
+                                if char in BAD and char in CHARS)
         late = bucket.get("late") if isinstance(bucket.get("late"), list) and len(bucket.get("late")) == 3 else None
         out.append({"day": day, "funds": len(codes), "verified": verified, "settled": settled,
                     "kinds": {name: dict(c) for name, c in kinds.items() if c},
                     "open": open_items, "bad": bad_items,
                     "late": ({"n": late[0], "avg_s": round(late[1] / late[0], 1) if late[0] else 0.0, "max_s": late[2]}
                              if late else None),
-                    "lag": int(bucket.get("lag") or 0), "regress": int(bucket.get("regress") or 0)})
+                    "lag": int(bucket.get("lag") or 0), "regress": int(bucket.get("regress") or 0),
+                    "exceptions": len(bad_items), "stale_slot": _count(bucket.get("stale_slot")),
+                    "bad_adjusted": bad_adjusted, "exceptions_adjusted": len(bad_adjusted)})
     return out
 
 
-def clean_streak(rows: list[dict]) -> int:
+def _count(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def boundaries(data: dict) -> list[dict]:
+    """影子文件里记下的模式切换边界(按时间先后),只留认得出起算日的。"""
+    raw = data.get("mode_boundaries")
+    return [b for b in raw if isinstance(b, dict) and isinstance(b.get("from_day"), str) and len(b["from_day"]) == 10] \
+        if isinstance(raw, list) else []
+
+
+def streak_since(data: dict) -> str:
+    """连续天数从哪天起算:最近一次模式切换边界的 `from_day`;没有边界 → 空串(不限)。"""
+    found = boundaries(data)
+    return max(b["from_day"] for b in found) if found else ""
+
+
+def clean_streak(rows: list[dict], *, adjusted: bool = False, since: str = "") -> int:
     """从最近一天往前数,连续没有例外(未确认 / 无预测 / 漏记 / 不一致)且没有待确认项的披露日数。
-    当天没有任何新净值被核验并对上(`verified` 为 0)的日子不是披露日:不计入,也不打断。"""
+    当天没有任何新净值被核验并对上(`verified` 为 0)的日子不是披露日:不计入,也不打断。
+    `adjusted` = 扣除自动归类成「配对旧槽」的不一致之后再数;`since` = 模式切换边界的起算日,更早的日子不数(不跨边界累计)。"""
     streak = 0
     for row in reversed(rows):
-        if row["bad"] or row["open"]:
+        if since and row["day"] < since:
+            break
+        if row["bad_adjusted" if adjusted else "bad"] or row["open"]:
             break
         if row["verified"] > 0:
             streak += 1
@@ -84,6 +123,7 @@ def clean_streak(rows: list[dict]) -> int:
 
 def render(rows: list[dict], data: dict) -> str:
     lines = []
+    since = streak_since(data)
     for row in rows:
         parts = [f"{row['day']}  基金 {row['funds']}"]
         if not row["verified"]:
@@ -94,13 +134,25 @@ def render(rows: list[dict], data: dict) -> str:
             parts.append(f"影子晚于正式流程 {row['late']['n']} 条(平均 {row['late']['avg_s']} 秒,最长 {row['late']['max_s']} 秒)")
         if row["lag"] or row["regress"]:
             parts.append(f"拿到旧净值 {row['lag']} 次,上游回退 {row['regress']} 次")
+        if row["stale_slot"]:
+            parts.append(f"配对旧槽自动归类 {row['stale_slot']} 条")
         lines.append(" | ".join(parts))
         for label, items in (("例外", row["bad"]), ("待确认", row["open"])):
             if items:
                 lines.append(f"    {label}({len(items)}): " + ";".join(items[:40]) + (" …" if len(items) > 40 else ""))
+        if row["bad_adjusted"] != row["bad"]:
+            items = row["bad_adjusted"]
+            lines.append(f"    扣除配对旧槽后例外({len(items)})" + (": " + ";".join(items[:40]) if items else "")
+                         + (" …" if len(items) > 40 else ""))
     disclosure_days = sum(1 for row in rows if row["verified"])
-    lines.append(f"最近连续没有例外、也没有待确认项的披露日:{clean_streak(rows)} 个"
+    lines.append(f"最近连续没有例外、也没有待确认项的披露日:{clean_streak(rows, since=since)} 个"
                  f"(共列出 {len(rows)} 天,其中有新净值被核验的 {disclosure_days} 天)")
+    lines.append(f"例外合计 {sum(row['exceptions'] for row in rows)} 项,其中配对旧槽自动归类 "
+                 f"{sum(row['stale_slot'] for row in rows)} 条;扣除后例外 {sum(row['exceptions_adjusted'] for row in rows)} 项,"
+                 f"扣除后最近连续披露日:{clean_streak(rows, adjusted=True, since=since)} 个")
+    for item in boundaries(data)[-5:]:
+        lines.append(f"模式切换边界 {item.get('day')}(原因 {item.get('reason')},写者代次 {item.get('writer_gen')}),"
+                     f"连续披露日从 {item['from_day']} 起重新累计")
     unpredicted = [u for u in data.get("unpredicted") or [] if isinstance(u, dict)]
     if unpredicted:
         lines.append(f"配对无预测明细(最近 {min(len(unpredicted), 20)} / {len(unpredicted)} 条):")
@@ -125,7 +177,15 @@ def main(argv=None) -> int:
         return 2
     rows = summarize(data, args.last)
     if args.json:
-        print(json.dumps({"days": rows, "clean_streak": clean_streak(rows)}, ensure_ascii=False))
+        since = streak_since(data)
+        print(json.dumps({
+            "days": rows, "clean_streak": clean_streak(rows, since=since),
+            "clean_streak_adjusted": clean_streak(rows, adjusted=True, since=since),
+            "exceptions_total": sum(row["exceptions"] for row in rows),
+            "stale_slot_total": sum(row["stale_slot"] for row in rows),
+            "exceptions_adjusted_total": sum(row["exceptions_adjusted"] for row in rows),
+            "streak_since": since, "mode_boundaries": boundaries(data),
+        }, ensure_ascii=False))
     else:
         print(render(rows, data))
     return 0
