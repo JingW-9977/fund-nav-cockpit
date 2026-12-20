@@ -661,6 +661,16 @@ class OfficialStream:
     def _fetch_raw(self, code, gen: _Generation | None = None):
         if self._fetch_raw_fn is not None:
             return self._fetch_raw_fn(code)
+        if self._writer is not None and hk_mutual.is_mutual(code):
+            # 写权模式:周期不再取官净,互认份额改走正式取数(目录、副源窗口、分红与核实证据都在这里刷新,
+            # 会话与周期相同);停机即不发。披露时刻观测与周期原路径一致补记。
+            from core import disclosure_timing
+            started = time.time()
+            rows = FETCHER.get_nav_raw(code, page_size=3,
+                                       on_request=lambda: gen is None or not gen.stop_event.is_set())
+            if rows:
+                disclosure_timing.observe(code, rows, started)
+            return rows
         if hk_mutual.is_mutual(code):
             # 仅用已核验的本地目录，不补抓目录或副源；缺目录等主轮刷新。
             return hk_mutual.shadow_latest(_shadow_session(), code,
