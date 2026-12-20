@@ -160,6 +160,8 @@ def test_full_cycle_leaves_evidence_pairing_to_the_stream(store, env, monkeypatc
         monkeypatch.setenv(official_mode.MODE_ENV, official_mode.MODE_WRITE)
     else:
         monkeypatch.delenv(official_mode.MODE_ENV, raising=False)
+    # 同上:模式在播种之后才切,先丢掉按旧模式清理过的内存缓存。
+    monkeypatch.setattr(config, "_mem_cache", {"data": None, "ts": 0})
     day, _ymd = _days()
     ledger_path = env / "valuation_replay_ledger.json"
     ledger_v3.initialize(ledger_v3.directory(ledger_path))
