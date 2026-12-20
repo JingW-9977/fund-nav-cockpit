@@ -54,11 +54,29 @@ def _plain(value):
     return value
 
 
+def _number(value):
+    """数值按值比较(1.1 与 1.1000、Decimal 与字符串同值视为相同);读不懂的原样参与比较。"""
+    if isinstance(value, bool) or value is None:
+        return value
+    try:
+        number = Decimal(str(value).strip())
+    except Exception:  # noqa: BLE001
+        return value
+    if not number.is_finite():
+        return str(value)
+    return format(number.normalize(), "f") if number != 0 else "0"
+
+
 def facts(act) -> dict | None:
-    """官方事实的比较口径:只看净值日、净值、涨跌幅、前值和前值日(与影子同一组字段)。"""
+    """官方事实的比较口径:只看净值日、净值、涨跌幅、前值和前值日(与影子同一组字段),日期规范成 YYYY-MM-DD、
+    数值按值比较,同一份官净换个写法不算新事件。"""
     if not isinstance(act, Mapping):
         return None
-    return {key: _plain(act.get(key)) for key in FACT_FIELDS}
+    out = {}
+    for key in FACT_FIELDS:
+        value = act.get(key)
+        out[key] = (_ymd(value) or value) if key in ("date", "base_date") else _number(value)
+    return out
 
 
 def _ymd(value) -> str:

@@ -169,7 +169,16 @@ class TestPipeline:
         assert writer.handle(CODE, fixed)["status"] == "written"
         assert _disk_entry()["actual"]["nav"] in ("1.1010", D("1.1010"))
         tasks = owj.Journal().read()["tasks"]
-        assert len(tasks) == 1 and next(iter(tasks.values()))["prior"]["nav"] == "1.1000"
+        assert len(tasks) == 1 and next(iter(tasks.values()))["prior"]["nav"] == "1.1"
+
+    def test_same_value_written_differently_is_not_a_new_event(self, data_root, ledger_calls):
+        _seed(prev=_act())
+        clock, published = Clock(), []
+        writer = _writer(clock, published)
+        before = _entry_version()
+        same = dict(_act(), nav=D("1.1"), base_nav="1.09450", rate="0.50", date="20261012")
+        assert writer.handle(CODE, same)["status"] == "unchanged"
+        assert _entry_version() == before and published == [] and owj.Journal().read()["tasks"] == {}
 
 
 class TestCrashAndResume:
