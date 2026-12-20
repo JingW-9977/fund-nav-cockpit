@@ -146,3 +146,54 @@ def test_full_cycle_yields_exactly_the_three_official_steps(store, env, no_netwo
         assert log_exists
         assert [r["date"] for r in entry["error_history"]] == [day]
         assert ymd not in (entry.get("pending_estimates") or {})
+
+
+@pytest.mark.parametrize("write_mode", [True, False])
+def test_full_cycle_leaves_evidence_pairing_to_the_stream(store, env, monkeypatch, write_mode):
+    """复审 P1-4:写权模式下完整周期只追加证据观测、从不配对(误差表里已有官净也不配);
+    关闭模式照旧在周期尾部用已配误差表配对证据。"""
+    from core.valuation import evidence_ledger, ledger_v3
+
+    if write_mode:
+        monkeypatch.setenv(official_mode.MODE_ENV, official_mode.MODE_WRITE)
+    else:
+        monkeypatch.delenv(official_mode.MODE_ENV, raising=False)
+    day, _ymd = _days()
+    ledger_path = env / "valuation_replay_ledger.json"
+    ledger_v3.initialize(ledger_v3.directory(ledger_path))
+    # 早先一轮周期留下的官净前预测(虚构)。
+    early, reasons = evidence_ledger.make_observation_with_reasons(
+        code=CODE, candidate="holding_top10", formula_version="holding_v2", basket_fingerprint="basket-a",
+        target_nav_date=day, estimate=0.42, capture_phase=evidence_ledger.CAPTURE_PHASE_SESSION_CLOSED,
+        session_family="cn", eligible=True, display_policy_version="display_policy_v1",
+    )
+    assert not reasons
+    evidence_ledger.flush_observations([(CODE, early)], {}, path=ledger_path)
+    calls = []
+    real_append, real_flush = evidence_ledger.append_observations, evidence_ledger.flush_observations
+    monkeypatch.setattr(monitor_mod.evidence_ledger, "append_observations",
+                        lambda *a, **k: calls.append("append") or real_append(*a, **k))
+    monkeypatch.setattr(monitor_mod.evidence_ledger, "flush_observations",
+                        lambda *a, **k: calls.append("flush") or real_flush(*a, **k))
+    if write_mode:
+        # 官净流已把该日官净配进误差表并提交。
+        with config.CACHE_LOCK:
+            cache = config.load_cache()
+            monitor_mod.LiveMonitorEngine.pair_official(
+                cache[CODE], code=CODE, name=NAME, act=cache[CODE]["actual"],
+            )
+            config.save_cache(cache)
+        assert [r["date"] for r in _disk_entry()["error_history"]] == [day]
+
+    ms.get_monitor_result(store=store)
+    fund = evidence_ledger.read_store(ledger_path)["funds"][CODE]
+    if write_mode:
+        assert early["id"] in {r["id"] for r in fund["pending"]} and fund["paired"] == [], "周期不配对证据"
+        assert calls == ["append"], "写权模式下周期只走只追加入口"
+        # 官净流用已提交的官方值配对，恰好一次。
+        rates = evidence_ledger.official_rates_from_cache({CODE: _disk_entry()})
+        assert evidence_ledger.pair_official_outcomes(rates, path=ledger_path)["paired"] == 1
+        assert evidence_ledger.pair_official_outcomes(rates, path=ledger_path)["paired"] == 0
+    else:
+        assert calls == ["flush"]
+        assert [r["id"] for r in fund["paired"]] == [early["id"]]
