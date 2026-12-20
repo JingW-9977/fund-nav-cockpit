@@ -35,7 +35,9 @@ from web.routes import ops_routes
 from web.routes.ops_routes import router as ops_router
 from web.routes.page_routes import router as page_router, spa_router
 from web.services import storage_maintenance
-from web.services import build_process, dashboard_state, earnings_service, official_notify, page_refresh
+from web.services import (
+    build_process, dashboard_state, earnings_service, official_notify, official_status, page_refresh,
+)
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -147,6 +149,7 @@ async def _lifespan(app: FastAPI):
     官净流写权(W6,`FC_OFFICIAL_STREAM=1`):写后通知线程先于官净流启动并订阅，首条通知不落空;
     关停时官净流先停(此后不再有写入和通知),再停通知线程，最后才停它刷新时要用的构建子进程、
     首页状态机与页面后台。影子 / 关闭模式下通知线程不启动，其余行为不变。
+    写权模式下官净流起不来时其余服务照常启动，但记 ERROR 并在 /readyz 报 warning(`web.services.official_status`)。
     """
     _ensure_storage_layouts()
     ensure_multi_user_layout()
@@ -156,6 +159,9 @@ async def _lifespan(app: FastAPI):
     # v1.13.9 阶段 C:官净流影子(FC_OFFICIAL_STREAM=shadow 只写 data/official_stream_shadow.json);
     # FC_OFFICIAL_STREAM=1 为写权模式(官净、入账账本、到期结算与误差配对由官净流负责)。
     official_started = official_stream.start()
+    # P1-1:写权模式没接管成功(待办读不出 / 损坏、登记写者失败等)不拦其余服务启动,但要明说:官净、入账账本、
+    # 到期结算与误差配对在本进程里不会发生(完整周期已让出)。记录结果 + ERROR,/readyz 的 official_stream 项持续报 warning。
+    official_status.record_startup(official_started)
     page_refresh.start()
     # v1.13.0 阶段 A:首页状态机(FC_DASHBOARD_STATE=1 才起线程;订阅热流发布,只换行情重算首页)。
     dashboard_state.start()
@@ -178,6 +184,7 @@ async def _lifespan(app: FastAPI):
         # 官净流先停：之后不再有写入与写后通知;再停通知线程(退订 + join),
         # 最后才停它刷新首页时依赖的构建子进程、首页状态机与页面后台。
         official_stream.stop()
+        official_status.reset()
         official_notify.stop()
         build_process.stop()
         dashboard_state.stop()

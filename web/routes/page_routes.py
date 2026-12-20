@@ -7,6 +7,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Red
 
 from core import config as _core_config
 from web.auth import is_logged_in
+from web.services import official_status
 
 STATIC_CACHE = "no-cache, no-store, must-revalidate"
 
@@ -85,6 +86,8 @@ def readyz():
       (写不了交易记录与审计日志)。deploy 应回滚。
     - **warning**(200 degraded):funds.json 缺/空(load_funds 会 fallback {} —
       空仓首装路径,app 仍可用)。可见告警但不阻 deploy。
+      官净流写权没接管(`FC_OFFICIAL_STREAM=1` 启动失败 / 线程退出;P1-1)同级:官净、入账账本、到期结算与误差配对
+      不会更新，页面仍可服务。
       (2026-10 起再平衡 policy 文件已随算法层一并删除,不再参与 readiness。)
 
     红线:本端点必须快(<100ms),只 os.access + Path.is_file + stat().st_size,
@@ -158,6 +161,15 @@ def readyz():
     except OSError as e:
         checks["data_writable"] = {"status": "fail", "path": str(data_dir), "reason": f"stat error: {e}"}
         critical_fail = True
+
+    # ④ 官净流接管(P1-1):warning(degraded)。写权模式没接管 = 官净 / 入账账本 / 到期结算 / 误差配对不会更新,
+    # 但页面与交易记录仍可服务，不阻 deploy(HTTP 语义不变)。只读启动记录与线程存活，不取官净流的锁。
+    try:
+        checks["official_stream"] = official_status.readiness_check()
+    except Exception as e:  # noqa: BLE001 — 检查项自身出错不能让 /readyz 500
+        checks["official_stream"] = {"status": "warning", "reason": f"check error: {type(e).__name__}"}
+    if checks["official_stream"].get("status") != "ok":
+        warning = True
 
     if critical_fail:
         status = "fail"

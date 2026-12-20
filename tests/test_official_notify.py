@@ -492,6 +492,42 @@ def test_lifespan_shadow_mode_keeps_notifier_off(monkeypatch, caplog):
     assert calls.index("official_stream.stop") < calls.index("dashboard_state.stop")
 
 
+def test_lifespan_write_mode_unavailable_reports_and_keeps_other_services(monkeypatch, caplog):
+    """P1-1(web):写权模式下官净流起不来(待办读不出 / 登记写者失败)→ 其余服务照常启动，但启动日志明确 ERROR
+    「官净、入账账本、到期结算与误差配对不会更新」,/readyz 的 official_stream 检查项报 warning(HTTP 仍 200)。"""
+    from fastapi.testclient import TestClient
+
+    from web.services import official_status
+
+    monkeypatch.setenv(official_mode.MODE_ENV, "1")
+    monkeypatch.delenv(official_mode.BUILD_ROLE_ENV, raising=False)
+    fresh = official_notify.OfficialNotifier()
+    monkeypatch.setattr(official_notify, "NOTIFIER", fresh)
+    calls = []
+    app = _patch_lifespan(monkeypatch, calls)
+
+    def failed_start():
+        calls.append("official_stream.start")
+        return False
+
+    monkeypatch.setattr(official_stream, "start", failed_start)
+    monkeypatch.setattr(official_stream, "stats", lambda: {
+        "running": False, "mode": "1", "unavailable": "journal_unreadable: /fictional/path/official_write_journal.json"})
+    with caplog.at_level(logging.INFO):
+        with TestClient(app):
+            check = official_status.readiness_check()
+            started = list(calls)
+    assert {"page_refresh.start", "dashboard_state.start", "build_process.start", "earnings_service.start",
+            "storage_maintenance.start"} <= set(started)
+    assert check["status"] == "warning" and check["takeover"] == "unavailable"
+    assert check["cause"] == "journal_unreadable" and "/fictional" not in str(check)
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any("官净流写权接管不可用" in m and "不会更新官方净值、入账账本、到期结算与误差配对" in m for m in errors)
+    messages = [r.getMessage() for r in caplog.records]
+    assert not any("官净流写权已启动" in m for m in messages)
+    assert official_status.readiness_check()["takeover"] == "unknown"    # 关停后启动记录清掉
+
+
 # ── 依赖方向 ──────────────────────────────────────────────────────────────────
 @pytest.mark.parametrize("module", [official_events, official_mode])
 def test_core_event_modules_do_not_import_web(module):
