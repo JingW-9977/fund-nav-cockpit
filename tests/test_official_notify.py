@@ -336,6 +336,57 @@ def test_refresh_owner_prebuild_failure_falls_back_to_evidence(owner_routes, mon
     assert owner_routes["evidence"] == ["alice"]
 
 
+def test_notify_prebuild_from_older_facts_cannot_overwrite_cron_prebuild(monkeypatch, caplog):
+    """P1-5:官净写后刷新按 1.10 算好首页、核对完盘上身份后，定时刷新已按更正后的 1.11 预建并发布。
+    写后刷新随后换值必须被拒(账户发布锁内快照已变、重核身份不符),首页停在 1.11,不回退。真实 PageRefresh。"""
+    pages = page_refresh.PageRefresh()
+    pages.start()
+    monkeypatch.setattr(page_refresh, "PAGES", pages)
+    store = FakeStore(username="alice")
+    disk = {"nav": "1.10"}
+    hooks = []
+
+    def facts(nav):
+        return {"day": "2026-12-18", "account": "alice", "money_basis": f"nav-{nav}"}
+
+    def identity(_store, **_kwargs):
+        current = facts(disk["nav"])
+        if hooks:
+            hooks.pop()()
+        return current
+
+    def build_page(_store, callback):
+        payload = callback({})
+        return page_refresh.BuiltPage(payload, None, facts=facts(payload["nav"]), built_at=time.monotonic())
+
+    monkeypatch.setattr(page_refresh, "source_token", lambda _store: ("2026-12-18", "funds", 1))
+    monkeypatch.setattr(page_refresh, "_dashboard_disk_identity", identity)
+    monkeypatch.setattr(page_refresh, "_save_dashboard_snapshot", lambda *_a, **_k: True)
+    monkeypatch.setattr(page_refresh, "build_dashboard_page", build_page)
+    monkeypatch.setattr(ops_routes, "get_dashboard_payload", lambda **kwargs: {"nav": kwargs["_monitor_data"]["nav"]})
+    monkeypatch.setattr(ops_routes, "_role_for_user", lambda _username: "user")
+    monkeypatch.setattr(ops_routes, "filter_writable_owner_stores", lambda items: list(items))
+    evidence = []
+    monkeypatch.setattr(ops_routes, "_capture_display_evidence", lambda s, data: evidence.append(s.username))
+    key = ("dashboard", ("alice", str(store.root)), ("nonadmin",))
+    cron = []
+
+    def cron_publishes_correction():
+        disk["nav"] = "1.11"
+        cron.append(ops_routes._prebuild_dashboard(store, {"nav": "1.11"}, "user"))
+
+    hooks.append(cron_publishes_correction)
+    try:
+        with caplog.at_level(logging.INFO, logger=ops_routes.__name__):
+            ops_routes._prebuild_owner_page(store, {"nav": "1.10"}, ops_routes._NOTIFY_LABEL)
+        assert cron == [True]
+        assert pages._entries[key].value.payload == {"nav": "1.11"}
+        assert any("首页预建未发布" in r.getMessage() for r in caplog.records)
+        assert evidence == []                                   # 被拒不是失败:不退回展示证据采集
+    finally:
+        pages.stop()
+
+
 def test_refresh_owner_monitor_failure_propagates(owner_routes, monkeypatch):
     def boom(store=None):
         raise RuntimeError("monitor 失败")
