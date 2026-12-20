@@ -336,6 +336,57 @@ def test_refresh_owner_prebuild_failure_falls_back_to_evidence(owner_routes, mon
     assert owner_routes["evidence"] == ["alice"]
 
 
+def test_notify_prebuild_from_older_facts_cannot_overwrite_cron_prebuild(monkeypatch, caplog):
+    """P1-5:官净写后刷新按 1.10 算好首页、核对完盘上身份后，定时刷新已按更正后的 1.11 预建并发布。
+    写后刷新随后换值必须被拒(账户发布锁内快照已变、重核身份不符),首页停在 1.11,不回退。真实 PageRefresh。"""
+    pages = page_refresh.PageRefresh()
+    pages.start()
+    monkeypatch.setattr(page_refresh, "PAGES", pages)
+    store = FakeStore(username="alice")
+    disk = {"nav": "1.10"}
+    hooks = []
+
+    def facts(nav):
+        return {"day": "2026-12-18", "account": "alice", "money_basis": f"nav-{nav}"}
+
+    def identity(_store, **_kwargs):
+        current = facts(disk["nav"])
+        if hooks:
+            hooks.pop()()
+        return current
+
+    def build_page(_store, callback):
+        payload = callback({})
+        return page_refresh.BuiltPage(payload, None, facts=facts(payload["nav"]), built_at=time.monotonic())
+
+    monkeypatch.setattr(page_refresh, "source_token", lambda _store: ("2026-12-18", "funds", 1))
+    monkeypatch.setattr(page_refresh, "_dashboard_disk_identity", identity)
+    monkeypatch.setattr(page_refresh, "_save_dashboard_snapshot", lambda *_a, **_k: True)
+    monkeypatch.setattr(page_refresh, "build_dashboard_page", build_page)
+    monkeypatch.setattr(ops_routes, "get_dashboard_payload", lambda **kwargs: {"nav": kwargs["_monitor_data"]["nav"]})
+    monkeypatch.setattr(ops_routes, "_role_for_user", lambda _username: "user")
+    monkeypatch.setattr(ops_routes, "filter_writable_owner_stores", lambda items: list(items))
+    evidence = []
+    monkeypatch.setattr(ops_routes, "_capture_display_evidence", lambda s, data: evidence.append(s.username))
+    key = ("dashboard", ("alice", str(store.root)), ("nonadmin",))
+    cron = []
+
+    def cron_publishes_correction():
+        disk["nav"] = "1.11"
+        cron.append(ops_routes._prebuild_dashboard(store, {"nav": "1.11"}, "user"))
+
+    hooks.append(cron_publishes_correction)
+    try:
+        with caplog.at_level(logging.INFO, logger=ops_routes.__name__):
+            ops_routes._prebuild_owner_page(store, {"nav": "1.10"}, ops_routes._NOTIFY_LABEL)
+        assert cron == [True]
+        assert pages._entries[key].value.payload == {"nav": "1.11"}
+        assert any("首页预建未发布" in r.getMessage() for r in caplog.records)
+        assert evidence == []                                   # 被拒不是失败:不退回展示证据采集
+    finally:
+        pages.stop()
+
+
 def test_refresh_owner_monitor_failure_propagates(owner_routes, monkeypatch):
     def boom(store=None):
         raise RuntimeError("monitor 失败")
@@ -439,6 +490,42 @@ def test_lifespan_shadow_mode_keeps_notifier_off(monkeypatch, caplog):
     assert any("官净流影子已启动" in m for m in messages)
     assert not any("官净流写权已启动" in m for m in messages)
     assert calls.index("official_stream.stop") < calls.index("dashboard_state.stop")
+
+
+def test_lifespan_write_mode_unavailable_reports_and_keeps_other_services(monkeypatch, caplog):
+    """P1-1(web):写权模式下官净流起不来(待办读不出 / 登记写者失败)→ 其余服务照常启动，但启动日志明确 ERROR
+    「官净、入账账本、到期结算与误差配对不会更新」,/readyz 的 official_stream 检查项报 warning(HTTP 仍 200)。"""
+    from fastapi.testclient import TestClient
+
+    from web.services import official_status
+
+    monkeypatch.setenv(official_mode.MODE_ENV, "1")
+    monkeypatch.delenv(official_mode.BUILD_ROLE_ENV, raising=False)
+    fresh = official_notify.OfficialNotifier()
+    monkeypatch.setattr(official_notify, "NOTIFIER", fresh)
+    calls = []
+    app = _patch_lifespan(monkeypatch, calls)
+
+    def failed_start():
+        calls.append("official_stream.start")
+        return False
+
+    monkeypatch.setattr(official_stream, "start", failed_start)
+    monkeypatch.setattr(official_stream, "stats", lambda: {
+        "running": False, "mode": "1", "unavailable": "journal_unreadable: /fictional/path/official_write_journal.json"})
+    with caplog.at_level(logging.INFO):
+        with TestClient(app):
+            check = official_status.readiness_check()
+            started = list(calls)
+    assert {"page_refresh.start", "dashboard_state.start", "build_process.start", "earnings_service.start",
+            "storage_maintenance.start"} <= set(started)
+    assert check["status"] == "warning" and check["takeover"] == "unavailable"
+    assert check["cause"] == "journal_unreadable" and "/fictional" not in str(check)
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any("官净流写权接管不可用" in m and "不会更新官方净值、入账账本、到期结算与误差配对" in m for m in errors)
+    messages = [r.getMessage() for r in caplog.records]
+    assert not any("官净流写权已启动" in m for m in messages)
+    assert official_status.readiness_check()["takeover"] == "unknown"    # 关停后启动记录清掉
 
 
 # ── 依赖方向 ──────────────────────────────────────────────────────────────────

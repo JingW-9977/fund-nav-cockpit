@@ -1,0 +1,155 @@
+"""P1-1(web 部分):官净流写权接管不可用时明确报告 —— 启动 ERROR + /readyz 检查项(HTTP 语义不变)。
+
+全部用虚构数据，不出网、不读写真实 data/。
+"""
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from core.engine import official_mode, official_stream
+from web.main import app
+from web.services import official_status
+
+client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _clean_startup(monkeypatch):
+    monkeypatch.delenv(official_mode.BUILD_ROLE_ENV, raising=False)
+    official_status.reset()
+    yield
+    official_status.reset()
+
+
+def _running(monkeypatch, value: bool):
+    monkeypatch.setattr(official_stream, "STREAM", SimpleNamespace(is_running=lambda: value))
+
+
+def _ready_layout(tmp_path: Path):
+    spa_index = tmp_path / "frontend" / "dist" / "index.html"
+    spa_index.parent.mkdir(parents=True)
+    spa_index.write_text("<!doctype html><div id=root></div>", encoding="utf-8")
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "funds.json").write_text("not-real-json-on-purpose", encoding="utf-8")
+    return spa_index, data_dir
+
+
+def test_off_mode_is_ok_and_records_nothing_loud(monkeypatch, caplog):
+    monkeypatch.setenv(official_mode.MODE_ENV, "0")
+    with caplog.at_level(logging.ERROR):
+        assert official_status.record_startup(False)["mode"] == "off"
+    assert not caplog.records
+    assert official_status.readiness_check() == {"status": "ok", "mode": "off"}
+
+
+def test_write_mode_start_failure_logs_error_and_reports_reason_code_only(monkeypatch, caplog):
+    monkeypatch.setenv(official_mode.MODE_ENV, "1")
+    monkeypatch.setattr(official_stream, "stats", lambda: {
+        "running": False, "writer": {"unavailable": "claim_failed: OSError /fictional/secret/path"}})
+    _running(monkeypatch, False)
+    with caplog.at_level(logging.ERROR, logger=official_status.__name__):
+        record = official_status.record_startup(False)
+    assert record["started"] is False and record["reason"] == "claim_failed"
+    message = caplog.records[-1].getMessage()
+    assert caplog.records[-1].levelno == logging.ERROR
+    assert "官净流写权接管不可用" in message and "不会更新官方净值、入账账本、到期结算与误差配对" in message
+    assert "其余服务照常启动" in message and "/fictional" not in message
+    check = official_status.readiness_check()
+    assert check["status"] == "warning" and check["takeover"] == "unavailable" and check["cause"] == "claim_failed"
+    assert "NOT being updated" in check["reason"] and "/fictional" not in str(check)
+
+
+def test_write_mode_start_failure_without_diagnostics_still_reports(monkeypatch, caplog):
+    monkeypatch.setenv(official_mode.MODE_ENV, "1")
+
+    def broken():
+        raise RuntimeError("诊断读不出")
+
+    monkeypatch.setattr(official_stream, "stats", broken)
+    _running(monkeypatch, False)
+    with caplog.at_level(logging.ERROR, logger=official_status.__name__):
+        assert official_status.record_startup(False)["reason"] is None
+    assert any("start_failed" in r.getMessage() for r in caplog.records if r.levelno == logging.ERROR)
+    assert official_status.readiness_check()["cause"] == "start_failed"
+
+
+@pytest.mark.parametrize(("started", "running", "status", "takeover"), [
+    (True, True, "ok", "active"),
+    (True, False, "warning", "stopped"),          # 起来过但线程已退出:同样不再更新
+])
+def test_write_mode_running_state(monkeypatch, started, running, status, takeover):
+    monkeypatch.setenv(official_mode.MODE_ENV, "1")
+    _running(monkeypatch, running)
+    official_status.record_startup(started)
+    check = official_status.readiness_check()
+    assert (check["status"], check["takeover"], check["running"]) == (status, takeover, running)
+
+
+def test_write_mode_without_startup_record_is_not_reported_as_ok(monkeypatch):
+    monkeypatch.setenv(official_mode.MODE_ENV, "1")
+    _running(monkeypatch, True)
+    check = official_status.readiness_check()
+    assert check["status"] == "warning" and check["takeover"] == "unknown"
+
+
+@pytest.mark.parametrize(("running", "status"), [(True, "ok"), (False, "warning")])
+def test_shadow_mode_reports_whether_stream_runs(monkeypatch, running, status):
+    monkeypatch.setenv(official_mode.MODE_ENV, "shadow")
+    _running(monkeypatch, running)
+    official_status.record_startup(running)
+    check = official_status.readiness_check()
+    assert check["status"] == status and check["mode"] == "shadow"
+
+
+def test_readyz_degraded_but_200_when_write_takeover_unavailable(monkeypatch, tmp_path):
+    """HTTP 语义不变:接管不可用只把整体标成 degraded,仍回 200(部署脚本与看门狗只认 200 / 非 200)。"""
+    spa_index, data_dir = _ready_layout(tmp_path)
+    monkeypatch.setenv(official_mode.MODE_ENV, "1")
+    monkeypatch.setattr(official_stream, "stats", lambda: {"running": False, "unavailable": "journal_unreadable: x"})
+    _running(monkeypatch, False)
+    official_status.record_startup(False)
+    with patch("web.routes.page_routes.SPA_INDEX", spa_index), patch("core.config.DATA_DIR", data_dir):
+        r = client.get("/readyz")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "degraded"
+    assert body["checks"]["official_stream"]["status"] == "warning"
+    assert body["checks"]["official_stream"]["cause"] == "journal_unreadable"
+    assert body["checks"]["spa"]["status"] == "ok" and body["checks"]["data_writable"]["status"] == "ok"
+
+
+def test_readyz_ok_when_write_takeover_active_and_critical_still_503(monkeypatch, tmp_path):
+    spa_index, data_dir = _ready_layout(tmp_path)
+    monkeypatch.setenv(official_mode.MODE_ENV, "1")
+    _running(monkeypatch, True)
+    official_status.record_startup(True)
+    with patch("web.routes.page_routes.SPA_INDEX", spa_index), patch("core.config.DATA_DIR", data_dir):
+        r = client.get("/readyz")
+    assert r.status_code == 200 and r.json()["status"] == "ok"
+    assert r.json()["checks"]["official_stream"] == {"mode": "write", "running": True, "status": "ok",
+                                                     "takeover": "active"}
+    missing = tmp_path / "frontend" / "dist" / "__not_built__" / "index.html"
+    official_status.reset()                                     # 接管不可知 + SPA 缺失:仍按 critical 503
+    with patch("web.routes.page_routes.SPA_INDEX", missing), patch("core.config.DATA_DIR", data_dir):
+        r = client.get("/readyz")
+    assert r.status_code == 503 and r.json()["status"] == "fail"
+
+
+def test_readyz_official_check_error_never_500(monkeypatch, tmp_path):
+    spa_index, data_dir = _ready_layout(tmp_path)
+
+    def boom():
+        raise RuntimeError("检查项自身出错")
+
+    monkeypatch.setattr(official_status, "readiness_check", boom)
+    with patch("web.routes.page_routes.SPA_INDEX", spa_index), patch("core.config.DATA_DIR", data_dir):
+        r = client.get("/readyz")
+    assert r.status_code == 200 and r.json()["status"] == "degraded"
+    assert r.json()["checks"]["official_stream"]["reason"] == "check error: RuntimeError"
