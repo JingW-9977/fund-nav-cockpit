@@ -1170,3 +1170,34 @@ def test_settlement_refresh_survives_discard_and_sweep_crashes(data_root, monkey
     assert seen[0].kinds == frozenset({"settle"}) and seen[0].nav_dates == {}
     assert not _journal().get("settle_notify")
     assert len(store.load_funds_table().rows[0]["history"]) == 1
+
+
+def test_invalid_outgoing_fact_halts_without_blame_on_disk(data_root, caplog):
+    _seed(prev=_act(**PREV))
+    clock, seen = Clock(), []
+    writer = _writer(clock, seen)
+    before = writer._journal.path().read_bytes()
+    bad = _act(official_window={"20261012": float("nan")}, note="private-test-marker")
+    assert writer.handle(CODE, bad)["status"] == "unavailable"
+    assert writer.stats()["unavailable"].startswith("journal_write_invalid:")
+    assert "严格 JSON" in caplog.text and "损坏" not in caplog.text
+    assert "private-test-marker" not in caplog.text
+    assert writer.handle(CODE, _act())["status"] == "unavailable"
+    assert writer._journal.path().read_bytes() == before
+    assert _ledger_nav(data_root) == _disk_nav() == D("1.0") and not seen
+    writer.stop()
+    fresh = _writer(clock, seen)
+    assert fresh.handle(CODE, _act())["status"] == "written"
+    assert _ledger_nav(data_root) == _disk_nav() == D("1.1")
+
+
+def test_invalid_writer_registration_is_not_a_corrupt_file(data_root):
+    clock = Clock()
+    writer = _writer(clock, [])
+    writer.stop()
+    before = writer._journal.path().read_bytes()
+    bad = ow.OfficialWriter(wall=lambda: float("nan"))
+    assert not bad.start()
+    assert bad.stats()["unavailable"].startswith("journal_write_invalid:")
+    assert writer._journal.path().read_bytes() == before
+    assert ow.OfficialWriter(wall=clock).start()

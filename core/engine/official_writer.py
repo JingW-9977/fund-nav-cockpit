@@ -137,9 +137,8 @@ class OfficialWriter:
         """登记为唯一写者。待办读不出来或结构不合法时不写任何东西,报告不可用。"""
         try:
             self._gen = self._journal.claim(pid=os.getpid(), now=self._wall())
-        except owj.JournalUnreadable as exc:
-            self._unavailable = f"journal_unreadable: {exc}"
-            logger.error("官净流写权不可用:待办文件读不出来或结构不合法,保留原件、停止写入(%s)", exc)
+        except owj.JournalDataError as exc:
+            self._on_fence_error(exc)
             return False
         except Exception as exc:  # noqa: BLE001
             self._unavailable = f"claim_failed: {exc}"
@@ -220,6 +219,9 @@ class OfficialWriter:
             self._unavailable = "stale_writer"
             self._gen = None
             logger.error("官净流写者代次已被取代或已标停,本进程停止写入")
+        elif isinstance(exc, owj.JournalWriteInvalid):
+            self._unavailable = f"journal_write_invalid: {exc}"
+            logger.error("官净流待写数据不合法,保留原件、停止写入: %s", exc)
         elif isinstance(exc, owj.JournalUnreadable):
             self._unavailable = f"journal_unreadable: {exc}"
             logger.error("官净流待办文件读不出来或结构不合法,停止写入: %s", exc)
@@ -243,7 +245,7 @@ class OfficialWriter:
             observed = self._wall() if observed_at is None else observed_at
             with self._code_lock(code):
                 return self._handle_locked(code, act, owners=owners, name=name, source=source, observed=observed)
-        except (owj.StaleWriter, owj.JournalUnreadable) as exc:
+        except (owj.StaleWriter, owj.JournalDataError) as exc:
             self._on_fence_error(exc)
             return {"status": "unavailable"}
         finally:
@@ -391,7 +393,7 @@ class OfficialWriter:
             return 0
         try:
             return self._resume_all_entered()
-        except (owj.StaleWriter, owj.JournalUnreadable) as exc:
+        except (owj.StaleWriter, owj.JournalDataError) as exc:
             self._on_fence_error(exc)
             return 0
         finally:
@@ -468,7 +470,7 @@ class OfficialWriter:
                 record["attempts"] = int(record.get("attempts", 0)) + 1
                 record["last_error"] = str(error)[:200]
                 record["updated_at"] = now
-        except (owj.StaleWriter, owj.JournalUnreadable) as exc:
+        except (owj.StaleWriter, owj.JournalDataError) as exc:
             self._on_fence_error(exc)
         except Exception:  # noqa: BLE001 — 记不下错误不影响续做
             pass
@@ -509,7 +511,7 @@ class OfficialWriter:
             self._supersede([task["id"]], reason=str(exc))
             logger.info("官净流写入 %s 的事件 %s 已被取代(%s)", code, task["id"], exc)
             return True
-        except (owj.StaleWriter, owj.JournalUnreadable) as exc:
+        except (owj.StaleWriter, owj.JournalDataError) as exc:
             self._on_fence_error(exc)
             return False
         except Exception as exc:  # noqa: BLE001 — 单只失败留待续做,不连累别的基金
@@ -949,7 +951,7 @@ class OfficialWriter:
                 return
             try:
                 self._tick_entered(codes)
-            except (owj.StaleWriter, owj.JournalUnreadable) as exc:
+            except (owj.StaleWriter, owj.JournalDataError) as exc:
                 self._on_fence_error(exc)
             except Exception as exc:  # noqa: BLE001
                 self._count("tick_errors")
@@ -976,7 +978,7 @@ class OfficialWriter:
                 self._evidence_swept = True
                 if paired:
                     self._count("evidence_swept", paired)
-            except (owj.StaleWriter, owj.JournalUnreadable):
+            except (owj.StaleWriter, owj.JournalDataError):
                 raise
             except Exception as exc:  # noqa: BLE001 — 补配失败下一拍再试,不影响其它定时工作
                 logger.warning("官净流写权启动补配证据失败,稍后重试: %s", exc)

@@ -155,15 +155,17 @@ def test_readyz_official_check_error_never_500(monkeypatch, tmp_path):
     assert r.json()["checks"]["official_stream"]["reason"] == "check error: RuntimeError"
 
 
-def test_write_mode_runtime_halt_is_reported(monkeypatch):
-    """线程还在跑,但写权在运行中停写(代次被取代 / 待办读不出):不能报 active。"""
+@pytest.mark.parametrize("cause", ["stale_writer", "journal_write_invalid", "journal_unreadable"])
+def test_write_mode_runtime_halt_is_reported(monkeypatch, cause):
+    """线程还在跑但已停写，只返回原因码。"""
     monkeypatch.setenv(official_mode.MODE_ENV, "1")
     monkeypatch.setattr(official_stream, "STREAM", SimpleNamespace(
         is_running=lambda: True,
-        write_state=lambda: {"available": False, "unavailable": "stale_writer"}))
+        write_state=lambda: {"available": False, "unavailable": f"{cause}: 仅供日志查看的内容"}))
     official_status.record_startup(True)
     check = official_status.readiness_check()
-    assert (check["status"], check["takeover"], check["cause"]) == ("warning", "halted", "stale_writer")
+    assert (check["status"], check["takeover"], check["cause"]) == ("warning", "halted", cause)
+    assert "仅供日志查看" not in str(check)
 
 
 def test_stream_write_state_and_failure_reason_are_lock_free(monkeypatch, tmp_path):

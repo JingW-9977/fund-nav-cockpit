@@ -15,7 +15,7 @@
   未完成事件一律作废(被取代),不会在恢复时把旧值写回。
 - **最后可信官净**:`codes[代码].trusted` 记最近一次已核实写入的官方事实,缓存里的官净即使缺失也有日期守卫依据。
 - **读不出来不覆盖**:文件存在但读不出、版本不认识或内部结构不合法时抛 `JournalUnreadable`,原件保留,调用方停写
-  并报警。空启动(文件不存在)从空表开始,不会清掉任何已有记录。
+  并报警。拟写入的数据无法编码或校验失败时另报 `JournalWriteInvalid`。空启动(文件不存在)从空表开始。
 - **结算重试**:逐账户、逐订单记下一次重试的墙钟时刻和次数,恢复时按墙钟重建,不沿用上一进程的单调时钟。
 - **结算刷新**:没有可续做事件的资金变更按基金合并账户，通知发出后才撤销，重启只补通知。
 - **停机缺口**:停机期间没看到的只记缺口,不补造。
@@ -56,7 +56,15 @@ SETTLE_LADDER_SECONDS = (60.0, 120.0, 300.0, 900.0, 1800.0)
 SETTLE_HOURLY_SECONDS = 3600.0
 
 
-class JournalUnreadable(RuntimeError):
+class JournalDataError(RuntimeError):
+    """待办数据异常，保留原文件并停止写入。"""
+
+
+class JournalWriteInvalid(JournalDataError):
+    """本次拟写入的数据不符合待办格式。"""
+
+
+class JournalUnreadable(JournalDataError):
     """待办文件存在但读不出来或结构不合法:保留原件,停止相关写入并报警。"""
 
 
@@ -131,10 +139,20 @@ def _ymd(value) -> str:
     return parsed.strftime("%Y-%m-%d") if parsed is not None else ""
 
 
+def _strict_json(value, *, sort_keys):
+    """指纹与落盘共用严格编码。诊断只报类型，不拼入原始数据或异常正文。"""
+    try:
+        text = json.dumps(value, ensure_ascii=False, sort_keys=sort_keys, separators=(",", ":"), allow_nan=False)
+        return text, hashlib.sha256(text.encode("utf-8")).digest()
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        hint = {TypeError: "请检查未转换的 Decimal 等类型", ValueError: "请检查 NaN、Infinity 等非法值"}
+        reason = hint.get(type(exc), "请检查数据格式和嵌套深度")
+        raise JournalWriteInvalid(f"待写数据无法编码为严格 JSON（{type(exc).__name__}），{reason}") from exc
+
+
 def _fingerprint(value):
     """按完整 JSON 内容比较，保留字段类型、取数时刻等。不能用排除了时间戳的业务摘要代替。"""
-    text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(text.encode("utf-8")).digest()
+    return _strict_json(value, sort_keys=True)[1]
 
 
 def _metadata(data):
@@ -271,15 +289,23 @@ def _validate_item(key, item) -> None:
 
 
 def validate(data) -> dict:
-    _check_records(data)
+    _read_checks(data)
     return data
 
 
-def _check_records(data, previous=None) -> dict:
+def _read_checks(data) -> dict:
+    """对已落盘的内容做全量校验，无法重新编码的旧数据按文件不可读处理。"""
+    try:
+        return _check_records(data, {})
+    except JournalWriteInvalid as exc:
+        raise JournalUnreadable("待办文件含不符合严格 JSON 的字段") from exc
+
+
+def _check_records(data, previous) -> dict:
     """仅在同一轮已校验的文件基础上复用未变记录。跨记录约束和元数据每次写入都核。"""
     checked = {}
     try:
-        _validate(data, previous or {}, checked)
+        _validate(data, previous, checked)
         checked[None] = _metadata(data)
         return checked
     except (ValueError, TypeError, OverflowError, OSError, AttributeError, ArithmeticError, RecursionError) as exc:
@@ -403,10 +429,10 @@ class Journal:
 
     @staticmethod
     def _save_compact(path, data):
-        text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        text, fingerprint = _strict_json(data, sort_keys=False)
         with config.atomic_text_writer(path, mode=0o600) as handle:
             handle.write(text)
-        return hashlib.sha256(text.encode("utf-8")).digest()
+        return fingerprint
 
     def path(self) -> Path:
         return Path(self._path_fn())
@@ -430,7 +456,7 @@ class Journal:
         fingerprint = hashlib.sha256(body).digest()
         if fingerprint != self._verified:
             # 冷启动、其它进程接管、外部替换或原地篡改（即使版本号不变）必须全量复核。
-            checks = _check_records(raw)
+            checks = _read_checks(raw)
             self._verified, self._checks = fingerprint, checks
         return raw
 
@@ -439,7 +465,11 @@ class Journal:
             return self._read_locked()
 
     def _write_locked(self, data: dict) -> None:
-        checks = _check_records(data, self._checks)
+        try:
+            checks = _check_records(data, self._checks)
+        except JournalUnreadable as exc:
+            # 盘上版本已核过；这里失败的是本次改动，不应引导运维去修复原文件。
+            raise JournalWriteInvalid("待写数据未通过待办结构校验") from exc
         if checks == self._checks:
             return
         data["version"] += 1

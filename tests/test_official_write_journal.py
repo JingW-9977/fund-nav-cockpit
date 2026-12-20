@@ -1,6 +1,7 @@
 """官净流写权模式的持久待办(`core/engine/official_write_journal.py`)。全部离线,数据根指到 tmp。"""
 import json
 from datetime import datetime
+from decimal import Decimal
 
 import pytest
 
@@ -237,7 +238,7 @@ def test_receipt_reuses_only_unchanged_records(journal, monkeypatch):
     snapshot["tasks"]["000001|1"]["act"]["nav"] = "9.9"
     assert journal.read()["tasks"]["000001|1"]["act"]["nav"] == "1.1"
     assert calls == ["000001|4"]
-    with pytest.raises(owj.JournalUnreadable):
+    with pytest.raises(owj.JournalWriteInvalid, match="待办结构校验"):
         with journal.fenced(gen) as data:
             data["tasks"]["000001|1"]["act"]["nav"] = "2.1"
     assert journal.read()["tasks"]["000001|1"]["act"]["nav"] == "1.1"
@@ -280,3 +281,37 @@ def test_failed_write_never_poisons_validation_or_hides_takeover(journal, monkey
     with pytest.raises(owj.StaleWriter):
         with journal.fenced(gen):
             pytest.fail("旧代不得跨进程接管后写入")
+
+
+@pytest.mark.parametrize(("value", "kind"), [
+    (Decimal("1.2345"), "TypeError"), (float("nan"), "ValueError"), (float("inf"), "ValueError"),
+])
+@pytest.mark.parametrize("location", ["task", "metadata", "save"])
+def test_invalid_json_rejects_only_the_proposed_write(journal, value, kind, location):
+    gen = journal.claim(pid=1, now=_wall("2026-10-12 09:00"))
+    _add(journal, gen, _task())
+    path = journal.path()
+    original = path.read_bytes()
+    with pytest.raises(owj.JournalWriteInvalid) as error:
+        if location == "save":
+            journal._save_compact(path, {"probe": value})
+        else:
+            with journal.fenced(gen) as data:
+                target = data["tasks"]["000001|1"] if location == "task" else data
+                target["probe"] = value
+    assert "严格 JSON" in str(error.value) and kind in str(error.value)
+    assert "损坏" not in str(error.value) and "1.2345" not in str(error.value)
+    assert path.read_bytes() == original
+    assert journal.read() == json.loads(original)
+    journal.note_gap(gen, {"kind": "valid"})
+    assert journal.read()["gaps"] == [{"kind": "valid"}]
+
+
+def test_nonfinite_value_already_on_disk_is_unreadable(journal):
+    journal.claim(pid=1, now=_wall("2026-10-12 09:00"))
+    path = journal.path()
+    damaged = json.dumps({**journal.read(), "invalid": float("nan")}).encode()
+    path.write_bytes(damaged)
+    with pytest.raises(owj.JournalUnreadable):
+        journal.claim(pid=2, now=_wall("2026-10-12 10:00"))
+    assert path.read_bytes() == damaged
