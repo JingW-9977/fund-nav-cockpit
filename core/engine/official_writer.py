@@ -170,6 +170,7 @@ class OfficialWriter:
         self._last_prune = None
         self._sweep_day = None
         self._funds_identities: dict[str, object] | None = None
+        self._evidence_swept = False
         self._counters: dict[str, int] = {}
 
     # ── 生命周期 ────────────────────────────────────────────────────
@@ -623,15 +624,32 @@ class OfficialWriter:
         return bool(paired)
 
     def _pair_evidence_for(self, code) -> None:
-        """证据账本:用误差表里已提交的官方值配对等待中的预测(严格入口,失败抛出留待续做)。"""
-        from core.valuation import evidence_ledger
-        pair = self._pair_evidence or getattr(evidence_ledger, "pair_official_outcomes", None)
-        if pair is None:
-            return
+        """证据账本:用误差表里已提交的这只基金全部官方值配对等待中的预测(严格入口,失败抛出留待续做)。"""
         entry = config.load_cache_view((code,)).get(code)
-        rates = evidence_ledger.official_rates_from_cache({code: entry}) if isinstance(entry, dict) else {}
-        if rates:
-            pair(rates)
+        self._pair_evidence_rates({code: entry} if isinstance(entry, dict) else {})
+
+    def _pair_evidence_rates(self, entries) -> int:
+        """账本路径与周期同口径(缓存文件旁的 `valuation_replay_ledger.json`)。调用方持待办锁(围栏),账本锁在其后。"""
+        from core.valuation import evidence_ledger
+        rates = evidence_ledger.official_rates_from_cache(entries)
+        if not rates:
+            return 0
+        if self._pair_evidence is not None:
+            return int((self._pair_evidence(rates) or {}).get("paired", 0))
+        cache_path = getattr(config, "CACHE_FILE", None)
+        path = (cache_path.with_name("valuation_replay_ledger.json") if hasattr(cache_path, "with_name")
+                else evidence_ledger.DEFAULT_PATH)
+        return int(evidence_ledger.pair_official_outcomes(rates, path=path).get("paired", 0))
+
+    def sweep_evidence(self, codes) -> int:
+        """写权启动后一次:把切换前未配上的证据预测(全部基金、已提交的官方值)补配。失败下一拍再试。"""
+        codes = sorted({c for c in codes if isinstance(c, str)})
+        if not codes:
+            return 0
+        view = config.load_cache_view(tuple(codes))
+        entries = {code: view[code] for code in codes if isinstance(view.get(code), dict)}
+        with self._fenced():
+            return self._pair_evidence_rates(entries)
 
     def _row_name(self, code) -> str | None:
         for store in self._stores():
@@ -826,7 +844,7 @@ class OfficialWriter:
             if not self._enter():
                 return
             try:
-                self._tick_entered()
+                self._tick_entered(codes)
             except (owj.StaleWriter, owj.JournalUnreadable) as exc:
                 self._on_fence_error(exc)
             except Exception as exc:  # noqa: BLE001
@@ -837,7 +855,7 @@ class OfficialWriter:
         finally:
             self._tick_lock.release()
 
-    def _tick_entered(self) -> None:
+    def _tick_entered(self, codes=()) -> None:
         now = self._wall()
         if self._last_tick is not None and now - self._last_tick < TICK_MIN_INTERVAL_SECONDS:
             return
@@ -848,6 +866,16 @@ class OfficialWriter:
         if self._last_resume is None or now - self._last_resume >= TASK_RESUME_SECONDS:
             self._last_resume = now
             self._resume_all_entered()
+        if not self._evidence_swept and codes:
+            try:
+                paired = self.sweep_evidence(codes)
+                self._evidence_swept = True
+                if paired:
+                    self._count("evidence_swept", paired)
+            except (owj.StaleWriter, owj.JournalUnreadable):
+                raise
+            except Exception as exc:  # noqa: BLE001 — 补配失败下一拍再试,不影响其它定时工作
+                logger.warning("官净流写权启动补配证据失败,稍后重试: %s", exc)
         today = self._today()
         if self._sweep_day != today:
             # 启动后第一拍与每个北京零点:到期项(交易日次日零点起可结算,含周末)全账户扫一遍。

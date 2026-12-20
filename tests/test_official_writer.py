@@ -571,6 +571,50 @@ class TestSettlement:
         assert not row.get("history") and not row.get("pending_sells")
 
 
+class TestEvidencePairing:
+    """重审 P1-4:证据账本的正式配对归官净流,用已提交的全部官方值;启动时补配切换前未配上的。"""
+
+    def test_pair_step_pairs_evidence_with_committed_rates(self, data_root, ledger_calls):
+        _seed(prev=_act(**PREV), pending={"20261012": {"rate": 0.8, "nav_date": "20261012", "source": "拟合"}})
+        calls = []
+        clock, published = Clock(), []
+        writer = _writer(clock, published, pair_evidence=lambda rates: calls.append(rates) or {"paired": 1})
+        writer.handle(CODE, _act())
+        assert calls and CODE in calls[-1]
+        assert any("2026-10-12" in str(day) or "20261012" in str(day) for day in calls[-1][CODE])
+
+    def test_evidence_failure_keeps_pair_step_open(self, data_root, ledger_calls):
+        _seed(prev=_act(**PREV), pending={"20261012": {"rate": 0.8, "nav_date": "20261012", "source": "拟合"}})
+        state = {"fail": True}
+
+        def pair(rates):
+            if state["fail"]:
+                raise OSError("账本暂不可写")
+            return {"paired": 1}
+
+        clock, published = Clock(), []
+        writer = _writer(clock, published, pair_evidence=pair)
+        assert writer.handle(CODE, _act())["status"] == "pending"
+        (task,) = owj.open_tasks(_journal())
+        assert task["steps"]["pair"] is None
+        state["fail"] = False
+        assert writer.resume_all() == 1 and owj.open_tasks(_journal()) == []
+        assert len(_disk_entry()["error_history"]) == 1, "重做配对步骤不重复计误差"
+
+    def test_startup_sweep_pairs_pre_switch_rows_once(self, data_root, ledger_calls):
+        entry = {"strategy": {"algo_id": "INDEX", "anchor": "sh000300"}, "actual": _act(), "actual_ts": time.time(),
+                 "error_history": [{"date": "2026-10-12", "est_raw": 0.8, "official": 0.5, "diff": 0.3,
+                                    "source": "拟合"}]}
+        _save_cache({CODE: entry})
+        calls = []
+        clock, published = Clock(), []
+        writer = _writer(clock, published, pair_evidence=lambda rates: calls.append(rates) or {"paired": 2})
+        writer.tick([CODE])
+        clock.now += 31
+        writer.tick([CODE])
+        assert len(calls) == 1 and CODE in calls[0]
+
+
 class TestMaintenance:
     def test_tick_prunes_old_finished_events(self, data_root, ledger_calls):
         _seed(prev=_act(**PREV))
