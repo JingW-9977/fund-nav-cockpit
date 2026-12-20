@@ -153,3 +153,30 @@ def test_readyz_official_check_error_never_500(monkeypatch, tmp_path):
         r = client.get("/readyz")
     assert r.status_code == 200 and r.json()["status"] == "degraded"
     assert r.json()["checks"]["official_stream"]["reason"] == "check error: RuntimeError"
+
+
+def test_write_mode_runtime_halt_is_reported(monkeypatch):
+    """线程还在跑,但写权在运行中停写(代次被取代 / 待办读不出):不能报 active。"""
+    monkeypatch.setenv(official_mode.MODE_ENV, "1")
+    monkeypatch.setattr(official_stream, "STREAM", SimpleNamespace(
+        is_running=lambda: True,
+        write_state=lambda: {"available": False, "unavailable": "stale_writer"}))
+    official_status.record_startup(True)
+    check = official_status.readiness_check()
+    assert (check["status"], check["takeover"], check["cause"]) == ("warning", "halted", "stale_writer")
+
+
+def test_stream_write_state_and_failure_reason_are_lock_free(monkeypatch, tmp_path):
+    """真实官净流:写权启动失败后 stats 带原因码;write_state 不取锁。"""
+    from core import config
+    from core.engine import official_write_journal as owj
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setenv(official_mode.MODE_ENV, "1")
+    monkeypatch.delenv(official_mode.BUILD_ROLE_ENV, raising=False)
+    (tmp_path / owj.FILE_NAME).write_text("{broken", encoding="utf-8")
+    stream = official_stream.OfficialStream()
+    assert stream.start() is False
+    assert stream.write_state() == {"available": False, "unavailable": stream._writer_failure}
+    assert stream.stats()["unavailable"].startswith("journal_unreadable")
+    with stream._lock:                          # 持着官净流的锁也能读,说明不取锁
+        assert stream.write_state()["available"] is False

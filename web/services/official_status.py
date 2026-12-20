@@ -108,5 +108,21 @@ def readiness_check() -> dict:
         check.update(status="warning", takeover="stopped",
                      reason=f"official stream thread is not running; {WRITE_DUTIES} are NOT being updated")
     else:
-        check.update(status="ok", takeover="active")
+        state = _write_state()
+        if state is not None and not state.get("available"):
+            # 运行中停写(写者代次被取代、待办读不出等):线程还在,但正式写入已停。
+            check.update(status="warning", takeover="halted",
+                         cause=_reason_code({"unavailable": state.get("unavailable")}) or "halted",
+                         reason=f"write takeover halted at runtime; {WRITE_DUTIES} are NOT being updated")
+        else:
+            check.update(status="ok", takeover="active")
     return check
+
+
+def _write_state():
+    """官净流写权的无锁读数(`OfficialStream.write_state`);读不到按未知处理,不让 /readyz 失败。"""
+    stream = getattr(official_stream, "STREAM", None)
+    try:
+        return stream.write_state() if stream is not None and hasattr(stream, "write_state") else None
+    except Exception:  # noqa: BLE001
+        return None

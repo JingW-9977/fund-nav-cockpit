@@ -678,6 +678,7 @@ class OfficialStream:
         # 写权模式(W1 / W3):写入流水线 `official_writer.OfficialWriter`;影子模式下为 None。
         self._writer_factory = writer_factory
         self._writer = None
+        self._writer_failure: str | None = None     # 最近一次写权启动失败的原因(供运维核对)
         # 写权模式:基金代码 → (官方事实摘要, 首次观测墙钟)。登记失败或步骤失败重抓时沿用首次观测时刻归日。
         self._write_first_seen: dict[str, tuple] = {}
         self._wall = wall
@@ -866,8 +867,10 @@ class OfficialStream:
                         return False
                 writer = self._make_writer()
                 if not writer.start():
-                    logger.error("官净流写权未启动:%s", writer.stats().get("unavailable"))
+                    self._writer_failure = writer.stats().get("unavailable") or "start_failed"
+                    logger.error("官净流写权未启动:%s", self._writer_failure)
                     return False
+                self._writer_failure = None
                 self._writer = writer
                 if not self._start_locked():
                     writer.stop()
@@ -876,6 +879,17 @@ class OfficialStream:
                 return True
             self._writer = None
             return self._start_locked()
+
+    def write_state(self) -> dict:
+        """写权状态的无锁读数(只读属性,不取任何锁、不做 IO;供 /readyz 探活)。
+
+        `available`:写权已登记且没有因代次被取代、待办读不出等原因停写。`unavailable`:原因码(启动失败或运行中停写)。"""
+        writer = self._writer
+        if writer is None:
+            return {"available": False, "unavailable": self._writer_failure}
+        reason = getattr(writer, "_unavailable", None)
+        available = bool(getattr(writer, "_gen", None) is not None and reason is None)
+        return {"available": available, "unavailable": reason}
 
     def _make_writer(self):
         if self._writer_factory is not None:
@@ -3410,6 +3424,8 @@ class OfficialStream:
         writer = self._writer
         if writer is not None:
             out["writer"] = {k: v for k, v in writer.stats().items() if v}
+        elif self._writer_failure:
+            out["unavailable"] = self._writer_failure
         return out
 
 
