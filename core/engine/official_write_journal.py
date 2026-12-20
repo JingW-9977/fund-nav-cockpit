@@ -29,10 +29,12 @@ import math
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from pathlib import Path
 
-from core import config
-from core.timeutil import BJT
+from core import config, mutual_identity
+from core.timeutil import BJT, parse_ymd
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +79,74 @@ def _canon(value) -> str:
 def facts_sig(value) -> str:
     """规范化事实的稳定摘要;None 也有固定摘要。"""
     return hashlib.sha1(_canon(value).encode("utf-8")).hexdigest()[:16]
+
+
+VOLATILE_KEYS = frozenset({mutual_identity.MUTUAL_ASOF_KEY})
+_DATE_KEYS = frozenset({"date", "base_date"})
+
+
+def _number(value):
+    if isinstance(value, bool) or value is None:
+        return value
+    try:
+        number = Decimal(str(value).strip())
+    except Exception:  # noqa: BLE001
+        return value
+    if not number.is_finite():
+        return str(value)
+    return format(number.normalize(), "f") if number != 0 else "0"
+
+
+def _canon_value(value, key=None):
+    if isinstance(value, Mapping):
+        return {str(k): _canon_value(v, str(k)) for k, v in value.items() if str(k) not in VOLATILE_KEYS}
+    if isinstance(value, (list, tuple)):
+        return [_canon_value(v) for v in value]
+    if key in _DATE_KEYS and isinstance(value, str):
+        return _ymd(value) or value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return value
+        try:
+            Decimal(stripped)
+        except Exception:  # noqa: BLE001
+            return value
+        return _number(stripped)
+    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        return _number(value)
+    return value
+
+
+def canon(act) -> dict | None:
+    """官方事实的比较口径:整份官净(含累计净值、分红判据、前日涨幅、历史窗口、互认逐日证据等全部业务字段),
+    只去掉每次取数都会变的时刻;日期规范成 YYYY-MM-DD,数值按值比较,同一份官净换个写法不算变化。"""
+    if not isinstance(act, Mapping):
+        return None
+    return _canon_value(act)
+
+
+def _ymd(value) -> str:
+    parsed = parse_ymd(value)
+    return parsed.strftime("%Y-%m-%d") if parsed is not None else ""
+
+
+@lru_cache(maxsize=1024)
+def _checked_digest(raw: str) -> str:
+    # 同一事实在前态、目标值、可信水位中重复出现。只按完整序列化内容复用，绝不按事件号复用。
+    return facts_sig(canon(json.loads(raw)))
+
+
+def _valid_fact(act, day=None):
+    if not isinstance(act, dict) or not _ymd(act.get("date")):
+        return False
+    if day is not None and _ymd(act["date"]) != day:
+        return False
+    try:
+        nav = Decimal(str(act.get("nav")))
+        return nav.is_finite() and nav > 0
+    except InvalidOperation:
+        return False
 
 
 def task_id(code: str, seq: int) -> str:
@@ -138,11 +208,19 @@ def _validate_task(tid, task) -> None:
         _fail(f"事件 {tid!r} 的净值日不合法")
     if not isinstance(task.get("act"), dict) or not (task.get("prior") is None or isinstance(task.get("prior"), dict)):
         _fail(f"事件 {tid!r} 的官方事实不合法")
-    for key in ("act_sig", "prior_sig"):
-        if not _str(task.get(key)):
-            _fail(f"事件 {tid!r} 缺少 {key}")
+    if not _valid_fact(task["act"], task["nav_date"]) or "prior" not in task:
+        _fail(f"事件 {tid!r} 的净值或日期不符")
+    for field in ("act", "prior"):
+        if task.get(field + "_sig") != _checked_digest(_canon(task[field])):
+            _fail(f"事件 {tid!r} 的 {field} 与登记摘要不符")
     if not _num(task.get("eligible_at")) or not _day(task.get("eligible_day")):
         _fail(f"事件 {tid!r} 的首次可入账时刻不合法")
+    if beijing_day(task["eligible_at"]) != task["eligible_day"]:
+        _fail(f"事件 {tid!r} 的入账日与首次时刻不符")
+    for field in ("funds_changed", "settling"):
+        names = task.get(field, [])
+        if not isinstance(names, list) or not all(_str(a) for a in names):
+            _fail(f"事件 {tid!r} 的结算账户不合法")
     accounts = task.get("accounts")
     if not isinstance(accounts, list) or not all(_str(a) for a in accounts):
         _fail(f"事件 {tid!r} 的账户列表不合法")
@@ -151,6 +229,14 @@ def _validate_task(tid, task) -> None:
         _fail(f"事件 {tid!r} 的步骤不全")
     if not all(v is None or v in STEP_FINISHED for v in steps.values()):
         _fail(f"事件 {tid!r} 的步骤状态不认识")
+    # 仅允许 done 前缀，其余整段待做或整段作废。不能跳过入账直接结算。
+    tail = [steps[key] for key in STEPS]
+    while tail and tail[0] == STEP_DONE:
+        tail.pop(0)
+    if len(set(tail)) > 1 or (STEP_SKIPPED in tail and not (task.get("extra") or {}).get("superseded_reason")):
+        _fail(f"事件 {tid!r} 的回执顺序错误")
+    if task.get("repair") and steps["actual"] != STEP_DONE:
+        _fail(f"事件 {tid!r} 的补核缺少官净回执")
     if not _int(task.get("created_gen"), minimum=1) or not _num(task.get("updated_at")):
         _fail(f"事件 {tid!r} 的写者 / 时刻不合法")
     if not _int(task.get("attempts")) or not _str(task.get("last_error"), optional=True):
@@ -181,12 +267,21 @@ def _validate_item(key, item) -> None:
 
 
 def validate(data) -> dict:
+    try:
+        return _validate(data)
+    except (ValueError, TypeError, OverflowError, OSError, AttributeError, ArithmeticError) as exc:
+        raise JournalUnreadable("待办文件内部字段损坏") from exc
+
+
+def _validate(data) -> dict:
     """完整校验待办结构;不合法抛 `JournalUnreadable`(调用方保留原件、停写并报警)。"""
     if not isinstance(data, dict) or data.get("schema") != SCHEMA:
         raise JournalUnreadable("待办文件版本不认识")
     if not _int(data.get("version")):
         _fail("版本号")
     writer = data.get("writer")
+    if "writer" not in data or (writer is None and data != _empty()):
+        _fail("写者登记丢失")
     if writer is not None:
         if not isinstance(writer, dict) or not _int(writer.get("gen"), minimum=1) or not _int(writer.get("pid")):
             _fail("写者登记")
@@ -197,16 +292,25 @@ def validate(data) -> dict:
             _fail(f"缺少 {key}")
     for tid, task in data["tasks"].items():
         _validate_task(tid, task)
+        if not writer or task["created_gen"] > writer["gen"]:
+            _fail(f"事件 {tid!r} 的写者代次超前")
     for code, entry in data["codes"].items():
         if not isinstance(entry, dict) or not _int(entry.get("seq")):
             _fail(f"基金 {code!r} 的序号")
         head = entry.get("head")
+        if (entry["seq"] > 0) != (head is not None) or (head is not None and not _str(head)):
+            _fail(f"基金 {code!r} 的最新事件缺失或不合法")
         if head is not None and (head not in data["tasks"] or data["tasks"][head]["code"] != code):
             _fail(f"基金 {code!r} 的最新事件不存在")
         if head is not None and data["tasks"][head]["seq"] != entry["seq"]:
             _fail(f"基金 {code!r} 的最新事件序号不符")
-        if not (entry.get("trusted") is None or isinstance(entry.get("trusted"), dict)):
-            _fail(f"基金 {code!r} 的可信官净")
+        trusted = entry.get("trusted")
+        if "trusted" not in entry or (trusted is None) != (entry.get("trusted_at") is None):
+            _fail(f"基金 {code!r} 的可信水位不完整")
+        if trusted is not None:
+            if not _valid_fact(trusted) or ("trusted_sig" in entry and
+                    entry["trusted_sig"] != _checked_digest(_canon(trusted))):
+                _fail(f"基金 {code!r} 的可信官净不符")
         if not _num(entry.get("trusted_at"), optional=True):
             _fail(f"基金 {code!r} 的可信官净时刻")
     for tid, task in data["tasks"].items():
@@ -273,6 +377,8 @@ class Journal:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise JournalUnreadable(f"待办文件读不出来: {exc}") from exc
+        if isinstance(raw, dict) and raw.get("writer") is None:
+            _fail("已有文件缺少写者代次")
         return validate(raw)
 
     def read(self) -> dict:

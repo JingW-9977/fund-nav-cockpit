@@ -679,8 +679,6 @@ class OfficialStream:
         self._writer_factory = writer_factory
         self._writer = None
         self._writer_failure: str | None = None     # 最近一次写权启动失败的原因(供运维核对)
-        # 写权模式:基金代码 → (官方事实摘要, 首次观测墙钟)。登记失败或步骤失败重抓时沿用首次观测时刻归日。
-        self._write_first_seen: dict[str, tuple] = {}
         self._wall = wall
         self._mono = mono
         self._today_fn = today
@@ -706,6 +704,7 @@ class OfficialStream:
     def _reset_state(self) -> None:
         self._engine_obj: _ShadowEngine | None = None
         self._codes: dict[str, _CodeState] = {}
+        self._write_first_seen: dict[str, tuple] = {}  # 仅本代重试共享首次观测时刻
         self._decisions: list[dict] = []
         self._mismatches: list[dict] = []
         self._late: list[float] = []
@@ -895,37 +894,48 @@ class OfficialStream:
         if self._writer_factory is not None:
             return self._writer_factory(self)
         from core.engine.official_writer import OfficialWriter
-        return OfficialWriter(before_request=lambda: self._wait_token(self._generation))
+        def before_request():
+            with self._lock:
+                gen = self._generation
+                if self._writer is not writer or not self._live(gen):
+                    return False
+            return self._wait_token(gen)
 
-    def _write_one(self, code: str, act: dict, observed_wall: float) -> None:
+        writer = OfficialWriter(before_request=before_request)
+        return writer
+
+    def _write_one(self, gen, writer, code: str, act: dict, observed_wall: float) -> None:
         """写权:把一份可用官净交给写入流水线。首次观测时刻按「同一份官方事实」记住,登记失败或步骤失败后的重抓
         沿用它归日(等锁、重试都不推迟)。登记失败、写权不可用或步骤未完成都在 `WRITE_RETRY_SECONDS` 后短间隔重抓,
         不按「抓取成功」等到下一个长 TTL。"""
         from core.engine.official_write_journal import facts_sig
         from core.engine.official_writer import canon
         sig = facts_sig(canon(act))
-        first = self._write_first_seen.get(code)
-        observed = first[1] if first is not None and first[0] == sig else observed_wall
-        self._write_first_seen[code] = (sig, observed)
-        writer = self._writer
-        if writer is None:
-            return
-        result = writer.handle(code, act, owners=self._owners_of(code), observed_at=observed)
-        status = result.get("status")
-        if status in ("written", "unchanged", "repaired", "rejected", "invalid"):
-            self._write_first_seen.pop(code, None)
-            return
-        if status == "unavailable":
-            logger.error("官净流写权不可用,%s 的官净未登记,%.0f 秒后重抓", code, WRITE_RETRY_SECONDS)
         with self._lock:
+            if not self._live(gen) or writer is not self._writer:
+                return
+            first = self._write_first_seen.get(code)
+            observed = first[1] if first is not None and first[0] == sig else observed_wall
+            self._write_first_seen[code] = (sig, observed)
+            owners = sorted(owner for owner, codes in self._owner_codes.items() if code in codes)
+        # 只调用抓取这一代的实例。换代后旧实例的围栏仍然有效。
+        try:
+            status = writer.handle(code, act, owners=owners, observed_at=observed).get("status")
+        except Exception:  # noqa: BLE001 — 登记前 / 原子保存异常也要短重试，不能让线程池悄悄吞掉
+            status = "register_error"
+            logger.exception("官净流登记失败 %s，%.0f 秒后重抓", code, WRITE_RETRY_SECONDS)
+        with self._lock:
+            if not self._live(gen) or writer is not self._writer:
+                return
+            if status in ("written", "unchanged", "repaired", "rejected", "invalid"):
+                self._write_first_seen.pop(code, None)
+                return
+            if status == "unavailable":
+                logger.error("官净流写权不可用,%s 的官净未登记,%.0f 秒后重抓", code, WRITE_RETRY_SECONDS)
             st = self._codes.get(code)
             if st is not None:
                 st.retry_m = self._mono() + WRITE_RETRY_SECONDS
                 self._count("write_retry")
-
-    def _owners_of(self, code: str) -> list:
-        with self._lock:
-            return sorted(owner for owner, codes in self._owner_codes.items() if code in codes)
 
     def _start_locked(self) -> bool:
         with self._lock:
@@ -1105,12 +1115,11 @@ class OfficialStream:
             elif job == "persist":
                 self._persist(gen)
             elif job == "write":
-                writer = self._writer
+                with self._lock:
+                    writer = self._writer if self._live(gen) else None
+                    codes = list(self._codes)
                 if writer is not None:
-                    with self._lock:
-                        codes = list(self._codes) if self._live(gen) else []
-                    if codes:
-                        writer.tick(codes)
+                    writer.tick(codes)  # 持仓暂时读不出时也要续做待办
         except Exception:  # noqa: BLE001 — 旁路失败不影响调度,下个周期再来
             logger.exception("官净流影子旁路任务 %s 异常", job)
         finally:
@@ -1340,10 +1349,11 @@ class OfficialStream:
             prev_rows = dict(st.row_snapshots)
             restored_in = {k: list(v) for k, v in st.settle_restored.items()}
             active_in = dict(st.settle_active)
-        if self._writer is not None:
+            writer = self._writer
+        if writer is not None:
             # 写权模式:上游回退与涨跌幅待补都不写(下一拍按短间隔重抓);其余交给写入流水线,锁外执行。
             if not (regress or deferred):
-                self._write_one(code, act, now_wall)
+                self._write_one(gen, writer, code, act, now_wall)
             return
         if regress or deferred:
             self._reconcile_only(gen, code, now_wall, remember_inputs=deferred, observed_act=act)

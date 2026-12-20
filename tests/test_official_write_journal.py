@@ -22,7 +22,8 @@ def journal(tmp_path, monkeypatch):
 def _task(code="000001", seq=1, gen=1, steps=None, eligible="2026-10-12 21:00"):
     return {
         "code": code, "seq": seq, "nav_date": "2026-10-12", "act": {"date": "2026-10-12", "nav": "1.1"},
-        "prior": None, "act_sig": "a", "prior_sig": "p", "eligible_at": _wall(eligible),
+        "prior": None, "act_sig": owj.facts_sig({"date": "2026-10-12", "nav": "1.1"}),
+        "prior_sig": owj.facts_sig(None), "eligible_at": _wall(eligible),
         "eligible_day": eligible[:10], "accounts": ["alice"], "shard": None,
         "steps": steps or {step: None for step in owj.STEPS}, "repair": False,
         "created_gen": gen, "updated_at": _wall(eligible), "attempts": 0, "last_error": None,
@@ -114,6 +115,15 @@ def test_unchanged_fence_block_does_not_rewrite(journal):
 
 
 @pytest.mark.parametrize("mutate", [
+    lambda d: d.pop("writer"),
+    lambda d: d.__setitem__("writer", None),
+    lambda d: d["tasks"]["000001|1"]["act"].update(nav="9.999"),
+    lambda d: d["tasks"]["000001|1"].update(prior={"date": "2026-10-09"}),
+    lambda d: d["tasks"]["000001|1"].update(created_gen=2),
+    lambda d: d["tasks"]["000001|1"].update(nav_date="2026-10-11"),
+    lambda d: d["tasks"]["000001|1"].update(eligible_day="2026-10-11"),
+    lambda d: d["tasks"]["000001|1"]["steps"].update(ledger="done"),
+    lambda d: d["codes"]["000001"].update(head=None),
     lambda d: d["tasks"]["000001|1"].pop("steps"),
     lambda d: d["tasks"]["000001|1"]["steps"].pop("ledger"),
     lambda d: d["tasks"]["000001|1"]["steps"].__setitem__("ledger", "half"),

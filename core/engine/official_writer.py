@@ -37,12 +37,13 @@ from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
 
 from core import config, fund_sanitizer, hk_mutual, mutual_identity, mutual_trades, nav_confirm_log
-from core.data import FETCHER
+from core.data import FETCHER, NAV_HISTORY_SESSION
 from core.engine import official_events, official_fetch
 from core.engine import official_write_journal as owj
 from core.engine.monitor import (
     SETTLE_OK, LiveMonitorEngine, _cache_actual, apply_official, settle_wait_reason,
 )
+from core.engine.official_write_journal import _number, _ymd, canon
 from core.timeutil import parse_ymd, today_bjt
 from core.valuation import evaluation, official_guard
 
@@ -53,9 +54,6 @@ TICK_MIN_INTERVAL_SECONDS = 30.0
 TASK_RESUME_SECONDS = 60.0
 PRUNE_INTERVAL_SECONDS = 6 * 3600.0
 STOP_DRAIN_SECONDS = 5.0
-# 每次取数都会变、不代表官方事实变化的键(互认份额的取数时刻)。
-VOLATILE_KEYS = frozenset({mutual_identity.MUTUAL_ASOF_KEY})
-_DATE_KEYS = frozenset({"date", "base_date"})
 
 
 class _Superseded(Exception):
@@ -67,52 +65,6 @@ class _Conflict(Exception):
 
 
 # ── 官方事实的规范化比较 ────────────────────────────────────────────
-def _number(value):
-    if isinstance(value, bool) or value is None:
-        return value
-    try:
-        number = Decimal(str(value).strip())
-    except Exception:  # noqa: BLE001
-        return value
-    if not number.is_finite():
-        return str(value)
-    return format(number.normalize(), "f") if number != 0 else "0"
-
-
-def _canon_value(value, key=None):
-    if isinstance(value, Mapping):
-        return {str(k): _canon_value(v, str(k)) for k, v in value.items() if str(k) not in VOLATILE_KEYS}
-    if isinstance(value, (list, tuple)):
-        return [_canon_value(v) for v in value]
-    if key in _DATE_KEYS and isinstance(value, str):
-        return _ymd(value) or value
-    if isinstance(value, str):
-        stripped = value.strip()
-        if not stripped:
-            return value
-        try:
-            Decimal(stripped)
-        except Exception:  # noqa: BLE001
-            return value
-        return _number(stripped)
-    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
-        return _number(value)
-    return value
-
-
-def canon(act) -> dict | None:
-    """官方事实的比较口径:整份官净(含累计净值、分红判据、前日涨幅、历史窗口、互认逐日证据等全部业务字段),
-    只去掉每次取数都会变的时刻;日期规范成 YYYY-MM-DD,数值按值比较,同一份官净换个写法不算变化。"""
-    if not isinstance(act, Mapping):
-        return None
-    return _canon_value(act)
-
-
-def _ymd(value) -> str:
-    parsed = parse_ymd(value)
-    return parsed.strftime("%Y-%m-%d") if parsed is not None else ""
-
-
 def _plain(value):
     if isinstance(value, Decimal):
         return format(value, "f")
@@ -152,7 +104,7 @@ class OfficialWriter:
         self._engine = engine or LiveMonitorEngine()
         self._wall = wall
         self._today_fn = today
-        self._fetch_settle_nav = fetch_settle_nav or FETCHER.get_settle_nav
+        self._fetch_settle_nav = fetch_settle_nav or self._request_settle_nav
         self._before_request = before_request
         self._publish = publish
         self._stores_fn = stores
@@ -304,6 +256,11 @@ class OfficialWriter:
         if data is None:
             return {"status": "unavailable"}
         head = owj.head_task(data, code)
+        trusted = (data["codes"].get(code) or {}).get("trusted")
+        # 不论缓存有无、与本次是否相同，可信水位都独立生效。
+        if trusted and _ymd(act["date"]) < _ymd(trusted["date"]):
+            self._count("guard_rejected")
+            return {"status": "rejected", "reason": "older_than_trusted"}
         if canon(act) == canon(disk_raw):
             # 与盘上相同(重复到达):同一变化的最新事件还没做完就续做;上游又回到盘上这份(最新事件是别的值、还没写成)
             # 就作废那个事件,不再续写。之后核一次入账与配对是否已跟上(首次接管等),并记下最后可信官净。
@@ -312,7 +269,6 @@ class OfficialWriter:
                     ok = self._run_task(head, name=name, source=source)
                     return {"status": "written" if ok else "pending", "task": head["id"]}
                 self._supersede([head["id"]], reason="upstream_reverted")
-            trusted = (data["codes"].get(code) or {}).get("trusted")
             if canon(trusted) != canon(disk_raw):
                 self._remember_trusted(code, disk_raw)
             if self._needs_repair(code, act):
@@ -321,7 +277,6 @@ class OfficialWriter:
                 ok = self._run_task(task, name=name, source=source)
                 return {"status": "repaired" if ok else "pending", "task": task["id"]}
             return {"status": "unchanged"}
-        trusted = (data["codes"].get(code) or {}).get("trusted")
         baseline = disk if disk is not None else (_restore_act(trusted) if trusted else None)
         decision = official_guard.decide(baseline, act, from_network=source == official_guard.SOURCE_NETWORK,
                                          today=parse_ymd(today))
@@ -339,15 +294,20 @@ class OfficialWriter:
         now = self._wall()
         with self._fenced() as data:
             entry = data["codes"].setdefault(code, {"seq": 0, "head": None, "trusted": None, "trusted_at": None})
+            if entry.get("trusted") and _ymd(actual["date"]) < _ymd(entry["trusted"]["date"]):
+                raise _Superseded("older_than_trusted")
             entry["trusted"] = _jsonable(actual)
+            entry["trusted_sig"] = owj.facts_sig(canon(actual))
             entry["trusted_at"] = now
 
     def _merge_disk_rate(self, disk, act, source):
         """涨跌幅待补宽限期结束仍缺涨幅时,沿用盘上同一笔净值的涨幅(与周期 `_poll_actual_nav` 同口径),
         其它日期的涨幅、历史窗口与冲突标记取本次响应;不同笔的不借。"""
-        if act.get("rate") is None and official_fetch.same_nav_with_rate(disk, act):
+        if (source == official_guard.SOURCE_NETWORK and act.get("rate") is None
+                and official_fetch.same_nav_with_rate(disk, act)):
             self._count("rate_from_disk")
-            return {**act, "rate": disk["rate"]}, official_guard.SOURCE_DISK_FALLBACK
+            # 唯一借用的涨幅已经核实；窗口和前日证据仍来自本次网络响应。
+            return {**act, "rate": disk["rate"]}, source
         return act, source
 
     def _needs_repair(self, code, act) -> bool:
@@ -368,9 +328,20 @@ class OfficialWriter:
             if (official_guard.basic_valid(act_now, parse_ymd(self._today()))
                     and not (hk_mutual.is_mutual(code) and mutual_identity.price_only(code, probe.get("actual")))):
                 evaluation.ensure_candidate_formula_versions(probe)
-                if LiveMonitorEngine.pair_official(probe, code=code, name=None, act=act_now):
-                    return True
+                before = copy.deepcopy(probe)
+                LiveMonitorEngine.pair_official(probe, code=code, name=self._row_name(code), act=act_now)
+                # 重标、作废、清理孤儿槽都可能没有新增配对日期。
+                # 单纯缺槽提示不会改变样本，不值得为此开补核事件。
+                for snapshot in (before, probe):
+                    snapshot.pop("pending_missing_diag", None)
+                return probe != before
         return False
+
+    @staticmethod
+    def _booking_identity(act):
+        # 历史窗口或前日涨幅补齐不推迟同一笔入账；金额依据变化的修订按自己的首次时刻。
+        fields = ("date", "nav", "base_date", "base_nav", "rate", mutual_identity.MUTUAL_DAYS_KEY)
+        return canon({k: act.get(k) for k in fields}), nav_confirm_log.pnl_rate_basis(act)
 
     def _register(self, code, act, *, prior, owners, eligible_at, shard, repair=False) -> dict:
         """围栏内原子登记事件。同一变化重复投递复用尚未完成的同一事件;否则新序号,并作废这只基金更早的未完成事件。"""
@@ -384,6 +355,11 @@ class OfficialWriter:
             if (head is not None and not owj.finished(head) and head["act_sig"] == act_sig
                     and head["prior_sig"] == prior_sig and bool(head.get("repair")) == repair):
                 return head
+            if head is not None and not owj.finished(head):
+                owners = set(owners) | set(head["accounts"])
+                if (head["steps"]["ledger"] is None
+                        and self._booking_identity(head["act"]) == self._booking_identity(act)):
+                    eligible_at = head["eligible_at"]
             seq = entry["seq"] + 1
             tid = owj.task_id(code, seq)
             for other in data["tasks"].values():
@@ -508,7 +484,8 @@ class OfficialWriter:
                 ))
                 self._mark_step(task, "notify")
         except _Superseded as exc:
-            self._count("tasks_superseded")
+            # fenced 对块内异常回滚。另起围栏持久化作废回执，不能只改已丢弃的内存副本。
+            self._supersede([task["id"]], reason=str(exc))
             logger.info("官净流写入 %s 的事件 %s 已被取代(%s)", code, task["id"], exc)
             return True
         except (owj.StaleWriter, owj.JournalUnreadable) as exc:
@@ -554,18 +531,19 @@ class OfficialWriter:
         now = self._wall()
         with self._fenced() as data:
             record = self._check_head(data, task)
+            trusted = data["codes"][code].get("trusted")
+            if trusted and task["nav_date"] < _ymd(trusted["date"]):
+                raise _Superseded("older_than_trusted")
             view = config.load_cache_view((code,))
             entry = view.setdefault(code, {})
             on_disk = canon(entry.get("actual")) if isinstance(entry.get("actual"), Mapping) else None
             if on_disk != target:
                 if on_disk is not None and on_disk != canon(task["prior"]):
-                    self._skip_rest(record, "disk_changed", now)
                     raise _Superseded("disk_changed")
                 current = _cache_actual(view, code)
                 decision = apply_official(entry, current, act, source=source,
                                           today=parse_ymd(self._today()), now=time.time())
                 if not decision.accept:
-                    self._skip_rest(record, f"guard:{decision.reason}", now)
                     raise _Superseded("guard_rejected")
                 conflicts = config.save_cache(view)
                 if conflicts is None or getattr(view, "commit_failed", False):
@@ -578,11 +556,11 @@ class OfficialWriter:
             record["updated_at"] = now
             code_entry = data["codes"][code]
             code_entry["trusted"] = task["act"]
+            code_entry["trusted_sig"] = task["act_sig"]
             code_entry["trusted_at"] = now
 
-    def _verify_disk_is(self, code, task, record, now) -> None:
+    def _verify_disk_is(self, code, task) -> None:
         if canon(self._disk_actual_raw(code)) != canon(task["act"]):
-            self._skip_rest(record, "disk_changed", now)
             raise _Superseded("disk_changed")
 
     def _step_ledger(self, task) -> None:
@@ -590,7 +568,7 @@ class OfficialWriter:
         now = self._wall()
         with self._fenced() as data:
             record = self._check_head(data, task)
-            self._verify_disk_is(code, task, record, now)
+            self._verify_disk_is(code, task)
             nav_confirm_log.observe_codes({code: _restore_act(task["act"])}, today_iso=self._today(),
                                           booked_days={code: task["eligible_day"]})
             record["steps"]["ledger"] = owj.STEP_DONE
@@ -603,7 +581,7 @@ class OfficialWriter:
         paired = []
         with self._fenced() as data:
             record = self._check_head(data, task)
-            self._verify_disk_is(code, task, record, now)
+            self._verify_disk_is(code, task)
             view = config.load_cache_view((code,))
             entry = view.get(code)
             act = _cache_actual(view, code) if hk_mutual.is_mutual(code) else (entry or {}).get("actual")
@@ -776,6 +754,11 @@ class OfficialWriter:
             for key, item in data["settle"].items():
                 if key.startswith(prefix) and item.get("done_at") is None:
                     item["done_at"] = now
+
+    @staticmethod
+    def _request_settle_nav(code, date, **kwargs):
+        # 常规基金默认会话会在回调之下自动重试；这里与互认一样每次 HTTP 都要重新扣令牌。
+        return FETCHER.get_settle_nav(code, date, session=NAV_HISTORY_SESSION, **kwargs)
 
     def _exact_navs(self, rows, view) -> dict:
         need = self._engine._settle_navs_needed(rows, view)

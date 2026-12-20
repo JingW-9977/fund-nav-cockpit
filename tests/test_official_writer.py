@@ -753,3 +753,129 @@ def test_events_publish_isolates_callback_failures():
     finally:
         official_events.unsubscribe(bad)
         official_events.unsubscribe(seen.append)
+
+
+def _sell(day="2026-10-12", amount="10"):
+    return {"sell_date": day, "sell_shares": amount, "old_cost": "1.0000", "fee_rate": "0"}
+
+
+def test_previous_fetch_cannot_borrow_restarted_writer(data_root, monkeypatch):
+    import threading
+
+    _seed(prev=_act(**PREV))
+    clock = Clock()
+    stream = osm.OfficialStream(
+        wall=clock, today=lambda: TODAY, fetch_raw=lambda code: TestStreamWiring()._records(),
+        writer_factory=lambda _: ow.OfficialWriter(wall=clock, today=lambda: TODAY, stores=lambda: []),
+    )
+    monkeypatch.setattr(stream, "_collect_codes", lambda: ({"alice": {CODE}}, set()))
+    monkeypatch.setattr(stream, "_run", lambda gen: gen.stop_event.wait(5))
+    entered, release = threading.Event(), threading.Event()
+    original = stream._write_one
+
+    def pause(*args, **kw):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kw)
+
+    monkeypatch.setattr(stream, "_write_one", pause)
+    try:
+        assert stream.start()
+        gen = stream._generation
+        assert gen.admission.try_acquire()
+        future = gen.pool("fetch", 1, "test").submit(stream._fetch_task, gen, CODE)
+        assert entered.wait(5)
+        stream.stop()
+        assert stream.start()
+        stream._writer.handle(CODE, _act(nav="1.11"))
+        release.set()
+        future.result(timeout=5)
+        assert _disk_nav() == _ledger_nav(data_root) == D("1.11")
+        assert len(_journal()["tasks"]) == 1
+    finally:
+        release.set()
+        stream.stop()
+
+
+def test_register_raises_short_retry_keeps_observed_day(data_root, monkeypatch):
+    _seed(prev=_act(**PREV))
+    clock = Clock("2026-10-12 23:59:55")
+    stream = osm.OfficialStream(wall=clock, mono=clock, today=lambda: TODAY)
+    writer = stream._writer = _writer(clock, [])
+    stream._apply_codes([CODE])
+    with monkeypatch.context() as scoped:
+        scoped.setattr(writer._journal, "_save", _fail)
+        stream._handle_success(stream._generation, CODE, _act(), clock.now, 0.)
+    assert stream._due_m(stream._codes[CODE]) == clock.now + 60
+    clock.now += 61
+    stream._handle_success(stream._generation, CODE, _act(), clock.now, 0.)
+    assert _ledger(data_root)["events"][-1]["booked_date"] == "2026-10-12"
+
+
+@pytest.mark.parametrize("correction", [False, True])
+def test_older_cache_cannot_lower_trusted_date(data_root, correction):
+    _seed(prev=_act(**PREV))
+    writer = _writer(Clock(), [])
+    writer.handle(CODE, _act())
+    _seed(prev=_act(**PREV), ledger=False)
+    candidate = _act(**PREV)
+    if correction:
+        candidate["nav"] = D("1.02")
+    assert writer.handle(CODE, candidate)["status"] == "rejected"
+    assert _journal()["codes"][CODE]["trusted"]["date"] == "2026-10-12"
+    assert _ledger_nav(data_root) == D("1.1")
+
+
+@pytest.mark.parametrize("change,booked", [
+    ({"prev_rate": 0.15}, "2026-10-12"),
+    ({"nav": "1.11", "rate": 0.6}, "2026-10-13"),
+])
+def test_midnight_replacement_preserves_only_same_booking(data_root, monkeypatch, change, booked):
+    _seed(prev=_act(**PREV))
+    clock = Clock("2026-10-12 23:59:55")
+    writer = _writer(clock, [])
+    with monkeypatch.context() as scoped:
+        scoped.setattr(ncl, "observe_codes", _fail)
+        assert writer.handle(CODE, _act())["status"] == "pending"
+    clock.now += 61
+    assert _writer(clock, []).handle(CODE, _act(**change))["status"] == "written"
+    assert _ledger(data_root)["events"][-1]["booked_date"] == booked
+
+
+def test_disk_rate_can_be_merged_with_network_history(data_root):
+    _seed(prev=_act())
+    writer = _writer(Clock(), [])
+    assert writer.handle(CODE, _act(rate=None, prev_rate=1.01))["status"] == "written"
+    assert _disk_entry()["actual"]["prev_rate"] == 1.01
+    assert _disk_entry()["actual"]["rate"] == 0.5
+
+
+def test_takeover_repairs_mutual_label_without_new_pairs(data_root):
+    from core import mutual_identity
+
+    code = "968998"
+    actual = dict(_act(rate=0., base_nav="1.10"), official_window={"20261012": 0.},
+                  **{mutual_identity.OFFICIAL_SOURCE_KEY: mutual_identity.OFFICIAL_SOURCE})
+    _save_cache({code: {"actual": actual, "actual_ts": time.time(),
+                        "strategy": {"algo_id": "INDEX", "anchor": "usINX"},
+                        "error_history": [{"date": "2026-10-12", "est_raw": 0., "official": -0.8333,
+                                           "diff": 0.8333, "source": "拟合"}]}})
+    writer = _writer(Clock(), [], pair_evidence=lambda _: {})
+    assert writer.handle(code, actual)["status"] == "repaired"
+    assert _disk_entry(code)["error_history"][0]["official"] == 0.
+    assert writer.handle(code, actual)["status"] == "unchanged"
+
+
+
+def test_settle_request_disables_hidden_network_retries(monkeypatch):
+    requests = []
+
+    def fake(code, day, *, session, on_request):
+        assert session.get_adapter("https://").max_retries.total == 0
+        on_request()
+        return code, day
+
+    monkeypatch.setattr(ow.FETCHER, "get_settle_nav", fake)
+    result = ow.OfficialWriter._request_settle_nav(CODE, TODAY, on_request=lambda: requests.append(1))
+    assert result == (CODE, TODAY)
+    assert requests == [1]
