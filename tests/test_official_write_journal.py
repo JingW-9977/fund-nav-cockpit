@@ -116,6 +116,10 @@ def test_unchanged_fence_block_does_not_rewrite(journal):
 
 @pytest.mark.parametrize("mutate", [
     lambda d: d.pop("writer"),
+    lambda d: d["writer"].pop("stopped_at"),
+    lambda d: d["tasks"]["000001|1"].update(settling=[None]),
+    lambda d: d["tasks"]["000001|1"].update(funds_changed="alice"),
+    lambda d: d["codes"]["000001"].update(trusted_sig="stale"),
     lambda d: d.__setitem__("writer", None),
     lambda d: d["tasks"]["000001|1"]["act"].update(nav="9.999"),
     lambda d: d["tasks"]["000001|1"].update(prior={"date": "2026-10-09"}),
@@ -200,3 +204,13 @@ def test_settle_ladder_resets_at_midnight_and_on_new_official_event():
     assert item["ladder_attempts"] == 1 and item["attempts"] == 10
     item["done_at"] = midnight + 100
     assert not owj.settle_item_due(item, midnight + 10_000, code_event_sig="s3")
+
+
+def test_stat_cannot_turn_existing_journal_into_empty(journal, monkeypatch):
+    gen = journal.claim(pid=1, now=_wall("2026-10-12 09:00"))
+    _add(journal, gen, _task())
+    path = journal.path()
+    real_exists = type(path).exists
+    monkeypatch.setattr(type(path), "exists", lambda p: False if p == path else real_exists(p))
+    assert journal.claim(pid=2, now=_wall("2026-10-12 09:05")) == gen + 1
+    assert "000001|1" in journal.read()["tasks"]

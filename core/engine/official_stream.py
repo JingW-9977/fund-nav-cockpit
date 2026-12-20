@@ -894,6 +894,7 @@ class OfficialStream:
         if self._writer_factory is not None:
             return self._writer_factory(self)
         from core.engine.official_writer import OfficialWriter
+
         def before_request():
             with self._lock:
                 gen = self._generation
@@ -905,12 +906,12 @@ class OfficialStream:
         return writer
 
     def _write_one(self, gen, writer, code: str, act: dict, observed_wall: float) -> None:
-        """写权:把一份可用官净交给写入流水线。首次观测时刻按「同一份官方事实」记住,登记失败或步骤失败后的重抓
+        """写权:把一份可用官净交给写入流水线。首次观测时刻按「同一笔入账依据」记住,登记失败或步骤失败后的重抓
         沿用它归日(等锁、重试都不推迟)。登记失败、写权不可用或步骤未完成都在 `WRITE_RETRY_SECONDS` 后短间隔重抓,
         不按「抓取成功」等到下一个长 TTL。"""
         from core.engine.official_write_journal import facts_sig
-        from core.engine.official_writer import canon
-        sig = facts_sig(canon(act))
+        from core.engine.official_writer import booking_identity
+        sig = facts_sig(booking_identity(act))
         with self._lock:
             if not self._live(gen) or writer is not self._writer:
                 return

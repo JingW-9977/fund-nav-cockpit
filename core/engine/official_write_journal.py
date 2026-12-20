@@ -285,7 +285,8 @@ def _validate(data) -> dict:
     if writer is not None:
         if not isinstance(writer, dict) or not _int(writer.get("gen"), minimum=1) or not _int(writer.get("pid")):
             _fail("写者登记")
-        if not _num(writer.get("started_at")) or not _num(writer.get("stopped_at"), optional=True):
+        if ("stopped_at" not in writer or not _num(writer.get("started_at"))
+                or not _num(writer.get("stopped_at"), optional=True)):
             _fail("写者时刻")
     for key, kind in (("codes", dict), ("tasks", dict), ("settle", dict), ("gaps", list)):
         if not isinstance(data.get(key), kind):
@@ -305,7 +306,9 @@ def _validate(data) -> dict:
         if head is not None and data["tasks"][head]["seq"] != entry["seq"]:
             _fail(f"基金 {code!r} 的最新事件序号不符")
         trusted = entry.get("trusted")
-        if "trusted" not in entry or (trusted is None) != (entry.get("trusted_at") is None):
+        if ("trusted" not in entry or "trusted_at" not in entry
+                or (trusted is None) != (entry.get("trusted_at") is None)
+                or (trusted is None and "trusted_sig" in entry)):
             _fail(f"基金 {code!r} 的可信水位不完整")
         if trusted is not None:
             if not _valid_fact(trusted) or ("trusted_sig" in entry and
@@ -371,11 +374,12 @@ class Journal:
 
     def _read_locked(self) -> dict:
         path = self.path()
-        if not path.exists():
-            return _empty()
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+        except FileNotFoundError:
+            # exists() 也可能因 stat 失败返回 False。只有真正缺文件才从空代次启动。
+            return _empty()
+        except (OSError, ValueError, RecursionError) as exc:
             raise JournalUnreadable(f"待办文件读不出来: {exc}") from exc
         if isinstance(raw, dict) and raw.get("writer") is None:
             _fail("已有文件缺少写者代次")

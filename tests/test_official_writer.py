@@ -797,7 +797,12 @@ def test_previous_fetch_cannot_borrow_restarted_writer(data_root, monkeypatch):
         stream.stop()
 
 
-def test_register_raises_short_retry_keeps_observed_day(data_root, monkeypatch):
+@pytest.mark.parametrize("change,booked", [
+    ({}, "2026-10-12"),
+    ({"prev_rate": 0.15}, "2026-10-12"),
+    ({"nav": "1.11", "rate": 0.6}, "2026-10-13"),
+])
+def test_register_raises_short_retry_keeps_observed_day(data_root, monkeypatch, change, booked):
     _seed(prev=_act(**PREV))
     clock = Clock("2026-10-12 23:59:55")
     stream = osm.OfficialStream(wall=clock, mono=clock, today=lambda: TODAY)
@@ -808,8 +813,8 @@ def test_register_raises_short_retry_keeps_observed_day(data_root, monkeypatch):
         stream._handle_success(stream._generation, CODE, _act(), clock.now, 0.)
     assert stream._due_m(stream._codes[CODE]) == clock.now + 60
     clock.now += 61
-    stream._handle_success(stream._generation, CODE, _act(), clock.now, 0.)
-    assert _ledger(data_root)["events"][-1]["booked_date"] == "2026-10-12"
+    stream._handle_success(stream._generation, CODE, _act(**change), clock.now, 0.)
+    assert _ledger(data_root)["events"][-1]["booked_date"] == booked
 
 
 @pytest.mark.parametrize("correction", [False, True])
@@ -1012,3 +1017,22 @@ def test_new_order_same_price_does_not_settle_another_early(data_root):
     writer.tick()
     row = store.load_funds_table().rows[0]
     assert not row.get("pending_sells") and len(row["history"]) == 2
+
+
+def test_new_event_resets_existing_backoff_even_when_table_unreadable(data_root, monkeypatch):
+    _seed(prev=_act(**PREV))
+    store = _store("alice", [_row(pending_sells=[_sell("2026-10-08")])])
+    clock = Clock()
+    writer = _writer(clock, [], stores=lambda: [store], fetch_settle_nav=lambda *args: None)
+    writer.handle(CODE, _act())
+    clock.now += 60
+    writer.tick()
+    (item,) = _journal()["settle"].values()
+    assert item["next_at"] == clock.now + 120
+    with monkeypatch.context() as patch:
+        patch.setattr(UserStore, "load_funds_table", _fail)
+        writer.handle(CODE, _act(nav="1.11"), name="测试")
+    writer._fetch_settle_nav = lambda code, day: (day, D("0.9990"))
+    clock.now += 61
+    writer.tick()
+    assert len(store.load_funds_table().rows[0].get("history", [])) == 1

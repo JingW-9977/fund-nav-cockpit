@@ -92,6 +92,12 @@ def _restore_act(act: Mapping) -> dict:
     return out
 
 
+def booking_identity(act):
+    """登记前重抓与登记后续做共用。补齐前日证据不推迟归日，改变入账依据的更正另计。"""
+    fields = ("date", "nav", "base_date", "base_nav", "rate", mutual_identity.MUTUAL_DAYS_KEY)
+    return canon({k: act.get(k) for k in fields}), nav_confirm_log.pnl_rate_basis(act)
+
+
 class OfficialWriter:
     """写权模式的写入流水线。线程安全:同一基金的全部写入串行,不同基金可并发;正式提交全部在围栏内。"""
 
@@ -338,12 +344,6 @@ class OfficialWriter:
                 return probe != before
         return False
 
-    @staticmethod
-    def _booking_identity(act):
-        # 历史窗口或前日涨幅补齐不推迟同一笔入账；金额依据变化的修订按自己的首次时刻。
-        fields = ("date", "nav", "base_date", "base_nav", "rate", mutual_identity.MUTUAL_DAYS_KEY)
-        return canon({k: act.get(k) for k in fields}), nav_confirm_log.pnl_rate_basis(act)
-
     def _register(self, code, act, *, prior, owners, eligible_at, shard, repair=False) -> dict:
         """围栏内原子登记事件。同一变化重复投递复用尚未完成的同一事件;否则新序号,并作废这只基金更早的未完成事件。"""
         act_c, prior_c = canon(act), canon(prior)
@@ -361,7 +361,7 @@ class OfficialWriter:
                 changed = set(head.get("funds_changed", ())) | set(head.get("settling", ()))
                 owners = set(owners) | set(head["accounts"])
                 if (not owj.finished(head) and head["steps"]["ledger"] is None
-                        and self._booking_identity(head["act"]) == self._booking_identity(act)):
+                        and booking_identity(head["act"]) == booking_identity(act)):
                     eligible_at = head["eligible_at"]
             seq = entry["seq"] + 1
             tid = owj.task_id(code, seq)
@@ -692,10 +692,10 @@ class OfficialWriter:
                 peek = store.load_funds_table()
             except Exception as exc:  # noqa: BLE001 — 读不出:保留已有重试项,下次按原计划续接
                 logger.warning("官净流结算读取资金表失败 %s: %s", owner, exc)
-                self._keep_waiting(owner, code, reason="table_unreadable")
+                self._keep_waiting(owner, code, event_sig, reason="table_unreadable")
                 continue
             if peek.status != config.FUNDS_STATUS_OK:
-                self._keep_waiting(owner, code, reason="table_unavailable")
+                self._keep_waiting(owner, code, event_sig, reason="table_unavailable")
                 continue
             rows = [row for row in peek.writable if isinstance(row, dict) and row.get("code") == code]
             if not rows or not any(_has_pending(row) for row in rows):
@@ -783,7 +783,7 @@ class OfficialWriter:
             item["reason"] = reason
             owj.settle_item_failed(item, now, code_event_sig=event_sig, error=reason)
 
-    def _keep_waiting(self, owner, code, *, reason) -> None:
+    def _keep_waiting(self, owner, code, event_sig, *, reason) -> None:
         """保留已有订单的梯度；第一次就读不到订单时，另记该账户的补扫。"""
         prefix = f"{owner}|{code}|"
         with self._fenced() as data:
@@ -793,10 +793,13 @@ class OfficialWriter:
                 item = {"owner": owner, "code": code, "order": "rescan", "trade_day": self._today().replace("-", "")}
                 data["settle"][key] = item
                 active.append(item)
+            now = self._wall()
             for item in active:
                 item["reason"] = reason
-                if item["order"] == "rescan" and owj.settle_item_due(item, self._wall()):
-                    owj.settle_item_failed(item, self._wall(), code_event_sig=None, error=reason)
+                # 新官净即使恰遇读表失败，也不能继续等待上一份官净的长退避。
+                if ((event_sig is not None and item.get("reset_sig") != event_sig)
+                        or (item["order"] == "rescan" and owj.settle_item_due(item, now))):
+                    owj.settle_item_failed(item, now, code_event_sig=event_sig, error=reason)
 
     def _close_items(self, owner, code) -> None:
         """这个账户这只基金已没有待结算订单:关掉它的重试项。"""
