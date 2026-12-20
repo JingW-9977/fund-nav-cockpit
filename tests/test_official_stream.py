@@ -4411,6 +4411,70 @@ class TestStaleSlotClassification:
         _h, d = self._judge(_pair_row(0.4), [_pair_row(0.45)], evidence=other)
         assert d["auto_class_skip"] == "used_slot_differs"
 
+    @pytest.mark.parametrize("shadow_off, disk_off", [
+        (None, None), (float("nan"), float("nan")), ("0.5", 0.5), (0.5, "0.5"), (0.5, None), (None, 0.5),
+        (True, True), (0.5, "abc"), (float("inf"), float("inf")),
+    ])
+    def test_rule_official_must_be_the_same_valid_number(self, data_root, shadow_off, disk_off):
+        """Review P1-6:两边官方涨幅都必须是有效数(空 / NaN / 无穷 / 不是数都算证据不足),不能拿「两边都空」当相同。"""
+        h, d = self._judge({**_pair_row(0.4), "official": shadow_off}, [{**_pair_row(0.45), "official": disk_off}])
+        assert d["status"] == "mismatch" and "auto_class" not in d and d["auto_class_skip"] == "official_invalid"
+        assert "stale_slot_pair" not in h.counters()
+
+    @pytest.mark.parametrize("shadow_off, disk_off", [(0.5, Decimal("0.50")), (1, 1.0)])
+    def test_rule_official_compared_by_value(self, data_root, shadow_off, disk_off):
+        _h, d = self._judge({**_pair_row(0.4), "official": shadow_off}, [{**_pair_row(0.45), "official": disk_off}])
+        assert d["status"] == "mismatch" and d["auto_class"] == osm.STALE_SLOT
+
+    @pytest.mark.parametrize("field, value", [
+        ("seq", None), ("seq", "1"), ("seq", True), ("seq", -1), ("updated_at", None), ("updated_at", "14:50"),
+        ("updated_at", "2026-10-12T14:50Z"), ("reseen_seq", None), ("reseen_seq", "2"),
+    ])
+    def test_rule_used_version_without_order_evidence(self, data_root, field, value):
+        """Review P1-6:影子用的那一版缺轮次号 / 写入时刻(或认不出)→ 先后无从证明,不归类。"""
+        evidence = copy.deepcopy(_EVIDENCE)
+        evidence["20261012"]["used"][field] = value
+        h, d = self._judge(_pair_row(0.4), [_pair_row(0.45)], evidence=evidence)
+        assert d["status"] == "mismatch" and "auto_class" not in d and d["auto_class_skip"] == "used_order_missing"
+        assert "stale_slot_pair" not in h.counters()
+
+    @pytest.mark.parametrize("field, value", [
+        ("seq", None), ("seq", 2.0), ("seq", "2"), ("updated_at", None), ("updated_at", "2026/10/12 14:58"),
+    ])
+    def test_rule_later_version_without_order_evidence(self, data_root, field, value):
+        """较新的那一版估值对得上,但缺轮次号 / 写入时刻(或认不出):不算证据。"""
+        evidence = copy.deepcopy(_EVIDENCE)
+        evidence["20261012"]["later"][0][field] = value
+        _h, d = self._judge(_pair_row(0.4), [_pair_row(0.45)], evidence=evidence)
+        assert d["status"] == "mismatch" and "auto_class" not in d and d["auto_class_skip"] == "later_order_missing"
+
+    @pytest.mark.parametrize("later_seq, reseen_seq", [(1, None), (0, None), (2, 2), (2, 3)])
+    def test_rule_later_version_must_be_seen_in_a_later_pass(self, data_root, later_seq, reseen_seq):
+        """较新的那一版必须在影子最后一次看到它用的那一版之后的一轮看到(轮次号严格更大;又看到过用的那一版时从那一轮算)。"""
+        evidence = copy.deepcopy(_EVIDENCE)
+        evidence["20261012"]["later"][0]["seq"] = later_seq
+        if reseen_seq is not None:
+            evidence["20261012"]["used"]["reseen_seq"] = reseen_seq
+        _h, d = self._judge(_pair_row(0.4), [_pair_row(0.45)], evidence=evidence)
+        assert d["status"] == "mismatch" and "auto_class" not in d and d["auto_class_skip"] == "later_version_differs"
+
+    def test_rule_order_evidence_positive_variants(self, data_root):
+        """同一分钟写入(时刻不倒退)、又看到过用的那一版之后才出现的较新版本、带秒的写法:都成立。
+        估值对得上但缺证据的版本不挡住另一个证据齐全的版本。"""
+        same_minute = copy.deepcopy(_EVIDENCE)
+        same_minute["20261012"]["later"][0]["updated_at"] = "2026-10-12 14:50"
+        after_reseen = copy.deepcopy(_EVIDENCE)
+        after_reseen["20261012"]["used"]["reseen_seq"] = 3
+        after_reseen["20261012"]["later"][0]["seq"] = 4
+        seconds = copy.deepcopy(_EVIDENCE)
+        seconds["20261012"]["later"][0]["updated_at"] = "2026-10-12 14:50:30"
+        garbled_newest = copy.deepcopy(_EVIDENCE)
+        garbled_newest["20261012"]["later"].append({"sig": "c" * 24, "rate": 0.45, "updated_at": None, "seq": 3, "at": 3.0})
+        for evidence in (same_minute, after_reseen, seconds, garbled_newest):
+            _h, d = self._judge(_pair_row(0.4), [_pair_row(0.45)], evidence=evidence)
+            assert d["status"] == "mismatch" and d["auto_class"] == osm.STALE_SLOT, evidence
+            assert d["stale_slot"][0]["paired"]["sig"] == "b" * 24
+
     def test_rule_popped_slot_difference(self, data_root):
         """影子判另一天「弹槽不入表」,正式流程却写了那一天的结果行:弹槽结果不同,不归类。"""
         h, d = self._judge(_pair_row(0.4), [_pair_row(0.45), _pair_row(0.2, day="2026-10-09")],
