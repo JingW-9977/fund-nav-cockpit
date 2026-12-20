@@ -17,7 +17,7 @@ def test_every_writable_runtime_path_is_redirected():
     那正是要在合并前知道的事(而不是等某天测试把用户数据写坏)。
     """
     from core import anchor_overrides, config, nav_confirm_log
-    from core.engine import anchor_resolver
+    from core.engine import anchor_resolver, official_write_journal
     from core.user_store import UserStore
     from web import audit, auth
 
@@ -35,6 +35,7 @@ def test_every_writable_runtime_path_is_redirected():
         "profile_store": profile_store.PROFILE_FILE,
         "system_fund_scope": system_fund_scope.DATA_DIR,
         "config.DATA_DIR": config.DATA_DIR,
+        "official_write_journal": official_write_journal.journal_path(),
         "config.FUNDS_FILE": config.FUNDS_FILE,
         "config.CACHE_FILE": config.CACHE_FILE,
         # ★ R10-P1#4:FUNDS_LOCK 在 import 期就用真实路径构造(取锁时 open(...,"w") 会
@@ -189,3 +190,10 @@ def test_ledger_guard_rejects_real_path_before_creating_layout_lock():
     with pytest.raises(AssertionError, match="真实数据目录"):
         with ledger_v3.layout_guard(REAL_DATA_DIR / "probe.json"):
             pytest.fail("不应取到真实目录的锁")
+
+
+def test_journal_text_writer_guard_before_open():
+    # 只构造上下文，不进入、不触发任何实际写入。
+    from core import config
+    with pytest.raises(AssertionError, match="试图写真实数据目录"):
+        config.atomic_text_writer(REAL_DATA_DIR / "official_stream_write.json", mode=0o600)

@@ -214,3 +214,66 @@ def test_stat_cannot_turn_existing_journal_into_empty(journal, monkeypatch):
     monkeypatch.setattr(type(path), "exists", lambda p: False if p == path else real_exists(p))
     assert journal.claim(pid=2, now=_wall("2026-10-12 09:05")) == gen + 1
     assert "000001|1" in journal.read()["tasks"]
+
+
+def test_receipt_reuses_only_unchanged_records(journal, monkeypatch):
+    gen = journal.claim(pid=1, now=_wall("2026-10-12 09:00"))
+    for seq in range(1, 5):
+        _add(journal, gen, _task(seq=seq))
+    calls = []
+    real = owj._validate_task
+
+    def count(tid, *args, **kwargs):
+        calls.append(tid)
+        return real(tid, *args, **kwargs)
+
+    monkeypatch.setattr(owj, "_validate_task", count)
+    with journal.fenced(gen) as data:
+        data["tasks"]["000001|4"]["steps"]["actual"] = "done"
+    snapshot = journal.read()
+    snapshot["tasks"]["000001|1"]["act"]["nav"] = "9.9"
+    assert journal.read()["tasks"]["000001|1"]["act"]["nav"] == "1.1"
+    assert calls == ["000001|4"]
+    with pytest.raises(owj.JournalUnreadable):
+        with journal.fenced(gen) as data:
+            data["tasks"]["000001|1"]["act"]["nav"] = "2.1"
+    assert journal.read()["tasks"]["000001|1"]["act"]["nav"] == "1.1"
+
+
+def test_external_same_version_and_length_corruption_is_not_cached(journal):
+    gen = journal.claim(pid=1, now=_wall("2026-10-12 09:00"))
+    _add(journal, gen, _task())
+    _add(journal, gen, _task(seq=2))
+    journal.read()
+    path = journal.path()
+    original = path.read_bytes()
+    damaged = original.replace(b'"1.1"', b'"9.9"', 1)
+    assert damaged != original and len(damaged) == len(original)
+    path.write_bytes(damaged)
+    with pytest.raises(owj.JournalUnreadable):
+        with journal.fenced(gen):
+            pytest.fail("已损坏的历史事件不能进入写入区")
+    assert path.read_bytes() == damaged
+
+
+def test_failed_write_never_poisons_validation_or_hides_takeover(journal, monkeypatch):
+    gen = journal.claim(pid=1, now=_wall("2026-10-12 09:00"))
+    _add(journal, gen, _task())
+    path = journal.path()
+    original = path.read_bytes()
+
+    def fail(*_args):
+        raise OSError("模拟写入失败")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "_save", fail)
+        with pytest.raises(OSError):
+            with journal.fenced(gen) as data:
+                data["tasks"]["000001|1"]["steps"]["actual"] = "done"
+    assert path.read_bytes() == original
+    assert journal.read()["tasks"]["000001|1"]["steps"]["actual"] is None
+    other = owj.Journal(lambda: path)
+    other.claim(pid=2, now=_wall("2026-10-12 10:00"))
+    with pytest.raises(owj.StaleWriter):
+        with journal.fenced(gen):
+            pytest.fail("旧代不得跨进程接管后写入")

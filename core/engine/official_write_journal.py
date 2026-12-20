@@ -30,7 +30,6 @@ from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
-from functools import lru_cache
 from pathlib import Path
 
 from core import config, mutual_identity
@@ -131,10 +130,14 @@ def _ymd(value) -> str:
     return parsed.strftime("%Y-%m-%d") if parsed is not None else ""
 
 
-@lru_cache(maxsize=1024)
-def _checked_digest(raw: str) -> str:
-    # 同一事实在前态、目标值、可信水位中重复出现。只按完整序列化内容复用，绝不按事件号复用。
-    return facts_sig(canon(json.loads(raw)))
+def _fingerprint(value):
+    """按完整 JSON 内容比较，保留字段类型、取数时刻等。不能用排除了时间戳的业务摘要代替。"""
+    text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(text.encode("utf-8")).digest()
+
+
+def _metadata(data):
+    return _fingerprint({k: v for k, v in data.items() if k not in ("tasks", "codes")})
 
 
 def _valid_fact(act, day=None):
@@ -198,7 +201,7 @@ def _fail(message: str):
     raise JournalUnreadable(f"待办文件结构不合法: {message}")
 
 
-def _validate_task(tid, task) -> None:
+def _validate_task(tid, task, digest) -> None:
     if not isinstance(task, dict):
         _fail(f"事件 {tid!r} 不是对象")
     code, seq = task.get("code"), task.get("seq")
@@ -211,7 +214,7 @@ def _validate_task(tid, task) -> None:
     if not _valid_fact(task["act"], task["nav_date"]) or "prior" not in task:
         _fail(f"事件 {tid!r} 的净值或日期不符")
     for field in ("act", "prior"):
-        if task.get(field + "_sig") != _checked_digest(_canon(task[field])):
+        if task.get(field + "_sig") != digest(task[field]):
             _fail(f"事件 {tid!r} 的 {field} 与登记摘要不符")
     if not _num(task.get("eligible_at")) or not _day(task.get("eligible_day")):
         _fail(f"事件 {tid!r} 的首次可入账时刻不合法")
@@ -267,14 +270,32 @@ def _validate_item(key, item) -> None:
 
 
 def validate(data) -> dict:
+    _check_records(data)
+    return data
+
+
+def _check_records(data, previous=None) -> dict:
+    """仅在同一轮已校验的文件基础上复用未变记录。跨记录约束和元数据每次写入都核。"""
+    checked = {}
     try:
-        return _validate(data)
-    except (ValueError, TypeError, OverflowError, OSError, AttributeError, ArithmeticError) as exc:
+        _validate(data, previous or {}, checked)
+        checked[None] = _metadata(data)
+        return checked
+    except (ValueError, TypeError, OverflowError, OSError, AttributeError, ArithmeticError, RecursionError) as exc:
         raise JournalUnreadable("待办文件内部字段损坏") from exc
 
 
-def _validate(data) -> dict:
+def _validate(data, previous, checked) -> None:
     """完整校验待办结构;不合法抛 `JournalUnreadable`(调用方保留原件、停写并报警)。"""
+    # 一份官净常同时是前一条的目标值、当前前态和可信水位。只在本次全检期间去重。
+    facts = {}
+
+    def digest(fact):
+        key = _canon(fact)
+        if key not in facts:
+            facts[key] = facts_sig(canon(fact))
+        return facts[key]
+
     if not isinstance(data, dict) or data.get("schema") != SCHEMA:
         raise JournalUnreadable("待办文件版本不认识")
     if not _int(data.get("version")):
@@ -292,7 +313,10 @@ def _validate(data) -> dict:
         if not isinstance(data.get(key), kind):
             _fail(f"缺少 {key}")
     for tid, task in data["tasks"].items():
-        _validate_task(tid, task)
+        key = ("tasks", tid)
+        checked[key] = _fingerprint(task)
+        if previous.get(key) != checked[key]:
+            _validate_task(tid, task, digest)
         if not writer or task["created_gen"] > writer["gen"]:
             _fail(f"事件 {tid!r} 的写者代次超前")
     for code, entry in data["codes"].items():
@@ -310,9 +334,11 @@ def _validate(data) -> dict:
                 or (trusted is None) != (entry.get("trusted_at") is None)
                 or (trusted is None and "trusted_sig" in entry)):
             _fail(f"基金 {code!r} 的可信水位不完整")
-        if trusted is not None:
+        key = ("codes", code)
+        checked[key] = _fingerprint(entry)
+        if trusted is not None and previous.get(key) != checked[key]:
             if not _valid_fact(trusted) or ("trusted_sig" in entry and
-                    entry["trusted_sig"] != _checked_digest(_canon(trusted))):
+                    entry["trusted_sig"] != digest(trusted)):
                 _fail(f"基金 {code!r} 的可信官净不符")
         if not _num(entry.get("trusted_at"), optional=True):
             _fail(f"基金 {code!r} 的可信官净时刻")
@@ -326,7 +352,6 @@ def _validate(data) -> dict:
         _fail("缺口记录")
     if not _num(data.get("pruned_at"), optional=True):
         _fail("清理时刻")
-    return data
 
 
 def finished(task: Mapping) -> bool:
@@ -364,7 +389,17 @@ class Journal:
 
     def __init__(self, path_fn: Callable[[], Path] = journal_path, *, save=None):
         self._path_fn = path_fn
-        self._save = save or (lambda path, data: config.save_json_file(path, data, mode=0o600))
+        self._save = save or self._save_compact
+        # 只留最后一个完整版本的摘要，不缓存可变业务对象。锁内每次仍读文件并核对所有字节。
+        self._verified = None
+        self._checks = {}
+
+    @staticmethod
+    def _save_compact(path, data):
+        text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        with config.atomic_text_writer(path, mode=0o600) as handle:
+            handle.write(text)
+        return hashlib.sha256(text.encode("utf-8")).digest()
 
     def path(self) -> Path:
         return Path(self._path_fn())
@@ -375,24 +410,36 @@ class Journal:
     def _read_locked(self) -> dict:
         path = self.path()
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            body = path.read_bytes()
+            raw = json.loads(body.decode("utf-8"))
         except FileNotFoundError:
             # exists() 也可能因 stat 失败返回 False。只有真正缺文件才从空代次启动。
+            self._verified, self._checks = None, {}
             return _empty()
         except (OSError, ValueError, RecursionError) as exc:
             raise JournalUnreadable(f"待办文件读不出来: {exc}") from exc
         if isinstance(raw, dict) and raw.get("writer") is None:
             _fail("已有文件缺少写者代次")
-        return validate(raw)
+        fingerprint = hashlib.sha256(body).digest()
+        if fingerprint != self._verified:
+            # 冷启动、其它进程接管、外部替换或原地篡改（即使版本号不变）必须全量复核。
+            checks = _check_records(raw)
+            self._verified, self._checks = fingerprint, checks
+        return raw
 
     def read(self) -> dict:
         with self._lock():
             return self._read_locked()
 
     def _write_locked(self, data: dict) -> None:
-        validate(data)
-        data["version"] = int(data.get("version", 0)) + 1
-        self._save(self.path(), data)
+        checks = _check_records(data, self._checks)
+        if checks == self._checks:
+            return
+        data["version"] += 1
+        checks[None] = _metadata(data)
+        # 原子替换成功后才发布新校验结果。注入的保存器没返回文件摘要时下次强制全检。
+        fingerprint = self._save(self.path(), data)
+        self._verified, self._checks = fingerprint, checks
 
     def claim(self, *, pid: int, now: float) -> int:
         """启动写权:代次加一并登记本进程。读不出来时抛 `JournalUnreadable`,不覆盖原件。"""
@@ -434,10 +481,8 @@ class Journal:
             writer = data.get("writer") or {}
             if writer.get("gen") != gen or writer.get("stopped_at") is not None:
                 raise StaleWriter(f"写者代次 {gen} 已失效(当前 {writer.get('gen')})")
-            before = _canon(data)
             yield data
-            if _canon(data) != before:
-                self._write_locked(data)
+            self._write_locked(data)
 
     def transact(self, gen: int, fn: Callable[[dict], object]):
         """`fenced` 的函数式写法:`fn(data)` 原地修改,返回其结果。"""
