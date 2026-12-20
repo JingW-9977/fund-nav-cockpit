@@ -380,12 +380,24 @@ def strategy_of(cache, code) -> dict:
     return strat if isinstance(strat, dict) else {}
 
 
+def official_writer_owns_actual() -> bool:
+    """写权模式(`FC_OFFICIAL_STREAM=1`,见 `core.engine.official_mode`)下官方净值由官净流唯一负责:
+    它是上游公布的事实,与锚无关,不按有效期过期、不随换锚级联清除;只由官净流写回更新的官净时替换。
+    周期在这种模式下不再取官净,一旦被清就没有别人补回,基金会从结果里消失、悄悄少算钱。
+    延迟导入:本模块位于引擎包之下层,导入期不能反向依赖 `core.engine`。"""
+    from core.engine import official_mode
+    return official_mode.write_mode()
+
+
 def field_expired(entry: dict, field: CacheField, now: float) -> bool:
     """判断 entry[field] 是否过期。无 TTL 字段恒返回 False。
 
     注意:ts=0 (含字段缺失) 不算过期,只有 ts 存在且超时才算。
+    写权模式下官方净值不按有效期过期(`official_writer_owns_actual`)。
     """
     if not field.has_ttl:
+        return False
+    if field is ACTUAL and official_writer_owns_actual():
         return False
     ts = entry.get(field.ts_field, 0) or 0
     if not ts:
@@ -395,12 +407,16 @@ def field_expired(entry: dict, field: CacheField, now: float) -> bool:
 
 
 def invalidate(entry: dict, field: CacheField) -> None:
-    """清除 entry[field](含 ts),并级联清除所有 depends_on 包含 field 的下游字段。"""
+    """清除 entry[field](含 ts),并级联清除所有 depends_on 包含 field 的下游字段。
+
+    写权模式下官方净值不随上游(strategy)级联清除(`official_writer_owns_actual`);直接点名清它仍照办。"""
     entry.pop(field.name, None)
     if field.ts_field:
         entry.pop(field.ts_field, None)
     for downstream in ALL_FIELDS:
         if field in downstream.depends_on:
+            if downstream is ACTUAL and official_writer_owns_actual():
+                continue
             invalidate(entry, downstream)
 
 
@@ -412,6 +428,8 @@ def invalidate_dependents(entry: dict, field: CacheField) -> None:
     """
     for downstream in ALL_FIELDS:
         if field in downstream.depends_on:
+            if downstream is ACTUAL and official_writer_owns_actual():
+                continue
             invalidate(entry, downstream)
 
 

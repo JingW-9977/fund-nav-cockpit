@@ -5,22 +5,30 @@
 
 设计要点:
 
-- **唯一写者**:文件里登记写者代次 `writer.gen`。写权进程启动时 `claim()` 把代次加一;之后每次提交都在跨进程
-  文件锁内核对代次仍是自己的、且没被标停,否则抛 `StaleWriter`,旧代不能覆盖新代。
-- **先记后做**:一条官净事件先原子记下首次可入账时刻、官方事实、改写前的盘上事实和待做步骤,再逐步执行;
-  每步完成后单独提交。重启后只补没完成的步骤。日志里的完成位不能代替业务文件,调用方续做前仍按盘上事实核对。
-- **读不出来不覆盖**:文件存在但读不出(损坏、版本不认识)时抛 `JournalUnreadable`,原件保留,调用方停写并报警。
-  空启动(文件不存在)从空表开始,不会清掉任何已有记录。
-- **结算重试**:按账户、基金、订单身份逐项记下一次重试的墙钟时刻和次数,恢复时按墙钟重建,不沿用上一进程的单调时钟。
+- **唯一写者与围栏**:文件里登记写者代次 `writer.gen`。写权进程启动时 `claim()` 把代次加一。所有正式写入
+  (官方净值缓存、入账账本、资金表、误差表与证据账本)都放在 `fenced(gen)` 里做:持待办文件的跨进程锁,先核对
+  代次仍是自己的、没被标停,再做业务提交,最后把步骤回执写回待办。`claim()` / `release()` 取同一把锁,所以接管
+  不可能插进「核对代次」与「业务提交」之间;旧代在新代登记之后的任何提交都会被拒。锁序:待办锁 → 缓存锁 /
+  入账账本锁 / 账户锁;锁内不出网。
+- **按基金的事件序号**:每只基金一个单调递增的 `seq`,事件 id 为 `代码|seq`。同一变化重复投递复用尚未完成的同一
+  事件(幂等);真实发生的新一轮更正(哪怕值与更早某次相同)得到新序号。`codes[代码].head` 指向最新事件,较早的
+  未完成事件一律作废(被取代),不会在恢复时把旧值写回。
+- **最后可信官净**:`codes[代码].trusted` 记最近一次已核实写入的官方事实,缓存里的官净即使缺失也有日期守卫依据。
+- **读不出来不覆盖**:文件存在但读不出、版本不认识或内部结构不合法时抛 `JournalUnreadable`,原件保留,调用方停写
+  并报警。空启动(文件不存在)从空表开始,不会清掉任何已有记录。
+- **结算重试**:逐账户、逐订单记下一次重试的墙钟时刻和次数,恢复时按墙钟重建,不沿用上一进程的单调时钟。
 - **停机缺口**:停机期间没看到的只记缺口,不补造。
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
+import math
 from collections.abc import Callable, Mapping
-from datetime import datetime, timedelta
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from core import config
@@ -28,7 +36,7 @@ from core.timeutil import BJT
 
 logger = logging.getLogger(__name__)
 
-SCHEMA = 1
+SCHEMA = 2
 FILE_NAME = "official_stream_write.json"
 
 STEPS = ("actual", "ledger", "settle", "pair", "notify")
@@ -36,7 +44,7 @@ STEP_DONE = "done"
 STEP_SKIPPED = "skipped"
 STEP_FINISHED = (STEP_DONE, STEP_SKIPPED)
 
-# 已完成的事件保留多久(天);未完成的一直保留,直到完成或被同一基金更新的事件取代后再按此期限清理。
+# 已完成的事件保留多久(天);每只基金的最新事件与未完成的事件一直保留。
 TASK_RETENTION_DAYS = 10
 GAPS_MAX = 200
 
@@ -47,7 +55,7 @@ SETTLE_HOURLY_SECONDS = 3600.0
 
 
 class JournalUnreadable(RuntimeError):
-    """待办文件存在但读不出来:保留原件,停止相关写入并报警。"""
+    """待办文件存在但读不出来或结构不合法:保留原件,停止相关写入并报警。"""
 
 
 class StaleWriter(RuntimeError):
@@ -59,7 +67,7 @@ def journal_path() -> Path:
 
 
 def _empty() -> dict:
-    return {"schema": SCHEMA, "version": 0, "writer": None, "tasks": {}, "settle": {}, "gaps": []}
+    return {"schema": SCHEMA, "version": 0, "writer": None, "codes": {}, "tasks": {}, "settle": {}, "gaps": []}
 
 
 def _canon(value) -> str:
@@ -67,17 +75,16 @@ def _canon(value) -> str:
 
 
 def facts_sig(value) -> str:
-    """官方事实(或改写前盘上事实)的稳定摘要;None 也有固定摘要。"""
+    """规范化事实的稳定摘要;None 也有固定摘要。"""
     return hashlib.sha1(_canon(value).encode("utf-8")).hexdigest()[:16]
 
 
-def task_id(code: str, nav_date: str, act_sig: str, prior_sig: str) -> str:
-    """同一基金、同一净值日、同一官方值、同一改写前态 = 同一事件;同日更正或改回原值因改写前态不同而是新事件。"""
-    return f"{code}|{nav_date}|{act_sig}|{prior_sig}"
+def task_id(code: str, seq: int) -> str:
+    return f"{code}|{seq}"
 
 
-def settle_item_id(owner: str, code: str, pid: str) -> str:
-    return f"{owner}|{code}|{pid}"
+def settle_item_id(owner: str, code: str, order: str) -> str:
+    return f"{owner}|{code}|{order}"
 
 
 def beijing_day(wall: float) -> str:
@@ -90,18 +97,159 @@ def _next_midnight(wall: float) -> float:
     return tomorrow.timestamp()
 
 
-def _validate(data) -> dict:
+# ── 结构校验 ────────────────────────────────────────────────────────
+def _num(value, *, optional=False) -> bool:
+    if value is None:
+        return optional
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(float(value)))
+
+
+def _int(value, *, minimum=0) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+
+
+def _str(value, *, optional=False) -> bool:
+    if value is None:
+        return optional
+    return isinstance(value, str) and bool(value)
+
+
+def _day(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
+def _fail(message: str):
+    raise JournalUnreadable(f"待办文件结构不合法: {message}")
+
+
+def _validate_task(tid, task) -> None:
+    if not isinstance(task, dict):
+        _fail(f"事件 {tid!r} 不是对象")
+    code, seq = task.get("code"), task.get("seq")
+    if not _str(code) or not _int(seq, minimum=1) or tid != task_id(code, seq):
+        _fail(f"事件 {tid!r} 的代码 / 序号不合法")
+    if not _day(task.get("nav_date")):
+        _fail(f"事件 {tid!r} 的净值日不合法")
+    if not isinstance(task.get("act"), dict) or not (task.get("prior") is None or isinstance(task.get("prior"), dict)):
+        _fail(f"事件 {tid!r} 的官方事实不合法")
+    for key in ("act_sig", "prior_sig"):
+        if not _str(task.get(key)):
+            _fail(f"事件 {tid!r} 缺少 {key}")
+    if not _num(task.get("eligible_at")) or not _day(task.get("eligible_day")):
+        _fail(f"事件 {tid!r} 的首次可入账时刻不合法")
+    accounts = task.get("accounts")
+    if not isinstance(accounts, list) or not all(_str(a) for a in accounts):
+        _fail(f"事件 {tid!r} 的账户列表不合法")
+    steps = task.get("steps")
+    if not isinstance(steps, dict) or set(steps) != set(STEPS):
+        _fail(f"事件 {tid!r} 的步骤不全")
+    if not all(v is None or v in STEP_FINISHED for v in steps.values()):
+        _fail(f"事件 {tid!r} 的步骤状态不认识")
+    if not _int(task.get("created_gen"), minimum=1) or not _num(task.get("updated_at")):
+        _fail(f"事件 {tid!r} 的写者 / 时刻不合法")
+    if not _int(task.get("attempts")) or not _str(task.get("last_error"), optional=True):
+        _fail(f"事件 {tid!r} 的重试记录不合法")
+    if task.get("repair") not in (None, True, False):
+        _fail(f"事件 {tid!r} 的补核标记不合法")
+
+
+def _validate_item(key, item) -> None:
+    if not isinstance(item, dict):
+        _fail(f"结算项 {key!r} 不是对象")
+    for field in ("owner", "code", "order", "trade_day"):
+        if not _str(item.get(field)):
+            _fail(f"结算项 {key!r} 缺少 {field}")
+    if key != settle_item_id(item["owner"], item["code"], item["order"]):
+        _fail(f"结算项 {key!r} 的键与内容不符")
+    for field in ("attempts", "ladder_attempts"):
+        if not _int(item.get(field, 0)):
+            _fail(f"结算项 {key!r} 的 {field} 不合法")
+    for field in ("next_at", "last_try_at", "done_at"):
+        if not _num(item.get(field), optional=True):
+            _fail(f"结算项 {key!r} 的 {field} 不合法")
+    if not (item.get("ladder_day") is None or _day(item.get("ladder_day"))):
+        _fail(f"结算项 {key!r} 的梯度日期不合法")
+    for field in ("reset_sig", "last_error", "reason"):
+        if not _str(item.get(field), optional=True):
+            _fail(f"结算项 {key!r} 的 {field} 不合法")
+
+
+def validate(data) -> dict:
+    """完整校验待办结构;不合法抛 `JournalUnreadable`(调用方保留原件、停写并报警)。"""
     if not isinstance(data, dict) or data.get("schema") != SCHEMA:
         raise JournalUnreadable("待办文件版本不认识")
-    for key, kind in (("tasks", dict), ("settle", dict), ("gaps", list)):
-        if not isinstance(data.get(key), kind):
-            raise JournalUnreadable(f"待办文件缺少 {key}")
-    if not isinstance(data.get("version"), int) or isinstance(data.get("version"), bool):
-        raise JournalUnreadable("待办文件版本号无效")
+    if not _int(data.get("version")):
+        _fail("版本号")
     writer = data.get("writer")
-    if writer is not None and (not isinstance(writer, dict) or not isinstance(writer.get("gen"), int)):
-        raise JournalUnreadable("待办文件写者登记无效")
+    if writer is not None:
+        if not isinstance(writer, dict) or not _int(writer.get("gen"), minimum=1) or not _int(writer.get("pid")):
+            _fail("写者登记")
+        if not _num(writer.get("started_at")) or not _num(writer.get("stopped_at"), optional=True):
+            _fail("写者时刻")
+    for key, kind in (("codes", dict), ("tasks", dict), ("settle", dict), ("gaps", list)):
+        if not isinstance(data.get(key), kind):
+            _fail(f"缺少 {key}")
+    for tid, task in data["tasks"].items():
+        _validate_task(tid, task)
+    for code, entry in data["codes"].items():
+        if not isinstance(entry, dict) or not _int(entry.get("seq")):
+            _fail(f"基金 {code!r} 的序号")
+        head = entry.get("head")
+        if head is not None and (head not in data["tasks"] or data["tasks"][head]["code"] != code):
+            _fail(f"基金 {code!r} 的最新事件不存在")
+        if head is not None and data["tasks"][head]["seq"] != entry["seq"]:
+            _fail(f"基金 {code!r} 的最新事件序号不符")
+        if not (entry.get("trusted") is None or isinstance(entry.get("trusted"), dict)):
+            _fail(f"基金 {code!r} 的可信官净")
+        if not _num(entry.get("trusted_at"), optional=True):
+            _fail(f"基金 {code!r} 的可信官净时刻")
+    for tid, task in data["tasks"].items():
+        entry = data["codes"].get(task["code"])
+        if entry is None or task["seq"] > entry["seq"]:
+            _fail(f"事件 {tid!r} 的序号超出该基金登记")
+    for key, item in data["settle"].items():
+        _validate_item(key, item)
+    if not all(isinstance(gap, dict) for gap in data["gaps"]):
+        _fail("缺口记录")
+    if not _num(data.get("pruned_at"), optional=True):
+        _fail("清理时刻")
     return data
+
+
+def finished(task: Mapping) -> bool:
+    return all(task["steps"].get(step) in STEP_FINISHED for step in STEPS)
+
+
+def head_task(data: Mapping, code: str) -> dict | None:
+    entry = data.get("codes", {}).get(code)
+    if not entry or not entry.get("head"):
+        return None
+    task = data["tasks"].get(entry["head"])
+    return None if task is None else dict(task, id=entry["head"])
+
+
+def open_tasks(data: Mapping, code: str | None = None) -> list[dict]:
+    out = []
+    for tid, record in data.get("tasks", {}).items():
+        if code is not None and record.get("code") != code:
+            continue
+        if finished(record):
+            continue
+        out.append(dict(record, id=tid))
+    out.sort(key=lambda r: (r["code"], r["seq"]))
+    return out
+
+
+def add_gap(data: dict, gap: Mapping) -> None:
+    gaps = data.setdefault("gaps", [])
+    gaps.append(json.loads(_canon(dict(gap))))
+    del gaps[:-GAPS_MAX]
 
 
 class Journal:
@@ -125,35 +273,36 @@ class Journal:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise JournalUnreadable(f"待办文件读不出来: {exc}") from exc
-        return _validate(raw)
+        return validate(raw)
 
     def read(self) -> dict:
         with self._lock():
             return self._read_locked()
 
     def _write_locked(self, data: dict) -> None:
+        validate(data)
         data["version"] = int(data.get("version", 0)) + 1
         self._save(self.path(), data)
 
     def claim(self, *, pid: int, now: float) -> int:
         """启动写权:代次加一并登记本进程。读不出来时抛 `JournalUnreadable`,不覆盖原件。"""
-        with self._lock():
-            lock = self._lock()
+        lock = self._lock()
+        with lock:
             lock.require_process_lock()
             data = self._read_locked()
             previous = data.get("writer") or {}
             gen = int(previous.get("gen", 0)) + 1
             if previous and previous.get("stopped_at") is None:
                 # 上一代没有正常收尾(崩溃或被强杀):只记一条缺口,未完成的待办原样留给新一代续做。
-                self._add_gap(data, {"kind": "writer_unclean_exit", "gen": previous.get("gen"),
-                                     "pid": previous.get("pid"), "started_at": previous.get("started_at"),
-                                     "noticed_at": now})
+                add_gap(data, {"kind": "writer_unclean_exit", "gen": previous.get("gen"),
+                               "pid": previous.get("pid"), "started_at": previous.get("started_at"),
+                               "noticed_at": now})
             data["writer"] = {"gen": gen, "pid": int(pid), "started_at": now, "stopped_at": None}
             self._write_locked(data)
             return gen
 
     def release(self, gen: int, *, now: float) -> bool:
-        """正常停机:代次仍是自己的才标停。返回是否标停。"""
+        """正常停机:代次仍是自己的才标停。返回是否标停。标停之后本代的任何围栏提交都会被拒。"""
         with self._lock():
             data = self._read_locked()
             writer = data.get("writer") or {}
@@ -163,101 +312,48 @@ class Journal:
             self._write_locked(data)
             return True
 
-    def transact(self, gen: int, fn: Callable[[dict], object]):
-        """在锁内重读 → 核写者代次 → `fn(data)` 原地修改 → 提交。`fn` 抛异常则不提交。"""
-        with self._lock():
-            self._lock().require_process_lock()
+    @contextmanager
+    def fenced(self, gen: int):
+        """围栏临界区:持待办锁核对代次 → 交出可改的待办数据(业务提交在块内做)→ 内容有变才原子写回。
+
+        块内抛异常则待办不写回(业务提交若已做,由调用方的续做按盘上事实核实后补回执)。"""
+        lock = self._lock()
+        with lock:
+            lock.require_process_lock()
             data = self._read_locked()
             writer = data.get("writer") or {}
             if writer.get("gen") != gen or writer.get("stopped_at") is not None:
                 raise StaleWriter(f"写者代次 {gen} 已失效(当前 {writer.get('gen')})")
-            result = fn(data)
-            self._write_locked(data)
-            return result
+            before = _canon(data)
+            yield data
+            if _canon(data) != before:
+                self._write_locked(data)
 
-    # ── 事件 ────────────────────────────────────────────────────────
-    @staticmethod
-    def _add_gap(data: dict, gap: dict) -> None:
-        gaps = data.setdefault("gaps", [])
-        gaps.append(gap)
-        del gaps[:-GAPS_MAX]
+    def transact(self, gen: int, fn: Callable[[dict], object]):
+        """`fenced` 的函数式写法:`fn(data)` 原地修改,返回其结果。"""
+        with self.fenced(gen) as data:
+            return fn(data)
 
     def note_gap(self, gen: int, gap: Mapping) -> None:
-        self.transact(gen, lambda data: self._add_gap(data, dict(gap)))
-
-    def open_task(self, gen: int, *, code: str, nav_date: str, act: Mapping, prior: Mapping | None,
-                  eligible_at: float, accounts=(), shard=None) -> dict:
-        """原子登记一条官净事件(幂等:同一事件已登记则原样返回,首次可入账时刻不被后来的重试改写)。"""
-        act_sig, prior_sig = facts_sig(dict(act)), facts_sig(dict(prior) if prior is not None else None)
-        tid = task_id(code, nav_date, act_sig, prior_sig)
-
-        def apply(data):
-            tasks = data["tasks"]
-            existing = tasks.get(tid)
-            if existing is not None:
-                return dict(existing, id=tid)
-            record = {
-                "code": code, "nav_date": nav_date, "act": json.loads(_canon(dict(act))),
-                "prior": json.loads(_canon(dict(prior))) if prior is not None else None,
-                "act_sig": act_sig, "prior_sig": prior_sig,
-                "eligible_at": eligible_at, "eligible_day": beijing_day(eligible_at),
-                "accounts": sorted(set(accounts)), "shard": shard,
-                "steps": {step: None for step in STEPS},
-                "created_gen": gen, "updated_at": eligible_at, "attempts": 0, "last_error": None,
-            }
-            tasks[tid] = record
-            return dict(record, id=tid)
-
-        return self.transact(gen, apply)
-
-    def mark_step(self, gen: int, tid: str, step: str, status: str = STEP_DONE, *, now: float,
-                  error: str | None = None, extra: Mapping | None = None) -> dict | None:
-        if step not in STEPS:
-            raise ValueError(f"未知步骤 {step}")
-
-        def apply(data):
-            record = data["tasks"].get(tid)
-            if record is None:
-                return None
-            if status in STEP_FINISHED or status is None:
-                record["steps"][step] = status
-            record["updated_at"] = now
-            if error is not None:
-                record["attempts"] = int(record.get("attempts", 0)) + 1
-                record["last_error"] = str(error)[:200]
-            if extra:
-                record.setdefault("extra", {}).update(json.loads(_canon(dict(extra))))
-            return dict(record, id=tid)
-
-        return self.transact(gen, apply)
-
-    @staticmethod
-    def open_tasks(data: Mapping, code: str | None = None) -> list[dict]:
-        out = []
-        for tid, record in data.get("tasks", {}).items():
-            if code is not None and record.get("code") != code:
-                continue
-            if all(record["steps"].get(step) in STEP_FINISHED for step in STEPS):
-                continue
-            out.append(dict(record, id=tid))
-        out.sort(key=lambda r: (r["code"], r["nav_date"], r["eligible_at"]))
-        return out
+        self.transact(gen, lambda data: add_gap(data, gap))
 
     def prune(self, gen: int, *, now: float) -> int:
-        """清理已完成且超过保留期的事件;未完成的不动。"""
+        """清理已完成且超过保留期的事件与结算项;每只基金的最新事件与未完成的一律保留。"""
         cutoff = now - TASK_RETENTION_DAYS * 86400.0
 
         def apply(data):
+            heads = {entry.get("head") for entry in data["codes"].values()}
             tasks = data["tasks"]
             drop = [tid for tid, r in tasks.items()
-                    if all(r["steps"].get(s) in STEP_FINISHED for s in STEPS) and r.get("updated_at", now) < cutoff]
+                    if tid not in heads and finished(r) and r.get("updated_at", now) < cutoff]
             for tid in drop:
                 tasks.pop(tid, None)
             settle = data["settle"]
-            stale = [k for k, item in settle.items() if item.get("done_at") is not None
-                     and item["done_at"] < cutoff]
+            stale = [k for k, item in settle.items()
+                     if item.get("done_at") is not None and item["done_at"] < cutoff]
             for key in stale:
                 settle.pop(key, None)
+            data["pruned_at"] = now
             return len(drop) + len(stale)
 
         return self.transact(gen, apply)
@@ -293,8 +389,15 @@ def settle_item_failed(item: dict, now: float, *, code_event_sig: str | None, er
     reset = item.get("ladder_day") != day or (code_event_sig is not None and item.get("reset_sig") != code_event_sig)
     attempts = 1 if reset else int(item.get("ladder_attempts", 0)) + 1
     item.update({
-        "ladder_day": day, "ladder_attempts": attempts, "reset_sig": code_event_sig,
+        "ladder_day": day, "ladder_attempts": attempts,
+        "reset_sig": code_event_sig if code_event_sig is not None else item.get("reset_sig"),
         "attempts": int(item.get("attempts", 0)) + 1, "last_error": str(error)[:200],
         "last_try_at": now, "next_at": settle_retry_at(attempts, now),
     })
+    item.pop("done_at", None)
+    item["done_at"] = None
     return item
+
+
+def deep_copy(data):
+    return copy.deepcopy(data)

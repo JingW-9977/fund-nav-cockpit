@@ -3372,16 +3372,10 @@ class LiveMonitorEngine:
         needed_qt = self._collect_needed_qt_codes(fund_list, cache)
         self._cycle_needed_qt = list(needed_qt)
         self._submit_holding_fetches(fund_list)
-        # 写权模式(W4):官方净值由官净流取数、写回并入账,周期不取官净、不改官方事实。只按盘上原值续 `actual`
-        # 的有效期(4 小时;值不变时按既有节流刷新时间戳):官净流停摆或上游长时间不可达时,基金不会因官净过期
-        # 从结果里消失、悄悄少算钱。续期随周期的缓存版本核对提交,官净流期间写了新值则本轮按冲突重读。
+        # 写权模式(W4):官方净值由官净流取数、写回并入账,周期不取官净、不写 `actual`。写权模式下官净不按有效期过期、
+        # 不随换锚级联清除(`cache_schema.official_writer_owns_actual`),官净流停摆时基金也不会因官净被清而从结果里消失。
         if official_mode.write_mode():
             nav_futures = []
-            keep_now = time.time()
-            for item in fund_list:
-                entry = cache.get(item["code"]) if isinstance(cache, Mapping) else None
-                if isinstance(entry, dict) and isinstance(entry.get("actual"), Mapping):
-                    cache_schema.put_ttl_value(entry, cache_schema.ACTUAL, entry["actual"], keep_now)
         else:
             nav_futures = [GLOBAL_FETCH_POOL.submit(self._fetch_nav_worker, item["code"], cache) for item in fund_list]
         stream_started = time.perf_counter()

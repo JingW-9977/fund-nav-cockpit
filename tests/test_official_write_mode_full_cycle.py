@@ -74,8 +74,8 @@ def store(env):
         cache[CODE] = {
             "strategy": {"algo_id": "INDEX", "anchor": "sh000300", "desc": ""},
             "actual": {"date": day, "nav": "2.0000", "base_nav": "1.9900", "base_date": "", "rate": 0.5},
-            # 官净 3 小时前写入,仍在 4 小时有效期内。
-            "actual_ts": time.time() - 3 * 3600,
+            # 官净 10 小时前写入:关闭 / 影子模式下早已过期(周期会重新取),写权模式下由官净流负责、不过期。
+            "actual_ts": time.time() - 10 * 3600,
             "pending_estimates": {ymd: {"rate": 0.8, "nav_date": ymd, "source": "拟合"}},
         }
         config.save_cache(cache)
@@ -125,6 +125,8 @@ def test_full_cycle_yields_exactly_the_three_official_steps(store, env, no_netwo
         monkeypatch.setenv(official_mode.MODE_ENV, official_mode.MODE_WRITE)
     else:
         monkeypatch.delenv(official_mode.MODE_ENV, raising=False)
+    # 模式在进程启动时定、运行中不变;这里在播种之后才切模式,先丢掉播种时按旧模式清理过的内存缓存。
+    monkeypatch.setattr(config, "_mem_cache", {"data": None, "ts": 0})
     day, ymd = _days()
     data = ms.get_monitor_result(store=store)
     (row,) = data["results"]
@@ -138,8 +140,8 @@ def test_full_cycle_yields_exactly_the_three_official_steps(store, env, no_netwo
         assert len(disk_row["history"]) == 1
         assert not log_exists, "写权模式下周期不写入账账本"
         assert "error_history" not in entry and ymd in entry["pending_estimates"], "写权模式下周期不配对"
-        assert entry["actual"]["date"] == day, "盘上官净原样保留"
-        assert time.time() - entry["actual_ts"] < 60, "周期按盘上原值续了官净有效期"
+        assert entry["actual"]["date"] == day, "盘上官净原样保留,不因时间戳旧而过期"
+        assert time.time() - entry["actual_ts"] > 9 * 3600, "周期不写官净(含时间戳)"
     else:
         assert no_network["nav"] == 1
         assert not disk_row.get("pending_sells") and disk_row["history"][-1]["type"] == "sell"

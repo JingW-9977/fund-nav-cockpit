@@ -32,6 +32,8 @@ RPS_ENV = "FC_OFFICIAL_STREAM_RPS"
 # 与 web/services/build_process.py::ROLE_ENV 同名同值(core 不能 import web;测试钉住一致)。
 
 DEFAULT_RPS = 2.0
+# 写权模式:登记失败 / 写权不可用 / 步骤未完成时的重抓间隔(不按「抓取成功」等到下一个长 TTL)。
+WRITE_RETRY_SECONDS = 60.0
 MAX_RPS = 10.0
 FETCH_WORKERS = 4
 # 准入额度 = 抓取线程数:额度满时新任务不进池队列(不排队),本拍如实计 admission_full。
@@ -625,6 +627,8 @@ class OfficialStream:
         # 写权模式(W1 / W3):写入流水线 `official_writer.OfficialWriter`;影子模式下为 None。
         self._writer_factory = writer_factory
         self._writer = None
+        # 写权模式:基金代码 → (官方事实摘要, 首次观测墙钟)。登记失败或步骤失败重抓时沿用首次观测时刻归日。
+        self._write_first_seen: dict[str, tuple] = {}
         self._wall = wall
         self._mono = mono
         self._today_fn = today
@@ -695,11 +699,21 @@ class OfficialStream:
             return self._fetch_raw_fn(code)
         if self._writer is not None and hk_mutual.is_mutual(code):
             # 写权模式:周期不再取官净,互认份额改走正式取数(目录、副源窗口、分红与核实证据都在这里刷新,
-            # 会话与周期相同);停机即不发。披露时刻观测与周期原路径一致补记。
+            # 会话与周期相同);停机即不发。逐请求限速:调度已扣第一枚令牌,之后每个请求各等一枚。
+            # 披露时刻观测与周期原路径一致补记。
             from core import disclosure_timing
             started = time.time()
-            rows = FETCHER.get_nav_raw(code, page_size=3,
-                                       on_request=lambda: gen is None or not gen.stop_event.is_set())
+            calls = {"n": 0}
+
+            def on_request():
+                if gen is not None and gen.stop_event.is_set():
+                    return False
+                calls["n"] += 1
+                if calls["n"] == 1 or gen is None:
+                    return True
+                return self._wait_token(gen)
+
+            rows = FETCHER.get_nav_raw(code, page_size=3, on_request=on_request)
             if rows:
                 disclosure_timing.observe(code, rows, started)
             return rows
@@ -817,6 +831,32 @@ class OfficialStream:
             return self._writer_factory(self)
         from core.engine.official_writer import OfficialWriter
         return OfficialWriter(before_request=lambda: self._wait_token(self._generation))
+
+    def _write_one(self, code: str, act: dict, observed_wall: float) -> None:
+        """写权:把一份可用官净交给写入流水线。首次观测时刻按「同一份官方事实」记住,登记失败或步骤失败后的重抓
+        沿用它归日(等锁、重试都不推迟)。登记失败、写权不可用或步骤未完成都在 `WRITE_RETRY_SECONDS` 后短间隔重抓,
+        不按「抓取成功」等到下一个长 TTL。"""
+        from core.engine.official_write_journal import facts_sig
+        from core.engine.official_writer import canon
+        sig = facts_sig(canon(act))
+        first = self._write_first_seen.get(code)
+        observed = first[1] if first is not None and first[0] == sig else observed_wall
+        self._write_first_seen[code] = (sig, observed)
+        writer = self._writer
+        if writer is None:
+            return
+        result = writer.handle(code, act, owners=self._owners_of(code), observed_at=observed)
+        status = result.get("status")
+        if status in ("written", "unchanged", "repaired", "rejected", "invalid"):
+            self._write_first_seen.pop(code, None)
+            return
+        if status == "unavailable":
+            logger.error("官净流写权不可用,%s 的官净未登记,%.0f 秒后重抓", code, WRITE_RETRY_SECONDS)
+        with self._lock:
+            st = self._codes.get(code)
+            if st is not None:
+                st.retry_m = self._mono() + WRITE_RETRY_SECONDS
+                self._count("write_retry")
 
     def _owners_of(self, code: str) -> list:
         with self._lock:
@@ -1238,7 +1278,7 @@ class OfficialStream:
         if self._writer is not None:
             # 写权模式:上游回退与涨跌幅待补都不写(下一拍按短间隔重抓);其余交给写入流水线,锁外执行。
             if not (regress or deferred):
-                self._writer.handle(code, act, owners=self._owners_of(code))
+                self._write_one(code, act, now_wall)
             return
         if regress or deferred:
             self._reconcile_only(gen, code, now_wall, remember_inputs=deferred, observed_act=act)

@@ -4610,8 +4610,10 @@ class TestModeBoundary:
         _write_period(data_root, h.clock.w)
         h2 = _restart(h, persist=False)
         assert h2.stream._write_gen == 2
-        _journal_file(data_root).write_text(json.dumps({"schema": 1, "version": 1, "writer": None, "tasks": {},
-                                                        "settle": {}, "gaps": []}), encoding="utf-8")
+        from core.engine import official_write_journal as owj
+        _journal_file(data_root).write_text(json.dumps({"schema": owj.SCHEMA, "version": 1, "writer": None,
+                                                        "codes": {}, "tasks": {}, "settle": {}, "gaps": []}),
+                                            encoding="utf-8")
         h3 = _restart(h2)
         boundary = h3.stream._boundaries[-1]
         assert (boundary["reason"], boundary["writer_gen"], boundary["prev_gen"]) == ("journal_reset", 0, 2)
