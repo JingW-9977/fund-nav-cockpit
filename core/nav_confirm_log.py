@@ -6,6 +6,7 @@ import datetime as _dt
 import json
 import logging
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -30,6 +31,10 @@ _RETENTION_DAYS = 45
 
 # 单基金事件上限(硬兜底,防上游 date 抖动刷屏;正常一天最多 1-2 条)。
 _EVENTS_PER_FUND_MAX = 90
+
+# 跨零点补写的事件(入账归属日早于实际写入那天)另记写入当天。只有这类事件带它,其余事件结构逐字不变;
+# 更新档位只在写入的次日起才计入这类事件(见 `booking_pairs_from`)。
+WRITTEN_DATE_KEY = "written_date"
 
 # 进程内 last_seen 镜像:code -> 最近观测 act.date。仅加速「无前进」快路径,
 # 真源永远是磁盘文件(锁内 load 后仍会逐 code 复核)。
@@ -177,7 +182,10 @@ def booking_pairs_from(data, today: str) -> dict:
 
     更新档位(``core/disclosure_timing.py``)用它回算「净值日之后第几个交易日入账」。不含修订 / 冲销
     (``revision_of``)与跨多日补记(``gap_from``);列表按 (入账日, 净值日) 升序。保留期下限与 ``_prune`` 同一算法,
-    所以账本剪掉旧事件不会改变这里的结果;只看早于 ``today`` 的入账,所以同一天内账本新增事件也不改变结果。
+    所以账本剪掉旧事件不会改变这里的结果;只看早于 ``today`` 入账、**且早于 ``today`` 写入**的事件,所以同一天内
+    账本新增事件也不改变结果。官净流按「首次具备入账条件的北京日期」归属入账日,停机重启或跨零点后补写的事件
+    入账日早于写入当天(带 ``written_date``):间隔仍按入账日算(更接近真实披露节奏),但要等写入的次日才计入,
+    否则白天任何时刻补写一笔都可能让当天的档位中途改变。``written_date`` 存在却读不懂的事件不计(写入日不明)。
     ``today`` 不是合法日期或内容不是账本结构时返回空表。
     """
     try:
@@ -196,9 +204,10 @@ def booking_pairs_from(data, today: str) -> dict:
                     or event.get("catchup")):
                 continue        # 互认份额核实后补记的一笔反映的是核实时间，不是披露时间
             nav_date, booked = event.get("nav_date"), event.get("booked_date")
-            if not (_valid_date(nav_date) and _valid_date(booked)):
+            written = event.get(WRITTEN_DATE_KEY, booked)
+            if not (_valid_date(nav_date) and _valid_date(booked) and _valid_date(written)):
                 continue
-            if floor <= booked < today:
+            if floor <= booked < today and written < today:
                 pairs.append((nav_date, booked))
         if pairs:
             out[code] = sorted(pairs, key=lambda pair: (pair[1], pair[0]))
@@ -247,6 +256,42 @@ def _valid_date(s) -> bool:
     return True
 
 
+def _canonical_day(s) -> bool:
+    """严格的 ``YYYY-MM-DD``:新入口按字典序比较、夹取日期,不接受 ISO 周日期等同长度的其它写法。"""
+    if not _valid_date(s):
+        return False
+    return _dt.date.fromisoformat(s).isoformat() == s
+
+
+def _booked_days_arg(booked_days) -> dict:
+    """校验 ``booked_days``({基金代码: 首次具备入账条件的北京日期})。
+
+    传了就必须每一项都可用:读不懂的归属日不能静默退回「写入当天」,那会把跨零点的一笔记到错的一天。"""
+    if booked_days is None:
+        return {}
+    if not isinstance(booked_days, Mapping):
+        raise TypeError("booked_days 必须是 {基金代码: 北京日期} 映射")
+    out = {}
+    for code, day in booked_days.items():
+        if not isinstance(code, str) or not _canonical_day(day):
+            raise ValueError(f"入账归属日非法: {code!r}")
+        out[code] = day
+    return out
+
+
+def _attribution_day(day: str, nav_date: str, today: str) -> str:
+    """入账归属日夹到 [这次观测的净值日, 写入当天]:晚于今天按今天,早于净值日按净值日。"""
+    return max(min(day, today), nav_date)
+
+
+def _stamp_booked(events: list, day: str, today: str) -> None:
+    """把本次新产生的事件改记到归属日;早于写入当天时另记写入日(这些事件都是本次新建的字典,改它不碰传入账本)。"""
+    for event in events:
+        event["booked_date"] = day
+        if day < today:
+            event[WRITTEN_DATE_KEY] = today
+
+
 def _reset_mem_cache() -> None:
     """测试辅助:清进程内 last_seen 镜像(monkeypatch _LOG_FILE 后必须调)。"""
     with _MEM_GUARD:
@@ -271,15 +316,26 @@ class PlanResult:
     appended: int = 0
 
 
-def plan_events(funds: dict, acts: dict, today: str) -> PlanResult:
+def plan_events(funds: dict, acts: dict, today: str, *,
+                booked_days: Mapping[str, str] | None = None) -> PlanResult:
     """纯函数:给定账本 `funds` 视图与一批最新 act,算出「如果现在写账本,会写什么」。
 
     v1.13.9 C1 从 `_observe_batch_inner` 抽出,判据一字未改(首见只记基线、回退跳过、同日修订、
     前进 + 桥接 / 冲销、未来日期与要素缺失跳过)。**不就地修改** `funds`:每只要处理的基金先做
     顶层浅拷贝 + events 列表拷贝(循环体只改顶层键、只向列表追加,见 `_plan_existing`),变更经
     `PlanResult.baseline` 输出。`today` 非法日期时返回空结果。不做剪枝(`_prune` 仍由写路径做)。
+
+    `booked_days`(只限关键字,缺省 None = 原行为,入账日一律记 `today`):官净流给出的
+    {基金代码: 首次具备入账条件的北京日期}。列在其中的基金,本次为它产生的**全部**新事件(主事件、
+    跨日桥接、前值对齐、修订 / 冲销、互认份额逐日入账)都记到同一个归属日:夹到 [这次观测的净值日, today]
+    —— 晚于今天按今天,早于净值日按净值日;本次各事件的净值日都不晚于这次观测的净值日,所以每笔都满足
+    「净值日 ≤ 入账日 ≤ 今天」,且同一基金同一批事件归属同一天。修订 / 冲销用的是这次(修订后那一笔)
+    自己的首次可入账日,不沿用被修订那笔的入账日。归属日早于 `today` 的事件另记 `written_date = today`。
+    未来日期判断、互认份额首见日与待核记录、剪枝仍一律按 `today`(写入当天)。`booked_days` 不是映射或
+    任一项读不懂时抛 ValueError / TypeError(不静默退回写入当天)。
     """
     result = PlanResult()
+    days = _booked_days_arg(booked_days)
     if not isinstance(funds, dict) or not isinstance(acts, dict) or not _valid_date(today):
         return result
     appended = 0
@@ -327,6 +383,10 @@ def plan_events(funds: dict, acts: dict, today: str) -> PlanResult:
         new_events = ent.get("events")
         if isinstance(new_events, list) and len(new_events) > before:
             result.events_by_code[code] = list(new_events[before:])
+    for code, added in result.events_by_code.items():
+        if code in days:
+            # 能产生事件的 act 必是净值日合法且不晚于 today 的字典(见上面的闸)。
+            _stamp_booked(added, _attribution_day(days[code], acts[code]["date"], today), today)
     return PlanResult(result.events_by_code, result.baseline, appended)
 
 
@@ -334,7 +394,7 @@ _MUTUAL_STATES = ("verified", "dividend", "coverage", "boundary")
 _RATE_PLACES = Decimal("0.0001")
 
 
-def _mutual_days(act) -> dict:
+def mutual_booking_days(act) -> dict:
     """互认份额官方记录里的逐日事实 {净值日: {nav, base_date, base_nav, state, dividend}}。
 
     任何一项读不懂就整批不用：逐日对账会改已入账的金额，证据必须完整可信。
@@ -359,7 +419,8 @@ def _mutual_days(act) -> dict:
             if base_date is None or cash is None or cash < 0:
                 return {}
         days[day] = info
-    return days
+    # 入账与结算共用：窗口缺最新一天时没有可供核对的入账依据。
+    return days if act.get("date") == max(days) else {}
 
 
 def _mutual_fact(info: dict) -> dict:
@@ -456,8 +517,8 @@ def _plan_mutual(original, act: dict, today: str) -> tuple[dict | None, list]:
     （另一个进程手里的旧缓存）整笔忽略，免得把新结论改回去。
     """
     date = act["date"]
-    days = _mutual_days(act)
-    if not days or date != max(days):
+    days = mutual_booking_days(act)
+    if not days:
         return None, []         # 没有逐日事实的旧记录不能作入账依据（仅单价的记录调用方已剔除）
     asof = _finite_decimal(act.get(MUTUAL_ASOF_KEY)) or Decimal(0)
     stored_events = original.get("events") if isinstance(original, dict) else None
@@ -680,6 +741,20 @@ def _plan_existing(ent: dict, act: dict, today: str) -> tuple[int, bool]:
     appended += 1
     return appended, dirty
 
+
+@dataclass(frozen=True)
+class ObserveResult:
+    """`observe_codes` 的结果:本次写入后**仍留在账本里**的新增事件。
+
+    - `appended`:新增事件数(不含同一事务里因入账日已超出保留期而被剪掉的);
+    - `events_by_code`:每只基金新增的事件(独立副本,按追加顺序,只含有新增事件的基金;金额字段是内存里的
+      Decimal / 原值,落盘后读回为字符串)。
+    """
+
+    appended: int = 0
+    events_by_code: dict = field(default_factory=dict)
+
+
 def observe_batch(acts: dict, today_iso: str | None = None) -> int:
     """观测一批最新 act,把 date 前进的记为入账事件。返回新增事件数。
 
@@ -692,6 +767,73 @@ def observe_batch(acts: dict, today_iso: str | None = None) -> int:
     except Exception as e:  # noqa: BLE001 — 旁路账本,任何失败不影响主取数
         logger.warning("入账账本写入异常(忽略,下轮重试): %s", e)
         return 0
+
+
+def observe_codes(acts: Mapping[str, Mapping], *, today_iso: str,
+                  booked_days: Mapping[str, str]) -> ObserveResult:
+    """官净流正式入账的严格入口:与 `observe_batch` 同一把锁、同一套 读 → `plan_events` → 剪枝 → 原子写。
+
+    - 每只基金的入账日取调用方持久化的「首次具备入账条件的北京日期」(`booked_days`,夹取规则见
+      `plan_events`);例:23:32 已可入账、次日 00:05 才写入,入账日仍是前一天。`acts` 里每只基金都必须给出
+      归属日,`today_iso` 必须显式给出(写入当天,北京日期);
+    - 不走进程内快路径,每次都在锁内按盘上账本重判:同一净值重复到达不产事件,重启后重放同一批 act 是幂等的;
+    - 任何失败(参数非法、账本损坏、写盘失败)一律上抛,不吞:调用方据此保留未完成任务、稍后重试。
+      写盘是原子替换,失败时原文件原样保留,不会留下半份账本;
+    - 写完清掉这些基金在 `observe_batch` 快路径里的镜像,切回旧流程后第一次观测一定按盘上账本重判。
+
+    `observe_batch` 的签名与「失败只记日志」语义不变,旧流程照旧用它。
+    """
+    if not _canonical_day(today_iso):
+        raise ValueError("today_iso 必须是 YYYY-MM-DD 北京日期")
+    if not isinstance(acts, Mapping):
+        raise TypeError("acts 必须是 {基金代码: 官净记录} 映射")
+    batch = {}
+    for code, act in acts.items():
+        if not isinstance(code, str) or not isinstance(act, Mapping):
+            raise ValueError(f"官净记录非法: {code!r}")
+        batch[code] = dict(act)
+    days = _booked_days_arg(booked_days)
+    missing = sorted(set(batch) - set(days))
+    if missing:
+        raise ValueError(f"缺少入账归属日: {missing}")
+    if not batch:
+        return ObserveResult()
+    plan, funds = _commit(batch, today_iso, days)
+    with _MEM_GUARD:
+        for code in batch:
+            _MEM_LAST_SEEN.pop(code, None)
+    kept = {}
+    for code, added in plan.events_by_code.items():
+        ent = funds.get(code)
+        stored = ent.get("events") if isinstance(ent, dict) else None
+        on_disk = {id(event) for event in stored} if isinstance(stored, list) else set()
+        survived = [copy.deepcopy(event) for event in added if id(event) in on_disk]
+        if survived:
+            kept[code] = survived
+    return ObserveResult(sum(len(events) for events in kept.values()), kept)
+
+
+def _commit(acts: dict, today: str, booked_days: Mapping[str, str] | None = None) -> tuple[PlanResult, dict]:
+    """账本写事务:锁内严格读 → `plan_events` → 整项替换 → 剪枝 → 有改动才原子写。返回 (本次计划, 写后的 funds)。
+
+    任何异常原样上抛(`observe_batch` 在外层吞掉,`observe_codes` 交给调用方重试)。"""
+    with _log_lock():
+        data = _load_log_for_update()
+        funds = data.setdefault("funds", {})
+        if not isinstance(funds, dict):
+            funds = {}
+            data["funds"] = funds
+        # v1.13.9 C1:先纯函数算出要写什么,再整项替换落到账本(与旧版就地修改逐字节等价)。
+        plan = plan_events(funds, acts, today, booked_days=booked_days)
+        for code, ent in plan.baseline.items():
+            funds[code] = ent
+        dirty = bool(plan.baseline)
+        if _prune(funds, today):
+            dirty = True
+        if dirty:
+            save_json_file(_LOG_FILE, data)
+            _invalidate_log_memo(Path(_LOG_FILE))
+    return plan, funds
 
 
 def _observe_batch_inner(acts: dict, today_iso: str | None) -> int:
@@ -711,26 +853,8 @@ def _observe_batch_inner(acts: dict, today_iso: str | None) -> int:
     today = today_iso or today_bjt().strftime("%Y-%m-%d")
     if not _valid_date(today):
         return 0
-    appended = 0
-    dirty = False
-    with _log_lock():
-        data = _load_log_for_update()
-        funds = data.setdefault("funds", {})
-        if not isinstance(funds, dict):
-            funds = {}
-            data["funds"] = funds
-        # v1.13.9 C1:先纯函数算出要写什么,再整项替换落到账本(与旧版就地修改逐字节等价)。
-        plan = plan_events(funds, acts, today)
-        for code, ent in plan.baseline.items():
-            funds[code] = ent
-        appended = plan.appended
-        if plan.baseline:
-            dirty = True
-        if _prune(funds, today):
-            dirty = True
-        if dirty:
-            save_json_file(_LOG_FILE, data)
-            _invalidate_log_memo(Path(_LOG_FILE))
+    plan, _funds = _commit(acts, today)
+    appended = plan.appended
     with _MEM_GUARD:
         for code, act in acts.items():
             # codex round-9 P2:只缓存**被接受**(≤今天)的日期 —— 未来日期若进 mem,

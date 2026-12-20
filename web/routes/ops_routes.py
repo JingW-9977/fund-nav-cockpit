@@ -5,7 +5,7 @@
 备份下载 / 恢复另加 require_write_role:整库 zip 含全量业务数据,read_only 一律 403
 (v1.9.40 UI-SEC;逐表 CSV 导出维持只读账号可用,与旧行为一致)。
 例外:/internal/refresh 无 session(cron 无法登录)→ 靠「仅回环对端」守门,
-响应零业务数据,详见端点 docstring。
+响应零业务数据,详见端点 docstring。其逐账户刷新另以 `refresh_owner` 供官净写后通知(W6)复用。
 """
 import logging
 from urllib.parse import quote, unquote
@@ -251,6 +251,8 @@ def _prebuild_dashboard(store: UserStore, monitor_data: dict, role: str) -> bool
                 _quote_meta=quote_meta,
             ),
         )
+    built.market_version = page_refresh.market_version(monitor_data.get("quote_snapshot"),
+                                                       monitor_data.get("_cycle_inputs"))
     return page_refresh.PAGES.publish_dashboard(
         store, built, source=source, variant=variant,
     )
@@ -262,6 +264,86 @@ def _capture_display_evidence(store: UserStore, monitor_data: dict) -> None:
         page_refresh.RETURNS_MONITOR_MAX_AGE_SECONDS,
     ):
         get_valuation_payload(store=store, _monitor_data=monitor_data)
+
+
+# 日志前缀:cron 定时刷新与官净写后通知(W6)共用下面三段逐账户逻辑,日志按来源区分。
+_REFRESH_LABEL = "internal refresh"
+_NOTIFY_LABEL = "官净写后刷新"
+
+
+def _evidence_owner_names(all_stores, label: str) -> set:
+    """可形成展示证据的 owner 名单。认证边界不可证明时返回空集:仍刷新各数据目录的常规行情,
+    但禁止形成全系统展示证据，避免把 read_only 或无效账号纳入共享范围。"""
+    try:
+        return {store.username for store in filter_writable_owner_stores(all_stores)}
+    except SystemFundScopeError:
+        logger.exception("%s 认证作用域不可用，跳过展示证据采集", label)
+        return set()
+
+
+def _prebuild_owner_page(store: UserStore, monitor_data: dict, label: str) -> None:
+    """复用刚完成的 monitor 为一个可写 owner 预建首页，失败时退回只采展示证据。
+
+    纯缓存模式，禁止补抓行情/NAV。预建是附属任务：monitor 已完成，这里任何异常只记日志、不向上抛,
+    不把这个用户计为失败。"""
+    try:
+        role = _role_for_user(store.username)
+        if role not in {ROLE_ADMIN, ROLE_USER} or not any(
+            owner.username == store.username
+            for owner in filter_writable_owner_stores([store])
+        ):
+            logger.warning(
+                "%s 账号已非可写 owner，跳过展示证据(user=%s)",
+                label, store.username,
+            )
+            return
+    except Exception:
+        # 认证表损坏、账号删除或角色变化时 fail-closed；这不是首页预建失败，
+        # 不能绕过 owner 边界直接执行 valuation 兜底。
+        logger.exception(
+            "%s 账号权限复核失败，跳过展示证据(user=%s)",
+            label, store.username,
+        )
+        return
+    try:
+        published = _prebuild_dashboard(store, monitor_data, role)
+        if not published:
+            logger.info("%s 首页预建未发布(user=%s)", label, store.username)
+    except Exception as exc:
+        # 首页首验 monitor view 就可能因版本漂移抛 StaleBuild，此时 valuation 尚未
+        # 执行；其它预建失败同样尝试保留无人访问时的展示证据。兜底仍是纯缓存投影，
+        # 不因附属任务补抓网络，也不改变已成功的 monitor 计数。
+        # v1.12.18：StaleBuild 是一致性守门的预期结果（其他账户页面刚改写了共有基金的
+        # 缓存分片），与缓存未命中同记 INFO；只有其余异常才是真失败，记 ERROR 带堆栈。
+        if isinstance(exc, CacheOnlyMiss):
+            logger.info("%s 首页预建缓存未命中(user=%s)", label, store.username)
+        elif isinstance(exc, page_refresh.StaleBuild):
+            logger.info("%s 首页预建遇共享缓存更新，留待下次访问或下一轮(user=%s)",
+                        label, store.username)
+        else:
+            logger.exception("%s 首页预建失败(user=%s)", label, store.username)
+        try:
+            _capture_display_evidence(store, monitor_data)
+        except Exception:
+            logger.exception("%s 展示证据采集失败(user=%s)", label, store.username)
+
+
+def refresh_owner(owner: str) -> bool:
+    """单账户刷新(官净写后通知 W6 复用，由 web.main 注入 `web.services.official_notify`)。
+
+    与 `/internal/refresh` 逐账户循环同一段工作:monitor 结果 + 可写 owner 的首页预建(失败退回展示证据)。
+    账户目录已不存在返回 False(调用方计为跳过);monitor 失败照常向上抛，由调用方记日志与计数。
+    预建经 `PAGES.publish_dashboard` 的来源 token 与盘上身份守门，构建期间资金或官净又变就不发布，旧结果盖不住新事实。
+    """
+    all_stores = iter_user_stores()
+    store = next((s for s in all_stores if s.username == owner), None)
+    if store is None:
+        return False
+    evidence_owners = _evidence_owner_names(all_stores, _NOTIFY_LABEL)
+    data = get_monitor_result(store=store)
+    if owner in evidence_owners and isinstance(store, UserStore):
+        _prebuild_owner_page(store, data, _NOTIFY_LABEL)
+    return True
 
 
 @router.get("/internal/refresh")
@@ -282,15 +364,7 @@ def internal_refresh(request: Request):
     # 2026-09(总分支 ①):只有全部用户成功才回 200;部分失败回 500 + status=partial,
     # 全失败 503 —— cron 包装按 HTTP 码记 FAIL,部分失败不再被 200 掩盖。
     all_stores = iter_user_stores()
-    evidence_owners = set()
-    try:
-        evidence_owners = {
-            store.username for store in filter_writable_owner_stores(all_stores)
-        }
-    except SystemFundScopeError:
-        # 认证边界不可证明时仍刷新各数据目录的常规行情，但禁止形成全系统展示证据，
-        # 避免把 read_only 或无效账号纳入共享范围。
-        logger.exception("internal refresh 认证作用域不可用，跳过展示证据采集")
+    evidence_owners = _evidence_owner_names(all_stores, _REFRESH_LABEL)
     if not all_stores:
         # v1.10.18 T57(Review P1):legacy 全局入口已收口 —— 没有任何用户目录(空安装 / 迁移前)
         # 就没有可刷新的持仓,直接回明确的空状态;不再无参调用业务服务(那会 TypeError → 503)。
@@ -312,46 +386,7 @@ def internal_refresh(request: Request):
         # 保持逐账户串行，避免与下一账户 monitor 并发争 2 vCPU。预建是附属任务：行情刷新
         # 已完成，异常只记日志，不把这个用户计为失败。
         if s.username in evidence_owners and isinstance(s, UserStore):
-            try:
-                role = _role_for_user(s.username)
-                if role not in {ROLE_ADMIN, ROLE_USER} or not any(
-                    owner.username == s.username
-                    for owner in filter_writable_owner_stores([s])
-                ):
-                    logger.warning(
-                        "internal refresh 账号已非可写 owner，跳过展示证据(user=%s)",
-                        s.username,
-                    )
-                    continue
-            except Exception:
-                # 认证表损坏、账号删除或角色变化时 fail-closed；这不是首页预建失败，
-                # 不能绕过 owner 边界直接执行 valuation 兜底。
-                logger.exception(
-                    "internal refresh 账号权限复核失败，跳过展示证据(user=%s)",
-                    s.username,
-                )
-                continue
-            try:
-                published = _prebuild_dashboard(s, data, role)
-                if not published:
-                    logger.info("internal refresh 首页预建未发布(user=%s)", s.username)
-            except Exception as exc:
-                # 首页首验 monitor view 就可能因版本漂移抛 StaleBuild，此时 valuation 尚未
-                # 执行；其它预建失败同样尝试保留无人访问时的展示证据。兜底仍是纯缓存投影，
-                # 不因附属任务补抓网络，也不改变已成功的 monitor 计数。
-                # v1.12.18：StaleBuild 是一致性守门的预期结果（其他账户页面刚改写了共有基金的
-                # 缓存分片），与缓存未命中同记 INFO；只有其余异常才是真失败，记 ERROR 带堆栈。
-                if isinstance(exc, CacheOnlyMiss):
-                    logger.info("internal refresh 首页预建缓存未命中(user=%s)", s.username)
-                elif isinstance(exc, page_refresh.StaleBuild):
-                    logger.info("internal refresh 首页预建遇共享缓存更新，留待下次访问或下一轮(user=%s)",
-                                s.username)
-                else:
-                    logger.exception("internal refresh 首页预建失败(user=%s)", s.username)
-                try:
-                    _capture_display_evidence(s, data)
-                except Exception:
-                    logger.exception("internal refresh 展示证据采集失败(user=%s)", s.username)
+            _prebuild_owner_page(s, data, _REFRESH_LABEL)
     if ok_n == 0:
         raise HTTPException(status_code=503, detail="刷新失败")
     summary = {

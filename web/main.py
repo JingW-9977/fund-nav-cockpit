@@ -14,7 +14,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 
 from core import config, quant_cache_store
-from core.engine import official_stream, quote_stream
+from core.engine import official_mode, official_stream, quote_stream
 from core.valuation import evidence_ledger, ledger_v3
 from core.funds_schema import SchemaWriteError
 from core.migrate_multi_user import ensure_multi_user_layout
@@ -31,10 +31,13 @@ from web.observability import (
 from web.routes.api_routes import router as api_router
 from web.routes.auth_routes import router as auth_router
 from web.routes.fund_routes import router as fund_router
+from web.routes import ops_routes
 from web.routes.ops_routes import router as ops_router
 from web.routes.page_routes import router as page_router, spa_router
 from web.services import storage_maintenance
-from web.services import build_process, dashboard_state, earnings_service, page_refresh
+from web.services import (
+    build_process, dashboard_state, earnings_service, official_notify, official_status, page_refresh,
+)
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -142,12 +145,23 @@ async def _lifespan(app: FastAPI):
         重启,保证任意时刻最多一条 cadence,且旧代任务收尾时碰不到新一代的任何状态。
     与 `CACHE_LOCK` / `READ_CACHE` 同一「常规部署单 worker」假设:多 worker 时每个
     worker 各跑一条热流,上游请求量按 worker 数翻倍。
+
+    官净流写权(W6,`FC_OFFICIAL_STREAM=1`):写后通知线程先于官净流启动并订阅，首条通知不落空;
+    关停时官净流先停(此后不再有写入和通知),再停通知线程，最后才停它刷新时要用的构建子进程、
+    首页状态机与页面后台。影子 / 关闭模式下通知线程不启动，其余行为不变。
+    写权模式下官净流起不来时其余服务照常启动，但记 ERROR 并在 /readyz 报 warning(`web.services.official_status`)。
     """
     _ensure_storage_layouts()
     ensure_multi_user_layout()
     started = quote_stream.start()
-    # v1.13.9 阶段 C:官净流影子(FC_OFFICIAL_STREAM=shadow 才起线程;只写 data/official_stream_shadow.json)。
+    # W6:写权模式先起写后通知(订阅 official_events),再起官净流;影子 / 关闭模式下是空操作。
+    notify_started = official_notify.start(ops_routes.refresh_owner)
+    # v1.13.9 阶段 C:官净流影子(FC_OFFICIAL_STREAM=shadow 只写 data/official_stream_shadow.json);
+    # FC_OFFICIAL_STREAM=1 为写权模式(官净、入账账本、到期结算与误差配对由官净流负责)。
     official_started = official_stream.start()
+    # P1-1:写权模式没接管成功(待办读不出 / 损坏、登记写者失败等)不拦其余服务启动,但要明说:官净、入账账本、
+    # 到期结算与误差配对在本进程里不会发生(完整周期已让出)。记录结果 + ERROR,/readyz 的 official_stream 项持续报 warning。
+    official_status.record_startup(official_started)
     page_refresh.start()
     # v1.13.0 阶段 A:首页状态机(FC_DASHBOARD_STATE=1 才起线程;订阅热流发布,只换行情重算首页)。
     dashboard_state.start()
@@ -157,16 +171,24 @@ async def _lifespan(app: FastAPI):
     if started:
         logger.info("盘中行情热流已启动(节拍 %.1fs)", quote_stream.PERIOD_SECONDS)
     if official_started:
-        logger.info("官净流影子已启动(FC_OFFICIAL_STREAM=shadow,限速 %.1f req/s)", official_stream.rps_limit())
+        if official_mode.write_mode():
+            logger.info("官净流写权已启动(FC_OFFICIAL_STREAM=1,限速 %.1f req/s,写后通知%s)",
+                        official_stream.rps_limit(), "已订阅" if notify_started else "未启动")
+        else:
+            logger.info("官净流影子已启动(FC_OFFICIAL_STREAM=shadow,限速 %.1f req/s)", official_stream.rps_limit())
     try:
         yield
     finally:
         storage_maintenance.stop()
         earnings_service.stop()
+        # 官净流先停：之后不再有写入与写后通知;再停通知线程(退订 + join),
+        # 最后才停它刷新首页时依赖的构建子进程、首页状态机与页面后台。
+        official_stream.stop()
+        official_status.reset()
+        official_notify.stop()
         build_process.stop()
         dashboard_state.stop()
         page_refresh.stop()
-        official_stream.stop()
         quote_stream.stop()
 
 

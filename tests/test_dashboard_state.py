@@ -285,6 +285,38 @@ class TestPublishOverlayAndRead:
         assert state.base is None and manager.stats()["bases_dropped"] == 1
         assert manager.overlay(state, _snapshot(2, 1.5)) is False               # 没有基底,不再覆盖
 
+    def test_prebuild_loses_to_base_published_between_its_check_and_swap(self, world, monkeypatch):
+        """P1-5:预建核对完盘上身份后，状态机经统一发布协议换上了新基底(官净已更正)。预建在账户发布锁内发现
+        条目快照已变，重核盘上身份不再相符 → 不换值、不放弃基底、不落盘;状态机继续在新基底上覆盖。"""
+        pages, manager = world["pages"], world["manager"]
+        store = world["store"]
+        monkeypatch.setenv("FC_DASHBOARD_STATE", "1")
+        monkeypatch.setattr(ds, "MANAGER", manager)
+        disk = {"identity": {"day": "2026-10-30", "nav": "1.10"}}
+        raced = {}
+
+        def identity(_store, **_kwargs):
+            current = dict(disk["identity"])
+            if not raced:
+                disk["identity"] = {"day": "2026-10-30", "nav": "1.11"}
+                raced["published"] = _publish_base(world, chg=0.6, seq=2)
+            return current
+
+        saved = []
+        monkeypatch.setattr(page_refresh, "source_token", lambda s: ("src",))
+        monkeypatch.setattr(page_refresh, "_dashboard_disk_identity", identity)
+        monkeypatch.setattr(page_refresh, "_save_dashboard_snapshot", lambda *a, **k: saved.append(a) or True)
+        store.root = "/tmp/demo_user"
+        prebuilt = BuiltPage({"valuation": {}}, None, facts={"day": "2026-10-30", "nav": "1.10"})
+        assert pages.publish_dashboard(store, prebuilt, source=("src",)) is False
+        entry, base_value, verdict = raced["published"]
+        assert verdict == "published"
+        assert pages._entries[KEY] is entry and entry.base_value is base_value and entry.value is not prebuilt
+        state = manager._state(KEY)
+        assert state.base is not None and state.base.value is base_value
+        assert manager.stats().get("bases_dropped", 0) == 0 and saved == []
+        assert manager.overlay(state, _snapshot(3, 1.5)) is True               # 基底仍在,覆盖照常
+
 
 # ── 状态机覆盖 ────────────────────────────────────────────────────────────────
 
@@ -311,6 +343,7 @@ class TestOverlay:
         assert entry.completed == 1000.0 and entry.overlay_rendered_at == 1000.0 and entry.base_value is base_value
         assert entry.overlay_rendered_wall > 0.0
         assert state.displayed.quotes_seq == 2 and world["recorded"] == [[0.45], [1.35]]
+        assert entry.value.market_version == (2, state.displayed.fx_as_of, state.displayed.gold_as_of)
         assert manager.stats()["overlays_published"] == 1
 
     def test_base_inputs_are_not_mutated_by_overlays(self, world):

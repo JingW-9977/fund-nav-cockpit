@@ -320,6 +320,13 @@ def private_opener(path, flags):
 
 
 def _atomic_write_json(file_path, data, *, mode=None):
+    with atomic_text_writer(file_path, mode=mode) as f:
+        json.dump(data, f, ensure_ascii=False, indent=2, default=_json_default)
+
+
+@contextmanager
+def atomic_text_writer(file_path, *, mode=None):
+    """原子替换一个 UTF-8 文件，使用与普通 JSON 写入相同的权限、刷盘和失败清理。"""
     p = Path(file_path)
     # 临时文件名带 pid + 随机 token，避免多进程同时写入时互相覆盖 .tmp 导致丢更新
     temp_file = p.with_name(f"{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
@@ -329,7 +336,7 @@ def _atomic_write_json(file_path, data, *, mode=None):
             # finally 清理空临时文件，绝不 replace 目标。
             if mode is not None:
                 os.chmod(temp_file, mode)
-            json.dump(data, f, ensure_ascii=False, indent=2, default=_json_default)
+            yield f
             f.flush()
             try:
                 os.fsync(f.fileno())

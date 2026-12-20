@@ -12,7 +12,7 @@ import time
 import traceback
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
@@ -52,6 +52,12 @@ LAYER_CYCLE = "cycle"
 LAYER_OVERLAY = "overlay"
 LAYER_FUNDS_EVENT = "funds_event"
 LAYER_RESTORED = "restored"
+# 预建发布(定时刷新 / 官净写后刷新)的乐观并发重试上限:条目快照在核对盘上身份期间被别的发布改掉时，
+# 重新取快照、重新核对;仍失配就放弃本次(原页面不动，读取路径按文件身份照常重建)。
+PUBLISH_DASHBOARD_ATTEMPTS = 3
+# 首页页面的「构建完成时刻」时钟。Linux / macOS 的 monotonic 是全机共享的单调钟，构建子进程算出的页面
+# 与主进程的可以直接比先后(同一份事实的两次构建，较早的那次不覆盖较晚的那次)。测试可替换。
+_build_clock = time.monotonic
 
 
 SAME_DAY_STALE_KINDS = frozenset({"dashboard", "returns"})
@@ -155,6 +161,27 @@ class BuiltPage:
     # JSON 形态;跨进程可比)。发布与保存时要与当时读到的盘上身份里的 `market_evidence_source` 相同 ——
     # 「构建前后盘上身份相等」证明不了页面分组用的就是那份证据。None = 这一页不涉及(非首页 / 恢复出来的快照)。
     evidence_source: list | None = None
+    # P1-5:页面内容算完的时刻(`_build_clock`,全机单调)。只用来给「同一份盘上事实」的两次构建排先后 ——
+    # 事实不同时以发布那一刻重读的盘上身份为准。None = 不参与排序(恢复出来的快照 / 状态机重算的页面)。
+    built_at: float | None = field(default=None, compare=False)
+    # 可见值使用的行情序号、汇率与金价时刻。仅供进程内同事实的发布比较，不加到响应或快照。
+    market_version: tuple[int, float, float] | None = field(default=None, compare=False)
+
+
+def market_version(quote, inputs):
+    """与首页状态机共用。非行情流的序号不可与流序号混用。"""
+    quote = quote if isinstance(quote, dict) else {}
+    inputs = inputs if isinstance(inputs, dict) else {}
+    seq = int(quote.get("seq") or 0) if quote.get("source") == "stream" else 0
+    return seq, float(inputs.get("fx_as_of") or 0.0), float(inputs.get("gold_as_of") or 0.0)
+
+
+def _visible_market(page):
+    if page.market_version is not None:
+        return page.market_version
+    if page.quote_meta:
+        return market_version(page.quote_meta, None)
+    return None
 
 
 class StaleBuild(RuntimeError):
@@ -193,6 +220,9 @@ class _Entry:
     # v1.13.x 阶段 B:可见值的来源层(LAYER_*),与 `value` 在同一把锁内一起换;读取原样放进 `refresh.layer`。
     # 软写入保留换条目时沿用旧值的层;None = 尚无可见值(新条目 / 资金写入登记后的等待态)。
     layer: str | None = None
+    # P1-5:当前可见事实那份完整页面(周期发布 / 预建)的 `BuiltPage.built_at`,与 `persistent_token` 一起
+    # 给预建发布做「同一事实不倒退」的判断;软写入保留与资金写入登记换条目时沿用。
+    built_at: float | None = None
 
 
 def source_token(store) -> tuple:
@@ -755,7 +785,7 @@ class PageRefresh:
                 self._entries[key] = _Entry(
                     token=after_token, strong_token=entry.strong_token, persistent_token=None,
                     value=None, base_value=ref, completed=min(entry.completed, now - FRESH_SECONDS),
-                    completed_wall=entry.completed_wall, layer=None,
+                    completed_wall=entry.completed_wall, layer=None, built_at=entry.built_at,
                 )
                 self._waiting.pop(key, None)
                 return True
@@ -785,36 +815,102 @@ class PageRefresh:
             entry.overlay_rendered_wall = time.time()
             return True
 
+    def _prebuild_mark_locked(self, key, value):
+        """预建发布前的条目快照(须已持 `_lock`)。停服、该页正在构建、或已发布同一份事实的较晚构建 → None(不发布)。
+
+        快照 = (页面后台代次, 条目对象, 条目基底, 条目 token, 条目周期完成时刻)。换条目(硬失效 / 软写入保留 /
+        资金写入登记 / 另一次预建 / 淘汰 / 恢复)、完整周期发布与资金事件发布(都会换基底)、停服重启(代次)
+        都会让它变。只换行情不换基底，但每次检查都重新比对可见行情版本。"""
+        if self._executor is None or key in self._running:
+            return None
+        entry = self._entries.get(key)
+        if entry is None:
+            return (self._generation, None, None, None, None)
+        if entry.value is not None and entry.persistent_token is not None and entry.persistent_token == value.facts:
+            if entry.built_at is not None and value.built_at is not None and entry.built_at > value.built_at:
+                return None
+            # 同样的盘上事实，较晚算完的页面也可能用的是旧行情。不能只比基底或构建时刻。
+            shown, incoming = _visible_market(entry.value), _visible_market(value)
+            if entry.layer == LAYER_OVERLAY and (shown is None or incoming is None):
+                return None
+            if shown is not None and (incoming is None or any(a < b for a, b in zip(incoming, shown))):
+                return None
+        ref = entry.base_value if entry.base_value is not None else entry.value
+        return (self._generation, entry, ref, entry.token, entry.completed)
+
+    @staticmethod
+    def _same_mark(current, seen) -> bool:
+        return (current[0] == seen[0] and current[1] is seen[1] and current[2] is seen[2]
+                and current[3] == seen[3] and current[4] == seen[4])
+
     def publish_dashboard(self, store, value, *, source, variant="nonadmin", completed_wall=None):
-        """定时预建复用正常身份守门；不能覆盖更新版本或正在运行的页面任务。"""
+        """定时预建 / 官净写后刷新的首页发布:只在这一页仍是最新事实、且期间没有更新的页面发布时换可见值。
+
+        P1-5(2026-12 审查):身份核对与换值必须一体，拒绝时原页面与状态机基底一律不动。乐观并发三步:
+        ① `_lock` 内取条目快照(`_prebuild_mark_locked`),并做版本顺序预检(同一份事实不倒退);
+        ② 不持锁预检来源 token 与盘上身份，旧页面不占账户发布锁;
+        ③ 账户发布锁内再核一次盘上身份和来源 token(不在全局页面锁里做 IO)，再在 `_lock` 内确认
+           ① 的快照原样未变、该页没有在构建、页面后台没有换代，才换条目并放弃状态机基底。
+        ② 到 ③ 之间若有任何发布(完整周期、资金事件、另一次预建、换条目),快照失配，回到 ① 重来(有界);
+        旧事实重来时 ② 就过不去。由此「后换值的一方，核对盘上身份的时刻一定晚于前一方换值」:构建自较旧
+        事实的页面盖不住已发布的较新页面;同一份事实同时比较构建时刻与各项行情版本。
+
+        返回是否换上了内存页面。快照落盘是附带工作，落盘失败只记日志，不改变返回值(内存已换就答 True)。"""
         if not isinstance(value, BuiltPage) or value.facts is None:
-            return False
-        token = source_token(store)
-        identity = _dashboard_disk_identity(store)
-        if token != source or value.facts != identity:
             return False
         owner = (getattr(store, "username", None), str(getattr(store, "root", "legacy")))
         key = ("dashboard", owner, (variant,))
-        wall = time.time() if completed_wall is None else completed_wall
-        # v1.13.0 阶段 A:预建换条目也在账户发布锁内进行,并放弃该账户的基底(覆盖停到下一次完整周期),
-        # 让状态机「预检 → 记证据 → 换可见值」之间不会被别的基底替换插进来。
-        with _state_publish_lock(key):
+        published = None
+        for _attempt in range(PUBLISH_DASHBOARD_ATTEMPTS):
             with self._lock:
-                if self._executor is None or key in self._running:
+                seen = self._prebuild_mark_locked(key, value)
+            if seen is None:
+                return False
+            token = source_token(store)
+            try:
+                identity = _dashboard_disk_identity(store)
+            except dashboard_identity.IdentityDrift:
+                return False                         # 盘上事实正在变化:这一页已不是最新，不发布
+            if token != source or value.facts != identity or not _evidence_matches(value, identity):
+                return False
+            # v1.13.0 阶段 A:预建换条目也在账户发布锁内进行,并放弃该账户的基底(覆盖停到下一次完整周期),
+            # 让状态机「预检 → 记证据 → 换可见值」之间不会被别的基底替换插进来。
+            with _state_publish_lock(key):
+                try:
+                    if _dashboard_disk_identity(store) != identity:
+                        return False
+                except dashboard_identity.IdentityDrift:
                     return False
-                self._waiting.pop(key, None)
-                self._entries[key] = _Entry(
-                    token=token, persistent_token=identity, value=value,
-                    completed=self._clock(), completed_wall=wall, layer=LAYER_CYCLE,
-                )
-                self._entries.move_to_end(key)
-                self._evict_overflow_locked()
-            _state_drop_base(key)
-        return _save_dashboard_snapshot(
-            store, value, wall, expected_source_token=token,
-            expected_identity=identity, token_reader=lambda: source_token(store),
-            variant=variant,
-        )
+                if source_token(store) != source:
+                    return False
+                with self._lock:
+                    current = self._prebuild_mark_locked(key, value)
+                    if current is None:
+                        return False
+                    if not self._same_mark(current, seen):
+                        continue                     # 核对期间有别的发布:重取快照再核
+                    wall = time.time() if completed_wall is None else completed_wall
+                    self._waiting.pop(key, None)
+                    self._entries[key] = _Entry(
+                        token=token, persistent_token=identity, value=value,
+                        completed=self._clock(), completed_wall=wall, layer=LAYER_CYCLE,
+                        built_at=value.built_at,
+                    )
+                    self._entries.move_to_end(key)
+                    self._evict_overflow_locked()
+                _state_drop_base(key)
+            published = (token, identity, wall)
+            break
+        if published is None:
+            logger.info("page.refresh.prebuild_superseded attempts=%d", PUBLISH_DASHBOARD_ATTEMPTS)
+            return False
+        token, identity, wall = published
+        if not _save_dashboard_snapshot(
+                store, value, wall, expected_source_token=token,
+                expected_identity=identity, token_reader=lambda: source_token(store),
+                variant=variant):
+            logger.info("page.refresh.prebuild_persist_skipped kind=dashboard")
+        return True
 
     def restore_dashboard(self, key, token_reader, store, *, variant=""):
         """进程冷启动时把仍与盘上事实一致的账户快照装入内存槽。"""
@@ -895,7 +991,7 @@ class PageRefresh:
                     self._entries[key] = _Entry(
                         token=after, strong_token=entry.strong_token, persistent_token=identity,
                         value=entry.value, completed=min(entry.completed, now - FRESH_SECONDS),
-                        completed_wall=entry.completed_wall, layer=entry.layer,
+                        completed_wall=entry.completed_wall, layer=entry.layer, built_at=entry.built_at,
                     )
                     # 排队中的旧条目任务已过时，下一次读取按新条目重新排队。
                     self._waiting.pop(key, None)
@@ -1042,6 +1138,8 @@ class PageRefresh:
                             entry.strong_token = value.strong_token
                         entry.base_value = value
                         entry.value = display_value
+                        # P1-5:可见事实来自这份完整页面;预建发布据此判断「同一事实不倒退」
+                        entry.built_at = getattr(value, "built_at", None)
                         # v1.13.x 阶段 B:复合发布(基底 + 新行情)同属完整周期发布
                         entry.layer = LAYER_CYCLE
                         entry.completed = self._clock()
@@ -1249,6 +1347,8 @@ def build_dashboard_page(store, build_payload, *, seed=None):
         payload = build_payload(quote_meta)
         if market_facts.generation() != evidence.generation:
             raise StaleBuild("官方市场资料在构建期间换版或读取失败")
+        # P1-5:页面内容算完的时刻;身份在它之后读，同一份事实的两次构建据此排先后。
+        built_at = _build_clock()
         identity = None
         if {"quant", "user_cache", "nav"} <= proof.reads.keys() and proof.current():
             try:
@@ -1259,7 +1359,8 @@ def build_dashboard_page(store, build_payload, *, seed=None):
                 raise StaleBuild("首页金额依据在收尾期间持续变化") from exc
             if proof.current() and candidate.get("market_evidence_source") == evidence_source:
                 identity = candidate
-    return BuiltPage(payload, quote_meta, facts=identity, seed=seed or None, evidence_source=evidence_source)
+    return BuiltPage(payload, quote_meta, facts=identity, seed=seed or None, evidence_source=evidence_source,
+                     built_at=built_at)
 
 
 def page_response(kind, store, builder, *, params=(), scope=None, monitor_max_age=None,

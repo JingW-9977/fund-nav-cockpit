@@ -137,6 +137,7 @@ def _block_writes_to_real_data_dir():
         return real_layout_guard(path)
 
     real_atomic = config._atomic_write_json
+    real_text_writer = config.atomic_text_writer
     real_save_history = snapshot_service._save_history
     real_save_funds_at = config.save_funds_at
 
@@ -145,6 +146,10 @@ def _block_writes_to_real_data_dir():
         if mode is None:
             return real_atomic(file_path, data)
         return real_atomic(file_path, data, mode=mode)
+
+    def guarded_text_writer(file_path, *, mode=None):
+        _assert_not_real_data(file_path)
+        return real_text_writer(file_path, mode=mode)
 
     def guarded_save_history(history, store=None):
         _assert_not_real_data(snapshot_service._history_file(store))
@@ -156,6 +161,7 @@ def _block_writes_to_real_data_dir():
 
     ledger_v3.layout_guard = guarded_layout
     config._atomic_write_json = guarded_atomic
+    config.atomic_text_writer = guarded_text_writer
     config.save_funds_at = guarded_save_funds_at
     snapshot_service._save_history = guarded_save_history
     try:
@@ -163,6 +169,7 @@ def _block_writes_to_real_data_dir():
     finally:
         ledger_v3.layout_guard = real_layout_guard
         config._atomic_write_json = real_atomic
+        config.atomic_text_writer = real_text_writer
         config.save_funds_at = real_save_funds_at
         snapshot_service._save_history = real_save_history
 

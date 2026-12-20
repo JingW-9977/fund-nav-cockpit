@@ -1141,10 +1141,14 @@ class DataFetcher:
         if hk_mutual.is_mutual(fund_code):
             # 只用当日且无撤日疑点的同份额单价。没有记录不把其他净值日借作成交价。
             source = self.mutual_session if session is None else session
-            if on_request is not None:
+            if on_request is not None and not report_mutual_gap:
                 price = hk_mutual.shadow_settlement_price(source, fund_code.strip(), date_str, on_request)
                 return None if price is None else (date_str, price)
-            prices, stale = hk_mutual.history(source, fund_code.strip())
+            # 正式取价(周期,或写权官净流带逐请求限速 `on_request`):完整历史 + 缺日证据。
+            if on_request is not None:
+                prices, stale = hk_mutual.history(source, fund_code.strip(), on_request=on_request)
+            else:
+                prices, stale = hk_mutual.history(source, fund_code.strip())
             if stale or not prices:
                 return None
             if date_str in prices:

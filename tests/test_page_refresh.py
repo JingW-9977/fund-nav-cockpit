@@ -2925,3 +2925,286 @@ def test_funds_stat_error_is_unreadable(tmp_path, monkeypatch):
     monkeypatch.setattr(dashboard_identity.money_fact_memo, "file_identity", denied)
     with pytest.raises(dashboard_identity.FundsFileUnreadable):
         dashboard_identity.fund_code_sets(store)
+
+
+# ─── P1-5(2026-12 审查):预建发布的身份核对与换值一体，旧事实盖不住已发布的新页面 ───────────────────
+
+_PB_KEY = ("dashboard", ("alice", "/x"), ("nonadmin",))
+_PB_TOKEN = ("2026-12-18", "/x/funds.json", 1)
+
+
+def _pb_facts(nav):
+    # 硬身份(日期 / 账户 / 资金文件)相同，只有官净事实不同 —— 与官净更正落盘后的盘上身份变化同构
+    return {"day": "2026-12-18", "account": "alice", "funds": [1, 1, 1, 1], "money_basis": f"nav-{nav}"}
+
+
+def _pb_page(nav, built_at):
+    return BuiltPage({"valuation": {"funds": [nav]}}, None, facts=_pb_facts(nav), built_at=built_at)
+
+
+@pytest.fixture
+def prebuild_disk(monkeypatch):
+    """可控的盘上事实:`identity` / `token` 是当前盘上身份;`on_identity` 是一次性钩子，在某次身份读取**读完之后、
+    返回之前**执行 —— 正好落在预建「核对盘上身份」与「换值」之间，模拟此时别的发布者插进来。"""
+    disk = {"identity": _pb_facts("1.10"), "token": _PB_TOKEN, "on_identity": None}
+
+    def identity(_store, **_kwargs):
+        current = dict(disk["identity"])
+        hook, disk["on_identity"] = disk["on_identity"], None
+        if hook is not None:
+            hook()
+        return current
+
+    saved = []
+    monkeypatch.setattr(service, "source_token", lambda _store: disk["token"])
+    monkeypatch.setattr(service, "_dashboard_disk_identity", identity)
+    monkeypatch.setattr(service, "_save_dashboard_snapshot",
+                        lambda _store, value, *_a, **_k: saved.append(value) or True)
+    return disk, SimpleNamespace(username="alice", root="/x"), saved
+
+
+def _served_nav(pages):
+    served = pages.read(_PB_KEY, lambda: _PB_TOKEN, lambda: None)
+    return served["valuation"]["funds"]
+
+
+def test_prebuild_older_page_cannot_overwrite_newer_page_published_during_its_check(quiet_pages, prebuild_disk):
+    """审查复现:旧预建(1.10)核对完盘上身份后，官净更正为 1.11 且新页面已发布;旧预建再换值必须被拒，内存不动。"""
+    pages, _clock = quiet_pages
+    disk, store, saved = prebuild_disk
+    old, new = _pb_page("1.10", 1.0), _pb_page("1.11", 2.0)
+
+    def correction_published():
+        disk["identity"] = _pb_facts("1.11")
+        assert pages.publish_dashboard(store, new, source=_PB_TOKEN) is True
+
+    disk["on_identity"] = correction_published
+    assert pages.publish_dashboard(store, old, source=_PB_TOKEN) is False
+    entry = pages._entries[_PB_KEY]
+    assert entry.value is new and entry.persistent_token == _pb_facts("1.11")
+    assert saved == [new]                                   # 被拒的旧页面也不落盘
+    assert _served_nav(pages) == ["1.11"]
+
+
+def test_prebuild_rejected_when_read_triggered_build_publishes_newer_facts_meanwhile(pages, prebuild_disk):
+    """读取触发的完整周期(_build)在预建核对与换值之间发布了新事实:预建重核时盘上身份已变，放弃;周期结果保留。"""
+    disk, store, saved = prebuild_disk
+    assert pages.publish_dashboard(store, _pb_page("1.10", 0.5), source=_PB_TOKEN) is True
+    stale = _pb_page("1.10", 1.0)
+    rebuilt = _pb_page("1.11", 3.0)
+
+    def cycle_publishes():
+        disk["identity"] = _pb_facts("1.11")
+        result = pages.read(_PB_KEY, lambda: _PB_TOKEN, lambda: rebuilt,
+                            persistent_token_reader=lambda: dict(disk["identity"]))
+        assert result["valuation"]["funds"] == ["1.10"]       # 官净是软变化:先回显旧页并排队重建
+        settled(pages)
+        assert pages._entries[_PB_KEY].value is rebuilt
+
+    disk["on_identity"] = cycle_publishes
+    assert pages.publish_dashboard(store, stale, source=_PB_TOKEN) is False
+    entry = pages._entries[_PB_KEY]
+    assert entry.value is rebuilt and entry.base_value is rebuilt and entry.built_at == 3.0
+    assert [page.payload["valuation"]["funds"] for page in saved] == [["1.10"]]
+
+
+def test_prebuild_same_facts_never_replaces_a_later_build(quiet_pages, prebuild_disk):
+    """同一份盘上事实:较早算完的预建不覆盖已发布的较晚构建;更晚的照常换上。"""
+    pages, _clock = quiet_pages
+    _disk, store, _saved = prebuild_disk
+    later, earlier, newest = _pb_page("1.10", 5.0), _pb_page("1.10", 3.0), _pb_page("1.10", 7.0)
+    assert pages.publish_dashboard(store, later, source=_PB_TOKEN) is True
+    assert pages.publish_dashboard(store, earlier, source=_PB_TOKEN) is False
+    assert pages._entries[_PB_KEY].value is later
+    assert pages.publish_dashboard(store, newest, source=_PB_TOKEN) is True
+    assert pages._entries[_PB_KEY].value is newest
+
+
+def test_prebuild_rejected_when_funds_write_registered_during_check(quiet_pages, prebuild_disk):
+    """核对与换值之间资金写入已登记(等资金事件):账户发布锁内重核来源 token 拦下，等待态条目原样保留。"""
+    pages, _clock = quiet_pages
+    disk, store, saved = prebuild_disk
+    first = _pb_page("1.10", 1.0)
+    assert pages.publish_dashboard(store, first, source=_PB_TOKEN) is True
+    after = (_PB_TOKEN[0], _PB_TOKEN[1], 2)
+
+    def funds_write():
+        disk["token"] = after
+        assert pages.mark_funds_write(_PB_KEY, after, first) is True
+
+    disk["on_identity"] = funds_write
+    assert pages.publish_dashboard(store, _pb_page("1.10", 2.0), source=_PB_TOKEN) is False
+    entry = pages._entries[_PB_KEY]
+    assert entry.token == after and entry.value is None and entry.base_value is first
+    assert saved == [first]
+
+
+def test_prebuild_rejected_when_page_stops_or_restarts_during_check(quiet_pages, prebuild_disk):
+    """核对期间页面后台停服:不发布。停服后又重启(代次变化):快照失配，按新代重新核对 —— 期间官净已更正就放弃。"""
+    pages, _clock = quiet_pages
+    disk, store, saved = prebuild_disk
+    disk["on_identity"] = pages.stop
+    assert pages.publish_dashboard(store, _pb_page("1.10", 1.0), source=_PB_TOKEN) is False
+    assert _PB_KEY not in pages._entries and saved == []
+
+    assert pages.start() is True
+
+    def restart_after_correction():
+        pages.stop()
+        disk["identity"] = _pb_facts("1.11")
+        assert pages.start() is True
+
+    disk["identity"] = _pb_facts("1.10")
+    disk["on_identity"] = restart_after_correction
+    assert pages.publish_dashboard(store, _pb_page("1.10", 2.0), source=_PB_TOKEN) is False
+    assert _PB_KEY not in pages._entries and saved == []
+
+
+def test_prebuild_quote_overlay_during_check_does_not_block_publish(quiet_pages, prebuild_disk):
+    """只换行情的覆盖不换基底:它插在核对与换值之间不算「更新的页面」,预建照常发布。"""
+    pages, clock = quiet_pages
+    disk, store, saved = prebuild_disk
+    base = dashboard("base")
+    entry = service._Entry(token=_PB_TOKEN, persistent_token=_pb_facts("1.09"), value=base, base_value=base,
+                           completed=clock["now"], completed_wall=1_700_000_000.0, built_at=0.5)
+    with pages._lock:
+        pages._entries[_PB_KEY] = entry
+    disk["on_identity"] = lambda: pages.publish_overlay(_PB_KEY, base, dashboard("overlay"))
+    page = _pb_page("1.10", 1.0)
+    assert pages.publish_dashboard(store, page, source=_PB_TOKEN) is True
+    assert pages._entries[_PB_KEY].value is page and saved == [page]
+
+
+def test_prebuild_running_build_or_drifting_identity_leaves_page_untouched(quiet_pages, prebuild_disk, monkeypatch):
+    pages, _clock = quiet_pages
+    _disk, store, saved = prebuild_disk
+    first = _pb_page("1.10", 1.0)
+    assert pages.publish_dashboard(store, first, source=_PB_TOKEN) is True
+    entry = pages._entries[_PB_KEY]
+    with pages._lock:
+        pages._running[_PB_KEY] = entry                     # 该页正在构建:不抢
+    assert pages.publish_dashboard(store, _pb_page("1.10", 2.0), source=_PB_TOKEN) is False
+    with pages._lock:
+        pages._running.pop(_PB_KEY)
+
+    from web import dashboard_identity
+
+    def drifting(_store, **_kwargs):
+        raise dashboard_identity.MoneyBasisChanged("官净正在改写")
+
+    monkeypatch.setattr(service, "_dashboard_disk_identity", drifting)
+    assert pages.publish_dashboard(store, _pb_page("1.10", 3.0), source=_PB_TOKEN) is False
+    assert pages._entries[_PB_KEY] is entry and entry.value is first and saved == [first]
+
+
+def test_prebuild_returns_true_once_memory_swapped_even_if_snapshot_not_saved(quiet_pages, prebuild_disk, monkeypatch):
+    """返回值只表示内存页面是否换上(审查指出旧实现「返回失败但内存已改」):落盘失败只记日志。"""
+    pages, _clock = quiet_pages
+    _disk, store, _saved = prebuild_disk
+    monkeypatch.setattr(service, "_save_dashboard_snapshot", lambda *_a, **_k: False)
+    page = _pb_page("1.10", 1.0)
+    assert pages.publish_dashboard(store, page, source=_PB_TOKEN) is True
+    assert pages._entries[_PB_KEY].value is page
+
+
+def test_prebuild_concurrent_publishers_never_move_displayed_facts_backwards(quiet_pages, monkeypatch):
+    """多个预建(定时刷新 + 官净写后刷新)与盘上官净连续更正并发:可见事实版本只升不降。"""
+    import random
+
+    pages, _clock = quiet_pages
+    rng = random.Random(20261218)
+    disk = {"version": 0}
+    disk_lock = Lock()
+
+    def version():
+        with disk_lock:
+            return disk["version"]
+
+    def facts(v):
+        return {"day": "2026-12-18", "account": "alice", "money_basis": v}
+
+    def identity(_store, **_kwargs):
+        current = version()
+        time.sleep(rng.uniform(0, 0.001))                    # 拉宽「核对 → 换值」窗口
+        return facts(current)
+
+    monkeypatch.setattr(service, "source_token", lambda _store: _PB_TOKEN)
+    monkeypatch.setattr(service, "_dashboard_disk_identity", identity)
+    monkeypatch.setattr(service, "_save_dashboard_snapshot", lambda *_a, **_k: True)
+    store = SimpleNamespace(username="alice", root="/x")
+    observed, stop = [], Event()
+
+    def observer():
+        while not stop.is_set():
+            with pages._lock:
+                entry = pages._entries.get(_PB_KEY)
+                shown = entry.persistent_token["money_basis"] if entry is not None and entry.value else None
+            if shown is not None and (not observed or observed[-1] != shown):
+                observed.append(shown)
+            time.sleep(0)
+
+    def writer():
+        for _ in range(40):
+            with disk_lock:
+                disk["version"] += 1
+            time.sleep(0.001)
+
+    def publisher():
+        for _ in range(40):
+            v = version()
+            page = BuiltPage({"valuation": {"funds": [v]}}, None, facts=facts(v), built_at=time.monotonic())
+            time.sleep(rng.uniform(0, 0.001))
+            pages.publish_dashboard(store, page, source=_PB_TOKEN)
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        watch = pool.submit(observer)
+        jobs = [pool.submit(writer)] + [pool.submit(publisher) for _ in range(3)]
+        for job in jobs:
+            job.result()
+        stop.set()
+        watch.result()
+    assert observed, "至少发布过一次"
+    assert observed == sorted(observed), f"可见官净事实倒退: {observed}"
+
+
+def test_prebuild_disk_changes_without_another_publisher(quiet_pages, prebuild_disk):
+    pages, _clock = quiet_pages
+    disk, store, saved = prebuild_disk
+    old = _pb_page("1.10", 2.0)
+    disk["on_identity"] = lambda: disk.update(identity=_pb_facts("1.11"))
+    assert not pages.publish_dashboard(store, old, source=_PB_TOKEN)
+    assert _PB_KEY not in pages._entries and not saved
+
+
+@pytest.mark.parametrize(("incoming", "accepted"), [
+    ((4, 11.0, 21.0), False), ((6, 9.0, 21.0), False), ((6, 11.0, 19.0), False),
+    ((6, 11.0, 21.0), True), (None, False),
+])
+def test_prebuild_keeps_newer_overlay_of_same_facts(quiet_pages, prebuild_disk, incoming, accepted):
+    pages, clock = quiet_pages
+    disk, store, saved = prebuild_disk
+    base = _pb_page("1.10", 1.0)
+    with pages._lock:
+        pages._entries[_PB_KEY] = service._Entry(
+            token=_PB_TOKEN, persistent_token=base.facts, value=base, base_value=base,
+            completed=clock["now"], completed_wall=1_700_000_000.0, built_at=base.built_at)
+    overlay = dashboard("overlay")
+    overlay.market_version = (5, 10.0, 20.0)
+    disk["on_identity"] = lambda: pages.publish_overlay(_PB_KEY, base, overlay)
+    page = _pb_page("1.10", 2.0)
+    page.market_version = incoming
+    assert pages.publish_dashboard(store, page, source=_PB_TOKEN) is accepted
+    assert pages._entries[_PB_KEY].value is (page if accepted else overlay)
+    assert saved == ([page] if accepted else [])
+
+
+def test_prebuild_quote_sequence_without_state_seed(quiet_pages, prebuild_disk):
+    pages, _clock = quiet_pages
+    _disk, store, saved = prebuild_disk
+    new = _pb_page("1.10", 1.0)
+    new.quote_meta = {"source": "stream", "seq": 12}
+    old = _pb_page("1.10", 2.0)
+    old.quote_meta = {"source": "stream", "seq": 10}
+    assert pages.publish_dashboard(store, new, source=_PB_TOKEN)
+    assert not pages.publish_dashboard(store, old, source=_PB_TOKEN)
+    assert saved == [new] and pages._entries[_PB_KEY].value is new

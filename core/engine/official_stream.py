@@ -19,6 +19,8 @@ from pathlib import Path
 from core import cache_schema, config, fund_sanitizer, hk_mutual, mutual_identity, nav_confirm_log, quant_cache_store
 from core.data import FETCHER, is_simple_fund_code
 from core.engine import official_fetch
+from core.engine.official_mode import (BUILD_ROLE_ENV, MODE_ENV, MODE_OFF, MODE_SHADOW, MODE_WRITE,  # noqa: F401
+                                      is_builder, mode)
 from core.engine.monitor import LiveMonitorEngine, settle_wait_reason
 from core.money import decimal_default
 from core.timeutil import BJT, today_bjt
@@ -26,14 +28,12 @@ from core.valuation import evaluation, official_guard, official_window
 
 logger = logging.getLogger(__name__)
 
-MODE_ENV = "FC_OFFICIAL_STREAM"
 RPS_ENV = "FC_OFFICIAL_STREAM_RPS"
 # 与 web/services/build_process.py::ROLE_ENV 同名同值(core 不能 import web;测试钉住一致)。
-BUILD_ROLE_ENV = "FC_BUILD_PROCESS_ROLE"
-MODE_OFF = "0"
-MODE_SHADOW = "shadow"
 
 DEFAULT_RPS = 2.0
+# 写权模式:登记失败 / 写权不可用 / 步骤未完成时的重抓间隔(不按「抓取成功」等到下一个长 TTL)。
+WRITE_RETRY_SECONDS = 60.0
 MAX_RPS = 10.0
 FETCH_WORKERS = 4
 # 准入额度 = 抓取线程数:额度满时新任务不进池队列(不排队),本拍如实计 admission_full。
@@ -63,6 +63,12 @@ UNPREDICTED_MAX = 500
 # 逐披露日汇总保留的天数(验收要求至少 10 个披露日;决定明细只够两天多,见 `_fold_days`)。
 DAYS_MAX = 45
 SEEN_DATES_MAX = 8
+# 旧槽自动归类的证据:每个净值日最多记几版「之后看到的较新版本」;模式切换边界最多保留几条。
+SLOT_LATER_MAX = 4
+MODE_BOUNDARIES_MAX = 20
+STALE_SLOT = "stale_slot"
+# `_load_file` 带回的写权待办写者代次(只在装回时用,不落盘)。
+_WRITE_MARKER_KEY = "_write_marker"
 # 落后时长样本的口径版本:1 = v1.13.9(混入首次启动的基线样本),2 = v1.15.5(基线决定不计)。
 LATE_SAMPLES_VERSION = 2
 SCHEMA_VERSION = 1
@@ -88,8 +94,6 @@ _SOFT_COUNTERS = frozenset({
 _PAIR_TRACE_TABLES = ("error_history", "multi_session_diag", "official_rate_rejected", "pending_orphan_diag",
                       evaluation.LABEL_VOIDED_KEY)
 
-_write_mode_warned = False
-_warn_lock = threading.Lock()
 _FILE_LOCKS: dict[str, config._InterProcessRLock] = {}
 _FILE_LOCKS_GUARD = threading.Lock()
 
@@ -131,26 +135,6 @@ def _shadow_session():
         if _SHADOW_SESSION is None:
             _SHADOW_SESSION = _make_shadow_session()
         return _SHADOW_SESSION
-
-
-def mode() -> str:
-    """当前生效模式:`"shadow"` 或 `"0"`(关)。未知值(含 `"1"`)按关闭并 WARNING 一次。"""
-    global _write_mode_warned
-    raw = os.environ.get(MODE_ENV, MODE_OFF)
-    if raw == MODE_SHADOW:
-        return MODE_SHADOW
-    if raw not in (MODE_OFF, ""):
-        with _warn_lock:
-            if not _write_mode_warned:
-                _write_mode_warned = True
-                logger.warning("FC_OFFICIAL_STREAM=%r 未识别:官净流写权路径尚未发布,按关闭处理(影子请用 shadow)",
-                               raw[:32])
-    return MODE_OFF
-
-
-def is_builder() -> bool:
-    """与 `web.services.build_process.is_builder()` 同判据(core 侧自带,避免 core → web 反向依赖)。"""
-    return os.environ.get(BUILD_ROLE_ENV) == "builder"
 
 
 def rps_limit() -> float:
@@ -263,6 +247,75 @@ def _ttl_flags(raw, code) -> dict:
 def _dated(rows, day: str) -> bool:
     """表里有没有这个净值日(`YYYYMMDD`)的行。"""
     return isinstance(rows, list) and any(isinstance(r, Mapping) and _ymd(r.get("date")) == day for r in rows)
+
+
+def _est4(value):
+    """估值 → 与误差行 `est_raw` 同精度(四位小数)的数;不是有限数 → None。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return round(number, 4) if number == number and abs(number) != float("inf") else None
+
+
+def _slot_version(slot, seq, at) -> dict:
+    """待配对估值槽某一版的身份:整槽签名 + 估值 + 写入时刻(`updated_at`),以及影子在第几轮、什么时候看到它。"""
+    updated = slot.get("updated_at") if isinstance(slot, Mapping) else None
+    return {"sig": _sig(slot), "rate": _est4(slot.get("rate")) if isinstance(slot, Mapping) else None,
+            "updated_at": updated if isinstance(updated, str) else None, "seq": seq, "at": at}
+
+
+def _finite_official(value):
+    """误差行的官方涨幅 → 有限数(Decimal,按数值比较);None / 布尔 / NaN / 无穷 / 不是数(含数字串)→ None。
+    旧槽自动归类只认两边都是同一个有效数:缺值或认不出的官方值不能证明「官方涨幅相同」。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() else None
+
+
+# 估值槽 `updated_at` 的写法(monitor 写 `%Y-%m-%d %H:%M`;带秒的旧写法也认)。
+_SLOT_TIME_FORMATS = ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S")
+
+
+def _slot_time(value):
+    """槽的写入时刻 → datetime;不是串或认不出 → None。"""
+    if not isinstance(value, str):
+        return None
+    for fmt in _SLOT_TIME_FORMATS:
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _pass_no(value):
+    """记下的轮次号 → 非负整数;缺失 / 布尔 / 不是整数 / 负数 → None。"""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _slot_order(version):
+    """槽版本的先后证据 →(轮次号, 写入时刻);任一缺失或认不出 → None(证据不足)。
+
+    影子又看到过它用的那一版时(`reseen_seq`,见 `_track_slot_versions`),轮次号取较晚的那一轮 —— 较新的版本必须
+    出现在影子最后一次看到它用的那一版之后;`reseen_seq` 在但认不出同样按证据不足处理。"""
+    if not isinstance(version, Mapping):
+        return None
+    seq, at = _pass_no(version.get("seq")), _slot_time(version.get("updated_at"))
+    if seq is None or at is None:
+        return None
+    if "reseen_seq" in version:
+        reseen = _pass_no(version.get("reseen_seq"))
+        if reseen is None:
+            return None
+        seq = max(seq, reseen)
+    return seq, at
 
 
 def _percentile(values, pct) -> float:
@@ -572,6 +625,9 @@ class _CodeState:
     accepted_ledger: dict = field(default_factory=dict)  # 事件签名 → 墙钟:漏记 / 不一致后按盘上接受进镜像的事件(落盘)
     pair_slots: dict = field(default_factory=dict)    # 净值日 → 上次抓取时盘上的待配对估值槽(pair 前态;落盘)
     pair_orphans: dict = field(default_factory=dict)  # 净值日 → 墙钟:正式流程已弹掉、影子还没决定的槽从何时起留着(落盘)
+    # 净值日 → {"sig": 前态那一版的签名, "seq"/"at": 最近一次在盘上看到这一版的轮次 / 墙钟, "later": [之后在盘上看到的较新版本]}
+    # (落盘,软信息)。只用来证明「影子手里那一版比正式流程配对时用的那一版旧」(见 `_stale_slot_check`),不参与任何预测。
+    pair_slot_seen: dict = field(default_factory=dict)
     missed_days: dict = field(default_factory=dict)   # 已判 actual 漏记的净值日 → 墙钟(落盘;之后影子看到该日记「追上」)
     row_snapshots: dict = field(default_factory=dict)   # owner → 上次盘上行(settle 消失检测与底行模板;有待结算 / 补回项的落盘)
     settle_restored: dict = field(default_factory=dict)  # "owner|逐笔身份" → [(容器, 条目, since)] 已消失、尚未预测的补回项(24 h 过期;落盘)
@@ -617,8 +673,12 @@ class OfficialStream:
     """官净流影子。`start()` / `stop()` 幂等,线程 daemon。时钟 / 抓取 / 今天可注入(测试用)。"""
 
     def __init__(self, *, fetch_raw=None, wall=time.time, mono=time.monotonic, today=None,
-                 path_fn=shadow_file_path):
+                 path_fn=shadow_file_path, writer_factory=None):
         self._fetch_raw_fn = fetch_raw
+        # 写权模式(W1 / W3):写入流水线 `official_writer.OfficialWriter`;影子模式下为 None。
+        self._writer_factory = writer_factory
+        self._writer = None
+        self._writer_failure: str | None = None     # 最近一次写权启动失败的原因(供运维核对)
         self._wall = wall
         self._mono = mono
         self._today_fn = today
@@ -644,6 +704,7 @@ class OfficialStream:
     def _reset_state(self) -> None:
         self._engine_obj: _ShadowEngine | None = None
         self._codes: dict[str, _CodeState] = {}
+        self._write_first_seen: dict[str, tuple] = {}  # 仅本代重试共享首次观测时刻
         self._decisions: list[dict] = []
         self._mismatches: list[dict] = []
         self._late: list[float] = []
@@ -666,6 +727,11 @@ class OfficialStream:
         # v1.15.5:盘上有、影子没预测的配对明细(原先只有计数);逐披露日汇总(披露日 → 每只基金四类各一位 + 当日计数)。
         self._unpredicted: list[dict] = []
         self._days: dict[str, dict] = {}
+        # 模式切换边界(写权模式运行过之后再以影子模式启动):已见过的写权待办写者代次、已记下的边界、
+        # 本段第一条决定的序号(更早的决定不再为本段的漏记 / 无预测作证,见 `_apply_mode_boundary`)。
+        self._write_gen = 0
+        self._boundaries: list[dict] = []
+        self._segment_floor = 0
         self._written_sig = None                 # 上次写进文件的「硬」内容摘要(内容没变就不重写)
         self._last_write_m = None
         self._scan_ms = 0.0                      # 最近一轮全量扫描耗时
@@ -682,6 +748,26 @@ class OfficialStream:
     def _fetch_raw(self, code, gen: _Generation | None = None):
         if self._fetch_raw_fn is not None:
             return self._fetch_raw_fn(code)
+        if self._writer is not None and hk_mutual.is_mutual(code):
+            # 写权模式:周期不再取官净,互认份额改走正式取数(目录、副源窗口、分红与核实证据都在这里刷新,
+            # 会话与周期相同);停机即不发。逐请求限速:调度已扣第一枚令牌,之后每个请求各等一枚。
+            # 披露时刻观测与周期原路径一致补记。
+            from core import disclosure_timing
+            started = time.time()
+            calls = {"n": 0}
+
+            def on_request():
+                if gen is not None and gen.stop_event.is_set():
+                    return False
+                calls["n"] += 1
+                if calls["n"] == 1 or gen is None:
+                    return True
+                return self._wait_token(gen)
+
+            rows = FETCHER.get_nav_raw(code, page_size=3, on_request=on_request)
+            if rows:
+                disclosure_timing.observe(code, rows, started)
+            return rows
         if hk_mutual.is_mutual(code):
             # 仅用已核验的本地目录，不补抓目录或副源；缺目录等主轮刷新。
             return hk_mutual.shadow_latest(_shadow_session(), code,
@@ -717,24 +803,39 @@ class OfficialStream:
             bucket = self._days.setdefault(day, {})
             bucket[key] = int(bucket.get(key) or 0) + n
 
-    def _day_mark(self, wall, code: str, kind: str, char: str, *, fold: bool = False) -> None:
+    def _day_mark(self, wall, code: str, kind: str, char: str, *, fold: bool = False, adj: str | None = None) -> None:
         """调用方持 `_lock`:把某披露日某基金某一类的结果记成 `char`。直接登记(`fold=False`)只升不降;
-        按现存决定汇总(`fold=True`)时,原先是「未结案」的位直接换成现状,已结案的位仍只升不降。"""
+        按现存决定汇总(`fold=True`)时,原先是「未结案」的位直接换成现状,已结案的位仍只升不降。
+
+        `adj`:扣除自动归类(配对旧槽)之后这一位该记什么(缺省 = 与 `char` 相同)。两者第一次不同时,当天这只基金
+        另起一份「扣除后」的标记 `codes_adj[code]`(从原始标记抄起),之后两份按同一规则各记各的;原始标记不受影响。"""
         day = _day_of(wall) if not isinstance(wall, str) else wall
         if not day or kind not in _KIND_POS or char not in _DAY_RANK:
             return
-        codes = self._days.setdefault(day, {}).setdefault("codes", {})
-        cur = codes.get(code)
-        if not isinstance(cur, str) or len(cur) != len(KINDS):
-            cur = "-" * len(KINDS)
-        pos = _KIND_POS[kind]
-        old = cur[pos] if cur[pos] in _DAY_RANK else "-"
-        if fold and old in _DAY_OPEN:
-            new = char
-        else:
-            new = char if _DAY_RANK.index(char) > _DAY_RANK.index(old) else old
-        if new != cur[pos]:
-            codes[code] = cur[:pos] + new + cur[pos + 1:]
+        if adj is None or adj not in _DAY_RANK:
+            adj = char
+        bucket = self._days.setdefault(day, {})
+        codes = bucket.setdefault("codes", {})
+        adjusted = bucket.get("codes_adj") if isinstance(bucket.get("codes_adj"), dict) else None
+        if adj != char and (adjusted is None or code not in adjusted):
+            if adjusted is None:
+                adjusted = bucket["codes_adj"] = {}
+            cur = codes.get(code)
+            adjusted[code] = cur if isinstance(cur, str) and len(cur) == len(KINDS) else "-" * len(KINDS)
+        for marks, value in ((codes, char), (adjusted, adj)):
+            if marks is None or (marks is adjusted and code not in marks):
+                continue
+            cur = marks.get(code)
+            if not isinstance(cur, str) or len(cur) != len(KINDS):
+                cur = "-" * len(KINDS)
+            pos = _KIND_POS[kind]
+            old = cur[pos] if cur[pos] in _DAY_RANK else "-"
+            if fold and old in _DAY_OPEN:
+                new = value
+            else:
+                new = value if _DAY_RANK.index(value) > _DAY_RANK.index(old) else old
+            if new != cur[pos]:
+                marks[code] = cur[:pos] + new + cur[pos + 1:]
 
     def _note_caught_up(self, code: str, st: _CodeState, date_key: str, now_wall: float) -> None:
         """调用方持 `_lock`:此前判过 actual 漏记的净值日,影子现在看到了 —— 记一次「追上」并在那条漏记上注明时刻
@@ -751,11 +852,91 @@ class OfficialStream:
 
     # ── 生命周期 ──────────────────────────────────────────────────────
     def start(self) -> bool:
-        """起影子线程。关闭 / builder / 已在跑 → False。`"shadow"` 下先同步读一次影子文件与代码集合。"""
-        if mode() != MODE_SHADOW or is_builder():
+        """起调度线程。关闭 / builder / 已在跑 → False。`"shadow"` 下先同步读一次影子文件与代码集合。
+
+        `"1"`(写权):先在持久待办里登记为唯一写者(读不出来或登记失败 → 报告不可用并返回 False,
+        不会退回影子去抢写);影子文件保留供审计,不装回。抓到可用官净交给写入流水线,定时做到期结算与续期。"""
+        current = mode()
+        if current not in (MODE_SHADOW, MODE_WRITE) or is_builder():
             return False
         with self._persist_lock:
+            if current == MODE_WRITE:
+                with self._lock:
+                    if self._thread is not None and self._thread.is_alive():
+                        return False
+                writer = self._make_writer()
+                if not writer.start():
+                    self._writer_failure = writer.stats().get("unavailable") or "start_failed"
+                    logger.error("官净流写权未启动:%s", self._writer_failure)
+                    return False
+                self._writer_failure = None
+                self._writer = writer
+                if not self._start_locked():
+                    writer.stop()
+                    self._writer = None
+                    return False
+                return True
+            self._writer = None
             return self._start_locked()
+
+    def write_state(self) -> dict:
+        """写权状态的无锁读数(只读属性,不取任何锁、不做 IO;供 /readyz 探活)。
+
+        `available`:写权已登记且没有因代次被取代、待办读不出等原因停写。`unavailable`:原因码(启动失败或运行中停写)。"""
+        writer = self._writer
+        if writer is None:
+            return {"available": False, "unavailable": self._writer_failure}
+        reason = getattr(writer, "_unavailable", None)
+        available = bool(getattr(writer, "_gen", None) is not None and reason is None)
+        return {"available": available, "unavailable": reason}
+
+    def _make_writer(self):
+        if self._writer_factory is not None:
+            return self._writer_factory(self)
+        from core.engine.official_writer import OfficialWriter
+
+        def before_request():
+            with self._lock:
+                gen = self._generation
+                if self._writer is not writer or not self._live(gen):
+                    return False
+            return self._wait_token(gen)
+
+        writer = OfficialWriter(before_request=before_request)
+        return writer
+
+    def _write_one(self, gen, writer, code: str, act: dict, observed_wall: float) -> None:
+        """写权:把一份可用官净交给写入流水线。首次观测时刻按「同一笔入账依据」记住,登记失败或步骤失败后的重抓
+        沿用它归日(等锁、重试都不推迟)。登记失败、写权不可用或步骤未完成都在 `WRITE_RETRY_SECONDS` 后短间隔重抓,
+        不按「抓取成功」等到下一个长 TTL。"""
+        from core.engine.official_write_journal import facts_sig
+        from core.engine.official_writer import booking_identity
+        sig = facts_sig(booking_identity(act))
+        with self._lock:
+            if not self._live(gen) or writer is not self._writer:
+                return
+            first = self._write_first_seen.get(code)
+            observed = first[1] if first is not None and first[0] == sig else observed_wall
+            self._write_first_seen[code] = (sig, observed)
+            owners = sorted(owner for owner, codes in self._owner_codes.items() if code in codes)
+        # 只调用抓取这一代的实例。换代后旧实例的围栏仍然有效。
+        try:
+            status = writer.handle(code, act, owners=owners, observed_at=observed).get("status")
+        except Exception:  # noqa: BLE001 — 登记前 / 原子保存异常也要短重试，不能让线程池悄悄吞掉
+            status = "register_error"
+            logger.exception("官净流登记失败 %s，%.0f 秒后重抓", code, WRITE_RETRY_SECONDS)
+        with self._lock:
+            if not self._live(gen) or writer is not self._writer:
+                return
+            if status in ("written", "unchanged", "repaired", "rejected", "invalid"):
+                self._write_first_seen.pop(code, None)
+                return
+            if status == "unavailable":
+                logger.error("官净流写权不可用,%s 的官净未登记,%.0f 秒后重抓", code, WRITE_RETRY_SECONDS)
+            st = self._codes.get(code)
+            if st is not None:
+                st.retry_m = self._mono() + WRITE_RETRY_SECONDS
+                self._count("write_retry")
 
     def _start_locked(self) -> bool:
         with self._lock:
@@ -765,7 +946,8 @@ class OfficialStream:
             gen = _Generation(self._generation.index + 1)
             self._generation = gen
             self._reset_state()
-        loaded = self._load_file()
+        # 写权模式不装回影子状态(影子的补回项、待配槽、旧预测与镜像水位一律不导入写权),调度从空开始。
+        loaded = self._load_file() if self._writer is None else {}
         codes_exc = None
         with self._disk_lock:                      # 启动读代码集合与紧接着的 _apply_codes 在同一次串行读盘期间(见 _disk_lock 注释)
             try:
@@ -819,6 +1001,9 @@ class OfficialStream:
             thread.join(timeout=timeout)
         if loaded:
             self._persist(gen, final=True)
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            writer.stop()
         if thread is not None and thread.is_alive():
             logger.warning("官净流影子线程未在 %.1fs 内退出(daemon);保留线程引用,拒绝重启", timeout)
             return
@@ -859,11 +1044,15 @@ class OfficialStream:
             side = []
             if self._last_codeset_m is None or now - self._last_codeset_m >= CODESET_REFRESH_SECONDS:
                 side.append("codeset")
-            if self._last_scan_m is None or now - self._last_scan_m >= FULL_SCAN_SECONDS:
-                side.append("scan")
-            if self._dirty and (self._last_persist_m is None
-                                or now - self._last_persist_m >= PERSIST_MIN_INTERVAL_SECONDS):
-                side.append("persist")
+            if self._writer is not None:
+                # 写权模式:没有影子对账与影子文件;旁路改做续做、到期结算与续期(`OfficialWriter.tick` 自带节流)。
+                side.append("write")
+            else:
+                if self._last_scan_m is None or now - self._last_scan_m >= FULL_SCAN_SECONDS:
+                    side.append("scan")
+                if self._dirty and (self._last_persist_m is None
+                                    or now - self._last_persist_m >= PERSIST_MIN_INTERVAL_SECONDS):
+                    side.append("persist")
             due_at = {code: self._due_m(st) for code, st in self._codes.items() if not st.inflight}
             due = sorted((when, code) for code, when in due_at.items() if when <= now)
             for _due, code in due:
@@ -926,6 +1115,12 @@ class OfficialStream:
                 self._full_scan(gen)
             elif job == "persist":
                 self._persist(gen)
+            elif job == "write":
+                with self._lock:
+                    writer = self._writer if self._live(gen) else None
+                    codes = list(self._codes)
+                if writer is not None:
+                    writer.tick(codes)  # 持仓暂时读不出时也要续做待办
         except Exception:  # noqa: BLE001 — 旁路失败不影响调度,下个周期再来
             logger.exception("官净流影子旁路任务 %s 异常", job)
         finally:
@@ -1155,6 +1350,12 @@ class OfficialStream:
             prev_rows = dict(st.row_snapshots)
             restored_in = {k: list(v) for k, v in st.settle_restored.items()}
             active_in = dict(st.settle_active)
+            writer = self._writer
+        if writer is not None:
+            # 写权模式:上游回退与涨跌幅待补都不写(下一拍按短间隔重抓);其余交给写入流水线,锁外执行。
+            if not (regress or deferred):
+                self._write_one(gen, writer, code, act, now_wall)
+            return
         if regress or deferred:
             self._reconcile_only(gen, code, now_wall, remember_inputs=deferred, observed_act=act)
             return
@@ -1825,6 +2026,10 @@ class OfficialStream:
                                                **copy.deepcopy(restore)}
         before_pending = set(entry_copy.get("pending_estimates") or {}) \
             if isinstance(entry_copy.get("pending_estimates"), dict) else set()
+        # 干跑用到的每个槽这一版的身份(配对时周期入口可能剥掉槽里的影子键,所以在配对之前取)。
+        versions = {day: _slot_version(slot, self._pass_seq, now_wall)
+                    for day, slot in entry_copy["pending_estimates"].items() if isinstance(slot, Mapping)} \
+            if before_pending else {}
         before_dates = {row.get("date") for row in entry_copy.get("error_history") or []
                         if isinstance(row, Mapping)}
         act_copy = copy.deepcopy(act)
@@ -1851,6 +2056,9 @@ class OfficialStream:
         decision = None
         if decided - set(st.pair_decided):
             decision = {"date": act_day, "rows": _jsonable(rows), "popped": popped}
+            evidence = self._slot_evidence(st, rows, versions, restore)
+            if evidence:
+                decision["slot_evidence"] = evidence
         # 新的槽记忆:盘上现有的槽(按最新内容)+ 这次补回、影子仍没决定的槽。
         slots = {day: _jsonable(slot) for day, slot in cur_pending.items() if isinstance(slot, Mapping)}
         kept = {}
@@ -1860,8 +2068,40 @@ class OfficialStream:
                 kept[day] = orphans[day]
         return {"slots": slots, "orphans": kept, "decision": decision, "decided": decided, "expired": expired}
 
+    @staticmethod
+    def _slot_evidence(st: _CodeState, rows, versions: dict, restore: dict) -> dict:
+        """调用方持 `_lock`(只读 `st`):配对决定里每个出了结果行的净值日,影子用的是哪一版槽、之后又在盘上看到过哪些较新的版本。
+
+        - 槽取自这次读到的盘面(`from=disk`):用的就是此刻盘上的那一版,`seq` / `at` = 这一轮;较新的版本由之后的对账补记
+          (`_track_slot_versions`)。
+        - 槽取自上次抓取时的前态(`from=memory`,正式流程已先配对弹掉):`seq` / `at` = 影子最后一次在盘上看到这一版的轮次,
+          较新的版本是那之后的扫描在盘上看到的(`st.pair_slot_seen`)。前态与记下的那一版对不上、或没有记录(旧文件)时
+          只记用了哪一版,没有较新版本可作证据。"""
+        out = {}
+        for row in rows:
+            day = _ymd(row.get("date")) if isinstance(row, Mapping) else ""
+            version = versions.get(day)
+            if not day or version is None:
+                continue
+            used = dict(version)
+            later = []
+            if day in restore:
+                used["from"] = "memory"
+                seen = st.pair_slot_seen.get(day)
+                if isinstance(seen, Mapping) and seen.get("sig") == used["sig"]:
+                    used["seq"], used["at"] = seen.get("seq"), seen.get("at")
+                    later = copy.deepcopy([v for v in seen.get("later") or [] if isinstance(v, Mapping)])
+                else:
+                    used["seq"] = used["at"] = None
+            else:
+                used["from"] = "disk"
+            out[day] = {"used": used, "later": later}
+        return out
+
     # ── 决策簿(调用方持 `_lock`)──────────────────────────────────────
     def _add_decision(self, decision: dict) -> None:
+        if self._writer is not None:
+            return                                # 写权模式没有影子对账,不攒决定
         decision = {"id": self._next_id, "status": "pending", **decision}
         decision.setdefault("day", _day_of(decision.get("seen_at")) or _day_of(self._wall()))
         self._next_id += 1
@@ -1940,6 +2180,7 @@ class OfficialStream:
                        for d in self._decisions
                        if d["code"] == code and d["kind"] == "settle" and d["status"] in _OPEN and d.get("entries")}
         self._prune_handled(st, disk, disk_events, history, now_wall, open_claims, excluded)
+        self._observe_pair_slots(st, disk, now_wall, seq)
         resync = False
         for d in self._decisions:
             if d["code"] != code or d["status"] not in _OPEN:
@@ -1955,7 +2196,7 @@ class OfficialStream:
             elif kind == "settle":
                 self._reconcile_settle(d, disk.rows.get(d.get("owner")), st, now_wall, seq)
             elif kind == "pair":
-                self._reconcile_pair(d, disk.entry or {}, history, now_wall)
+                self._reconcile_pair(d, disk.entry or {}, history, now_wall, seq=seq if disk.entry is not None else None)
             if d["status"] == "pending" and d.get("seen_at") is not None \
                     and now_wall - d["seen_at"] >= UNCONFIRMED_AFTER_SECONDS:
                 self._resolve(d, "unconfirmed", now_wall)
@@ -2311,13 +2552,17 @@ class OfficialStream:
                 return True
         return False
 
-    def _reconcile_pair(self, d, entry, history, now_wall) -> None:
+    def _reconcile_pair(self, d, entry, history, now_wall, seq=None) -> None:
+        """`seq` = 本轮轮次号(本轮读到了缓存 entry 才给):顺带记下决定里还没配对的那几天盘上的槽有没有换成较新的版本
+        (`_track_slot_versions`)。判不一致时再看能否自动归类成「配对旧槽」(`_stale_slot_check`);归类只加标注与另计数,
+        状态、原始计数与明细照旧。"""
         by_date = {_ymd(r.get("date")): r for r in history}
         pending = entry.get("pending_estimates") if isinstance(entry.get("pending_estimates"), dict) else {}
         mutual = hk_mutual.is_mutual(d.get("code"))
         voided = entry.get(evaluation.LABEL_VOIDED_KEY) if mutual else None
         voided = voided if isinstance(voided, list) else []
-        matched = mismatched = waiting = 0
+        matched = mismatched = waiting = popped_differs = 0
+        differs = []
         row_dates = set()
         for row in d.get("rows") or []:
             day = _ymd(row.get("date"))
@@ -2335,6 +2580,9 @@ class OfficialStream:
                 matched += 1
             else:
                 mismatched += 1
+                differs.append((row, disk_row))
+        if seq is not None:
+            self._track_slot_versions(d, pending, by_date, now_wall, seq)
         # 互认份额：主流程写过标签、之后因分红存疑把整行移进了作废记录的日子。表里看不到这一行，但它确实写过。
         voided_days = {_ymd(item["row"].get("date")) for item in voided
                        if isinstance(item, Mapping) and item.get("table") == "error_history"
@@ -2344,15 +2592,150 @@ class OfficialStream:
                 continue
             if day in by_date or day in voided_days:
                 mismatched += 1          # 影子判「弹槽不入表」,周期却写了标签(含写过之后又作废的)
+                popped_differs += 1
             elif day in pending:
                 waiting += 1
             else:
                 matched += 1
         if mismatched:
+            stale = None
+            if d["status"] == "pending":         # 只有这一次会真的转成不一致(见 `_resolve`)
+                stale, skip = self._stale_slot_check(d, differs, popped_differs, waiting)
+                if stale:
+                    d["auto_class"] = STALE_SLOT
+                    d["stale_slot"] = _jsonable(stale)
+                else:
+                    d["auto_class_skip"] = skip
             self._resolve(d, "mismatch", now_wall, reason="pair_differs",
                           disk=[by_date.get(_ymd(r.get("date"))) for r in d.get("rows") or []])
+            if stale:
+                # 原始计数(mismatch_pair)与不一致明细照旧;自动归类另计 `stale_slot_pair`(是 mismatch_pair 的一部分,不另加),
+                # 逐披露日汇总另记一份「扣除后」的标记(见 `_fold_days`)。
+                self._count(f"{STALE_SLOT}_pair")
+                bucket = self._days.setdefault(d.get("day") or _day_of(now_wall), {})
+                bucket[STALE_SLOT] = int(bucket.get(STALE_SLOT) or 0) + 1
         elif not waiting and (matched or d.get("popped")):
             self._resolve(d, "match", now_wall)
+            if d["status"] == "match":
+                d.pop("slot_evidence", None)     # 对上了就用不着槽版本证据,不让它占着影子文件
+
+    def _observe_pair_slots(self, st: _CodeState, disk: _DiskView, now_wall: float, seq: int) -> None:
+        """调用方持 `_lock`:对照前态 `st.pair_slots`(上次抓取时盘上的槽)记下这次在盘上看到的槽版本(`st.pair_slot_seen`)。
+
+        盘上仍是前态那一版 → 记下最近一次看到它的轮次,之前记的较新版本作废(槽又回到了那一版);盘上已换成别的版本 →
+        按看到的先后追加(同一版不重复记,最多 `SLOT_LATER_MAX` 个)。盘上已没有这一天的槽(正式流程已配对弹掉)→ 原样留着,
+        影子下次抓取用前态补回时据此作证。只记不判,不影响任何预测与对账。这次没读到缓存 entry 时不动。"""
+        if disk.entry is None:
+            return
+        pending = disk.entry.get("pending_estimates") if isinstance(disk.entry.get("pending_estimates"), dict) else {}
+        seen = {}
+        for day, mem in st.pair_slots.items():
+            if not isinstance(mem, Mapping):
+                continue
+            mem_sig = _sig(mem)
+            rec = st.pair_slot_seen.get(day)
+            if not isinstance(rec, dict) or rec.get("sig") != mem_sig:
+                rec = {"sig": mem_sig, "seq": None, "at": None, "later": []}
+            slot = pending.get(day)
+            if isinstance(slot, Mapping):
+                version = _slot_version(slot, seq, now_wall)
+                if version["sig"] == mem_sig:
+                    rec = {"sig": mem_sig, "seq": seq, "at": now_wall, "later": []}
+                elif not rec["later"] or rec["later"][-1].get("sig") != version["sig"]:
+                    rec = {**rec, "later": [*rec["later"], version][-SLOT_LATER_MAX:]}
+            seen[day] = rec
+        st.pair_slot_seen = seen
+
+    def _track_slot_versions(self, d, pending, by_date, now_wall, seq) -> None:
+        """调用方持 `_lock`:未结案的配对决定里,盘上还没有结果行、槽还挂着的那几天(槽取自当时盘面 `from=disk` 的就是这种),
+        这次盘上的槽若已换成别的版本就记进 `later`(同一版不重复记,最多 `SLOT_LATER_MAX` 个);又看到影子用的那一版时
+        清空 `later` 并注明再次看到的轮次 —— `later` 里永远只有「影子最后一次看到它用的那一版之后」出现的版本。"""
+        evidence = d.get("slot_evidence")
+        if not isinstance(evidence, dict):
+            return
+        for day, item in evidence.items():
+            used = item.get("used") if isinstance(item, dict) else None
+            slot = pending.get(day)
+            if day in by_date or not isinstance(used, dict) or not isinstance(slot, Mapping):
+                continue
+            version = _slot_version(slot, seq, now_wall)
+            later = item.get("later") if isinstance(item.get("later"), list) else []
+            if version["sig"] == used.get("sig"):
+                if later:
+                    item["later"] = []
+                    used["reseen_seq"], used["reseen_at"] = seq, now_wall
+                    self._dirty = True
+            elif not later or not isinstance(later[-1], Mapping) or later[-1].get("sig") != version["sig"]:
+                item["later"] = [*later, version][-SLOT_LATER_MAX:]
+                self._dirty = True
+
+    @staticmethod
+    def _stale_slot_check(d, differs, popped_differs, waiting):
+        """配对不一致能否自动归类成「配对旧槽」(大哥拍板的口径,全部满足才归类):→ (逐行证据, None) 或 (None, 不归类的原因)。
+
+        对不上的每一行都必须是:同一基金(决定本身)、同一净值日、两边用的官方涨幅是同一个有效数、只有估值不同(两边都有
+        估值),且有记下的证据证明影子用的那一版槽比正式流程配对时用的那一版旧 —— 影子最后一次看到它用的那一版之后,又在
+        盘上(那一天还没配对时)看到过一个较新的版本,正式流程写下的估值正是那一版的估值。先后只认记下的证据:较新的那一版
+        必须是在更晚的一轮看到的(轮次号严格更大),槽的写入时刻(`updated_at`)也不能倒退;轮次号或写入时刻缺失、认不出的
+        版本不算证据(`_slot_order`)。不按任务结束时刻推断先后。
+
+        不归类的原因:`popped_differs` 弹槽结果不同 / `rows_waiting` 还有行没配对 / `date_differs` 净值日不同 /
+        `official_invalid` 有一边官方涨幅为空或不是有效数 / `official_differs` 官方涨幅被修订 / `estimate_missing` 有一边估值
+        为空 / `estimate_same` 估值相同 / `no_slot_evidence` 没有槽版本证据 / `used_slot_differs` 记下的那一版不是影子预测
+        用的 / `no_later_version` 没看到过较新的版本 / `used_order_missing` 用的那一版缺先后证据 / `later_order_missing`
+        估值对得上的较新版本缺先后证据 / `later_version_differs` 较新的版本估值对不上或先后不成立。"""
+        if popped_differs:
+            return None, "popped_differs"
+        if waiting:
+            return None, "rows_waiting"
+        evidence = d.get("slot_evidence") if isinstance(d.get("slot_evidence"), dict) else {}
+        out = []
+        for row, disk_row in differs:
+            day = _ymd(row.get("date"))
+            if not day or _ymd(disk_row.get("date")) != day:
+                return None, "date_differs"
+            off_shadow, off_disk = _finite_official(row.get("official")), _finite_official(disk_row.get("official"))
+            if off_shadow is None or off_disk is None:
+                return None, "official_invalid"
+            if off_shadow != off_disk:
+                return None, "official_differs"
+            est_shadow, est_disk = _est4(row.get("est_raw")), _est4(disk_row.get("est_raw"))
+            if est_shadow is None or est_disk is None:
+                return None, "estimate_missing"
+            if est_shadow == est_disk:
+                return None, "estimate_same"
+            item = evidence.get(day) if isinstance(evidence.get(day), dict) else {}
+            used = item.get("used") if isinstance(item.get("used"), dict) else None
+            if used is None:
+                return None, "no_slot_evidence"
+            if _est4(used.get("rate")) != est_shadow:
+                return None, "used_slot_differs"
+            later = [v for v in item.get("later") or [] if isinstance(v, Mapping)]
+            if not later:
+                return None, "no_later_version"
+            used_order = _slot_order(used)
+            if used_order is None:
+                return None, "used_order_missing"
+            paired, unordered = None, False
+            for version in reversed(later):
+                if version.get("sig") == used.get("sig") or _est4(version.get("rate")) != est_disk:
+                    continue
+                order = _slot_order(version)
+                if order is None:
+                    unordered = True             # 估值对得上,但先后证据缺失 / 认不出:不算证据
+                    continue
+                if order[0] <= used_order[0] or order[1] < used_order[1]:
+                    continue                     # 不是在更晚的一轮看到的,或写入时刻倒退
+                paired = version
+                break
+            if paired is None:
+                return None, "later_order_missing" if unordered else "later_version_differs"
+            out.append({"date": day, "official_shadow": row.get("official"), "official_disk": disk_row.get("official"),
+                        "est_shadow": row.get("est_raw"), "est_disk": disk_row.get("est_raw"),
+                        "used": dict(used), "paired": dict(paired)})
+        if not out:
+            return None, "no_row_differs"
+        return out, None
 
     def _noticed_before(self, st: _CodeState, key, now_wall, fetch_started) -> bool:
         """登记首次看到的时刻;这次抓取开始时它已被看到满 `MISSED_GRACE_SECONDS`、且还没判过,才返回 True。"""
@@ -2384,7 +2767,8 @@ class OfficialStream:
                     st.missed_days[day] = now_wall
                     self._record_missed(code, "actual", disk_act.get("date"), now_wall,
                                         _actual_view(disk_act), "disk_date_never_seen")
-        predicted = {_sig(e) for d in self._decisions if d["code"] == code and d["kind"] == "ledger"
+        # 模式切换边界之前的决定不为本段作证(见 `_apply_mode_boundary`)。
+        predicted = {_sig(e) for d in self._decisions if d["code"] == code and d["kind"] == "ledger" and self._in_segment(d)
                      for e in d.get("events") or []} | set(st.handled_ledger)
         for event in disk_events:
             sig = _sig(event)
@@ -2433,7 +2817,8 @@ class OfficialStream:
                 for _ in range(extra):
                     self._record_missed(code, "settle", _pid_kind_day(pid)[1], now_wall,
                                         {"owner": owner, "pending_gone": pid}, "pending_gone_unpredicted")
-        pair_predicted = {_ymd(r.get("date")) for d in self._decisions if d["code"] == code and d["kind"] == "pair"
+        pair_predicted = {_ymd(r.get("date")) for d in self._decisions
+                          if d["code"] == code and d["kind"] == "pair" and self._in_segment(d)
                           for r in d.get("rows") or []} | set(st.pair_decided)
         covered = set()
         if isinstance(shadow_act, Mapping):
@@ -2497,18 +2882,24 @@ class OfficialStream:
     def _fold_days(self) -> None:
         """调用方持 `_lock`:把现存决定汇进逐披露日汇总(每只基金四类各一位,同一天同一类多条取最重的)。
         在淘汰决定之前做,所以明细只够两天多也不影响:每个披露日每只基金「有没有预测、对上没有」保留 `DAYS_MAX` 天。"""
-        live = {}
+        live, live_adj = {}, {}
         for d in self._decisions:
             day = d.get("day") or _day_of(d.get("seen_at")) or _day_of(d.get("resolved_at"))
             kind = d.get("kind")
             if not day or kind not in _KIND_POS:
                 continue
             char = "b" if d["status"] == "match" and d.get("baseline") else _STATUS_CHAR.get(d["status"], "p")
+            if d.get("boundary_was") == "unconfirmed":
+                char = "c"                   # 切换边界前已 24 小时未确认的:边界收口不改写它当天的结果
+            # 扣除后的标记:自动归类成「配对旧槽」的不一致按「被取代」记(不是例外,也不是对上),其余与原始标记相同。
+            adj = "s" if char == "x" and d.get("auto_class") == STALE_SLOT else char
             key = (day, d["code"], kind)
             if _DAY_RANK.index(char) > _DAY_RANK.index(live.get(key, "-")):
                 live[key] = char
+            if _DAY_RANK.index(adj) > _DAY_RANK.index(live_adj.get(key, "-")):
+                live_adj[key] = adj
         for (day, code, kind), char in live.items():
-            self._day_mark(day, code, kind, char, fold=True)
+            self._day_mark(day, code, kind, char, fold=True, adj=live_adj.get((day, code, kind), char))
         for day in sorted(self._days)[:-DAYS_MAX]:
             del self._days[day]
 
@@ -2556,6 +2947,9 @@ class OfficialStream:
             "next_id": self._next_id,
             "unpredicted": self._unpredicted,
             "days": self._days,
+            # 模式切换边界(只在见过写权模式之后才有;从没切过的文件与原先逐字相同)。
+            **({"write_gen": self._write_gen} if self._write_gen else {}),
+            **({"mode_boundaries": self._boundaries} if self._boundaries else {}),
         })
 
     @staticmethod
@@ -2598,7 +2992,7 @@ class OfficialStream:
             out["reported"] = sorted((list(key) for key in st.reported), key=lambda item: json.dumps(item))
         if st.mirror_wm:
             out["mirror_wm"] = st.mirror_wm
-        for name in ("accepted_ledger", "pair_slots", "pair_orphans", "missed_days", "min_pending"):
+        for name in ("accepted_ledger", "pair_slots", "pair_orphans", "missed_days", "min_pending", "pair_slot_seen"):
             value = getattr(st, name)
             if value:
                 out[name] = dict(value)
@@ -2625,7 +3019,7 @@ class OfficialStream:
         hard["counters"] = {k: v for k, v in (payload.get("counters") or {}).items() if k not in _SOFT_COUNTERS}
         codes = {}
         for code, row in (payload.get("codes") or {}).items():
-            slim = {k: v for k, v in row.items() if k not in ("next_due_wall", "fetched_wall", "pair_slots")}
+            slim = {k: v for k, v in row.items() if k not in ("next_due_wall", "fetched_wall", "pair_slots", "pair_slot_seen")}
             if row.get("pair_slots"):
                 slim["pair_slot_days"] = sorted(row["pair_slots"])
             codes[code] = slim
@@ -2635,6 +3029,8 @@ class OfficialStream:
     def _persist(self, gen: _Generation, *, final: bool = False) -> bool:
         """原子写影子文件(自带跨进程锁)。非 final 写入在本代关闭后一律放弃。"""
         path = self._path_fn()
+        if self._writer is not None:
+            return False                      # 写权模式不写影子文件(原件保留供审计)
         with self._persist_lock:
             with self._lock:
                 if not self._loaded or (not final and not self._live(gen)):
@@ -2677,6 +3073,35 @@ class OfficialStream:
             return True
 
     def _load_file(self) -> dict:
+        """读影子文件(`_read_file`)。影子模式下另带回写权待办里的写者代次(`_read_write_marker`,只读),
+        装回时据此判断上次运行之后有没有经过写权模式(`_apply_mode_boundary`)。"""
+        data = self._read_file()
+        if mode() == MODE_SHADOW:
+            data[_WRITE_MARKER_KEY] = self._read_write_marker()
+        return data
+
+    def _read_write_marker(self) -> dict:
+        """只读写权待办(`official_write_journal`,与影子文件同目录)的写者代次:不取它的锁、不写任何文件(待办是原子写的,
+        直接读到的就是某一次完整的提交)。只带回代次这一个边界标记,待办里的其它内容一律不进影子状态。
+        → `{"state": "ok", "gen": 代次}`(从没登记过写者 = 0)/ `{"state": "missing"}` / `{"state": "unreadable"}`。"""
+        from core.engine import official_write_journal as journal
+        path = self._path_fn().with_name(journal.FILE_NAME)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"state": "missing"}
+        except (OSError, ValueError) as exc:
+            logger.warning("官净流影子读不出写权待办 %s,按模式切换边界未知处理(重新取基线): %s", path.name, exc)
+            return {"state": "unreadable"}
+        writer = raw.get("writer") if isinstance(raw, dict) else None
+        gen = writer.get("gen") if isinstance(writer, dict) else None
+        if (not isinstance(raw, dict) or raw.get("schema") != journal.SCHEMA
+                or (writer is not None and (isinstance(gen, bool) or not isinstance(gen, int) or gen < 0))):
+            logger.warning("官净流影子读到的写权待办 %s 结构不认识,按模式切换边界未知处理(重新取基线)", path.name)
+            return {"state": "unreadable"}
+        return {"state": "ok", "gen": gen if writer is not None else 0}
+
+    def _read_file(self) -> dict:
         """读影子文件;不存在 → 空;损坏 → 改名 `.corrupt-<ts>` 备份后从空开始并 WARNING。"""
         path = self._path_fn()
         if not path.exists():
@@ -2723,11 +3148,12 @@ class OfficialStream:
             self._days = {str(day): dict(bucket) for day, bucket in days.items()
                           if isinstance(bucket, dict) and len(str(day)) == 10}
             for bucket in self._days.values():
-                if not isinstance(bucket.get("codes"), dict):
-                    bucket.pop("codes", None)
-                else:
-                    bucket["codes"] = {key: v for key, v in bucket["codes"].items()
-                                       if isinstance(v, str) and len(v) == len(KINDS)}
+                for name in ("codes", "codes_adj"):
+                    if not isinstance(bucket.get(name), dict):
+                        bucket.pop(name, None)
+                    else:
+                        bucket[name] = {key: v for key, v in bucket[name].items()
+                                        if isinstance(v, str) and len(v) == len(KINDS)}
         pass_seq = data.get("pass_seq")
         if isinstance(pass_seq, int) and not isinstance(pass_seq, bool) and pass_seq > self._pass_seq:
             self._pass_seq = pass_seq
@@ -2804,6 +3230,79 @@ class OfficialStream:
         for st in self._codes.values():
             if st.seen_known_from is None:
                 st.seen_known_from = min(st.seen_dates) if st.seen_dates else ""
+        self._apply_mode_boundary(data, now_wall)
+
+    def _apply_mode_boundary(self, data: dict, now_wall: float) -> None:
+        """调用方持 `_lock`(`_install` 收尾):模式切换边界。
+
+        写权模式(`FC_OFFICIAL_STREAM=1`)运行期间,官方净值、入账、结算、配对由官净流自己写。之后再以影子模式启动时,
+        切换前影子手里的预测和前态不能拿来核这段时间写下的结果。启动时比对写权待办的写者代次与影子文件里记下的代次:
+        - 代次变大(其间有过写权模式)、变小(待办被重置)、原先见过待办现在没有了、或待办读不出来(边界未知)→ 在这里切一刀:
+          切换前还没结案的决定一律收口成「被取代」(原因 `mode_boundary`,不是例外;已 24 小时未确认的,当天的结果照旧),
+          每只基金的对账状态全部重置 —— 下次抓取按首次看到这只基金处理,从盘上重新取基线(净值那条记为基线核对);
+          决定、明细、计数与逐日汇总原样保留。记一条边界:时刻、写者代次、原因、本段第一条决定的序号(更早的决定不再为
+          本段的漏记 / 无预测作证,见 `_in_segment`)、从哪天起重新累计连续披露日(边界当天切换前已有结果则从次日起)。
+        - 影子文件本来就是空的(新装 / 损坏重建):没有可切的,只记下代次。
+        - 没有 `_load_file` 带回的标记(非影子模式,或直接装回):只装回已记下的边界,不判。
+        只认写者代次这一个标记,待办里的其它内容一律不进影子状态。"""
+        raw_gen = data.get("write_gen")
+        prev = raw_gen if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) and raw_gen > 0 else 0
+        loaded = data.get("mode_boundaries")
+        self._boundaries = [b for b in loaded if isinstance(b, dict)][-MODE_BOUNDARIES_MAX:] if isinstance(loaded, list) else []
+        self._write_gen = prev
+        floors = [b["first_id"] for b in self._boundaries
+                  if isinstance(b.get("first_id"), int) and not isinstance(b.get("first_id"), bool)]
+        self._segment_floor = max(floors) if floors else 0
+        marker = data.get(_WRITE_MARKER_KEY)
+        if not isinstance(marker, dict):
+            return
+        state, gen = marker.get("state"), marker.get("gen")
+        if state == "ok" and isinstance(gen, int) and not isinstance(gen, bool):
+            reason = "write_period" if gen > prev else ("journal_reset" if gen < prev else None)
+            new_gen = gen
+        elif state == "missing":
+            reason, new_gen = ("journal_missing" if prev else None), 0
+        else:
+            reason, new_gen = "journal_unreadable", prev
+        if new_gen != self._write_gen:
+            self._write_gen = new_gen
+            self._dirty = True
+        if reason is None or not (self._decisions or self._days or data.get("codes")):
+            return
+        day = _day_of(now_wall)
+        from_day = day
+        if day and day in self._days:
+            from_day = (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+        first_id = self._next_id
+        closed = 0
+        for d in self._decisions:
+            if d.get("status") not in _OPEN:
+                continue
+            if d["status"] == "unconfirmed":
+                d["boundary_was"] = "unconfirmed"
+            self._resolve(d, "superseded", now_wall, reason="mode_boundary", force=True)
+            closed += 1
+        for code in list(self._codes):
+            self._codes[code] = _CodeState()
+        self._boundaries = [*self._boundaries, {
+            "at": now_wall, "day": day, "from_day": from_day, "reason": reason,
+            "writer_gen": gen if state == "ok" else None, "prev_gen": prev or None,
+            "first_id": first_id, "closed": closed,
+        }][-MODE_BOUNDARIES_MAX:]
+        self._segment_floor = first_id
+        self._count("mode_boundaries")
+        if closed:
+            self._count("mode_boundary_closed", closed)
+        self._dirty = True
+        logger.warning("官净流影子:模式切换边界(%s,写者代次 %s → %s),收口切换前未结案的决定 %d 条,各基金从盘上重新取基线",
+                       reason, prev or None, gen if state == "ok" else "未知", closed)
+
+    def _in_segment(self, d) -> bool:
+        """决定是否属于当前这一段(最近一次模式切换边界之后记下的);从没切过 → 都属于。"""
+        if not self._segment_floor:
+            return True
+        ident = d.get("id")
+        return isinstance(ident, int) and not isinstance(ident, bool) and ident >= self._segment_floor
 
     @staticmethod
     def _install_extra(st: _CodeState, raw: dict, now_wall: float, now_m: float, code: str | None = None) -> None:
@@ -2868,6 +3367,13 @@ class OfficialStream:
         slots = raw.get("pair_slots")
         if isinstance(slots, dict):
             st.pair_slots = {str(day): slot for day, slot in slots.items() if isinstance(slot, dict)}
+        slot_seen = raw.get("pair_slot_seen")
+        if isinstance(slot_seen, dict):
+            st.pair_slot_seen = {
+                str(day): {"sig": rec["sig"], "seq": rec.get("seq") if num(rec.get("seq")) else None,
+                           "at": rec.get("at") if num(rec.get("at")) else None,
+                           "later": [v for v in rec.get("later") or [] if isinstance(v, dict)][-SLOT_LATER_MAX:]}
+                for day, rec in slot_seen.items() if isinstance(rec, dict) and isinstance(rec.get("sig"), str)}
         rows = raw.get("row_snapshots")
         if isinstance(rows, dict):
             st.row_snapshots = {str(owner): config._decimalize_fund_record(row)
@@ -2922,10 +3428,15 @@ class OfficialStream:
             }
             counters = dict(self._counters)
             generation = self._generation.index
-        out = {"running": self.is_running(), "generation": generation}
+        out = {"running": self.is_running(), "generation": generation, "mode": mode()}
         for key, value in {**gauges, **counters}.items():
             if value:
                 out[key] = value
+        writer = self._writer
+        if writer is not None:
+            out["writer"] = {k: v for k, v in writer.stats().items() if v}
+        elif self._writer_failure:
+            out["unavailable"] = self._writer_failure
         return out
 
 

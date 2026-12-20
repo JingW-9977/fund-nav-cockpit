@@ -626,14 +626,21 @@ def read_store(root: Path):
                 store["funds"][code] = entry
     return ledger._validate_store(store)
 
-def flush(root: Path, clean: list[tuple[str, dict]], official_rates, *,
-          timestamp: str, start_collector: bool, producer_diagnostics,
-          pair_candidates=None) -> dict:
+def _require_layout(root: Path) -> None:
     # 元数据或 funds 目录损坏时先停写，避免分片提交后才发现全局损坏。
     with stage_timing.stage("ledger_v3_meta"):
         read_meta(root)
     if (root / "funds").is_symlink() or not (root / "funds").is_dir():
         raise ledger.LedgerError("账本 v3 funds 目录不存在/损坏")
+
+
+def _apply_funds(root: Path, clean: list[tuple[str, dict]], official_rates, *,
+                 timestamp: str, pair_candidates=None, known_official_dates=None) -> dict:
+    """逐基金锁内：先用给定官方值配对旧 pending,再并入本批观测(配对在前，同轮观测不会被同轮官净配上)。
+
+    ``known_official_dates`` 不为 ``None`` 时(只追加、不配对的写权周期)按锁外已读的盘上官净日做迟到核对，
+    未读盘且本批会改动账本的基金整只跳过、列入 ``needs_probe``,锁内绝不读缓存。
+    """
     scope = None if pair_candidates is None else frozenset(
         candidate for candidate in pair_candidates if isinstance(candidate, str) and candidate
     )
@@ -642,7 +649,8 @@ def flush(root: Path, clean: list[tuple[str, dict]], official_rates, *,
         by_code.setdefault(code, []).append(row)
     official_codes = set(official_rates) if isinstance(official_rates, dict) else set()
     touched = sorted(set(by_code) | official_codes)
-    added = paired_count = 0
+    added = paired_count = late = unverified = 0
+    needs_probe: list[str] = []
     fund_changed = False
     for code in touched:
         if not isinstance(code, str) or not code or len(code) > 32 or "|" in code or code.strip() != code:
@@ -657,6 +665,18 @@ def flush(root: Path, clean: list[tuple[str, dict]], official_rates, *,
                     continue
             with stage_timing.stage("ledger_v3_load", cpu_name="ledger_v3_load_cpu"):
                 entry, paired_ids, current = load_fund(root, code, paired=False)
+            rows = by_code.get(code, [])
+            if known_official_dates is not None and rows:
+                screened, deferred, dropped_late, dropped_unverified = ledger._screen_late_observations(
+                    [(code, row) for row in rows], known_official_dates,
+                    lambda _code: (entry["pending"], paired_ids),
+                )
+                late += dropped_late
+                unverified += dropped_unverified
+                if deferred:
+                    needs_probe.extend(deferred)
+                    continue
+                rows = [row for _code, row in screened]
             rates = official_rates.get(code) if isinstance(official_rates, dict) else None
             rates = rates if isinstance(rates, dict) else {}
             can_pair = any(
@@ -677,41 +697,41 @@ def flush(root: Path, clean: list[tuple[str, dict]], official_rates, *,
                         one, {code: rates}, timestamp, candidate_scope=scope,
                     )
                 paired_ids = {row["id"] for row in entry["paired"]}
-            for row in by_code.get(code, []):
-                if row["id"] in paired_ids:
-                    continue
-                pending = entry["pending"]
-                by_id = {item["id"]: idx for idx, item in enumerate(pending)}
-                if row["id"] in by_id:
-                    old = pending[by_id[row["id"]]]
-                    substantive_changed = ledger._substantive_observation(row) != ledger._substantive_observation(old)
-                    newer_or_equal = str(row.get("captured_at") or "") >= str(old.get("captured_at") or "")
-                    gate_state_changed = ledger._gate_state_observation(row) != ledger._gate_state_observation(old)
-                    elapsed = ledger._elapsed_capture_seconds(row.get("captured_at"), old.get("captured_at"))
-                    live_refresh_due = bool(
-                        row.get("capture_phase") == ledger.CAPTURE_PHASE_IN_PROGRESS
-                        and elapsed is not None
-                        and elapsed >= ledger.IN_PROGRESS_UPDATE_INTERVAL_SECONDS
-                    )
-                    if substantive_changed and newer_or_equal and (
-                        row.get("capture_phase") != ledger.CAPTURE_PHASE_IN_PROGRESS
-                        or gate_state_changed or live_refresh_due
-                    ):
-                        pending[by_id[row["id"]]] = row
-                    continue
-                pending.append(row)
-                pending.sort(key=lambda item: (item.get("target_nav_date") or "", item.get("captured_at") or ""))
-                entry["pending"] = pending[-ledger.PENDING_CAP_PER_FUND:]
-                added += 1
+            for row in rows:
+                if ledger._merge_observation(entry, row, paired_ids) == "added":
+                    added += 1
             if entry["pending"] != original_pending or entry["paired"] != original_paired:
                 with stage_timing.stage("ledger_v3_write", cpu_name="ledger_v3_write_cpu"):
                     write_fund(root, code, entry, current, paired_loaded=can_pair or current is None)
                 fund_changed = True
+    return {"added": added, "paired": paired_count, "fund_changed": fund_changed,
+            "needs_probe": needs_probe, "late_dropped": late, "unverified_dropped": unverified}
+
+
+def flush(root: Path, clean: list[tuple[str, dict]], official_rates, *,
+          timestamp: str, start_collector: bool, producer_diagnostics,
+          pair_candidates=None, known_official_dates=None) -> dict:
+    _require_layout(root)
+    applied = _apply_funds(root, clean, official_rates, timestamp=timestamp,
+                           pair_candidates=pair_candidates,
+                           known_official_dates=known_official_dates)
     with stage_timing.stage("ledger_v3_meta"):
         meta_changed = update_meta(root, timestamp=timestamp, start_collector=start_collector,
                                    has_observations=bool(clean), producer_diagnostics=producer_diagnostics)
-    return {"observed": added, "paired": paired_count,
-            "written": bool(fund_changed or meta_changed)}
+    result = {"observed": applied["added"], "paired": applied["paired"],
+              "written": bool(applied["fund_changed"] or meta_changed)}
+    if known_official_dates is not None:
+        result.update(needs_probe=applied["needs_probe"], late_dropped=applied["late_dropped"],
+                      unverified_dropped=applied["unverified_dropped"])
+    return result
+
+
+def pair(root: Path, official_rates, *, timestamp: str, pair_candidates=None) -> dict:
+    """官净流专用：只用已提交的官方值配对既有 pending,不并入观测、不改 meta。按基金原子提交。"""
+    _require_layout(root)
+    applied = _apply_funds(root, [], official_rates, timestamp=timestamp,
+                           pair_candidates=pair_candidates)
+    return {"paired": applied["paired"], "written": bool(applied["fund_changed"])}
 
 
 def initialize(root: Path) -> None:

@@ -62,6 +62,7 @@ from core.engine import fx_rates as fx_rates_mod
 from core.engine import gold as gold_mod
 from core.engine import cycle_inputs as _cycle_inputs
 from core.engine import official_fetch
+from core.engine import official_mode
 from core.engine import quote_stream
 from core.money import (
     D, PLACES_PNL, SHARES_REL_EPSILON,
@@ -764,6 +765,39 @@ def _archive_mutual_gap(side, code, disp, act, trade_day, entry, exact_navs):
     return missing
 
 
+def apply_official(entry: dict, current, act, *, source, today, now: float):
+    """官净候选过日期单调守卫,放行则写进 `entry` 的 `actual`(周期与写权官净流共用;W2)。
+
+    `current` 是盘上现有官净(互认份额取核实视图)。只改内存里的 `entry`,落盘由调用方经缓存版本核对提交。
+    返回 `official_guard.decide` 的结果。"""
+    # 缺涨幅时网络历史窗口允许借同一份盘上最新涨幅，保留刚补全的历史标签。
+    merged_disk = (source == official_guard.SOURCE_DISK_FALLBACK
+                   and isinstance(act, Mapping) and official_fetch.same_nav_with_rate(current, act)
+                   and current.get("rate") == act.get("rate"))
+    decision = official_guard.decide(
+        current, act, from_network=source == official_guard.SOURCE_NETWORK or merged_disk, today=today,
+    )
+    if decision.accept:
+        cache_schema.put_ttl_value(entry, cache_schema.ACTUAL, act, now)
+    return decision
+
+
+SETTLE_OK = "ok"
+SETTLE_TABLE_UNAVAILABLE = "table_unavailable"
+SETTLE_SAVE_FAILED = "save_failed"
+
+
+@dataclass(frozen=True)
+class SettleOutcome:
+    """`LiveMonitorEngine.settle_codes` 的结果。`writable` 是锁内读出的可写原件(周期据此同步内存视图)。"""
+    status: str
+    messages: list
+    dirty: bool
+    saved: bool
+    deferred: frozenset
+    writable: list
+
+
 class LiveMonitorEngine:
     _cycle_holding_map = _cycle_attribute("holding")
     # 2026-10 holding_top10_v2 影子的篮子视图(raw 行 + 日韩覆盖身份报价,独立池产出;raw 仍只读
@@ -1244,15 +1278,8 @@ class LiveMonitorEngine:
         '官净候选写回前的日期单调守卫。'
         entry = cache.setdefault(code, {})
         current = _cache_actual(cache, code)
-        # 缺涨幅时网络历史窗口允许借同一份盘上最新涨幅，保留刚补全的历史标签。
-        merged_disk = (source == official_guard.SOURCE_DISK_FALLBACK
-                       and isinstance(act, Mapping) and official_fetch.same_nav_with_rate(current, act)
-                       and current.get("rate") == act.get("rate"))
-        decision = official_guard.decide(
-            current, act, from_network=source == official_guard.SOURCE_NETWORK or merged_disk, today=today,
-        )
+        decision = apply_official(entry, current, act, source=source, today=today, now=time.time())
         if decision.accept:
-            cache_schema.put_ttl_value(entry, cache_schema.ACTUAL, act, time.time())
             latest_acts[code] = act
             return True
         key = (
@@ -1431,7 +1458,7 @@ class LiveMonitorEngine:
                 out[key] = (str(res[0]).replace("-", ""), res[1])
         return out
 
-    def _settle_pending_sells(self, fund_list, cache, exact_navs=None):
+    def _settle_pending_sells(self, fund_list, cache, exact_navs=None, *, skip_ids=()):
         """处理 pending_sells 队列（兼容旧 pending_sell 单值），写回 history 并删除已结算条目。
 
         exact_navs: 锁外预取的 {(code, sell_date_digits): (净值日, Decimal(dwjz))},供"多日 gap"情形
@@ -1520,7 +1547,7 @@ class LiveMonitorEngine:
             any_clear = False
             failed_before = len(failed)
             for ps in pending_list:
-                if not mutual_trades.can_settle(code, ps):
+                if id(ps) in skip_ids or not mutual_trades.can_settle(code, ps):
                     remaining.append(ps)
                     continue
                 # v0.5.54:非 dict 条目(磁盘脏数据 / 跨版本写错)在原版 except 分支里
@@ -1767,7 +1794,7 @@ class LiveMonitorEngine:
             return True
         return None if undecided else False
 
-    def _settle_pending_buys(self, fund_list, cache, exact_navs=None, dropped=None):
+    def _settle_pending_buys(self, fund_list, cache, exact_navs=None, dropped=None, *, skip_ids=()):
         'v1.8.5:处理 pending_buys 队列,官净公布后算份额、加权落账 cost、写 history,删除已结算条目。'
         settled_msgs = []
         dirty = False
@@ -1815,7 +1842,7 @@ class LiveMonitorEngine:
             excluded, exclusions_valid = dca_records.excluded_days(item)
             landing = self._buy_landing_days(pending_list, act, nav_date, code, exact_navs, today_settle)
             for pb in pending_list:
-                if not mutual_trades.can_settle(code, pb):
+                if id(pb) in skip_ids or not mutual_trades.can_settle(code, pb):
                     remaining.append(pb)
                     continue
                 if not isinstance(pb, dict):
@@ -3345,7 +3372,12 @@ class LiveMonitorEngine:
         needed_qt = self._collect_needed_qt_codes(fund_list, cache)
         self._cycle_needed_qt = list(needed_qt)
         self._submit_holding_fetches(fund_list)
-        nav_futures = [GLOBAL_FETCH_POOL.submit(self._fetch_nav_worker, item["code"], cache) for item in fund_list]
+        # 写权模式(W4):官方净值由官净流取数、写回并入账,周期不取官净、不写 `actual`。写权模式下官净不按有效期过期、
+        # 不随换锚级联清除(`cache_schema.official_writer_owns_actual`),官净流停摆时基金也不会因官净被清而从结果里消失。
+        if official_mode.write_mode():
+            nav_futures = []
+        else:
+            nav_futures = [GLOBAL_FETCH_POOL.submit(self._fetch_nav_worker, item["code"], cache) for item in fund_list]
         stream_started = time.perf_counter()
         served = quote_stream.acquire_partial(needed_qt, all_codes)
         prices = None
@@ -3384,8 +3416,9 @@ class LiveMonitorEngine:
                     self._apply_official_candidate(cache, code, act, rest[0] if rest else None, guard_today, latest_acts)
 
 
-        with _current_nav_codes(cache, latest_acts) as current:
-            nav_confirm_log.observe_batch({k: v for k, v in latest_acts.items() if k in current})
+        if latest_acts:
+            with _current_nav_codes(cache, latest_acts) as current:
+                nav_confirm_log.observe_batch({k: v for k, v in latest_acts.items() if k in current})
         self._cycle_holding_map = self._collect_holding_results()
         self._cycle_holding_v2_map = self._collect_holding_v2_rows()
         if prices_future is not None:
@@ -3413,6 +3446,66 @@ class LiveMonitorEngine:
             ))
         return prices
 
+    def settle_codes(self, store, codes, cache, exact_navs, *, prior_orders=None, skip_orders=None) -> "SettleOutcome":
+        """在缓存分片身份核对与持仓锁下,重读该账户资金表并结算 `codes` 的到期待结算卖出 + 买入(W2)。
+
+        周期 `_try_settle_pending` 与写权官净流共用。锁序:缓存状态文件锁 → `store.lock`;锁内不出网
+        (精确净值 `exact_navs` 由调用方在锁外按 `_settle_navs_needed` 取好)。只结算锁内刚读出的可写原件,
+        撤掉或改过的订单不会因调用方手里的旧视图复活。`prior_orders`:互认份额在取价前读到的订单队列,
+        锁内队列与之不同(期间被更正)的该只延后。保存失败不向调用方传播内存变更。
+
+        返回 `SettleOutcome`:`status` 为 `SETTLE_OK` / `SETTLE_TABLE_UNAVAILABLE` / `SETTLE_SAVE_FAILED`;
+        `deferred` 是本次因分片身份变化或互认队列变化延后的代码;`saved` 表示本次确实写了 funds.json。
+        """
+        prior_orders = prior_orders or {}
+
+        def mutual_orders(row):
+            return (fund_sanitizer.container_entries(row, fund_sanitizer.FIELD_PENDING_SELLS),
+                    fund_sanitizer.container_entries(row, fund_sanitizer.FIELD_PENDING_BUYS))
+
+        codes = set(codes)
+        with _current_nav_codes(cache, codes) as current, store.lock:
+            # v1.12.19(T11 第①组):锁内重读改走加载边界 FundTable,判据只此一次分类。
+            # 损坏文件(非 ok)一律不进写入链:不结算、不写盘,与旧实现读到空表的结果相同,
+            # 但不再依赖「空表恰好什么也不做」这一隐含前提。
+            table = store.load_funds_table()
+            if table.status != _core_config.FUNDS_STATUS_OK:
+                return SettleOutcome(SETTLE_TABLE_UNAVAILABLE, [], False, False, frozenset(codes), [])
+            fund_list_fresh = table.rows
+            # writable 是 ok / repaired 行的**原件引用**(不能用 views:repaired 行是浅拷贝,
+            # 在拷贝上结算写盘时会丢)。settle 只 mutate 元素、不改列表结构,变更直接反映到
+            # fund_list_fresh;下面 save 的仍是完整原件,隔离行原位保留。
+            writable = table.writable
+            settleable_fresh = [
+                row for row in writable if row["code"] in codes and row["code"] in current
+                and (row["code"] not in prior_orders or prior_orders[row["code"]] == mutual_orders(row))
+            ]
+            # 账户里有这只、但本次因分片身份或互认队列变化没进结算的,报给调用方另行重试。
+            deferred = frozenset((codes - {row["code"] for row in settleable_fresh})
+                                 & {row.get("code") for row in writable})
+            # 写权模式在锁内用刚重读的原件标出尚未到重试时间的订单。保留其队列位置与定投顺延依据。
+            options = {"skip_ids": skip_orders(settleable_fresh)} if skip_orders else {}
+            settled_msgs, dirty = self._settle_pending_sells(settleable_fresh, cache, exact_navs, **options)
+            # v1.8.5:同一 fresh 列表上接着结算 pending_buys(选价共用 exact_navs);msgs/dirty 合并。
+            buy_msgs, buy_dirty = self._settle_pending_buys(settleable_fresh, cache, exact_navs, **options)
+            settled_msgs = settled_msgs + buy_msgs
+            dirty = dirty or buy_dirty
+            # v0.5.53 hotfix:dirty 涵盖 retry_count / failed_pending / 旧字段迁移等
+            # 不产生 settled_msgs 的 mutate。原版只在 settled_msgs 非空时 save,导致
+            # retry_count 永远写不进磁盘 → PENDING_*_MAX_RETRY 永远到不了 → 归档失效。
+            if settled_msgs or dirty:
+                # 写前通知(仍在 funds 锁内):监听者据此核对写前身份,只豁免确由本次产生的改动。
+                note_funds_writing()
+                try:
+                    store.save_funds(fund_list_fresh)
+                except Exception as e:
+                    logger.error("结算保存失败,撤销内存变更等待下次重试: %s", e)
+                    return SettleOutcome(SETTLE_SAVE_FAILED, [], False, False, frozenset(), [])
+                # 仍在 funds 锁内:监听者此刻 stat 到的 funds.json 就是刚写的这一版,
+                # 中间不可能插进别的写者(外部写者同样要过这把 flock)。
+                note_funds_written()
+            return SettleOutcome(SETTLE_OK, settled_msgs, bool(dirty), bool(settled_msgs or dirty), deferred, writable)
+
     def _try_settle_pending(self, fund_list, cache, store):
         """在持仓锁下重新加载并结算待结算卖出 + 买入(v1.8.5)。
 
@@ -3429,6 +3522,10 @@ class LiveMonitorEngine:
         #   下游 _settle_pending_sells/_buys 硬读 item["code"](在 try **之外**,缺 code 直接
         #   KeyError 打挂)、且 code 为 list/dict 时进 exact_navs 的 key 会 unhashable。
         #   缺 name 的行**必须继续结算**(只是展示名兜底),故不排除 REASON_BAD_NAME。
+        # 写权模式(W4):到期结算归官净流(按到期时刻、新官净与启动补扫逐只调 `settle_codes`),周期不结算、
+        # 不预取精确净值,也不做旧字段迁移。
+        if official_mode.write_mode():
+            return []
         settleable = fund_sanitizer.addressable_rows(fund_list)
         # v1.9.23 codex R3:这道早退闸也得跟结算体同口径 —— 旧写法对「容器非 list」判 truthy,
         # 于是每 5s 都进一次锁 + load_funds + 预取,再在结算体里被 fail-closed 全跳过(纯空转)。
@@ -3458,41 +3555,11 @@ class LiveMonitorEngine:
         exact_navs = self._prefetch_settle_navs(settleable, cache)
         store = require_store(store)
         codes = {row["code"] for row in settleable}
-        with _current_nav_codes(cache, codes) as current, store.lock:
-            # v1.12.19(T11 第①组):锁内重读改走加载边界 FundTable,判据只此一次分类。
-            # 损坏文件(非 ok)一律不进写入链:不结算、不写盘,与旧实现读到空表的结果相同,
-            # 但不再依赖「空表恰好什么也不做」这一隐含前提。
-            table = store.load_funds_table()
-            if table.status != _core_config.FUNDS_STATUS_OK:
-                return []
-            fund_list_fresh = table.rows
-            # writable 是 ok / repaired 行的**原件引用**(不能用 views:repaired 行是浅拷贝,
-            # 在拷贝上结算写盘时会丢)。settle 只 mutate 元素、不改列表结构,变更直接反映到
-            # fund_list_fresh;下面 save 的仍是完整原件,隔离行原位保留。
-            writable = table.writable
-            settleable_fresh = [
-                row for row in writable if row["code"] in current
-                and (row["code"] not in prior_orders or prior_orders[row["code"]] == mutual_orders(row))
-            ]
-            settled_msgs, dirty = self._settle_pending_sells(settleable_fresh, cache, exact_navs)
-            # v1.8.5:同一 fresh 列表上接着结算 pending_buys(选价共用 exact_navs);msgs/dirty 合并。
-            buy_msgs, buy_dirty = self._settle_pending_buys(settleable_fresh, cache, exact_navs)
-            settled_msgs = settled_msgs + buy_msgs
-            dirty = dirty or buy_dirty
-            # v0.5.53 hotfix:dirty 涵盖 retry_count / failed_pending / 旧字段迁移等
-            # 不产生 settled_msgs 的 mutate。原版只在 settled_msgs 非空时 save,导致
-            # retry_count 永远写不进磁盘 → PENDING_*_MAX_RETRY 永远到不了 → 归档失效。
-            if settled_msgs or dirty:
-                # 写前通知(仍在 funds 锁内):监听者据此核对写前身份,只豁免确由本次产生的改动。
-                note_funds_writing()
-                try:
-                    store.save_funds(fund_list_fresh)
-                except Exception as e:
-                    logger.error("结算保存失败,撤销内存变更等待下次重试: %s", e)
-                    return []
-                # 仍在 funds 锁内:监听者此刻 stat 到的 funds.json 就是刚写的这一版,
-                # 中间不可能插进别的写者(外部写者同样要过这把 flock)。
-                note_funds_written()
+        outcome = self.settle_codes(store, codes, cache, exact_navs, prior_orders=prior_orders)
+        if outcome.status != SETTLE_OK:
+            return []
+        settled_msgs, writable = outcome.messages, outcome.writable
+        with store.lock:
             # 同步持仓沿用表的可写原件，冲突行只延后结算，不抹掉期间已提交的交易。
             for fresh in writable:
                 # 缺 code 的行无法与内存 item 配对;显式跳过,避免 None == None 误匹配
@@ -5201,6 +5268,46 @@ class LiveMonitorEngine:
         return rule
 
     @classmethod
+    def pair_official(cls, entry, *, code, name, act) -> list:
+        """官方净值到达后的误差配对(周期 `estimate_one` 与写权官净流共用;W2)。
+
+        `act` 必须是盘上已过日期守卫的官净(互认份额取核实视图)。顺序与周期原样一致:清孤儿槽 → 互认改标签 →
+        净值日当天配对 → 同一官净窗口内逐日补配;任何一步改了误差表都重算 offset。只改内存里的 `entry`,
+        落盘由调用方经缓存版本核对提交。同日同值重复执行是空操作(槽已弹出、已入账日期不改写)。
+        返回本次新配上的净值日(YYYYMMDD,升序)。
+
+        当日配对与 path A 解耦(v0.5.66):act["rate"] 永远是 act["date"] 那天公布的官方涨幅,命中
+        pending[act.date] 就配对,不依赖 `is_official_published`(服务在净值公布后才启动、或只在盘后开机时
+        也不丢样本)。逐日补配(A 批,方案 §3.1.4-6):既有 pending ∩ 本次官净窗口的可信日期按升序补配;
+        当日已处理的日期不重配,窗口里 None 的日期只算已知不配对,没有原始 pending 的日期什么都不造。
+        """
+        paired: list = []
+
+        def refresh_offset():
+            entry["error_offset"] = round(cls._compute_error_offset(
+                evaluation.raw_history_for_current_formulas(entry.get("error_history"))), 4)
+
+        evaluation.prune_orphaned_pending(entry, act)
+        if hk_mutual.is_mutual(code) and cls._relabel_mutual_samples(entry, act, code, name):
+            refresh_offset()
+        act_pair_date = re.sub(r"\D", "", act.get("date") or "")[:8]
+        # est_source 参数在 evaluation 层只是签名残留(history 的 source 取自弹出的那一槽)。
+        if act_pair_date and cls._record_error_history(
+                entry, act_pair_date, act.get("rate"), None, code=code, name=name, act=act):
+            paired.append(act_pair_date)
+            refresh_offset()
+        backfill = official_window.pairable_rates(act)
+        pending = entry.get("pending_estimates")
+        if backfill and isinstance(pending, dict):
+            for day in sorted(backfill):
+                if day == act_pair_date or day not in pending:
+                    continue
+                if cls._record_error_history(entry, day, backfill[day], None, code=code, name=name, act=act):
+                    paired.append(day)
+                    refresh_offset()
+        return sorted(paired)
+
+    @classmethod
     def _record_error_history(cls, entry, nav_date, official_rate, est_source_at_pair,
                               code=None, name=None, act=None):
         """官方净值公布日按 nav_date 从 pending_estimates 取出对应槽位与 official 配对写入 error_history。
@@ -5940,60 +6047,22 @@ class LiveMonitorEngine:
         # 官净窗口是清理旧槽的唯一证据：最新官净已经越过、且窗口明确缺少该日时，
         # 该基金实际跳过了这个净值日。转诊断后清槽；窗口外历史与未来槽保持不动。
         known_official_days = official_window.known_dates(act)
-        evaluation.prune_orphaned_pending(entry, act)
-        if mutual and self._relabel_mutual_samples(entry, act, code, name):
-            entry["error_offset"] = round(self._compute_error_offset(evaluation.raw_history_for_current_formulas(entry.get("error_history"))), 4)
-        # v0.5.66:act-based 独立配对分支。act["rate"] 永远是 act["date"] 那天基金公司公布的
-        # 真 official NAV 涨幅(act.date == nav_date == 当日 NAV 已发),这一恒等关系跟
-        # path A 的 `nav_date >= max_price_date` 守门
-        # 无关 —— 但旧版 (v0.5.64/v0.5.65) 只让 is_official_published 路径触发配对,导致:
-        #   1) 服务在当日 NAV 公布之后才启动(v0.5.64 部署 2026-05-12 23:23 即如此):第一轮
-        #      path A 触发但 pending 为空(新版字段从零开始)→ 主分支 _record_error_history
-        #      return False,且 `if/else` 结构令 else 写 pending 分支不触发,**该日彻底丢样本**。
-        #   2) 用户只在盘后开机:每次启动都是 path A + pending 空 → 永远不积累。
-        # 修复:把 "act.rate vs pending[act.date]" 这一对配对从 `if is_official_published` 路径
-        # 解耦,独立无条件触发。判定标准就是"act.date 这把 key 在 pending 里",命中就 pair。
-        # 与主分支(is_official_published=True)协同:它用 _resolve_official_rate 返回的 est_rate +
-        # published_date 配对,而 published_date == act.date,act-based 已 pop,主分支第二次 noop。
-        # source 字段对 history 落盘无影响:_record_error_history line 1140-1145 实际写入的
-        # source 取自 pending[nav_date].source(pop 出来那一槽的源),est_source 参数仅签名
-        # 残留,因此 act-based 传 est_source 仍然正确。
         act_pair_date = re.sub(r"\D", "", act.get("date") or "")[:8]
-        if act_pair_date:
-            paired_act = self._record_error_history(
-                entry, act_pair_date, act.get("rate"), est_source, code=code, name=name, act=act,
-            )
-            if paired_act:
-                entry["error_offset"] = round(self._compute_error_offset(evaluation.raw_history_for_current_formulas(entry.get("error_history"))), 4)
-        # A 批(方案 §3.1.4-6):多日披露**逐日补配** —— 既有 pending ∩ 本轮 actual 的可信官净
-        # 窗口(同一 lsjz 响应整理,不为 pending 另发请求),按净值日升序走同一入口
-        # `_record_error_history`(raw/display、候选版本、shadow 剥键、多场学习闸全部沿用)。
-        #  - act-based 分支已处理的日期(act_pair_date)不重配,来源优先级不变;
-        #  - 不依赖「最新 act 日这次恰好配上」:最新日已在前轮清槽时,中间日照样补;
-        #  - 窗口里 None(同日冲突 / 涨幅不可用)的日期不在 pairable 内,只算已知、不配对;
-        #  - 表内已有同日行时 evaluation 层会 pop 槽不写(不改写已入账标签);
-        #  - 没有原始 pending 的日期什么都不造;窗口外日期保持待配与现有容量策略。
-        # 已知官净日集合(窗口全部键 ∪ act.date ∪ base_date)供下方开槽守门:结果已知就不再开
-        # 「事前」估值槽,也不会盖出伪造的事前展示证据(即使本轮没有 pending、没写 history)。
-        _backfill_rates = official_window.pairable_rates(act)
-        _pending_now = entry.get("pending_estimates")
-        if _backfill_rates and isinstance(_pending_now, dict):
-            for _bf_day in sorted(_backfill_rates):
-                if _bf_day == act_pair_date or _bf_day not in _pending_now:
-                    continue
-                if self._record_error_history(
-                    entry, _bf_day, _backfill_rates[_bf_day], est_source, code=code, name=name, act=act,
-                ):
-                    entry["error_offset"] = round(self._compute_error_offset(evaluation.raw_history_for_current_formulas(entry.get("error_history"))), 4)
+        # 官净到达后的误差配对(清孤儿槽 → 互认改标签 → 当日配对 → 窗口逐日补配)抽成 `pair_official`,
+        # 写权模式下由官净流在官净写回后执行,周期不再配对(W2 / W4);开槽守门照旧用上面的已知官净日。
+        if not official_mode.write_mode():
+            self.pair_official(entry, code=code, name=name, act=act)
         if is_official_published:
             # 官方已发布:effective_date = published_date(该 official rate 真正代表的交易日)。
             # published_date 异常为空时兜底回 nav_date。
             effective_date = published_date or nav_date
-            paired = self._record_error_history(
-                entry, published_date, official_pair_rate, est_source, code=code, name=name, act=act,
-            )
-            if paired:
-                entry["error_offset"] = round(self._compute_error_offset(evaluation.raw_history_for_current_formulas(entry.get("error_history"))), 4)
+            # 与上面当日配对同日同值(槽已弹出时为空操作);写权模式下配对归官净流。
+            if not official_mode.write_mode():
+                paired = self._record_error_history(
+                    entry, published_date, official_pair_rate, est_source, code=code, name=name, act=act,
+                )
+                if paired:
+                    entry["error_offset"] = round(self._compute_error_offset(evaluation.raw_history_for_current_formulas(entry.get("error_history"))), 4)
         else:
             # error_offset 只对真"今日模型估值"路径生效;沿用昨日结算(_resolve_estimated_rate
             # 末尾兜底走 est_source="官方"/"均值",即 echo act.rate)不被基于模型 bias 学出的
@@ -7971,7 +8040,12 @@ class LiveMonitorEngine:
         }
         # Only already-paired official rows are offered to the sidecar.  Pairing there
         # happens before current observations merge, adding a second same-cycle guard.
-        ledger_official_rates = evidence_ledger.official_rates_from_cache(cache)
+        # 写权模式(任务书 §8.1 第 5 项):证据配对归官净流(`pair_official_outcomes`,用已提交的官方值),
+        # 周期不再给官方涨幅、只追加观测。
+        ledger_write_mode = official_mode.write_mode()
+        ledger_official_rates = (
+            {} if ledger_write_mode else evidence_ledger.official_rates_from_cache(cache)
+        )
         try:
             ledger_target_families = (
                 evidence_ledger.target_market_families_for_portfolio(
@@ -8006,15 +8080,30 @@ class LiveMonitorEngine:
             )
             # 锁外的旁路文件事务:它不进估值链,但确实占本次请求的墙钟,必须单独可见
             # (异常路径也计时 —— 见 stage 的 finally)。
+            ledger_unverified = 0
             with stage_timing.stage("monitor_ledger_flush"):
-                evidence_ledger.flush_observations(
-                    ledger_observations,
-                    ledger_official_rates,
-                    path=ledger_path,
-                    start_collector=True,
-                    producer_diagnostics=ledger_producer_diagnostics,
-                    migration_identity_fingerprint=ledger_migration_identity,
-                )
+                if ledger_write_mode:
+                    # 只追加观测。本轮视图可能落后于官净流：账本锁外按盘上原样官净核对，目标日官净已落盘的
+                    # 观测不收、不覆盖早先的同 id 观测(迟到数据不补造官净前预测)。
+                    ledger_unverified = evidence_ledger.append_observations(
+                        ledger_observations,
+                        committed_official_dates=evidence_ledger.committed_official_dates_reader(
+                            _core_config.load_cache_raw_view,
+                        ),
+                        path=ledger_path,
+                        start_collector=True,
+                        producer_diagnostics=ledger_producer_diagnostics,
+                        migration_identity_fingerprint=ledger_migration_identity,
+                    )["unverified_dropped"]
+                else:
+                    evidence_ledger.flush_observations(
+                        ledger_observations,
+                        ledger_official_rates,
+                        path=ledger_path,
+                        start_collector=True,
+                        producer_diagnostics=ledger_producer_diagnostics,
+                        migration_identity_fingerprint=ledger_migration_identity,
+                    )
             hard_discard_reasons = evidence_ledger.producer_hard_discard_counts(
                 ledger_producer_diagnostics,
             )
@@ -8035,6 +8124,11 @@ class LiveMonitorEngine:
                         hard_discard_reasons,
                     )
                     _EVIDENCE_PRODUCER_LAST_WARN_TS = now_ts
+            if ledger_unverified:
+                # 读不出盘上官净的基金本轮未收(下一轮同 id 重采);借下面的限频告警报出来，不静默丢样本。
+                raise evidence_ledger.LedgerError(
+                    f"写权周期 {ledger_unverified} 条观测无法核对盘上官净，本轮未收",
+                )
         except Exception as exc:  # noqa: BLE001 — evidence sidecar must never break main output
             global _EVIDENCE_LEDGER_LAST_WARN_TS
             now_ts = time.monotonic()

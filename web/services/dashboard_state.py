@@ -81,6 +81,10 @@ class VersionVector:
     clock_bucket: tuple
     facts_version: tuple
 
+    @property
+    def market_version(self):
+        return self.quotes_seq, self.fx_as_of, self.gold_as_of
+
 
 def accept_reason(displayed, candidate: VersionVector, *, current_gen: int, facts_version, bucket):
     """发布校验(方案 4.7):返回拒绝原因,None = 接受。
@@ -449,12 +453,10 @@ class DashboardStateManager:
         inputs = monitor_data["_cycle_inputs"]
         gen = state.gen + 1
         facts_version = _facts_version(seed, gen)
-        quote = monitor_data.get("quote_snapshot") if isinstance(monitor_data.get("quote_snapshot"), dict) else {}
-        seq = int(quote.get("seq") or 0) if quote.get("source") == "stream" else 0
+        seq, fx, gold = page_refresh.market_version(monitor_data.get("quote_snapshot"), inputs)
         market_times = monitor_data.get("market_times")
         vector = VersionVector(
-            base_gen=gen, quotes_seq=seq, fx_as_of=float(inputs.get("fx_as_of") or 0.0),
-            gold_as_of=float(inputs.get("gold_as_of") or 0.0), clock_bucket=clock_bucket(market_times),
+            base_gen=gen, quotes_seq=seq, fx_as_of=fx, gold_as_of=gold, clock_bucket=clock_bucket(market_times),
             facts_version=facts_version,
         )
         codes = tuple(sorted(funds_schema.view_codes(inputs["fund_list"])))
@@ -558,9 +560,12 @@ class DashboardStateManager:
                                                      strong_token=value.strong_token, facts=None,
                                                      evidence_source=composite.evidence_source)
                     display.vector = composite.vector
+                    display.market_version = composite.vector.market_version
                     self._count("composite_published")
                 else:
                     display = value
+                    if base is not None:
+                        display.market_version = base.vector.market_version
                 if not commit(display):
                     # 预检与提交之间只有停服(代次 / 池)能变:证据已记但值未换,只计数可见。
                     self._count("publish_commit_failed")
@@ -729,6 +734,7 @@ class DashboardStateManager:
                 value = page_refresh.BuiltPage(candidate.payload, candidate.quote_meta,
                                                strong_token=base.value.strong_token, facts=None,
                                                evidence_source=candidate.evidence_source)
+                value.market_version = candidate.vector.market_version
                 if not pages.publish_overlay(base.key, base.value, value):
                     self._count("publish_commit_failed")
                     return False
@@ -952,6 +958,7 @@ class DashboardStateManager:
                 value = page_refresh.BuiltPage(candidate.payload, candidate.quote_meta,
                                                strong_token=base.value.strong_token, facts=None,
                                                evidence_source=candidate.evidence_source)
+                value.market_version = candidate.vector.market_version
                 if not pages.publish_funds_event(key, event.after_token, base.value, value):
                     return "skipped:publish_failed"     # 预检与提交之间只有停服能变
                 derived.value = value

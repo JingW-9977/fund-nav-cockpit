@@ -24,6 +24,12 @@ The monitor builds small observations while holding ``CACHE_LOCK`` and calls
 short transaction lock and atomic replace.  Existing malformed files are
 rejected rather than treated as empty, so a bad sidecar can never be silently
 overwritten.
+
+写权模式(``FC_OFFICIAL_STREAM=1``,任务书 §8.1 第 5 项)把同一事务拆成两种调用权限，共用同一套锁、
+合并与配对逻辑:完整周期只经 ``append_observations`` 追加观测(从不配对);官净流在误差表提交之后经
+``pair_official_outcomes`` 用已提交的官方涨幅配对。关闭 / 影子模式仍走 ``flush_observations``,行为不变。
+锁序约定:缓存锁在外、账本锁在内(与启动闸 ``state_file_lock(cache)`` → 账本事务锁一致)。本模块从不在持
+账本锁时读缓存，迟到核对的盘上读取放在账本锁之外。
 """
 from __future__ import annotations
 
@@ -34,6 +40,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -2125,6 +2132,147 @@ def _elapsed_capture_seconds(newer, older):
     return (new_dt - old_dt).total_seconds()
 
 
+def _merge_observation(entry, row, paired_ids) -> str:
+    """把一条观测并入单只基金的 pending(单文件与 v3 分片共用的唯一合并规则)。
+
+    返回 ``"added"`` / ``"updated"`` / ``""``(重复或不该覆盖，无变化)。已配对的同一 id 不回到 pending;
+    同 id 只在实质变化且不更旧时覆盖，盘中槽另需门控状态变化或满 15 分钟。调用方保证 ``entry["pending"]`` 存在。
+    """
+    if row["id"] in paired_ids:
+        return ""
+    pending = entry["pending"]
+    by_id = {item.get("id"): idx for idx, item in enumerate(pending) if isinstance(item, dict)}
+    if row["id"] in by_id:
+        old = pending[by_id[row["id"]]]
+        substantive_changed = (
+            _substantive_observation(row) != _substantive_observation(old)
+        )
+        newer_or_equal = (
+            str(row.get("captured_at") or "") >= str(old.get("captured_at") or "")
+        )
+        gate_state_changed = (
+            _gate_state_observation(row) != _gate_state_observation(old)
+        )
+        elapsed = _elapsed_capture_seconds(
+            row.get("captured_at"), old.get("captured_at"),
+        )
+        live_refresh_due = bool(
+            row.get("capture_phase") == CAPTURE_PHASE_IN_PROGRESS
+            and elapsed is not None
+            and elapsed >= IN_PROGRESS_UPDATE_INTERVAL_SECONDS
+        )
+        if (
+            substantive_changed
+            and newer_or_equal
+            and (
+                row.get("capture_phase") != CAPTURE_PHASE_IN_PROGRESS
+                or gate_state_changed
+                or live_refresh_due
+            )
+        ):
+            pending[by_id[row["id"]]] = row
+            return "updated"
+        return ""
+    pending.append(row)
+    pending.sort(key=lambda item: (item.get("target_nav_date") or "", item.get("captured_at") or ""))
+    entry["pending"] = pending[-PENDING_CAP_PER_FUND:]
+    return "added"
+
+
+# 迟到核对时盘上官净读不出来的基金：无法证明观测早于官净，本批整只不收(下一轮同 id 重采)。
+_COMMITTED_UNVERIFIED = object()
+
+
+def _observations_change_pending(pending, rows, paired_ids) -> bool:
+    """在 pending 副本上试合并：本批观测会不会新增或覆盖账本行。不改入参。"""
+    scratch = {"pending": list(pending)}
+    return any(_merge_observation(scratch, row, paired_ids) for row in rows)
+
+
+def _screen_late_observations(clean, known_official_dates, pending_state):
+    """写权周期的迟到核对，在账本锁内调用，只用锁外已读好的盘上官净日(锁内绝不读缓存)。
+
+    ``known_official_dates``:``{code: frozenset(YYYY-MM-DD) | _COMMITTED_UNVERIFIED}``,只含已读盘的基金;
+    ``pending_state(code)`` 返回该基金当前 ``(pending, paired_ids)``。逐只:
+
+    * 已读盘：目标净值日官净已落盘的观测丢弃(late),读盘失败的整只丢弃(unverified);
+    * 未读盘且本批会改动账本：整只延后(needs_probe),调用方放锁读盘后再来一轮;
+    * 未读盘且本批全是重复(不改账本):照常合并(空操作),不必读盘。
+
+    返回 ``(保序的剩余观测, needs_probe, late, unverified)``。
+    """
+    by_code = {}
+    for code, row in clean:
+        by_code.setdefault(code, []).append(row)
+    verdict = {}
+    needs_probe = []
+    late = unverified = 0
+    for code, rows in by_code.items():
+        known = known_official_dates.get(code)
+        if known is None:
+            pending, paired_ids = pending_state(code)
+            if _observations_change_pending(pending, rows, paired_ids):
+                needs_probe.append(code)
+                verdict[code] = None
+            else:
+                verdict[code] = frozenset()
+        elif known is _COMMITTED_UNVERIFIED:
+            unverified += len(rows)
+            verdict[code] = None
+        else:
+            late += sum(1 for row in rows if row.get("target_nav_date") in known)
+            verdict[code] = known
+    kept = [
+        (code, row) for code, row in clean
+        if verdict[code] is not None and row.get("target_nav_date") not in verdict[code]
+    ]
+    return kept, needs_probe, late, unverified
+
+
+def _probe_committed_official_dates(reader, codes) -> dict:
+    """账本锁外读盘上已提交的官净日。读不出或返回值不合规的基金记为核对失败，不猜成「没有官净」。"""
+    codes = tuple(sorted(set(codes)))
+    try:
+        raw = reader(codes)
+        if not isinstance(raw, Mapping):
+            raise LedgerError("盘上官净核对结果不是映射")
+    except Exception:  # noqa: BLE001 — 核对失败按「不能证明早于官净」处理，不连累其它基金的观测
+        return {code: _COMMITTED_UNVERIFIED for code in codes}
+    out = {}
+    for code in codes:
+        dates = raw.get(code, ())
+        if isinstance(dates, (str, bytes)) or not isinstance(dates, (set, frozenset, list, tuple)):
+            out[code] = _COMMITTED_UNVERIFIED
+            continue
+        parsed = {_date(item) for item in dates}
+        out[code] = _COMMITTED_UNVERIFIED if "" in parsed else frozenset(parsed)
+    return out
+
+
+def committed_official_dates_reader(load_raw_view):
+    """把缓存**原样**读取函数(``config.load_cache_raw_view``)包成写权周期迟到核对用的读盘器。
+
+    读盘器 ``(codes) -> {code: frozenset(YYYY-MM-DD)}``:按盘上原样条目(不按有效期剔除，官净过期仍算已出现)
+    汇总已证实官净已出现的日期，口径同 ``known_official_dates``(已配误差表、``actual.date`` / ``base_date``、
+    净值窗口)。盘上没有条目的基金不返回，即没有已提交的官净。只读；须在不持账本锁时调用。
+    """
+    def read(codes):
+        view = load_raw_view(tuple(codes))
+        if not isinstance(view, Mapping):
+            raise LedgerError("盘上缓存视图结构非法")
+        out = {}
+        for code in codes:
+            entry = view.get(code)
+            if entry is None:
+                continue
+            if not isinstance(entry, Mapping):
+                raise LedgerError(f"盘上缓存条目 {code} 结构非法")
+            out[code] = known_official_dates({code: dict(entry)}).get(code, frozenset())
+        return out
+
+    return read
+
+
 def producer_hard_discard_counts(diagnostics) -> dict[str, int]:
     """Return only fixed hard-failure reason occurrences from an aggregate snapshot."""
     raw = diagnostics.get("discard_reasons") if isinstance(diagnostics, dict) else None
@@ -2172,6 +2320,44 @@ def _producer_diagnostics_update_due(existing, incoming) -> bool:
     )
 
 
+def _clean_observations(observations) -> list:
+    """IO 边界再校验一次观测；不合规的行静默跳过(生产者已按原因计数)。"""
+    clean = []
+    for item in observations if isinstance(observations, (list, tuple)) else []:
+        if not isinstance(item, tuple) or len(item) != 2:
+            continue
+        code, row = item
+        # An over-long code must not be shortened into another fund's ledger key.
+        code_s = _identity_text(code, max_len=_IDENTITY_MAX_LEN["fund_code"])
+        if not code_s or not isinstance(row, dict):
+            continue
+        # Rows were built by make_observation_with_reasons; validate again at the IO boundary.
+        try:
+            _validate_observation(row, code=code_s)
+        except LedgerError:
+            continue
+        clean.append((code_s, dict(row)))
+    return clean
+
+
+def _flush_prologue(clean, path, now, *, start_collector, producer_diagnostics):
+    """回滚守门、空安装短路与本次时间戳。返回 ``None`` 表示无事可做(不建任何文件)。"""
+    from core.valuation import ledger_v3
+    v3_root = ledger_v3.directory(Path(path))
+    rollback_marker = ledger_v3.rollback_state_path(Path(path))
+    if rollback_marker.exists():
+        raise LedgerError("证据账本回滚未完成；停全部写者后用原回滚命令恢复")
+    if (
+        not clean and not Path(path).exists() and not v3_root.exists() and not start_collector
+        and producer_diagnostics is None
+    ):
+        return None
+    timestamp = _utc_now() if now is None else _timestamp(now)
+    if not timestamp:
+        raise LedgerError("账本 flush 时间戳非法")
+    return timestamp
+
+
 def flush_observations(
     observations,
     official_rates,
@@ -2192,36 +2378,126 @@ def flush_observations(
     an outcome that appears during this monitor cycle cannot pair a prediction
     first observed in the same cycle; it must survive to a later cycle, which
     closes the same-cycle look-ahead hole by construction.
+
+    关闭 / 影子模式的完整周期与独立脚本使用。写权模式下周期改用 ``append_observations``(只追加),
+    配对由官净流经 ``pair_official_outcomes`` 完成。
     """
-    clean = []
-    for item in observations if isinstance(observations, (list, tuple)) else []:
-        if not isinstance(item, tuple) or len(item) != 2:
-            continue
-        code, row = item
-        # An over-long code must not be shortened into another fund's ledger key.
-        code_s = _identity_text(code, max_len=_IDENTITY_MAX_LEN["fund_code"])
-        if not code_s or not isinstance(row, dict):
-            continue
-        # Rows were built by make_observation_with_reasons; validate again at the IO boundary.
-        try:
-            _validate_observation(row, code=code_s)
-        except LedgerError:
-            continue
-        clean.append((code_s, dict(row)))
+    clean = _clean_observations(observations)
+    timestamp = _flush_prologue(
+        clean, path, now,
+        start_collector=start_collector, producer_diagnostics=producer_diagnostics,
+    )
+    if timestamp is None:
+        return {"observed": 0, "paired": 0, "written": False}
+    return _flush_once(
+        clean, official_rates,
+        path=path,
+        timestamp=timestamp,
+        start_collector=start_collector,
+        producer_diagnostics=producer_diagnostics,
+        migration_backup_path=migration_backup_path,
+        migration_identity_fingerprint=migration_identity_fingerprint,
+        pair_candidates=pair_candidates,
+        known_official_dates=None,
+    )
+
+
+def append_observations(
+    observations,
+    *,
+    committed_official_dates,
+    path=DEFAULT_PATH,
+    now=None,
+    start_collector=False,
+    producer_diagnostics=None,
+    migration_backup_path=None,
+    migration_identity_fingerprint=None,
+) -> dict:
+    """写权模式完整周期的唯一写入口：只追加观测，从不配对(任务书 §8.1 第 5 项)。
+
+    锁、合并、容量与迁移守门与 ``flush_observations`` 完全相同，只是不接收官方涨幅。
+
+    迟到核对(不能补造官净前预测):周期视图可能落后于官净流的写入 —— 官净流已把某目标净值日的官净写进缓存，
+    周期还拿着旧视图采到这一天的预测。``committed_official_dates`` 是读盘器 ``(codes) -> {code: 日期集合}``
+    (见 ``committed_official_dates_reader``),在**账本锁之外**读盘上已提交的官净日:
+
+    * 本批对某基金全是重复观测(不改账本)时不读盘;
+    * 会新增或覆盖 pending 时，先放锁读盘，再在锁内重载合并：目标日官净已落盘的观测一律不收，也不覆盖
+      已有的同 id 早期观测(``late_dropped``);读盘失败的基金整只本批不收(``unverified_dropped``)。
+
+    读盘发生在观测采集之后，读盘时目标日官净尚未落盘即证明采集早于官净提交，是真正的官净前预测;官净流只在
+    误差表提交后才配对，因此进入 pending 的行都能安全配对。读盘与入账之间若官净流恰好完成整条配对，该行暂留
+    pending,官净流下次以全部已提交官方值配对时补上(幂等)。
+
+    返回 ``{"observed", "paired"(恒 0), "written", "late_dropped", "unverified_dropped"}``。
+    """
+    if not callable(committed_official_dates):
+        raise LedgerError("写权周期追加观测必须提供盘上官净核对读盘器")
+    clean = _clean_observations(observations)
+    empty = {"observed": 0, "paired": 0, "written": False, "late_dropped": 0, "unverified_dropped": 0}
+    timestamp = _flush_prologue(
+        clean, path, now,
+        start_collector=start_collector, producer_diagnostics=producer_diagnostics,
+    )
+    if timestamp is None:
+        return empty
+    known = {}
+    common = {
+        "path": path,
+        "timestamp": timestamp,
+        "migration_backup_path": migration_backup_path,
+        "migration_identity_fingerprint": migration_identity_fingerprint,
+        "pair_candidates": None,
+        "known_official_dates": known,
+    }
+    result = _flush_once(
+        clean, {},
+        start_collector=start_collector,
+        producer_diagnostics=producer_diagnostics,
+        **common,
+    )
+    deferred = result.pop("needs_probe")
+    if deferred:
+        # 账本锁已放开：此处读缓存不会与「缓存锁 → 账本锁」的既有锁序相反。
+        known.update(_probe_committed_official_dates(committed_official_dates, deferred))
+        deferred_codes = set(deferred)
+        second = _flush_once(
+            [(code, row) for code, row in clean if code in deferred_codes], {},
+            start_collector=False,
+            producer_diagnostics=None,
+            **common,
+        )
+        if second.pop("needs_probe"):
+            raise LedgerError("迟到核对后仍有基金未核对，拒绝写入")
+        result = {
+            "observed": result["observed"] + second["observed"],
+            "paired": 0,
+            "written": bool(result["written"] or second["written"]),
+            "late_dropped": result["late_dropped"] + second["late_dropped"],
+            "unverified_dropped": result["unverified_dropped"] + second["unverified_dropped"],
+        }
+    return result
+
+
+def _flush_once(
+    clean,
+    official_rates,
+    *,
+    path,
+    timestamp,
+    start_collector,
+    producer_diagnostics,
+    migration_backup_path,
+    migration_identity_fingerprint,
+    pair_candidates,
+    known_official_dates,
+) -> dict:
+    """一次账本事务。``known_official_dates`` 为 ``None`` 时与历史 ``flush_observations`` 逐字同义;
+    为字典时(仅 ``append_observations``)做迟到核对，结果另带 ``needs_probe`` / ``late_dropped`` /
+    ``unverified_dropped``。"""
     from core.valuation import ledger_v3
     v3_root = ledger_v3.directory(Path(path))
     rollback_marker = ledger_v3.rollback_state_path(Path(path))
-    if rollback_marker.exists():
-        raise LedgerError("证据账本回滚未完成；停全部写者后用原回滚命令恢复")
-    if (
-        not clean and not Path(path).exists() and not v3_root.exists() and not start_collector
-        and producer_diagnostics is None
-    ):
-        return {"observed": 0, "paired": 0, "written": False}
-
-    timestamp = _utc_now() if now is None else _timestamp(now)
-    if not timestamp:
-        raise LedgerError("账本 flush 时间戳非法")
     store_path = Path(path)
     with ledger_v3.layout_guard(store_path):
         if rollback_marker.exists():
@@ -2232,7 +2508,7 @@ def flush_observations(
             return ledger_v3.flush(
                 v3_root, clean, official_rates, timestamp=timestamp,
                 start_collector=start_collector, producer_diagnostics=producer_diagnostics,
-                pair_candidates=pair_candidates,
+                pair_candidates=pair_candidates, known_official_dates=known_official_dates,
             )
     with _transaction_lock(store_path):
         # 迁移可能在等旧事务锁期间完成；重新选布局，避免旧 writer 复活单文件。
@@ -2244,7 +2520,7 @@ def flush_observations(
             return ledger_v3.flush(
                 v3_root, clean, official_rates, timestamp=timestamp,
                 start_collector=start_collector, producer_diagnostics=producer_diagnostics,
-                pair_candidates=pair_candidates,
+                pair_candidates=pair_candidates, known_official_dates=known_official_dates,
             )
         try:
             with stage_timing.stage("ledger_read"):
@@ -2296,53 +2572,35 @@ def flush_observations(
                 timestamp,
                 candidate_scope=candidate_scope,
             )
+        offered = clean
+        needs_probe = []
+        late_dropped = unverified_dropped = 0
+        if known_official_dates is not None:
+            def pending_state(code):
+                entry = store["funds"].get(code)
+                if not isinstance(entry, dict):
+                    return [], set()
+                return list(entry.get("pending") or []), {
+                    item.get("id") for item in entry.get("paired") or [] if isinstance(item, dict)
+                }
+
+            clean, needs_probe, late_dropped, unverified_dropped = _screen_late_observations(
+                clean, known_official_dates, pending_state,
+            )
         added = 0
         updated = 0
         for code, row in clean:
             entry = store["funds"].setdefault(code, {"pending": [], "paired": []})
-            pending = entry.setdefault("pending", [])
+            entry.setdefault("pending", [])
             paired = entry.setdefault("paired", [])
             paired_ids = {item.get("id") for item in paired if isinstance(item, dict)}
-            if row["id"] in paired_ids:
-                continue
-            by_id = {item.get("id"): idx for idx, item in enumerate(pending) if isinstance(item, dict)}
-            if row["id"] in by_id:
-                old = pending[by_id[row["id"]]]
-                substantive_changed = (
-                    _substantive_observation(row) != _substantive_observation(old)
-                )
-                newer_or_equal = (
-                    str(row.get("captured_at") or "") >= str(old.get("captured_at") or "")
-                )
-                gate_state_changed = (
-                    _gate_state_observation(row) != _gate_state_observation(old)
-                )
-                elapsed = _elapsed_capture_seconds(
-                    row.get("captured_at"), old.get("captured_at"),
-                )
-                live_refresh_due = bool(
-                    row.get("capture_phase") == CAPTURE_PHASE_IN_PROGRESS
-                    and elapsed is not None
-                    and elapsed >= IN_PROGRESS_UPDATE_INTERVAL_SECONDS
-                )
-                if (
-                    substantive_changed
-                    and newer_or_equal
-                    and (
-                        row.get("capture_phase") != CAPTURE_PHASE_IN_PROGRESS
-                        or gate_state_changed
-                        or live_refresh_due
-                    )
-                ):
-                    pending[by_id[row["id"]]] = row
-                    updated += 1
-                continue
-            pending.append(row)
-            pending.sort(key=lambda item: (item.get("target_nav_date") or "", item.get("captured_at") or ""))
-            entry["pending"] = pending[-PENDING_CAP_PER_FUND:]
-            added += 1
+            outcome = _merge_observation(entry, row, paired_ids)
+            if outcome == "added":
+                added += 1
+            elif outcome == "updated":
+                updated += 1
         started = False
-        if (clean or start_collector) and not store.get("collector_started_at"):
+        if (offered or start_collector) and not store.get("collector_started_at"):
             store["collector_started_at"] = timestamp
             started = True
         diagnostics_updated = False
@@ -2363,7 +2621,120 @@ def flush_observations(
         if changed:
             _validate_store(store)
             _atomic_dump(store_path, store)
-        return {"observed": added, "paired": paired_count, "written": changed}
+        result = {"observed": added, "paired": paired_count, "written": changed}
+        if known_official_dates is not None:
+            result.update(
+                needs_probe=needs_probe,
+                late_dropped=late_dropped,
+                unverified_dropped=unverified_dropped,
+            )
+        return result
+
+
+def _strict_official_rates(official_rates) -> dict[str, dict[str, float]]:
+    """官净流配对输入的严格校验：只收已提交的有限官方涨幅，结构不对直接报错、不猜。"""
+    if not isinstance(official_rates, Mapping):
+        raise LedgerError("官净配对输入须为 {基金代码: {净值日: 官方涨幅}}")
+    out = {}
+    for code, per_date in official_rates.items():
+        if (
+            not isinstance(code, str) or not code or code.startswith("_")
+            or len(code) > _IDENTITY_MAX_LEN["fund_code"] or "|" in code or code.strip() != code
+        ):
+            raise LedgerError(f"官净配对输入基金代码非法:{str(code)[:40]!r}")
+        if not isinstance(per_date, Mapping):
+            raise LedgerError(f"官净配对输入 {code} 不是 {{净值日: 官方涨幅}}")
+        rates = {}
+        for day, value in per_date.items():
+            date_s = _date(day)
+            official = _finite_or_none(value)
+            if not date_s or official is None:
+                raise LedgerError(f"官净配对输入 {code} 的 {str(day)[:20]!r} 日期或涨幅非法")
+            if date_s in rates and rates[date_s] != official:
+                raise LedgerError(f"官净配对输入 {code} 的 {date_s} 涨幅自相矛盾")
+            rates[date_s] = official
+        if rates:
+            out[code] = rates
+    return out
+
+
+def pair_official_outcomes(
+    official_rates,
+    *,
+    path=DEFAULT_PATH,
+    now=None,
+    pair_candidates=None,
+) -> dict:
+    """写权模式下官净流专用的证据配对入口：只配对，不收观测，不改采集元数据(任务书 §8.1 第 5 项)。
+
+    ``official_rates``:``{基金代码: {净值日(YYYY-MM-DD 或 YYYYMMDD): 官方涨幅}}``,必须是**已提交**的官方值
+    (建议直接用 ``official_rates_from_cache({code: 盘上条目})``,即误差表已配的官方涨幅)。在与周期追加同一把
+    账本锁内，把这些基金 / 日期上 ``official_known_at_capture is False`` 的 pending 行按现行规则
+    (``_pair_loaded_pending``:同样的候选范围、diff 校验、保留上限)移入 paired。``pair_candidates`` 为 ``None``
+    时配所有候选，与周期原路径一致。
+
+    幂等：已配对的行不在 pending,重复调用为 ``{"paired": 0, "written": False}``;传入该基金全部已提交官方值
+    也只补配尚未配对的行。v3 按基金原子提交(新代次 + CURRENT 替换),失败时该基金仍是旧代次。
+
+    任何失败(回滚未完成、新旧布局并存、schema-v1 未迁移、输入非法、读写 / 校验失败)一律抛 ``LedgerError``,
+    不吞错、不返回部分成功，调用方据此保留待办并重试。一次传多只基金时，失败前已提交的基金重试为空操作。
+    调用时不得已持有任何账本锁;持缓存锁调用不违反「缓存锁 → 账本锁」锁序，但没有必要。
+
+    返回 ``{"paired": 本次新配对行数, "written": 是否写盘}``。
+    """
+    rates = _strict_official_rates(official_rates)
+    timestamp = _utc_now() if now is None else _timestamp(now)
+    if not timestamp:
+        raise LedgerError("账本配对时间戳非法")
+    from core.valuation import ledger_v3
+    store_path = Path(path)
+    v3_root = ledger_v3.directory(store_path)
+    rollback_marker = ledger_v3.rollback_state_path(store_path)
+    nothing = {"paired": 0, "written": False}
+    try:
+        if rollback_marker.exists():
+            raise LedgerError("证据账本回滚未完成；停全部写者后用原回滚命令恢复")
+        if not rates or (not store_path.exists() and not v3_root.exists()):
+            # 账本从未建立：不可能有待配观测，不建任何文件。
+            return nothing
+        with ledger_v3.layout_guard(store_path):
+            if rollback_marker.exists():
+                raise LedgerError("证据账本回滚未完成；停全部写者后用原回滚命令恢复")
+            if v3_root.exists():
+                if store_path.exists():
+                    raise LedgerError("新旧证据账本同时存在；停全部写者后执行迁移 --resume 对账")
+                return ledger_v3.pair(
+                    v3_root, rates, timestamp=timestamp, pair_candidates=pair_candidates,
+                )
+        with _transaction_lock(store_path):
+            if rollback_marker.exists():
+                raise LedgerError("证据账本回滚未完成；停全部写者后用原回滚命令恢复")
+            if v3_root.exists():
+                if store_path.exists():
+                    raise LedgerError("新旧证据账本同时存在；停全部写者后执行迁移 --resume 对账")
+                return ledger_v3.pair(
+                    v3_root, rates, timestamp=timestamp, pair_candidates=pair_candidates,
+                )
+            try:
+                with stage_timing.stage("ledger_read"):
+                    payload = store_path.read_bytes()
+            except FileNotFoundError:
+                return nothing
+            if _peek_schema_version(payload) == LEGACY_SCHEMA_VERSION:
+                # schema-v1 只能经周期带证明的首写迁移；配对入口不迁移，留待办重试。
+                raise LedgerError("证据账本仍是 schema-v1,须先完成带证明的迁移才能配对")
+            store, _migration_info = _store_from_bytes(payload, label=f"账本 {store_path} ")
+            scope = None if pair_candidates is None else frozenset(
+                candidate for candidate in pair_candidates if isinstance(candidate, str) and candidate
+            )
+            with stage_timing.stage("ledger_pair"):
+                paired_count = _pair_loaded_pending(store, rates, timestamp, candidate_scope=scope)
+            if paired_count:
+                _validate_store(store)
+                _atomic_dump(store_path, store)
+            return {"paired": paired_count, "written": bool(paired_count)}
+    except OSError as exc:
+        raise LedgerError(f"证据配对未完成(按基金原子提交，重试幂等):{exc}") from exc
 
 
 def quote_age_seconds(snapshot, *, now_ts=None):

@@ -148,15 +148,16 @@ BASELINE: dict[str, int] = {
     #       换成 dict-only 会让它永远静默留在盘上。
     #     _settle_pending_buys 4 = failed_pending_buys 归档 1 处(v1.14.3 起三种归档先收进局部列表,
     #       循环结束后一次写入)+ history 落账 1 处 + 收尾写回/删除 `pending_buys`(2)。
-    #     _try_settle_pending 15 = 早退闸里与上面严格对齐的 legacy truthy(1)+ 锁内把 fresh
-    #       (溯源自 `table.writable`,见 ADDRESSABLE_ATTRS)的容器整体赋回内存 item 的同步循环(14)
-    #       —— 纯赋值/删除,不迭代、不 len,不抛。
+    #     _try_settle_pending 10 = 早退闸里与上面严格对齐的 legacy truthy(1)+ 把锁内结算后的 fresh 行
+    #       容器整体赋回内存 item 的同步循环(9)—— 纯赋值/删除,不迭代、不 len,不抛。锁内重读与结算体
+    #       抽到 `settle_codes`(写权官净流共用)后,fresh 改由 `SettleOutcome.writable`(仍是锁内
+    #       `table.writable` 原件)交回,扫描器不再把对 fresh 的 5 处读取计入,命中从 15 降到 10,判据未变。
     #   ★ 那几处 `setdefault(...).append(...)` 之所以安全:`_settle_pending_*` 在动手前已用
     #     `container_entries` 校验过 failed_pending* 与 history 容器合法,不合法直接跳过整只
     #     (buy 侧尤其关键 —— history 落账在 shares/cost 提交之后,抛异常会让同一笔重复结算)。
     "core/engine/monitor.py::LiveMonitorEngine._settle_pending_sells::container_raw": 7,
     "core/engine/monitor.py::LiveMonitorEngine._settle_pending_buys::container_raw": 4,
-    "core/engine/monitor.py::LiveMonitorEngine._try_settle_pending::container_raw": 15,
+    "core/engine/monitor.py::LiveMonitorEngine._try_settle_pending::container_raw": 10,
 
     # ── web ─────────────────────────────────────────────────────────────────
     # [契约] `_build_funds_payload` / `build_positions_payload` 的 fund_list 均来自
