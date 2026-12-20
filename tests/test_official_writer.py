@@ -879,3 +879,136 @@ def test_settle_request_disables_hidden_network_retries(monkeypatch):
     result = ow.OfficialWriter._request_settle_nav(CODE, TODAY, on_request=lambda: requests.append(1))
     assert result == (CODE, TODAY)
     assert requests == [1]
+
+
+def test_startup_requires_real_ledger_before_settlement(data_root):
+    _seed(prev=_act(**PREV))
+    _seed(prev=_act(), ledger=False)
+    store = _store("alice", [_row(pending_sells=[_sell()])])
+    writer = _writer(Clock(), [], stores=lambda: [store])
+    writer.tick([CODE])
+    assert store.load_funds_table().rows[0]["pending_sells"]
+    assert writer.handle(CODE, _act())["status"] == "repaired"
+    assert _ledger_nav(data_root) == _disk_nav()
+    assert len(store.load_funds_table().rows[0]["history"]) == 1
+
+
+def test_resume_drift_skips_before_settlement_and_persists_skip(data_root, monkeypatch):
+    _seed(prev=_act(**PREV))
+    store = _store("alice", [_row(pending_sells=[_sell()])])
+    clock = Clock()
+    writer = _writer(clock, [], stores=lambda: [store])
+    monkeypatch.setattr(writer, "_settle_code", _fail)
+    first = writer.handle(CODE, _act())
+    assert first["status"] == "pending"
+    writer.stop()
+    _seed(prev=_act(nav="1.11"), ledger=False)
+    fresh = _writer(clock, [], stores=lambda: [store])
+    fresh.tick([CODE])
+    task = _journal()["tasks"][first["task"]]
+    assert task["steps"]["settle"] == owj.STEP_SKIPPED
+    assert owj.finished(task)
+    assert store.load_funds_table().rows[0]["pending_sells"]
+    assert fresh.handle(CODE, _act(nav="1.11"))["status"] == "repaired"
+    assert _ledger_nav(data_root) == _disk_nav()
+    assert len(store.load_funds_table().rows[0]["history"]) == 1
+
+
+def test_retry_deadlines_survive_startup_and_are_per_owner_and_order(data_root):
+    _seed(prev=_act(**PREV))
+    alice = _store("alice", [_row(pending_sells=[_sell("2026-10-08")])])
+    bob = _store("bob", [_row()])
+    clock, requests = Clock(), []
+
+    def start():
+        return _writer(clock, [], stores=lambda: [alice, bob],
+                       fetch_settle_nav=lambda code, day: requests.append(str(day)))
+
+    writer = start()
+    writer.handle(CODE, _act())
+    (before,) = _journal()["settle"].values()
+    writer.stop()
+    clock.now += 10
+    fresh = start()
+    fresh.tick([CODE])
+    assert len(requests) == 1
+    assert list(_journal()["settle"].values()) == [before]
+    with alice.lock:
+        alice.save_funds([_row(pending_sells=[_sell("2026-10-08"), _sell("2026-09-30")])])
+    with bob.lock:
+        bob.save_funds([_row(pending_sells=[_sell("2026-10-08")])])
+    clock.now += 31
+    fresh.tick()
+    assert len(requests) == 3
+    clock.now += 31
+    fresh.tick()
+    assert len(requests) == 4
+    assert requests[-1] == requests[0]
+    attempts = {(i["owner"], i["trade_day"]): i["attempts"] for i in _journal()["settle"].values()}
+    assert attempts == {("alice", "20261008"): 2, ("alice", "20260930"): 1, ("bob", "20261008"): 1}
+
+
+@pytest.mark.parametrize("during_event", [True, False])
+def test_first_table_read_failure_retried_without_file_change(data_root, monkeypatch, during_event):
+    _seed(prev=_act(**PREV) if during_event else _act())
+    store = _store("alice", [_row(pending_sells=[_sell()])])
+    clock = Clock()
+    writer = _writer(clock, [], stores=lambda: [store])
+    if during_event:
+        writer.tick()
+    with monkeypatch.context() as patch:
+        patch.setattr(UserStore, "load_funds_table", _fail)
+        if during_event:
+            writer.handle(CODE, _act(), name="测试")
+        else:
+            writer.tick()
+    clock.now += 61
+    writer.tick()
+    assert len(store.load_funds_table().rows[0].get("history", [])) == 1
+
+
+@pytest.mark.parametrize("crash_at", ["pair", "receipt"])
+def test_settled_account_notified_after_restart(data_root, monkeypatch, crash_at):
+    _seed(prev=_act(**PREV))
+    store = _store("alice", [_row(pending_sells=[_sell()])])
+    clock, published = Clock(), []
+    writer = _writer(clock, published, stores=lambda: [store])
+    if crash_at == "pair":
+        monkeypatch.setattr(writer, "_step_pair", _fail)
+    else:
+        real = writer._engine.settle_codes
+
+        def crash_after_save(*args, **kwargs):
+            assert real(*args, **kwargs).saved
+            raise OSError("资金已写，回执未写")
+
+        monkeypatch.setattr(writer._engine, "settle_codes", crash_after_save)
+    assert writer.handle(CODE, _act())["status"] == "pending"
+    assert not published
+    writer.stop()
+    fresh = _writer(clock, published, stores=lambda: [store])
+    fresh.resume_all()
+    assert published[-1].funds_changed == published[-1].owners == frozenset({"alice"})
+    assert "settle" in published[-1].kinds
+    assert len(store.load_funds_table().rows[0]["history"]) == 1
+
+
+def test_new_order_same_price_does_not_settle_another_early(data_root):
+    _seed(prev=_act(**PREV))
+    pending = _sell("2026-10-08")
+    store = _store("alice", [_row(pending_sells=[pending])])
+    clock = Clock()
+    writer = _writer(clock, [], stores=lambda: [store], fetch_settle_nav=lambda *args: None)
+    writer.handle(CODE, _act())
+    writer._fetch_settle_nav = lambda code, day: (day, D("0.9990"))
+    with store.lock:
+        store.save_funds([_row(pending_sells=[pending, _sell("2026-10-08", "15")])])
+    clock.now += 10
+    writer.tick()
+    row = store.load_funds_table().rows[0]
+    assert [o["sell_shares"] for o in row["pending_sells"]] == [D("10")]
+    assert len(row["history"]) == 1
+    clock.now += 51
+    writer.tick()
+    row = store.load_funds_table().rows[0]
+    assert not row.get("pending_sells") and len(row["history"]) == 2

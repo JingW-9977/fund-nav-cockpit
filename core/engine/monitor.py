@@ -1458,7 +1458,7 @@ class LiveMonitorEngine:
                 out[key] = (str(res[0]).replace("-", ""), res[1])
         return out
 
-    def _settle_pending_sells(self, fund_list, cache, exact_navs=None):
+    def _settle_pending_sells(self, fund_list, cache, exact_navs=None, *, skip_ids=()):
         """处理 pending_sells 队列（兼容旧 pending_sell 单值），写回 history 并删除已结算条目。
 
         exact_navs: 锁外预取的 {(code, sell_date_digits): (净值日, Decimal(dwjz))},供"多日 gap"情形
@@ -1547,7 +1547,7 @@ class LiveMonitorEngine:
             any_clear = False
             failed_before = len(failed)
             for ps in pending_list:
-                if not mutual_trades.can_settle(code, ps):
+                if id(ps) in skip_ids or not mutual_trades.can_settle(code, ps):
                     remaining.append(ps)
                     continue
                 # v0.5.54:非 dict 条目(磁盘脏数据 / 跨版本写错)在原版 except 分支里
@@ -1794,7 +1794,7 @@ class LiveMonitorEngine:
             return True
         return None if undecided else False
 
-    def _settle_pending_buys(self, fund_list, cache, exact_navs=None, dropped=None):
+    def _settle_pending_buys(self, fund_list, cache, exact_navs=None, dropped=None, *, skip_ids=()):
         'v1.8.5:处理 pending_buys 队列,官净公布后算份额、加权落账 cost、写 history,删除已结算条目。'
         settled_msgs = []
         dirty = False
@@ -1842,7 +1842,7 @@ class LiveMonitorEngine:
             excluded, exclusions_valid = dca_records.excluded_days(item)
             landing = self._buy_landing_days(pending_list, act, nav_date, code, exact_navs, today_settle)
             for pb in pending_list:
-                if not mutual_trades.can_settle(code, pb):
+                if id(pb) in skip_ids or not mutual_trades.can_settle(code, pb):
                     remaining.append(pb)
                     continue
                 if not isinstance(pb, dict):
@@ -3446,7 +3446,7 @@ class LiveMonitorEngine:
             ))
         return prices
 
-    def settle_codes(self, store, codes, cache, exact_navs, *, prior_orders=None) -> "SettleOutcome":
+    def settle_codes(self, store, codes, cache, exact_navs, *, prior_orders=None, skip_orders=None) -> "SettleOutcome":
         """在缓存分片身份核对与持仓锁下,重读该账户资金表并结算 `codes` 的到期待结算卖出 + 买入(W2)。
 
         周期 `_try_settle_pending` 与写权官净流共用。锁序:缓存状态文件锁 → `store.lock`;锁内不出网
@@ -3483,9 +3483,11 @@ class LiveMonitorEngine:
             # 账户里有这只、但本次因分片身份或互认队列变化没进结算的,报给调用方另行重试。
             deferred = frozenset((codes - {row["code"] for row in settleable_fresh})
                                  & {row.get("code") for row in writable})
-            settled_msgs, dirty = self._settle_pending_sells(settleable_fresh, cache, exact_navs)
+            # 写权模式在锁内用刚重读的原件标出尚未到重试时间的订单。保留其队列位置与定投顺延依据。
+            options = {"skip_ids": skip_orders(settleable_fresh)} if skip_orders else {}
+            settled_msgs, dirty = self._settle_pending_sells(settleable_fresh, cache, exact_navs, **options)
             # v1.8.5:同一 fresh 列表上接着结算 pending_buys(选价共用 exact_navs);msgs/dirty 合并。
-            buy_msgs, buy_dirty = self._settle_pending_buys(settleable_fresh, cache, exact_navs)
+            buy_msgs, buy_dirty = self._settle_pending_buys(settleable_fresh, cache, exact_navs, **options)
             settled_msgs = settled_msgs + buy_msgs
             dirty = dirty or buy_dirty
             # v0.5.53 hotfix:dirty 涵盖 retry_count / failed_pending / 旧字段迁移等
