@@ -19,6 +19,8 @@ from pathlib import Path
 from core import cache_schema, config, fund_sanitizer, hk_mutual, mutual_identity, nav_confirm_log, quant_cache_store
 from core.data import FETCHER, is_simple_fund_code
 from core.engine import official_fetch
+from core.engine.official_mode import (BUILD_ROLE_ENV, MODE_ENV, MODE_OFF, MODE_SHADOW, MODE_WRITE,  # noqa: F401
+                                      is_builder, mode)
 from core.engine.monitor import LiveMonitorEngine, settle_wait_reason
 from core.money import decimal_default
 from core.timeutil import BJT, today_bjt
@@ -26,12 +28,8 @@ from core.valuation import evaluation, official_guard, official_window
 
 logger = logging.getLogger(__name__)
 
-MODE_ENV = "FC_OFFICIAL_STREAM"
 RPS_ENV = "FC_OFFICIAL_STREAM_RPS"
 # 与 web/services/build_process.py::ROLE_ENV 同名同值(core 不能 import web;测试钉住一致)。
-BUILD_ROLE_ENV = "FC_BUILD_PROCESS_ROLE"
-MODE_OFF = "0"
-MODE_SHADOW = "shadow"
 
 DEFAULT_RPS = 2.0
 MAX_RPS = 10.0
@@ -88,8 +86,6 @@ _SOFT_COUNTERS = frozenset({
 _PAIR_TRACE_TABLES = ("error_history", "multi_session_diag", "official_rate_rejected", "pending_orphan_diag",
                       evaluation.LABEL_VOIDED_KEY)
 
-_write_mode_warned = False
-_warn_lock = threading.Lock()
 _FILE_LOCKS: dict[str, config._InterProcessRLock] = {}
 _FILE_LOCKS_GUARD = threading.Lock()
 
@@ -131,26 +127,6 @@ def _shadow_session():
         if _SHADOW_SESSION is None:
             _SHADOW_SESSION = _make_shadow_session()
         return _SHADOW_SESSION
-
-
-def mode() -> str:
-    """当前生效模式:`"shadow"` 或 `"0"`(关)。未知值(含 `"1"`)按关闭并 WARNING 一次。"""
-    global _write_mode_warned
-    raw = os.environ.get(MODE_ENV, MODE_OFF)
-    if raw == MODE_SHADOW:
-        return MODE_SHADOW
-    if raw not in (MODE_OFF, ""):
-        with _warn_lock:
-            if not _write_mode_warned:
-                _write_mode_warned = True
-                logger.warning("FC_OFFICIAL_STREAM=%r 未识别:官净流写权路径尚未发布,按关闭处理(影子请用 shadow)",
-                               raw[:32])
-    return MODE_OFF
-
-
-def is_builder() -> bool:
-    """与 `web.services.build_process.is_builder()` 同判据(core 侧自带,避免 core → web 反向依赖)。"""
-    return os.environ.get(BUILD_ROLE_ENV) == "builder"
 
 
 def rps_limit() -> float:

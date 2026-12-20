@@ -217,17 +217,26 @@ class TestSwitch:
         assert stream.start() is False
         assert not stream.is_running()
 
-    def test_write_mode_value_is_off_and_warns_once(self, data_root, monkeypatch, caplog):
-        monkeypatch.setenv(osm.MODE_ENV, "1")
-        monkeypatch.setattr(osm, "_write_mode_warned", False)
+    def test_unknown_mode_value_is_off_and_warns_once(self, data_root, monkeypatch, caplog):
+        from core.engine import official_mode
+        monkeypatch.setenv(osm.MODE_ENV, "2")
+        monkeypatch.setattr(official_mode, "_unknown_warned", False)
         stream = osm.OfficialStream()
-        with caplog.at_level(logging.WARNING, logger=osm.logger.name):
+        with caplog.at_level(logging.WARNING, logger=official_mode.logger.name):
             assert stream.start() is False
             assert stream.start() is False
             assert osm.mode() == osm.MODE_OFF
-        hits = [r for r in caplog.records if "写权路径尚未发布" in r.getMessage()]
+        hits = [r for r in caplog.records if "未识别" in r.getMessage()]
         assert len(hits) == 1
         assert not stream.is_running()
+
+    def test_write_mode_value_is_recognized(self, monkeypatch):
+        from core.engine import official_mode
+        monkeypatch.setenv(osm.MODE_ENV, "1")
+        assert osm.mode() == osm.MODE_WRITE == official_mode.MODE_WRITE
+        assert official_mode.write_mode() is True
+        monkeypatch.setenv(osm.MODE_ENV, "shadow")
+        assert official_mode.write_mode() is False
 
     def test_builder_env_matches_build_process(self, monkeypatch):
         from web.services import build_process
