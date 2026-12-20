@@ -189,13 +189,14 @@ class OfficialWriter:
                 self._count("guard_rejected")
                 return {"status": "rejected", "reason": decision.reason}
             try:
-                task = self._open_task(code, act, prior=current, owners=owners, now=now)
+                shard = {"version": view.versions.get(code), "identity": repr(view.file_identities.get(code))}
+                task = self._open_task(code, act, prior=current, owners=owners, now=now, shard=shard)
             except (owj.StaleWriter, owj.JournalUnreadable):
                 return {"status": "unavailable"}         # 记不下就不写(已报警并停写)
             result = self._run_task(task, name=name, source=source)
             return {"status": "written" if result else "pending", "task": task["id"]}
 
-    def _open_task(self, code, act, *, prior, owners, now) -> dict:
+    def _open_task(self, code, act, *, prior, owners, now, shard=None) -> dict:
         """原子登记事件(幂等):同一事件已登记则原样返回,首次可入账时刻不被后来的重试改写。"""
         nav_date = _ymd(act.get("date"))
         act_sig = owj.facts_sig(facts(act))
@@ -209,7 +210,7 @@ class OfficialWriter:
                     "code": code, "nav_date": nav_date, "act": _jsonable(act), "prior": facts(prior),
                     "act_sig": act_sig, "prior_sig": prior_sig,
                     "eligible_at": now, "eligible_day": owj.beijing_day(now),
-                    "accounts": sorted(set(owners)), "steps": {step: None for step in owj.STEPS},
+                    "accounts": sorted(set(owners)), "shard": shard, "steps": {step: None for step in owj.STEPS},
                     "created_gen": self._gen, "updated_at": now, "attempts": 0, "last_error": None,
                 }
             return dict(tasks[tid], id=tid)
