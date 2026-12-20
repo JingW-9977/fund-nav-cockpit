@@ -86,7 +86,7 @@ def _canon(value) -> str:
 
 def facts_sig(value) -> str:
     """规范化事实的稳定摘要;None 也有固定摘要。"""
-    return hashlib.sha1(_canon(value).encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha1(_canon(value).encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
 
 
 VOLATILE_KEYS = frozenset({mutual_identity.MUTUAL_ASOF_KEY})
