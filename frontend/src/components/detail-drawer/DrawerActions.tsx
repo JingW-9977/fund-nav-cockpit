@@ -3,7 +3,7 @@ import { ApiError, api } from '../../api/client'
 import type { CostReview, MutualProfile, Position } from '../../api/types'
 import PositionBasis from '../PositionBasis'
 import { useAuth } from '../AuthContext'
-import { checkDeleted, DELETE_UNKNOWN, DELETE_UNVERIFIED, deleteKeptText } from '../deleteCheck'
+import { checkDeleted, DELETE_UNKNOWN, DELETE_UNVERIFIED, deleteKeptText, isDeleted } from '../deleteCheck'
 import { isUncertainWriteError } from '../tradeSubmit'
 import BuyModal from '../BuyModal'
 import SellModal from '../SellModal'
@@ -83,7 +83,7 @@ export default function DrawerActions({ code, name, position, unavailable, onRet
     setDelError(null)
     let removed = false
     try {
-      await api.del(`/api/funds/${code}`)
+      if (!isDeleted(await api.del(`/api/funds/${code}`))) throw new TypeError('删除响应无法确认')
       removed = true
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) {

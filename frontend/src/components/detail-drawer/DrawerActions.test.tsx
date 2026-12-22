@@ -158,6 +158,7 @@ describe('DrawerActions 删除结果', () => {
   it.each([
     ['仍在列表', { funds: [{ code: '009860' }] }, deleteKeptText(NAME)],
     ['核对失败', null, DELETE_UNVERIFIED],
+    ['核对列表认不出代码', { funds: [{}] }, DELETE_UNVERIFIED],
   ])('结果未知且%s：保留弹窗并照实提示', async (_label, body, text) => {
     apiDel.mockRejectedValue(new TypeError('Failed to fetch'))
     apiGet.mockResolvedValue(body)
@@ -165,6 +166,15 @@ describe('DrawerActions 删除结果', () => {
     expect(await screen.findByText(text)).toBeTruthy()
     expect(onDeleted).not.toHaveBeenCalled()
     expect((screen.getByRole('button', { name: '确认删除' }) as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('回应 200 但没写明已删除：先核对，不关闭弹窗', async () => {
+    apiDel.mockResolvedValue({})
+    apiGet.mockResolvedValue({ funds: [{ code: '009860' }] })
+    const onDeleted = await confirmDelete()
+    expect(await screen.findByText(deleteKeptText(NAME))).toBeTruthy()
+    expect(onDeleted).not.toHaveBeenCalled()
+    expect(apiDel).toHaveBeenCalledTimes(1)
   })
 
   it('明确拒绝显示服务端原因；查无此基金按已删除关闭', async () => {
