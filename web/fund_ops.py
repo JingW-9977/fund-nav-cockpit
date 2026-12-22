@@ -1210,13 +1210,14 @@ def _resolve_first_buy_date(item):
 
 
 HOLDING_RECORDS_UNREADABLE = "records_unreadable"
+ROUNDING_RESIDUE_INFERRED = "rounding_residue_inferred"
 
 
 @dataclass(frozen=True)
 class HoldingPeriod:
     """页面展示的本轮持有期。只供展示，不进计费、分红和收益，也不回写 `created`。
 
-    `approx` 为真表示份额与流水没能可靠还原(期初靠倒推、流水对不平、读不出)，`reason` 说明是哪一种。"""
+    `approx` 为真表示份额与流水没能可靠还原(期初靠倒推、流水对不平、按舍入差额推断清仓、读不出)，`reason` 说明是哪一种。"""
 
     days: int | None = None
     start_date: str | None = None
@@ -1224,12 +1225,13 @@ class HoldingPeriod:
     reason: str | None = None
 
 
-def _clear_residue_limit(count, peak):
-    """卖出后剩多少份仍算清仓：逐笔舍入上限(0.01 份 × 本轮笔数)，且不超过本轮最高份额的千分之一(至少 0.01 份)。
-
-    只按笔数累加会把几百笔小额定投后真实留下的两三份当成舍入残留。"""
-    return min(SHARES_RECONCILE_TOLERANCE * max(1, count),
-               max(SHARES_RECONCILE_TOLERANCE, peak / Decimal(1000)))
+def _is_rounding_residue(left, carried, gap, count, peak) -> bool:
+    """卖出后剩下的 `left` 份是不是舍入残留(按清仓处理)。依据是对账差额 `gap`(流水推出的份额比实际多出多少):
+    流水与当前份额精确对平时差额为 0，剩 0.01 份也是真的还持有。差额盖得住时，本轮新添的部分(扣掉前几轮带进来的
+    `carried`)还要在逐笔舍入上限(0.01 份 × 本轮笔数)与本轮最高份额的千分之一(至少 0.01 份)以内，免得把几百笔
+    小额定投后真实留下的两三份当成舍入残留。"""
+    limit = min(SHARES_RECONCILE_TOLERANCE * max(1, count), max(SHARES_RECONCILE_TOLERANCE, peak / Decimal(1000)))
+    return left <= SHARES_DUST or (left <= gap and left - carried <= limit)
 
 
 def _current_round_start(item, facts):
@@ -1238,7 +1240,8 @@ def _current_round_start(item, facts):
     不另造流水算法：每日收盘份额、期初锚点与「近似」的判定取 `build_share_timeline`(收益日历、
     赎回批次同一判定)，当天卖出了多少取 `_share_timeline`(分红、加权 LJJZ 同一份事件，含已扣份额的待结算卖出)。
     原持仓当天已全部卖出即算清仓，同日再买入从当天开始新一轮；部分卖出不改起算日。在途买入不是持仓，不参与。
-    有份额就算开始持有，舍入容差只用来判断「卖出后剩下的是不是舍入残留」(`_clear_residue_limit`)。"""
+    有份额就算开始持有；卖出后还剩一点，只有流水与实际份额确实对不上、差额又盖得住这点残留时才当成舍入残留、
+    按清仓处理，并标近似(`_is_rounding_residue`)。"""
     events = facts.events
     if events is None:
         return _resolve_first_buy_date(item), HOLDING_RECORDS_UNREADABLE
@@ -1254,24 +1257,27 @@ def _current_round_start(item, facts):
         flows[key] = flows.get(key, 0) + 1
         if kind == "sell":
             sold[key] = sold.get(key, _D_ZERO) + shares
-    start, empty, from_opening = None, True, False
-    held = residue = peak = _D_ZERO
+    start, empty, reason = None, True, None
+    gap = -events.seed                    # 流水推出的当前份额 − 实际份额
+    rounded = False
+    held = residue = carried = peak = _D_ZERO
     count = 0                             # 本轮到当天为止的流水笔数与最高份额，只用来估舍入残留的上限
     for index, (day, after) in enumerate(timeline.steps):
         count += flows.get(day, 0)
         left = held - sold.get(day, _D_ZERO)
-        if day in sold and left <= _clear_residue_limit(count, peak):
-            empty, residue = True, max(left, _D_ZERO)
+        if day in sold and _is_rounding_residue(left, carried, gap, count, peak):
+            empty, residue, rounded = True, max(left, _D_ZERO), left > SHARES_DUST
         if empty and after - residue > SHARES_DUST:
-            start, empty, residue = day, False, _D_ZERO
-            from_opening = index == 0 and timeline.opening_shares is not None
+            start, empty, carried, residue = day, False, residue, _D_ZERO
+            reason = (REASON_OPENING_SHARES_INFERRED if index == 0 and timeline.opening_shares is not None
+                      else ROUNDING_RESIDUE_INFERRED if rounded else None)
             count, peak = flows.get(day, 0), _D_ZERO
         held, peak = after, max(peak, after)
     if start is None:                     # 流水里从来没有份额，按流水分不出轮次
         return _resolve_first_buy_date(item), HOLDING_RECORDS_UNREADABLE
     if timeline.reason == REASON_TRANSACTIONS_UNRECONCILED:
         return start.isoformat(), REASON_TRANSACTIONS_UNRECONCILED
-    return start.isoformat(), REASON_OPENING_SHARES_INFERRED if from_opening else None
+    return start.isoformat(), reason
 
 
 def _holding_period(item, facts=None) -> HoldingPeriod:

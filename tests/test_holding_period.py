@@ -17,6 +17,7 @@ TODAY = date(2026, 6, 30)
 CREATED = "2026-01-01"
 OPENING = "opening_shares_inferred"
 UNRECONCILED = "transactions_do_not_reconcile"
+ROUNDED = "rounding_residue_inferred"
 
 
 @pytest.fixture(autouse=True)
@@ -60,8 +61,20 @@ def item(shares, history=(), *, created=CREATED, code="990801", **extra):
     # 份额比流水多出 3.5 份 / 少 3.5 份:超过逐笔舍入，保守处理并标近似
     (item("103.5", [buy("2026-03-02", "100")]), CREATED, OPENING),
     (item("96.5", [buy("2026-03-02", "100")]), "2026-03-02", UNRECONCILED),
-    # 舍入残留 0.02 份不算没清仓；只卖剩 0.05 份仍是原来那一轮
-    (item("50.02", [buy("2026-03-02", "100.02"), sell("2026-04-07", "100"), buy("2026-05-06", "50")]), "2026-05-06", None),
+    # 流水与份额精确对平:剩 0.01、0.02 份也是真的还持有，加仓不重置起算日
+    (item("50.01", [buy("2026-03-02", "100"), sell("2026-04-07", "99.99"), buy("2026-05-06", "50")]), "2026-03-02", None),
+    (item("50.02", [buy("2026-03-02", "100.02"), sell("2026-04-07", "100"), buy("2026-05-06", "50")]), "2026-03-02", None),
+    # 流水比实际份额正好多出这点残留:当时已卖完、只是流水有舍入差，从重买日算并标近似
+    (item("50", [buy("2026-03-02", "100.02"), sell("2026-04-07", "100"), buy("2026-05-06", "50")]), "2026-05-06", ROUNDED),
+    (item("49.99", [buy("2026-03-02", "100"), sell("2026-04-07", "99.98"), buy("2026-05-06", "49.99")]), "2026-05-06", ROUNDED),
+    # 连着三轮清仓各多记 0.01 份:按每一轮新添的残留判断，起算日是最后一轮
+    (item("30", [buy("2026-01-05", "100"), sell("2026-02-02", "99.99"), buy("2026-03-02", "100"), sell("2026-04-07", "99.99"),
+                 buy("2026-05-06", "100"), sell("2026-05-20", "99.99"), buy("2026-06-01", "30")]), "2026-06-01", ROUNDED),
+    # 差额只有 0.01 份，盖不住剩下的 0.02 份
+    (item("50.01", [buy("2026-03-02", "100.02"), sell("2026-04-07", "100"), buy("2026-05-06", "50")]), "2026-03-02", None),
+    # 之后又真正清仓一次:不再带近似
+    (item("20", [buy("2026-03-02", "100"), sell("2026-04-07", "99.99"), buy("2026-05-06", "50"), sell("2026-05-20", "50.01"),
+                 buy("2026-06-01", "20")]), "2026-06-01", None),
     (item("0.05", [buy("2026-03-02", "100"), sell("2026-04-07", "99.95")]), "2026-03-02", None),
 ])
 def test_start_of_current_round(row, start, reason):
@@ -69,6 +82,23 @@ def test_start_of_current_round(row, start, reason):
     assert _holding_period(row) == HoldingPeriod(days, start, reason is not None, reason)
     # 互认份额同一口径
     assert _holding_period({**row, "code": "968998"}) == _holding_period(row)
+
+
+def test_real_trades_leaving_a_cent_of_shares_keep_the_first_day(monkeypatch):
+    """真实买卖函数走一遍:卖到剩 0.01 份再加仓，持有天数从第一次买入算，先进先出批次与费率照旧。"""
+    row = item("0", created=None)
+    fund_ops.buy_fund(row, D("100"), D("1"), fee_rate=D("0"), buy_date="2026-03-02")
+    payload = SimpleNamespace(all=False, percent=None, shares=D("99.99"), nav=D("1"), date="2026-04-07",
+                              redeem_fee_rate=None, cutoff_mode=None)
+    sell_fund(row, payload, schedule=SCHEDULE)
+    assert row["shares"] == D("0.01")
+    fund_ops.buy_fund(row, D("50"), D("1"), fee_rate=D("0"), buy_date="2026-05-06")
+    assert _holding_period(row) == HoldingPeriod(120, "2026-03-02")
+    lots = fund_ops._redeem_fifo_lots(row)
+    assert [(str(lot.day), lot.shares) for lot in lots.lots] == [("2026-03-02", D("0.01")), ("2026-05-06", D("50"))]
+    sell_fund(row, SimpleNamespace(**{**vars(payload), "all": True, "shares": None, "date": "2026-06-01"}), schedule=SCHEDULE)
+    fund_ops.buy_fund(row, D("10"), D("1"), fee_rate=D("0"), buy_date="2026-06-01")
+    assert _holding_period(row) == HoldingPeriod(29, "2026-06-01")
 
 
 @pytest.mark.parametrize("residual,approx", [("0.02", False), ("0.021", True), ("-0.02", False), ("-0.021", True)])
@@ -85,11 +115,12 @@ def test_small_frequent_buys_start_from_the_first_one(count):
     history = [buy(day, "1.25") for day in days]
     whole = D("1.25") * count
     assert _holding_period(item(whole, history)) == HoldingPeriod((TODAY - first).days, str(first))
-    # 卖到只剩 2.5 份再继续定投，仍是原来那一轮；剩 0.01 份才是舍入残留
-    for left, start in (("2.5", str(first)), ("0.01", "2026-05-06")):
+    # 卖到只剩一点再继续定投，对得平就仍是原来那一轮；流水多出的正好是这点残留，才当成已经清仓
+    for left in ("2.5", "0.02", "0.01"):
         rows = [*history, sell("2026-04-07", whole - D(left)), buy("2026-05-06", "1.25")]
-        assert _holding_period(item(D(left) + D("1.25"), rows)) == HoldingPeriod(
-            (TODAY - date.fromisoformat(start)).days, start)
+        assert _holding_period(item(D(left) + D("1.25"), rows)) == HoldingPeriod((TODAY - first).days, str(first))
+        cleared = left != "2.5"            # 2.5 份的差额远超真实舍入，不拿它推断清仓
+        assert _holding_period(item("1.25", rows)).start_date == ("2026-05-06" if cleared else str(first))
 
 
 @pytest.mark.parametrize("order", [0, 1])
