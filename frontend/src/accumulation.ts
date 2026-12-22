@@ -1,4 +1,5 @@
 import type { EstAccumulation } from './api/types'
+import { fmtPct } from './format'
 
 /** 海外分场累计明细 → 用户可读文案(纯函数,详情抽屉 / 当日收益说明共用)。
  *
@@ -21,6 +22,18 @@ export interface AccumulationText {
    *  已整段补算时改为「…已按假期前后汇率整段补算」。非参考态为 null。 */
   fx: string | null
 }
+
+/** 后端 `completeness_reason`(见 `overseas_sessions.derive_target_accumulation`)→ 中文。未登记的给通用说法，不显示内部代号。 */
+const PARTIAL_REASON: Record<string, string> = {
+  missing_sessions: '缺少应有的场次',
+  unexpected_session: '记录里有不属于这个净值日的场次',
+  mapping_mismatch: '有场次记录对应的净值日与现行规则不符',
+  mode_mismatch: '有场次记录的净值日口径与当前设置不同',
+  final_quote_missing: '上一场只有盘中样本，收盘最终行情未到',
+  fx_fallback_disabled: '缺少可用汇率，保底估值已关闭',
+}
+const partialReason = (reason: string | null | undefined): string =>
+  (reason && Object.prototype.hasOwnProperty.call(PARTIAL_REASON, reason) ? PARTIAL_REASON[reason] : '场次记录异常，暂不展示完整估值')
 
 const md = (d: string | null | undefined): string => (d && d.length === 10 ? d.slice(5) : d ?? '')
 
@@ -84,9 +97,9 @@ export function describeAccumulation(acc: EstAccumulation | null | undefined): A
     if (missing.length > 0) {
       completeness = `数据不完整：缺少 ${missing.length} 场（${missing.map(md).join('、')}）`
     } else if (acc.issues?.some(([, why]) => why === 'final_quote_missing')) {
-      completeness = '数据不完整：上一场只有盘中样本，收盘最终行情未到'
+      completeness = `数据不完整：${PARTIAL_REASON.final_quote_missing}`
     } else {
-      completeness = `数据不完整：${acc.completeness_reason || '场次记录异常'}`
+      completeness = `数据不完整：${partialReason(acc.completeness_reason)}`
     }
   } else if (acc.completeness === 'unknown') {
     completenessLevel = 'warn'
@@ -108,8 +121,7 @@ export function describeAccumulation(acc: EstAccumulation | null | undefined): A
   }
   // 不完整 / 待确认时主估值留空,「已记录部分」只在这里给出,绝不冒充完整值
   if (acc.partial_rate !== null && acc.partial_rate !== undefined && acc.complete === false) {
-    const sign = acc.partial_rate >= 0 ? '+' : ''
-    completeness = `${completeness}；已记录部分 ${sign}${acc.partial_rate.toFixed(2)}%（仅供参考，不进主估值）`
+    completeness = `${completeness}；已记录部分 ${fmtPct(acc.partial_rate)}（仅供参考，不进主估值）`
   }
 
   let base: string | null = null

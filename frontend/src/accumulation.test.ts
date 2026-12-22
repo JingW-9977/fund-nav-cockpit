@@ -65,6 +65,26 @@ describe('describeAccumulation', () => {
     }))!
     expect(t.completeness).toBe('数据不完整：上一场只有盘中样本，收盘最终行情未到')
   })
+  it.each([
+    ['unexpected_session', '记录里有不属于这个净值日的场次'],
+    ['mapping_mismatch', '有场次记录对应的净值日与现行规则不符'],
+    ['mode_mismatch', '有场次记录的净值日口径与当前设置不同'],
+    ['fx_fallback_disabled', '缺少可用汇率，保底估值已关闭'],
+    ['brand_new_reason', '场次记录异常，暂不展示完整估值'],
+    ['constructor', '场次记录异常，暂不展示完整估值'],
+    ['', '场次记录异常，暂不展示完整估值'],
+  ])('不完整原因 %s 用中文说明', (reason, text) => {
+    expect(describeAccumulation(base({ completeness: 'partial', completeness_reason: reason }))!.completeness)
+      .toBe(`数据不完整：${text}`)
+  })
+  it('已记录部分的符号按舍入后的结果', () => {
+    const text = (partial_rate: number) => describeAccumulation(base({
+      completeness: 'partial', completeness_reason: 'mapping_mismatch', complete: false, partial_rate,
+    }))!.completeness
+    expect(text(-0.004)).toContain('已记录部分 0.00%')
+    expect(text(0)).toContain('已记录部分 0.00%')
+    expect(text(-0.25)).toContain('已记录部分 -0.25%')
+  })
   it('旧槽 / 日历未覆盖 → 待确认措辞', () => {
     expect(describeAccumulation(base({ completeness: 'unknown', completeness_reason: 'legacy_slot' }))!.completeness)
       .toBe('场次完整性待确认（升级前的单场记录）')

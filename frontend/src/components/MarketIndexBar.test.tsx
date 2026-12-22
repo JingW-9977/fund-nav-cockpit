@@ -61,6 +61,15 @@ describe('MarketIndexBar 按市场分组', () => {
     expect(container.querySelector('[aria-hidden="true"].mkt-item')).toBeNull()
   })
 
+  it.each([[0.004, 'flat', 0], [-0.004, 'flat', 0], [0.005, 'up', 1]])('涨跌幅 %s 显示为 0.00%% 时不带方向颜色与箭头', (change, dir, arrows) => {
+    const cnTimes = { ...MT.cn!, indices: [{ ...MT.cn!.indices![0], change_pct: change }] }
+    const { container } = render(<MarketIndexBar marketTimes={{ ...MT, cn: cnTimes }} />)
+    const item = groupByLabel(container, 'A股')!.querySelector('.mkt-item')!
+    expect(item.querySelector('.mkt-item-chg')!.classList.contains(dir)).toBe(true)
+    expect(item.querySelector('.mkt-item-price')!.classList.contains(dir)).toBe(true)
+    expect(item.querySelectorAll('.mkt-item-arrow')).toHaveLength(arrows)
+  })
+
   it('组头:状态与状态点每组一次；组内放简称、点位、涨跌幅与方向箭头(v1.13.3)，涨跌点数进提示', () => {
     const { container } = render(<MarketIndexBar marketTimes={MT} />)
     const cn = groupByLabel(container, 'A股')!

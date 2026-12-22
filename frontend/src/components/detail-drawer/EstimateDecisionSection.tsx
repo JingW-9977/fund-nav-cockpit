@@ -1,6 +1,6 @@
 import type { ValuationFund } from '../../api/types'
 import { accumulationScopeLabel, describeAccumulation } from '../../accumulation'
-import { confidenceLabel, dirClass, estimateDateTime, fmtNum, fmtSignedNum, isQdiiAlphaRisk, quotePresentation, srcShort, toNum } from '../../format'
+import { confidenceLabel, pctDir, estimateDateTime, fmtNum, fmtSignedNum, isQdiiAlphaRisk, quotePresentation, srcShort, toNum } from '../../format'
 import { Row, Section } from './shared'
 import FundErrorHistory from './FundErrorHistory'
 
@@ -115,7 +115,7 @@ export default function EstimateDecisionSection({ fund, refreshVersion, visibleP
           ) : null}
           <Row label="最新一次误差">
             {accuracy.last_error == null ? '—' : (
-              <span className={dirClass(accuracy.last_error)}>{fmtSignedNum(accuracy.last_error)} pp</span>
+              <span className={pctDir(accuracy.last_error)}>{fmtSignedNum(accuracy.last_error)} pp</span>
             )}
           </Row>
           {!accuracyTooFew ? (

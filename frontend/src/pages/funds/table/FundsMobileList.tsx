@@ -1,5 +1,5 @@
 import type { Position } from '../../../api/types'
-import { dirClass, estStampShort, fmtDate, fmtMD, fmtMoney, fmtNav, fmtPct, MUTUAL_GAP_TEXT, mutualGap, mutualRateMissing, quotePresentation, srcShort, toNum } from '../../../format'
+import { dirClass, estStampShort, fmtDate, fmtMD, fmtMoney, fmtNav, fmtPct, MUTUAL_GAP_TEXT, mutualGap, mutualRateMissing, quotePresentation, srcShort, toNum, pctDir } from '../../../format'
 import { abnormalRowBadge, deriveRowStatus } from '../rowStatus'
 import { clearedPreviewNote, clearedPreviewText, clearedPreviewTitle, dailyPnlTagClass, dailyPnlTooltip, displayDailyPnl, formatDateSpan, holdingPnlRate, isNotableDailyPnlError, pnlAmount, signed } from '../utils'
 import type { FundsRow } from '../types'
@@ -127,7 +127,7 @@ export default function FundsMobileList({ sorted, posMap, mask, onSelect, onOpen
                 {span ? <span className="mrow-multiday">{dates.length} 日合计<br />{span}</span> : null}
                 <strong className={`mrow-today ${dirClass(td.value)}`}>{td.value === null ? '—' : mm(signed(td.value))}</strong>
                 {!crossDate ? (
-                  <span className={`mrow-rate ${dirClass(rate)}`} aria-label={`${quote.rateLabel} ${fmtPct(rate)}`}>{quote.shortLabel} {fmtPct(rate)}</span>
+                  <span className={`mrow-rate ${pctDir(rate)}`} aria-label={`${quote.rateLabel} ${fmtPct(rate)}`}>{quote.shortLabel} {fmtPct(rate)}</span>
                 ) : (
                   <span className="mrow-rate muted" title={`${estimateNavDate ?? "日期待定"} ${quote.rateLabel}，与 ${span ?? pnlNavDate} 金额不属于同一净值日`}>
                     {quote.shortLabel} {estimateNavDate?.slice(5) ?? "日期待定"}
@@ -135,14 +135,14 @@ export default function FundsMobileList({ sorted, posMap, mask, onSelect, onOpen
                 )}
               </> : <>
                 <span className="mrow-caption">{quote.rateLabel}</span>
-                <strong className={`mrow-rate ${dirClass(rate)}`}>{fmtPct(rate)}</strong>
+                <strong className={`mrow-rate ${pctDir(rate)}`}>{fmtPct(rate)}</strong>
                 <small className="mrow-time">{watchStampLabel(stamp, f.effective_date)}</small>
               </>}
             </Estimate>
             {pos ? <div className="mrow-holding" title={`仅使用官方净值；净值日期 ${pos.official_nav_date || '未知'}`}>
               <span className="mrow-caption">持有收益</span>
               <strong className={dirClass(holdingPnl)}>{holdingPnl === null ? '—' : mm(signed(holdingPnl))}</strong>
-              <span className={`mrow-holding-rate ${dirClass(holdingRate)}`}>{fmtPct(holdingRate)}</span>
+              <span className={`mrow-holding-rate ${pctDir(holdingRate)}`}>{fmtPct(holdingRate)}</span>
             </div> : null}
             {clearedNote ? (
               <small className="mrow-cleared-preview" title={clearedPreviewTitle(clearedNote)}>{clearedPreviewText(clearedNote, mm)}</small>

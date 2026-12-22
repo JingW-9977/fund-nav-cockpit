@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, api } from '../api/client'
 import type { BenchmarkPoint, NavHistoryPayload } from '../api/types'
-import { dirClass, fmtNav, fmtPct, fmtSignedNum, isMutualFund } from '../format'
+import { dirClass, fmtNav, fmtPct, fmtSignedNum, isMutualFund, pctDir } from '../format'
 import { Skeleton } from './Skeleton'
 
 // 复权总收益走势:本基金 vs F10 对口中证全收益指数 + 十字线 hover + 历史净值表。
@@ -325,10 +325,10 @@ export default function NavChart({ code, showTable = false, active = true, offic
         <>
           <div className="navchart-legend">
             {navOnly ? <span className="lg-item">单位净值 <b>{fmtNav(hv)} 元</b>（未复权）</span> :
-              <span className="lg-item"><i className={`lg-line ${dirClass(hv)}`} />{fundLabel} <b className={dirClass(hv)}>{fmtPct(hv)}</b></span>}
+              <span className="lg-item"><i className={`lg-line ${dirClass(hv)}`} />{fundLabel} <b className={pctDir(hv)}>{fmtPct(hv)}</b></span>}
             {benchPts.length > 0 && (
               <span className="lg-item">
-                <i className="lg-line lg-bench" />{payload.benchmark?.name} <b className={dirClass(hvBench)}>{fmtPct(hvBench)}</b>
+                <i className="lg-line lg-bench" />{payload.benchmark?.name} <b className={pctDir(hvBench)}>{fmtPct(hvBench)}</b>
                 {benchPoint && <time dateTime={benchPoint.date}>（截至 {benchPoint.date}）</time>}
               </span>
             )}
@@ -372,8 +372,8 @@ export default function NavChart({ code, showTable = false, active = true, offic
 
           {summary && (rawList || (summary.benchmark_return_pct != null && summary.excess_return_pp != null)) ? (
             <div className="navchart-summary" aria-label="区间收益摘要">
-              <span>基金 <b className={dirClass(summary.fund_return_pct)}>{fmtPct(summary.fund_return_pct)}</b></span>
-              {benchmark && <span>{benchmark.name} <b className={dirClass(summary.benchmark_return_pct)}>{fmtPct(summary.benchmark_return_pct)}</b></span>}
+              <span>基金 <b className={pctDir(summary.fund_return_pct)}>{fmtPct(summary.fund_return_pct)}</b></span>
+              {benchmark && <span>{benchmark.name} <b className={pctDir(summary.benchmark_return_pct)}>{fmtPct(summary.benchmark_return_pct)}</b></span>}
               {reference && summary.reference_difference_pp != null ? (
                 <span>与参照相差 <b className={dirClass(summary.reference_difference_pp)}>{fmtSignedNum(summary.reference_difference_pp)}个百分点</b></span>
               ) : summary.excess_return_pp != null ? (
@@ -412,7 +412,7 @@ const NavTable = memo(function NavTable({ navOnly, navRows, rows, onMore }: {
             <tr key={r.date}>
               <td>{r.date}</td>
               <td>{fmtNav(r.nav)}</td>
-              {!navOnly && <td className={dirClass(r.chg)}>{r.chg == null ? '—' : fmtPct(r.chg)}</td>}
+              {!navOnly && <td className={pctDir(r.chg)}>{r.chg == null ? '—' : fmtPct(r.chg)}</td>}
             </tr>
           ))}
         </tbody>

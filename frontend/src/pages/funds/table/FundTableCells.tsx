@@ -1,7 +1,7 @@
 import { cloneElement } from 'react'
 
 import type { Position } from '../../../api/types'
-import { confidenceLabel, dirClass, fmtMoney, fmtNav, fmtNum, fmtPct, isMutualFund, MUTUAL_GAP_TEXT, mutualGap, mutualRateMissing, quotePresentation, srcShort, toNum } from '../../../format'
+import { confidenceLabel, dirClass, fmtMoney, fmtNav, fmtNum, fmtPct, isMutualFund, MUTUAL_GAP_TEXT, mutualGap, mutualRateMissing, quotePresentation, srcShort, toNum, pctDir } from '../../../format'
 import { maskMoney } from '../../../components/MaskContext'
 import { COL_META, HOLDING_ONLY_COL_KEYS, type ColKey } from '../constants'
 import { deriveRowStatus, type RiskKey } from '../rowStatus'
@@ -34,7 +34,7 @@ export function pnlDisplay(pos: Position | undefined, profitAmt: boolean, mask: 
     return { cls: dirClass(amt), text: mm(amt === null ? '—' : fmtMoney(amt)) }
   }
   const rate = holdingPnlRate(pos)
-  return { cls: dirClass(rate), text: fmtPct(rate) }
+  return { cls: pctDir(rate), text: fmtPct(rate) }
 }
 
 /** 今日收益主金额与标签的统一展示口径，供单元格和完整持仓列宽预留共用。 */
@@ -122,7 +122,7 @@ function renderCellInner(k: DataColumn, f: FundsRow, pos: Position | undefined, 
         return <td key={k} className="num cell-rate cell-na" title={gapText?.detail ?? '涨跌幅待核实'}>—<small className="cell-valuation-date">净值日 {f.actual?.date ?? quotePresentation(f).date}{gapText ? ` · ${gapText.label}` : ''}</small></td>
       }
       const note = gapText && quotePresentation(f).official ? gapText : null
-      return <td key={k} className={`num cell-rate ${dirClass(f.est_rate)}`} title={note?.detail}>{fmtPct(f.est_rate)}<small className="cell-valuation-date">净值日 {quotePresentation(f).date}{note ? ` · ${note.label}` : ''}</small></td>
+      return <td key={k} className={`num cell-rate ${pctDir(f.est_rate)}`} title={note?.detail}>{fmtPct(f.est_rate)}<small className="cell-valuation-date">净值日 {quotePresentation(f).date}{note ? ` · ${note.label}` : ''}</small></td>
     }
     case 'est_source': return <td key={k} className="col-src" title={f.est_source ?? ''}><span className="cell-src">{srcShort(f.est_source) || '—'}</span></td>
     case 'confidence': {

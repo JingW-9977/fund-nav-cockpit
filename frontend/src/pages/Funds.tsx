@@ -33,6 +33,7 @@ import FundsEmptyState from './funds/FundsEmptyState'
 import { HOLDING_ONLY_COL_KEYS, PAGE_SIZE } from './funds/constants'
 import { applicableColumns, holdingColumnsApplicable } from './funds/columns'
 import { buildTrackedSearchRows, positionsForDisplay } from './funds/trackedSearch'
+import { bjtClock } from '../businessDate'
 import { toNum } from '../format'
 import { officialNavOf, pendingDeleteInfo } from './funds/utils'
 import { ApiError, api } from '../api/client'
@@ -64,14 +65,14 @@ export function formatMarketAlert(
   if (!snapshot) return null
   const at = snapshot.as_of ? new Date(snapshot.as_of) : null
   const atValid = at !== null && Number.isFinite(at.getTime())
-  const atSuffix = atValid ? `；行情快照 ${at.toLocaleTimeString('zh-CN', { hour12: false })}` : ''
+  const atSuffix = atValid ? `；行情快照 ${bjtClock(at)}` : ''
   if (snapshot.degraded) return { text: '行情覆盖不完整', title: `部分指数或基金行情本轮未取到${atSuffix}` }
   if (!quotesLiveAtStatus || !atValid || !statusAt || !Number.isFinite(statusAt.getTime())) return null
   const lag = statusAt.getTime() - at.getTime()
   if (!Number.isFinite(lag) || lag < QUOTE_DELAY_ALERT_MS) return null
   return {
     text: `行情延迟 ${Math.floor(lag / 60_000)} 分钟`,
-    title: `本轮估值计算时（${statusAt.toLocaleTimeString('zh-CN', { hour12: false })}）正值交易时段，行情已超过 1 分钟未更新${atSuffix}`,
+    title: `本轮估值计算时（${bjtClock(statusAt)}）正值交易时段，行情已超过 1 分钟未更新${atSuffix}`,
   }
 }
 

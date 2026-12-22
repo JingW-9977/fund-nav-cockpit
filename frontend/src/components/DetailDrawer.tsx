@@ -9,7 +9,7 @@ import DrawerActions from './detail-drawer/DrawerActions'
 import HistoryList from './detail-drawer/HistoryList'
 import ErrorBoundary from './ErrorBoundary'
 import { useDialogA11y, useEscapeStack, useBodyScrollLock } from './useDialog'
-import { dirClass, fmtNav, fmtPct, isDailyExcluded, isMutualFund, MUTUAL_GAP_TEXT, mutualGap, mutualRateMissing, quotePresentation, srcShort, toNum } from '../format'
+import { fmtNav, fmtPct, isDailyExcluded, isMutualFund, MUTUAL_GAP_TEXT, mutualGap, mutualRateMissing, quotePresentation, srcShort, toNum, pctDir } from '../format'
 import { isModelLowConfidence } from '../pages/funds/rowStatus'
 import { displayDailyPnl, officialNavOf } from '../pages/funds/utils'
 
@@ -149,14 +149,14 @@ export default function DetailDrawer({ fund, position, holdingUnavailable, onRet
                 ? '香港互认基金 · 目前只有单位净值，涨跌幅待核实'
                 : mutualRateMissing(fund) && gapText
                 ? <>香港互认基金 · {gapText.label}：{gapText.detail}{gap === 'dividend' || gap === 'coverage' ? ' · 参照指数待核实，暂无盘中估值' : ''}</>
-                : <>香港互认基金 · 官方涨跌幅 <span className={dirClass(fund.est_rate)}>{fmtPct(fund.est_rate)}</span> · 参照指数待核实，暂无盘中估值</>}
+                : <>香港互认基金 · 官方涨跌幅 <span className={pctDir(fund.est_rate)}>{fmtPct(fund.est_rate)}</span> · 参照指数待核实，暂无盘中估值</>}
             </div>
           </div>
         ) : (
         <div className="drawer-hero">
           <div>
             <div className="hero-label">{quote.rateLabel} · {quote.date}</div>
-            <div className={`hero-rate ${dirClass(fund.est_rate)}`}>{fmtPct(fund.est_rate)}</div>
+            <div className={`hero-rate ${pctDir(fund.est_rate)}`}>{fmtPct(fund.est_rate)}</div>
           </div>
           {navAvailable || source || lowConfidence ? (
             <div className="hero-meta">

@@ -1,5 +1,5 @@
 import type { Position, ValuationFund } from '../api/types'
-import { confidenceLabel, dirClass, estUpdatedStamp, fmtMD, fmtMoney, fmtNav, fmtPct, MUTUAL_GAP_TEXT, mutualGap, mutualRateMissing, quotePresentation, srcShort, toNum } from '../format'
+import { confidenceLabel, dirClass, estUpdatedStamp, fmtMD, fmtMoney, fmtNav, fmtPct, MUTUAL_GAP_TEXT, mutualGap, mutualRateMissing, quotePresentation, srcShort, toNum, pctDir } from '../format'
 import { deriveRowStatus } from '../pages/funds/rowStatus'
 import { clearedPreviewNote, clearedPreviewText, clearedPreviewTitle, clearedTodayTitle, dailyPnlTagClass, dailyPnlTooltip, displayDailyPnl, echoNavDate, holdingPnlRate, pnlAmount, signed } from '../pages/funds/utils'
 import { maskMoney } from './MaskContext'
@@ -85,7 +85,7 @@ export default function FundCard({ fund, hasPosition, tags, hasDca, position, ma
       {/* —— P1 主视区:估值涨跌(大字)+ 区间 + 来源 / 时间 —— */}
       <div className="fc-est">
         <div className="fc-est-main">
-          <span className={`fc-est-rate ${rateMissing ? 'flat' : dirClass(fund.est_rate)}`}>{rateMissing ? '—' : fmtPct(fund.est_rate)}</span>
+          <span className={`fc-est-rate ${rateMissing ? 'flat' : pctDir(fund.est_rate)}`}>{rateMissing ? '—' : fmtPct(fund.est_rate)}</span>
           {bandText ? <span className="fc-est-band">区间 {bandText}</span> : null}
         </div>
         <div className="fc-est-meta">

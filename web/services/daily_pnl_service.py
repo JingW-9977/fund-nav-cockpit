@@ -293,6 +293,30 @@ _COMPOUND_INFLIGHT_EST_SOURCE = "拟合·累计·盘中(海外)"
 _REFERENCE_EST_SOURCE = "拟合·参考(海外)"
 _COMPOUND_REFERENCE_EST_SOURCE = "拟合·累计·参考(海外)"
 
+# 场次不缺、但有记录对不上时的说明(`completeness_reason` 见 overseas_sessions.derive_target_accumulation)。
+_PARTIAL_REASON_TEXT = {
+    "unexpected_session": "记录里有不属于这个净值日的场次",
+    "mapping_mismatch": "有场次记录对应的净值日与现行规则不符",
+    "mode_mismatch": "有场次记录的净值日口径与当前设置不同",
+}
+# 不能复利累计的原因(`compound_block` 冒号前的种类)
+_COMPOUND_BLOCK_TEXT = {
+    "source_incompatible": "来源不可复利",
+    "formula_mismatch": "各场估值算法版本不一致",
+    "anchor_mismatch": "各场跟踪锚不一致",
+    "index_rate_missing": "缺少指数涨跌幅",
+    "arithmetic_error": "累计计算异常",
+}
+
+
+def _compound_block_text(block):
+    """`compound_block` 内部代号 → 中文；来源不可复利的附上场次日期，未登记的给通用说法。"""
+    kind, _, detail = str(block or "").partition(":")
+    text = _COMPOUND_BLOCK_TEXT.get(kind, "场次记录异常")
+    if kind == "source_incompatible" and detail:
+        text += f"({'、'.join(_today_dash(day) for day in detail.split(','))})"
+    return text
+
 
 @dataclass
 class OverseasEstimate:
@@ -489,7 +513,11 @@ def _overseas_display_estimate(cache_entry, row, today_ymd, *, name=None, code=N
     else:
         complete = acc.available
         if acc.compound_block:
-            incomplete_reason = f"{_today_dash(target)} 累计不可用:来源不可复利({acc.compound_block})"
+            incomplete_reason = f"{_today_dash(target)} 累计不可用:{_compound_block_text(acc.compound_block)}"
+        elif acc.completeness == osx.PARTIAL and not acc.missing and acc.completeness_reason in _PARTIAL_REASON_TEXT:
+            # 不缺场、但有记录对不上:照实说原因，不借用「缺少 N 场」(此时 N 数出来是 0 或被拒的记录数)
+            incomplete_reason = (f"{_today_dash(target)} {'累计' if multi else ''}估值不完整:"
+                                 f"{_PARTIAL_REASON_TEXT[acc.completeness_reason]}(已记录 {n} 场{inflight_note})")
         elif acc.completeness == osx.PARTIAL:
             missing_n = len(acc.missing) or len(acc.issues)
             stale = {sd for sd, why in acc.issues if why == "final_quote_missing"}

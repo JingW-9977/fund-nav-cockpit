@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, api } from '../api/client'
 import type { Holding, HoldingsPayload } from '../api/types'
-import { dirClass, fmtMD, fmtNum, fmtPct, isMutualFund } from '../format'
+import { fmtMD, fmtNum, fmtPct, isMutualFund, pctDir } from '../format'
 import { formatDateSpan } from '../pages/funds/utils'
 import { describeHoldingsDisclosure } from './holdingsDisclosure'
 import { SkeletonRows } from './Skeleton'
@@ -116,7 +116,7 @@ export default function HoldingsPanel({ code, active = true }: { code: string; a
               <div className="stk-sub">{h.code || '代码未披露'}{h.industry ? ` · ${h.industry}` : ''}{h.quote_date && h.change_today != null ? ` · 行情 ${fmtMD(h.quote_date)}` : ' · 无当前行情'}</div>
             </td>
             <td>{fmtNum(h.position_pct, 2)}%</td>
-            <td className={dirClass(h.change_today)} title={h.quote_date ? `行情日期 ${h.quote_date}` : '无行情日期'}>{h.change_today == null ? '—' : fmtPct(h.change_today)}</td>
+            <td className={pctDir(h.change_today)} title={h.quote_date ? `行情日期 ${h.quote_date}` : '无行情日期'}>{h.change_today == null ? '—' : fmtPct(h.change_today)}</td>
           </tr>
         ))}
       </tbody>

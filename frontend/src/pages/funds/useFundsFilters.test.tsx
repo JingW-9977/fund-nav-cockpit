@@ -173,3 +173,51 @@ describe('useFundsFilters tab/筛选防死视图', () => {
     expect(result.current.rows[0].region).toBe('QDII')
   })
 })
+
+describe('暂时重算期间保留排序选择', () => {
+  const codes = ['990001', '990002', '990003']
+  const amounts: Record<string, number> = { 990001: 5, 990002: -3, 990003: 12 }
+  const watchMeta = Object.fromEntries(codes.map((c) => [c, { ...wm('A股'), has_position: true }]))
+  const ready = (value = (code: string): number | null => amounts[code]) => ({
+    valuation: valuation(codes.map((c) => fund(c, 'A股'))),
+    posMap: Object.fromEntries(codes.map((c) => [c, pos(c, { estimated_daily_pnl: value(c), is_today_real: true })])),
+  })
+  // 202 重建:useFundsData 保留估值行，持仓金额清空并标记 refresh_pending
+  const rebuilding = {
+    valuation: ready().valuation,
+    posMap: Object.fromEntries(codes.map((c) => [c, pos(c, { refresh_pending: true, estimated_daily_pnl: null, pnl_rate: null, market_val: null })])),
+  }
+  // 503:整页清空
+  const blank = { valuation: null, posMap: {} }
+
+  const setup = () => renderHook(
+    (data: { valuation: ValuationPayload | null; posMap: Record<string, Position> }) =>
+      useFundsFilters({ ...data, watchMeta, initialTab: 'holding', ...hookArgs }),
+    { wrapper, initialProps: ready() as { valuation: ValuationPayload | null; posMap: Record<string, Position> } },
+  )
+  const order = (r: { current: ReturnType<typeof useFundsFilters> }) => r.current.sorted.map((row) => row.code)
+
+  it.each(['desc', 'asc'] as const)('今日收益 %s 排序经 202 重建、整页清空后恢复，方向与字段不丢', (dir) => {
+    const { result, rerender } = setup()
+    act(() => result.current.setSort({ key: 'today_amt', dir }))
+    const expected = dir === 'desc' ? ['990003', '990001', '990002'] : ['990002', '990001', '990003']
+    expect(order(result)).toEqual(expected)
+    for (const gap of [rebuilding, blank, rebuilding]) {
+      rerender(gap)
+      expect(result.current.sort).toEqual({ key: 'today_amt', dir })
+      expect(result.current.sortAvailability.today_amt.available).toBe(false)   // 期间入口照旧置灰
+      rerender(ready())
+      expect(order(result)).toEqual(expected)
+      expect(result.current.sortAvailability.today_amt.available).toBe(true)
+    }
+  })
+
+  it('重算结束后确实不可比较，仍置灰并退回默认序', () => {
+    const { result, rerender } = setup()
+    act(() => result.current.setSort({ key: 'today_amt', dir: 'asc' }))
+    rerender(rebuilding)
+    rerender(ready((code) => (code === '990001' ? 5 : null)))
+    expect(result.current.sortAvailability.today_amt).toMatchObject({ available: false })
+    expect(result.current.sort.key).toBeNull()
+  })
+})

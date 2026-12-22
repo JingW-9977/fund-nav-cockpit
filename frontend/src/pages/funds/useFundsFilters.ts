@@ -272,14 +272,19 @@ export function useFundsFilters({ valuation, watchMeta, posMap, initialTab, load
     }
     return out
   }, [filtered, getSortValue])
-  // 当日收益不可比较时退回默认序(既有口径);其余字段只在入口置灰、不丢掉已选排序 ——
+  // 页面数据暂时重算(202 占位清空金额)或整页暂缺(503 清空列表)时，「不可比较」只是暂时的，数据回来还要按原选择排。
+  const rebuilding = useMemo(
+    () => rows.length === 0 || Object.values(posMap).some((p) => p.refresh_pending),
+    [rows, posMap],
+  )
+  // 当日收益确实不可比较时退回默认序(既有口径);其余字段只在入口置灰、不丢掉已选排序 ——
   // 刷新期间金额暂隐、切到自选再切回持仓时，原来选的排序照常生效。
   useEffect(() => {
     if (sort.key && (!SORT_KEYS.has(sort.key)
-      || (sort.key === 'today_amt' && sortAvailability.today_amt?.available === false))) {
+      || (!rebuilding && sort.key === 'today_amt' && sortAvailability.today_amt?.available === false))) {
       setSort({ key: null, dir: 'desc' })
     }
-  }, [sort.key, sortAvailability, setSort])
+  }, [sort.key, sortAvailability, rebuilding, setSort])
   const sortBy = useCallback(
     (k: string) => {
       if (sortAvailability[k]?.available === false) return

@@ -2,7 +2,7 @@
 // 这是纯前端 UI 判定函数,不依赖 DOM,直接 Vitest node 环境跑。
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { bandSourceLabel, estStampShort, estUpdatedStamp, feeRateConversion, fmtPct, fmtQuote, fmtSignedNum, isDailyExcluded, isNavOnly, isQdiiAlphaRisk, isQdiiRegion, methodLabel, quoteDigits, quotePresentation, srcShort, toFixedHalfUp } from './format'
+import { bandSourceLabel, estStampShort, estUpdatedStamp, feeRateConversion, fmtNum, fmtPct, fmtQuote, fmtSignedNum, isDailyExcluded, isNavOnly, isQdiiAlphaRisk, isQdiiRegion, methodLabel, pctDir, quoteDigits, quotePresentation, srcShort, toFixedHalfUp } from './format'
 
 // 1.005 是常见的二进制浮点舍入边界。
 describe('fmtPct / toFixedHalfUp 十进制四舍五入', () => {
@@ -19,10 +19,30 @@ describe('fmtPct / toFixedHalfUp 十进制四舍五入', () => {
     expect(toFixedHalfUp(3, 2)).toBe('3.00')
     expect(toFixedHalfUp(0.1, 3)).toBe('0.100')
     expect(fmtPct(0)).toBe('0.00%')
-    expect(fmtPct(-0.001)).toBe('-0.00%')
     expect(toFixedHalfUp(1e-7, 2)).toBe('0.00')
     expect(toFixedHalfUp(1e21, 2)).toBe((1e21).toFixed(2))
     expect(fmtPct(null)).toBe('—')
+  })
+  it('符号由舍入后的结果决定:舍入为 0 时正负号都不留', () => {
+    expect([-0.004, 0.004, -0.001, -1e-7, -0].map((v) => fmtPct(v))).toEqual(Array(5).fill('0.00%'))
+    expect(fmtPct(-0.005)).toBe('-0.01%')
+    expect(fmtPct(0.005)).toBe('+0.01%')
+    expect(fmtPct(-0.04, 1)).toBe('0.0%')
+    expect(fmtPct(-0.4, 0)).toBe('0%')
+    expect(fmtPct(-10)).toBe('-10.00%')
+    expect(toFixedHalfUp(-0.004, 2)).toBe('0.00')
+    expect([-0.004, 0.004].map((v) => [fmtSignedNum(v), fmtNum(v)])).toEqual(Array(2).fill(['0.00', '0.00']))
+    expect(fmtNum(-1.5)).toBe('-1.50')
+    // 同一个数在各处显示一致:都按十进制舍入
+    for (const v of [0.285, 1.005, -0.015, 2.675]) expect(`${fmtSignedNum(v)}%`).toBe(fmtPct(v))
+  })
+})
+
+describe('百分比旁的涨跌方向', () => {
+  it('显示为 0.00% 时是中性，否则与原值同向', () => {
+    expect([-0.004, 0.004, 0, null, 'x'].map((v) => pctDir(v))).toEqual(Array(5).fill('flat'))
+    expect([-0.005, 0.005, -1.2, '3'].map((v) => pctDir(v))).toEqual(['down', 'up', 'down', 'up'])
+    expect(pctDir(0.04, 1)).toBe('flat')
   })
 })
 
@@ -75,7 +95,7 @@ describe('fmtSignedNum', () => {
   })
   it('digits 参数生效', () => {
     expect(fmtSignedNum(2, 0)).toBe('+2')
-    expect(fmtSignedNum(1.2345, 3)).toBe('+1.234')
+    expect(fmtSignedNum(1.2345, 3)).toBe('+1.235')
   })
 })
 
