@@ -3350,6 +3350,83 @@ def test_other_save_clears_only_the_save_fault_before_retry(data_root, monkeypat
     assert _readiness(monkeypatch, writer, clock)["status"] == ("warning" if damaged else "ok")
 
 
+@pytest.mark.parametrize("failures", [1, 2, 20])
+def test_receipt_failure_after_funds_saved_does_not_revive_save_alarm(data_root, monkeypatch, failures):
+    """资金表先写成，待办一次或连续多次写不进去。恢复后不重复成交，也不把旧保存告警留给在等的那笔。"""
+    _seed(prev=_act())
+    store, clock = _store("alice", [_row(pending_buys=[_dca()])]), Clock("2026-10-13 10:00")
+    writer = _writer(clock, [], stores=lambda: [store], fetch_settle_nav=_next_day_nav)
+    with monkeypatch.context() as patch:
+        patch.setattr(UserStore, "save_funds", _fail)
+        writer.tick()
+        _run_ticks(writer, clock, 23 / 60)
+    prior = _item("buy")
+    assert prior["reason"] == "save_failed"
+    _set_row(store, pending_buys=[_dca(), _buy("50", "2026-09-28")], pending_sells=[_sell()])
+    save, missed = writer._journal._save, []
+
+    def fail_after_sale(path, data):
+        if len(missed) < failures and _done(store, CODE):
+            missed.append(clock.now)
+            raise OSError("虚构:回执写失败")
+        return save(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(writer._journal, "_save", fail_after_sale)
+        _advance(writer, clock, 60)
+        assert _done(store, CODE) and missed
+        _run_ticks(writer, clock, 3 / 60)
+    _run_ticks(writer, clock, 2 / 60)
+    assert len(missed) == failures
+    item = _item("buy", "20260929")
+    assert "save_failed" not in item.get("faults", {}) and item["next_at"] == prior["next_at"]
+    writer = _restart(writer, clock, store, _next_day_nav)
+    _run_ticks(writer, clock, 0.6)
+    assert _done(store, CODE) and _item("buy", "20260929")["reason"] == "waiting_other_order"
+    assert _readiness(monkeypatch, writer, clock)["status"] == "ok"
+    # 恢复事实只用一次。后来同一只基金写失败，从这一次重新计时。
+    _set_row(store, pending_sells=[_sell(amount="5")])
+    with monkeypatch.context() as patch:
+        patch.setattr(UserStore, "save_funds", _fail)
+        _advance(writer, clock, 30)
+        first = clock.now
+        _run_ticks(writer, clock, 0.5)
+    assert _item("sell")["faults"] == {"save_failed": first}
+    assert _readiness(monkeypatch, writer, clock)["status"] == "warning"
+
+
+def test_receipt_failure_after_funds_saved_is_scoped_to_owner_and_code(data_root, monkeypatch):
+    """回执暂时写不进，随后另一个账户或基金提交待办，只能解除真写成的那一只。"""
+    _seed_many()
+    first, other = CODES[:2]
+    alice = _store("alice", [_row(first, pending_sells=[_sell()]), _row(other, pending_sells=[_sell()])])
+    bob = _store("bob", [_row(first, pending_sells=[_sell()])])
+    clock = Clock("2026-10-13 10:00")
+    writer = _writer(clock, [], stores=lambda: [alice, bob])
+    with monkeypatch.context() as patch:
+        patch.setattr(UserStore, "save_funds", _fail)
+        writer.tick()
+    start = clock.now
+    assert len(_open_items()) == 3
+    clock.now += 60
+    save = writer._journal._save
+
+    def missed(path, data):
+        if _done(alice, first):
+            raise OSError("虚构:待办暂时写不进")
+        return save(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(writer._journal, "_save", missed)
+        with pytest.raises(ow._Unregistered):
+            writer._settle_code(first, only_owners={"alice"})
+    assert _done(alice, first)
+    with writer._fenced() as data:
+        data["settle_tries"] += 1
+    assert {(x["owner"], x["code"]): x["since"] for x in _open_items().values() if x.get("faults")} == {
+        ("bob", first): start, ("alice", other): start}
+
+
 @pytest.mark.parametrize("other", [False, True])
 def test_a_successful_save_proves_the_save_step_recovered(data_root, monkeypatch, other):
     """定投存不进去、之后转为等别的订单:资金表恢复后，同一份表由另一笔成交写成过，保存故障就算核实恢复;没写成过不解除。"""

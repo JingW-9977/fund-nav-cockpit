@@ -233,6 +233,8 @@ class OfficialWriter:
         self._last_prune = None
         self._round_done_at: float | None = None          # 上一拍定时工作什么时候完整做完;/readyz 据此看它有没有卡住
         self._save_failed_since: float | None = None      # 待办从什么时候起写不进去(磁盘满等);写成功一次才清
+        # 资金表已写成、待办却没提交的账户与基金。只在待办锁内读写，下次提交时补记恢复。
+        self._unrecorded_saves: set[tuple[str, str]] = set()
         self._sweep_day = None
         self._funds_identities: dict[str, object] = {}
         # 整个账户读不出时的补扫项。待办里有同一份(`owj.ACCOUNT_RESCAN`),重启先装回;写不进待办时照这里的重试。
@@ -257,6 +259,7 @@ class OfficialWriter:
             logger.error("官净流写权不可用:登记写者失败(%s)", exc)
             return False
         self._unavailable = None
+        self._unrecorded_saves.clear()    # 不能跨写者代次用旧回执解除新故障
         self._stopping = False
         self._rescans_restored = False
         self._round_done_at = self._wall()
@@ -334,7 +337,7 @@ class OfficialWriter:
         return iter_user_stores()
 
     @contextmanager
-    def _fenced(self):
+    def _fenced(self, *, settlement=None):
         """围栏临界区。停写状态在待办锁内判断、也在锁内落下:一旦有线程停写,后面进来的提交一律拒绝,
         不论它是不是更早开始的;已经在块内的那笔先提交完,停写在它之后才发生。"""
         with self._journal_lock():
@@ -347,14 +350,22 @@ class OfficialWriter:
                 with self._journal.fenced(gen) as data:
                     version = data["version"]
                     yield data
+                    # 每次动资金表前都要先写成一次 settle_tries。旧回执最迟在那一步用完，不会清掉下一次保存失败。
+                    for owner, code in self._unrecorded_saves:
+                        _confirm_funds_saved(data, owner, code, self._wall())
                     finished = True
             except (owj.StaleWriter, owj.JournalDataError) as exc:
                 self._on_fence_error(exc)
                 raise
             except Exception:
+                if settlement is not None:
+                    run, owner, code = settlement
+                    if run.saved:
+                        self._unrecorded_saves.add((owner, code))
                 if finished and self._save_failed_since is None:      # 块内已做完、写回待办时失败
                     self._save_failed_since = self._wall()
                 raise
+            self._unrecorded_saves.clear()
             if data["version"] != version:
                 self._save_failed_since = None
 
@@ -994,7 +1005,7 @@ class OfficialWriter:
                                                  | set(record.get("settling", ())))
                 record["settling"] = [owner]
         now = self._wall()
-        with self._attributed(run), self._fenced() as data:
+        with self._attributed(run), self._fenced(settlement=(run, owner, code)) as data:
             if task is not None:
                 record = self._check_head(data, task)
                 self._verify_disk_is(code, task)
@@ -1015,12 +1026,12 @@ class OfficialWriter:
                                                     skip_orders=run.skip, trace=run.trace)
             except Exception as exc:  # noqa: BLE001 — 只标明出错的是哪一步,照常上抛
                 raise _SettleRaised(SETTLE_ERROR, run) from exc
-            if outcome.saved:
+            run.saved = outcome.saved
+            if run.saved:
                 if task is not None:
                     record["funds_changed"] = sorted(set(record.get("funds_changed", ())) | {owner})
                 else:
                     self._queue_settle(data, code, {owner})
-            run.saved = outcome.saved
             run.done = outcome.status in (SETTLE_OK, SETTLE_SAVE_FAILED) and code not in outcome.deferred
             reason = outcome.status if outcome.status != SETTLE_OK else NAV_MISSING if run.done else DEFERRED
             if reason == NAV_MISSING:
@@ -1147,11 +1158,7 @@ class OfficialWriter:
         if run.saved:
             # 同账户同基金的保存已核实。等补扫和换身份的故障都交接完再清，未到期、另有故障的订单也算。
             # 保留原重试时间和其它故障的起点，不能等到下一次试这笔单才停止告警。
-            for item in _failing(items, prefix):
-                if SETTLE_SAVE_FAILED in _faults(item):
-                    why = item.get("reason")
-                    _note_reason(item, DEFERRED if why == SETTLE_SAVE_FAILED else why, now, (),
-                                 passed={SETTLE_SAVE_FAILED})
+            _confirm_funds_saved(data, owner, code, now)
         if reason == NAV_MISSING and failing and not _failing(items, prefix):
             # 结算跑通、且这个账户这只基金没有任何一笔还在出错，才算恢复；没到期被跳过、改成存不进去都不算。
             if any(run.step(item["order"]) == ORDER_ARCHIVED for item in failing):
@@ -1305,6 +1312,10 @@ class OfficialWriter:
                 known = exc if isinstance(exc, _SettleRaised) else None
                 reason = known.reason if known else PREPARE_ERROR
                 records = dict(retry.get("codes", {}).get(code) or {})
+                if known and known.run.saved:
+                    # 连异常登记也没写成，内存里的补扫项不能再把旧故障交回去。
+                    records = copy.deepcopy(records)
+                    _clear_save_faults(records.values(), now)
                 for order, day in ((known.run.orders if known else None) or {RESCAN: self._today().replace("-", "")}).items():
                     record = records[order] = dict(records.get(order) or {"trade_day": day})
                     whole = order == RESCAN
@@ -1571,6 +1582,20 @@ def _failing(items, prefix) -> list:
     found = [item for key, item in items.items()
              if key.startswith(prefix) and item.get("done_at") is None and item.get("since") is not None]
     return sorted(found, key=lambda item: item["since"])
+
+
+def _confirm_funds_saved(data, owner, code, now):
+    """只解除该账户该基金的资金表保存故障，待办写入、订单处理等故障仍各自计时。"""
+    _clear_save_faults(_failing(data["settle"], f"{owner}|{code}|"), now)
+    rescan = data.get(owj.ACCOUNT_RESCAN, {}).get(owner, {})
+    _clear_save_faults(rescan.get("codes", {}).get(code, {}).values(), now)
+
+
+def _clear_save_faults(records, now):
+    for item in records:
+        if SETTLE_SAVE_FAILED in _faults(item):
+            why = item.get("reason")
+            _note_reason(item, DEFERRED if why == SETTLE_SAVE_FAILED else why, now, (), passed={SETTLE_SAVE_FAILED})
 
 
 def _note_reason(item, reason, now, failing=None, *, passed=(), handed=(), account=None, attempted=False,
