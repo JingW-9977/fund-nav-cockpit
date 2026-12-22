@@ -60,6 +60,26 @@ def test_load_log_memo_isolated_views_and_external_write(log_file, monkeypatch):
     assert calls["count"] == 2
 
 
+@pytest.mark.parametrize("damaged", [[], None, {"events": {}}, {"events": None, "last_seen_date": "2026-10-09"}])
+def test_strict_booking_only_checks_its_own_funds(log_file, damaged):
+    """官净流逐只入账:别的基金项坏了原样写回、不挡路;自己的坏了照旧拒写。旧流程整批写入仍要求整本合法。"""
+    act = {"date": "2026-10-12", "nav": "1.1", "base_nav": "1.0", "base_date": "2026-10-09", "rate": 10.0}
+    good = {"last_seen_date": "2026-10-09", "last_seen_nav": "1.0", "last_seen_rate": 0.1, "events": []}
+    before = {"funds": {"990901": good, "990902": damaged}}
+    log_file.write_text(json.dumps(before), encoding="utf-8")
+    raw = log_file.read_bytes()
+    with pytest.raises(RuntimeError, match="已拒绝覆盖"):
+        ncl.observe_codes({"990902": act}, today_iso="2026-10-12", booked_days={"990902": "2026-10-12"})
+    assert ncl.observe_batch({"990901": act}, "2026-10-12") == 0 and log_file.read_bytes() == raw
+    ncl._reset_mem_cache()
+    assert ncl.observe_codes({"990901": act}, today_iso="2026-10-12", booked_days={"990901": "2026-10-12"}).appended == 1
+    after = json.loads(log_file.read_text(encoding="utf-8"))
+    assert after["funds"]["990902"] == damaged and len(after["funds"]["990901"]["events"]) == 1
+    with pytest.raises(ncl.LogUnreadable):
+        ncl.load_log_view(("990902",), strict=True)
+    assert ncl.load_log_view(("990901", "990903"), strict=True)["funds"].keys() == {"990901"}
+
+
 def test_load_log_missing_and_corrupt_never_reuse_old_snapshot(log_file):
     log_file.write_text('{"funds":{"000001":{"events":[]}}}', encoding="utf-8")
     assert "000001" in ncl.load_log()["funds"]

@@ -296,6 +296,23 @@ def _validate_retry(key, item) -> None:
     for field in ("reset_sig", "last_error", "reason", "fault"):
         if not _str(item.get(field), optional=True):
             _fail(f"结算项 {key!r} 的 {field} 不合法")
+    _validate_faults(key, item)
+    codes = item.get("codes", {})                # 只有账户补扫项会带:没能登记下来的失败记录 {基金: {订单: 记录}}
+    if not isinstance(codes, dict) or not all(_str(code) and isinstance(orders, dict) for code, orders in codes.items()):
+        _fail(f"结算项 {key!r} 的失败记录不合法")
+    for order, record in ((order, record) for orders in codes.values() for order, record in orders.items()):
+        if not _str(order) or not isinstance(record, dict) or not _str(record.get("trade_day")):
+            _fail(f"结算项 {key!r} 的失败记录不合法")
+        _validate_faults(key, record)
+
+
+def _validate_faults(key, item) -> None:
+    """还没恢复的故障 `{原因: 首次时刻}`,以及失败时已能了结的成交日。"""
+    faults, days = item.get("faults", {}), item.get("ready_days", [])
+    if not isinstance(faults, dict) or not all(_str(k) and _num(v) for k, v in faults.items()):
+        _fail(f"结算项 {key!r} 的故障起点不合法")
+    if not isinstance(days, list) or not all(_str(day) for day in days):
+        _fail(f"结算项 {key!r} 的成交日不合法")
 
 
 def validate(data) -> dict:

@@ -25,7 +25,7 @@ _REASON_RE = re.compile(r"[a-z][a-z_]{0,47}")
 _MODE_LABEL = {official_mode.MODE_OFF: "off", official_mode.MODE_SHADOW: "shadow", official_mode.MODE_WRITE: "write"}
 # 写权模式下官净流不在时，本进程停掉的那几步(ERROR 日志与 /readyz 共用口径)。
 WRITE_DUTIES = "official NAV, ledger entries, due settlements and error pairing"
-# 结算或入账的失败项从第一次失败起超过这么久仍没恢复才报 warning；几分钟内自己重试成功的只进日志。
+# 结算或入账的失败项从第一次失败起、定时工作从上次完整做完起，超过这么久才报 warning；几分钟内自己恢复的只进日志。
 SETTLE_BACKLOG_WARN_SECONDS = 1800.0
 
 _LOCK = threading.Lock()
@@ -129,21 +129,25 @@ def readiness_check() -> dict:
             if _overdue(state, "journal_save_failed"):
                 check.update(status="warning", cause="journal_write_failing",
                              reason="the settlement journal cannot be written; official NAV entries and due settlements are NOT progressing")
-            if _overdue(state, "tick_failed"):
+            if _elapsed(state.get("round_done_at") if isinstance(state, dict) else None):
+                # 做完的时刻停着不动:抛异常、等不到锁、线程没被调度都一样，不靠卡住的线程自己报告
                 check.update(status="warning", cause="settle_schedule_stuck",
                              reason="the settlement schedule cannot complete a round; due settlements are NOT being processed")
     return check
 
 
 def _overdue(state, key) -> int:
-    """持续失败的项数(`settle_failed` 结算 / `tasks_failed` 官净入账事件 / `tick_failed` 整拍没做完 /
-    `journal_save_failed` 待办写不进去)；最早一项失败未满
-    `SETTLE_BACKLOG_WARN_SECONDS` 或读不到时为 0。只出数目，不出账户与代码。"""
+    """持续失败的项数(`settle_failed` 结算 / `tasks_failed` 官净入账事件 / `journal_save_failed` 待办写不进去)；最早一项
+    失败未满 `SETTLE_BACKLOG_WARN_SECONDS` 或读不到时为 0。只出数目，不出账户与代码。"""
     backlog = state.get("backlog") if isinstance(state, dict) else None
-    since = backlog.get(f"{key}_since") if isinstance(backlog, dict) else None
-    if not isinstance(since, (int, float)) or time.time() - since < SETTLE_BACKLOG_WARN_SECONDS:
+    if not isinstance(backlog, dict) or not _elapsed(backlog.get(f"{key}_since")):
         return 0
     return int(backlog.get(key) or 0)
+
+
+def _elapsed(since) -> bool:
+    """从 `since` 起是否已满 `SETTLE_BACKLOG_WARN_SECONDS`;读不到时刻按没满算。"""
+    return isinstance(since, (int, float)) and time.time() - since >= SETTLE_BACKLOG_WARN_SECONDS
 
 
 def _write_state():

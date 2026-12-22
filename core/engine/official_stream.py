@@ -886,13 +886,16 @@ class OfficialStream:
         """写权状态的无锁读数(只读属性,不取任何锁、不做 IO;供 /readyz 探活)。
 
         `available`:写权已登记且没有因代次被取代、待办读不出等原因停写。`unavailable`:原因码(启动失败或运行中停写)。
-        `backlog`(写者在时):最近一拍的结算积压计数,只有数目和时刻,不带账户与基金代码。"""
+        `backlog`(写者在时):最近一拍的结算积压计数,只有数目和时刻,不带账户与基金代码。
+        `round_done_at`(写者在时):定时工作上一次完整做完的时刻(启动时从登记那刻算起);执行线程卡在锁上、抛异常或
+        根本没被调度时它都停着不动,由探活自己判断过了多久。"""
         writer = self._writer
         if writer is None:
             return {"available": False, "unavailable": self._writer_failure}
         reason = getattr(writer, "_unavailable", None)
         available = bool(getattr(writer, "_gen", None) is not None and reason is None)
-        return {"available": available, "unavailable": reason, "backlog": dict(getattr(writer, "_backlog", None) or {})}
+        return {"available": available, "unavailable": reason, "backlog": dict(getattr(writer, "_backlog", None) or {}),
+                "round_done_at": getattr(writer, "_round_done_at", None)}
 
     def _make_writer(self):
         if self._writer_factory is not None:
