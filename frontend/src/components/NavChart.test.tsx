@@ -426,6 +426,22 @@ it('互认整段有断点时独立绘制和填充，完整单价与分段收益�
   expect(apiGet).toHaveBeenCalledTimes(1)
 })
 
+it.each([
+  [0.004, '0.00个百分点', 'flat'], [-0.004, '0.00个百分点', 'flat'], [0.005, '+0.01个百分点', 'up'], [-0.005, '-0.01个百分点', 'down'],
+])('区间摘要的差额 %s 按显示结果着色', async (gap, text, dir) => {
+  for (const [label, summary] of [['超额', { excess_return_pp: gap }], ['与参照相差', { excess_return_pp: null, reference_difference_pp: gap }]] as const) {
+    apiGet.mockResolvedValue({
+      ...comparedPayload, raw_nav_list: samplePayload.nav_list, benchmark: { ...comparedPayload.benchmark, kind: label === '超额' ? undefined : 'price_reference' },
+      summary: { ...comparedPayload.summary, ...summary },
+    })
+    render(<NavChart code="000001" showTable />)
+    const box = await screen.findByLabelText('区间收益摘要')
+    const value = Array.from(box.querySelectorAll('span')).find((el) => el.textContent?.startsWith(label))!.querySelector('b')!
+    expect([value.textContent, value.className]).toEqual([text, dir])
+    cleanup()
+  }
+})
+
 it('互认价格参照只对照同日，悬停缺日时不拿前一日冒充', async () => {
   apiGet.mockResolvedValue({
     ...comparedPayload, raw_nav_list: samplePayload.nav_list,

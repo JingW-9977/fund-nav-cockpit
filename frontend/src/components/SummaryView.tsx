@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import type { Position, ValuationFund } from '../api/types'
-import { dirClass, fmtMoney, fmtPct } from '../format'
+import { dirClass, fmtMoney, fmtPct, pctDir } from '../format'
 import { signed } from '../pages/funds/utils'
 import { computeStat, heldCodesOf, pnlCoverageTitle, todayCoverageTitle, unpricedTitle, type GroupStat } from '../pages/funds/summary/computeGroupStat'
 import { isMarketTab, marketGroupOf, marketTabKey, marketTone } from '../pages/funds/market'
@@ -124,7 +124,7 @@ export default function SummaryView({ rows, posMap, watchMeta, groups, marketGro
               ) : (
                 <div className={dirClass(s.pnlAmt)}>
                   {mm(signed(s.pnlAmt))}
-                  {s.pnlPct != null ? <span className="sum-pct">{fmtPct(s.pnlPct)}</span> : null}
+                  {s.pnlPct != null ? <span className={`sum-pct ${pctDir(s.pnlPct)}`}>{fmtPct(s.pnlPct)}</span> : null}
                   {s.mutualPendingCount > 0 ? <span className="tag tag-pending sum-pnl-partial">{s.mutualPendingCount} 只分红待核对，未计入</span> : null}
                   {s.pnlMissingCount > s.mutualPendingCount ? <span className="tag tag-pending sum-pnl-partial" title={pnlCoverageTitle(s)}>部分确认</span> : null}
                 </div>
@@ -141,7 +141,7 @@ export default function SummaryView({ rows, posMap, watchMeta, groups, marketGro
                 ) : (
                   <div className={dirClass(s.todayAmt)}>
                     {mm(signed(s.todayAmt))}
-                    {s.todayPct != null ? <span className="sum-pct" title="对组合贡献：该分组今日收益 ÷ 参与今日收益的持仓成本">{fmtPct(s.todayPct)}</span> : null}
+                    {s.todayPct != null ? <span className={`sum-pct ${pctDir(s.todayPct)}`} title="对组合贡献：该分组今日收益 ÷ 参与今日收益的持仓成本">{fmtPct(s.todayPct)}</span> : null}
                     {todayCoverageTitle(s) ? <span className="tag tag-pending sum-pnl-partial" title={todayCoverageTitle(s)}>部分</span> : null}
                   </div>
                 )}

@@ -375,9 +375,9 @@ export default function NavChart({ code, showTable = false, active = true, offic
               <span>基金 <b className={pctDir(summary.fund_return_pct)}>{fmtPct(summary.fund_return_pct)}</b></span>
               {benchmark && <span>{benchmark.name} <b className={pctDir(summary.benchmark_return_pct)}>{fmtPct(summary.benchmark_return_pct)}</b></span>}
               {reference && summary.reference_difference_pp != null ? (
-                <span>与参照相差 <b className={dirClass(summary.reference_difference_pp)}>{fmtSignedNum(summary.reference_difference_pp)}个百分点</b></span>
+                <span>与参照相差 <b className={pctDir(summary.reference_difference_pp)}>{fmtSignedNum(summary.reference_difference_pp)}个百分点</b></span>
               ) : summary.excess_return_pp != null ? (
-                <span>超额 <b className={dirClass(summary.excess_return_pp)}>{fmtSignedNum(summary.excess_return_pp)}个百分点</b></span>
+                <span>超额 <b className={pctDir(summary.excess_return_pp)}>{fmtSignedNum(summary.excess_return_pp)}个百分点</b></span>
               ) : null}
             </div>
           ) : null}

@@ -1,5 +1,5 @@
 import type { Position } from '../../api/types'
-import { isDailyExcluded, dirClass, estimateDateTime, fmtMD, fmtMoney, fmtNav, fmtPct } from '../../format'
+import { isDailyExcluded, dirClass, estimateDateTime, fmtMD, fmtMoney, fmtNav, fmtPct, pctDir } from '../../format'
 import { maskMoney, useMask } from '../MaskContext'
 import {
   clearedPreviewNote, dailyPnlBigLabel, dailyPnlTagClass, dailyPnlTooltip, disclosureTimingText, displayDailyPnl, explainDailyPnl,
@@ -69,7 +69,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
       <div className="myret-big">
         <div>
           <div className="myret-k">持有收益</div>
-          <div className={`myret-v ${dirClass(pnl)}`}>{mm(signed(pnl))} <span className="myret-pct">{fmtPct(holdingPnlRate(position))}</span></div>
+          <div className={`myret-v ${dirClass(pnl)}`}>{mm(signed(pnl))} <span className={`myret-pct ${pctDir(holdingPnlRate(position))}`}>{fmtPct(holdingPnlRate(position))}</span></div>
         </div>
         {mutual ? <div className="myret-k" title="只有单位净值，或参照指数尚未核实">暂未纳入今日收益</div> : <div>
           <div className="myret-k">
@@ -84,7 +84,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
                 隐藏百分比 —— 否则「今日休市」旁边露一个非零 stale %,误导。
                 v1.9.4 codex R2-P2:echo 态同隐 —— est_rate 是原始 monitor 行的**今日**拟合率,
                 与回显金额(历史确认日/待确认日)并排是跨日组合(「回显 +5.00 · 今日 9.99%」)。 */}
-            {!position.booking_preview && meta.kind !== 'closed' && !meta.echo ? <span className="myret-pct">{fmtPct(position.est_rate)}</span> : null}
+            {!position.booking_preview && meta.kind !== 'closed' && !meta.echo ? <span className={`myret-pct ${pctDir(position.est_rate)}`}>{fmtPct(position.est_rate)}</span> : null}
           </div>
         </div>}
       </div>

@@ -130,7 +130,7 @@ export default function FundCard({ fund, hasPosition, tags, hasDca, position, ma
             <div className="fc-hcell"><span className="fc-hk">持仓金额</span><span className="fc-hv">{mm(fmtMoney(position.market_val))}</span></div>
             <div className="fc-hcell">
               <span className="fc-hk">持有收益</span>
-              <span className={`fc-hv ${dirClass(profitAmt ? pa : holdingPnlRate(position))}`}>
+              <span className={`fc-hv ${profitAmt ? dirClass(pa) : pctDir(holdingPnlRate(position))}`}>
                 {profitAmt ? mm(pa === null ? '—' : signed(pa)) : fmtPct(holdingPnlRate(position))}
               </span>
             </div>
