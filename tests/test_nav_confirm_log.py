@@ -71,6 +71,24 @@ def test_load_log_missing_and_corrupt_never_reuse_old_snapshot(log_file):
     assert ncl.load_log() == {}
 
 
+@pytest.mark.parametrize("body", ['{"funds":', "[]", '{"funds": 7}', None])
+def test_unreadable_log_is_never_cached_as_empty(log_file, monkeypatch, body):
+    """读不出与「还没有账本」分得开；一次 I/O 错误过后，同一份文件要能重新读出来。"""
+    assert ncl.load_log_view(("000001",), strict=True)["funds"] == {}          # 还没有账本:正常的空
+    good = '{"funds":{"000001":{"events":[]}}}'
+    log_file.write_text(good if body is None else body, encoding="utf-8")
+    with monkeypatch.context() as patch:
+        if body is None:
+            def broken(*_args):
+                raise OSError("虚构 I/O 错误")
+            patch.setattr(ncl, "load_json_file", broken)
+        with pytest.raises(ncl.LogUnreadable):
+            ncl.load_log_view(("000001",), strict=True)
+        assert ncl.load_log_view(("000001",))["funds"] == {} and ncl.booking_pairs("2026-10-13") == ({}, None)
+    if body is None:
+        assert "000001" in ncl.load_log_view(("000001",), strict=True)["funds"]
+
+
 def test_load_log_view_copies_only_requested_funds(log_file):
     log_file.write_text(
         '{"schema":"v1","funds":{"A":{"events":[]},"B":{"events":[]}}}',

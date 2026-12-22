@@ -126,11 +126,18 @@ def readiness_check() -> dict:
                 check.update(status="warning", cause="settle_retry_backlog" if settle else "write_task_backlog",
                              tasks_failed=tasks)
                 check.setdefault("reason", "some official NAV entries keep failing; they are isolated and still being retried")
+            if _overdue(state, "journal_save_failed"):
+                check.update(status="warning", cause="journal_write_failing",
+                             reason="the settlement journal cannot be written; official NAV entries and due settlements are NOT progressing")
+            if _overdue(state, "tick_failed"):
+                check.update(status="warning", cause="settle_schedule_stuck",
+                             reason="the settlement schedule cannot complete a round; due settlements are NOT being processed")
     return check
 
 
 def _overdue(state, key) -> int:
-    """持续失败的项数(`settle_failed` 结算 / `tasks_failed` 官净入账事件)；最早一项失败未满
+    """持续失败的项数(`settle_failed` 结算 / `tasks_failed` 官净入账事件 / `tick_failed` 整拍没做完 /
+    `journal_save_failed` 待办写不进去)；最早一项失败未满
     `SETTLE_BACKLOG_WARN_SECONDS` 或读不到时为 0。只出数目，不出账户与代码。"""
     backlog = state.get("backlog") if isinstance(state, dict) else None
     since = backlog.get(f"{key}_since") if isinstance(backlog, dict) else None

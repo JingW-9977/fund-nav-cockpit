@@ -95,16 +95,27 @@ def _invalidate_log_memo(path: Path) -> None:
             _LOG_MEMO.pop(key, None)
 
 
-def _load_log_snapshot() -> tuple[dict, tuple | None]:
-    """读取并 memo 完整账本，返回内部只读快照及其身份。"""
+class LogUnreadable(RuntimeError):
+    """账本文件在、却读不出来或内容损坏(不是「还没有账本」)。"""
+
+
+def _load_log_snapshot(*, strict: bool = False) -> tuple[dict, tuple | None]:
+    """读取并 memo 完整账本，返回内部只读快照及其身份。
+
+    读不出或内容损坏时身份为 None、返回空表,且不进缓存:一次 I/O 错误不能在文件恢复后仍被当成空账本。
+    `strict`:这种情况改抛 `LogUnreadable`,供要区分「没入账」与「账本坏了」的调用方使用。"""
     path = Path(_LOG_FILE)
     path_key = str(path.resolve())
+    problem = "读取期间反复变化"
     for _attempt in range(3):
         before = _log_file_identity(path)
         if before[0] != "file":
             # 缺失、权限变化或损坏后的身份绝不能退回旧快照。
             _invalidate_log_memo(path)
-            return {}, None
+            if before[0] == "missing":
+                return {}, None
+            problem = "取不到文件状态"
+            break
         memo_key = (path_key, *before[1:])
         with _LOG_MEMO_GUARD:
             cached = _LOG_MEMO.get(memo_key)
@@ -112,23 +123,29 @@ def _load_log_snapshot() -> tuple[dict, tuple | None]:
                 _LOG_MEMO.move_to_end(memo_key)
                 return cached, memo_key
         try:
-            data = load_json_file(path, {})
-        except (OSError, UnicodeError, ValueError, TypeError, RecursionError):
-            data = {}
-        normalized = data if isinstance(data, dict) else {}
+            data = load_json_file(path, None)
+            problem = "内容不是合法的账本"
+        except (OSError, UnicodeError, ValueError, TypeError, RecursionError) as exc:
+            data = None
+            problem = type(exc).__name__
         after = _log_file_identity(path)
         if before != after:
             continue
+        if not isinstance(data, dict) or not isinstance(data.get("funds", {}), dict):
+            _invalidate_log_memo(path)
+            break
         with _LOG_MEMO_GUARD:
             # 同一路径只保留当前身份；其余槽给测试 monkeypatch 路径和并行账户使用。
             stale = [key for key in _LOG_MEMO if key[0] == path_key and key != memo_key]
             for key in stale:
                 _LOG_MEMO.pop(key, None)
-            _LOG_MEMO[memo_key] = normalized
+            _LOG_MEMO[memo_key] = data
             _LOG_MEMO.move_to_end(memo_key)
             while len(_LOG_MEMO) > _LOG_MEMO_MAX_ENTRIES:
                 _LOG_MEMO.popitem(last=False)
             return _LOG_MEMO[memo_key], memo_key
+    if strict:
+        raise LogUnreadable(f"净值入账账本读不出来: {problem}")
     return {}, None
 
 
@@ -138,9 +155,9 @@ def load_log() -> dict:
     return copy.deepcopy(data)
 
 
-def load_log_view(codes) -> dict:
-    """只复制指定基金的账本视图，保留其余顶层元数据。"""
-    data, _identity = _load_log_snapshot()
+def load_log_view(codes, *, strict: bool = False) -> dict:
+    """只复制指定基金的账本视图，保留其余顶层元数据。`strict` 时账本读不出抛 `LogUnreadable`。"""
+    data, _identity = _load_log_snapshot(strict=strict)
     requested = {code for code in codes if isinstance(code, str)}
     view = {
         key: copy.deepcopy(value)

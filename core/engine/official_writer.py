@@ -36,7 +36,9 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager
 from decimal import Decimal
+from typing import NamedTuple
 
 from core import config, fund_sanitizer, hk_mutual, mutual_identity, mutual_trades, nav_confirm_log
 from core.data import FETCHER, NAV_HISTORY_SESSION
@@ -59,11 +61,36 @@ PRUNE_INTERVAL_SECONDS = 6 * 3600.0
 STOP_DRAIN_SECONDS = 5.0
 # 账户 + 基金一级的补扫项(逐订单身份之外):读不到资金表或结算抛异常时登记,与订单共用重试梯度。
 RESCAN = "rescan"
-SETTLE_ERROR = "settle_error"
+SETTLE_ERROR = "settle_error"               # 结算函数抛异常
+PREPARE_ERROR = "prepare_error"             # 结算之前(取分片、写登记等)抛异常
 TABLE_UNREADABLE = "table_unreadable"
+LEDGER_UNREADABLE = "ledger_unreadable"     # 入账账本读不出来或核对时抛异常
+NAV_FETCH_FAILED = "nav_fetch_failed"       # 取精确净值的请求失败、响应读不懂
+# 正常等待:净值还没披露、官净事实还没核对上、分片或订单刚好有变化。
 NAV_MISSING = "nav_missing"                 # 结算正常跑完，只是这几笔的精确净值还没到
-# 这几种是出了故障，不是「净值还没到」的正常等待:登记项从第一次起记 `since`,供积压诊断判断持续多久。
-_FAILURE_REASONS = frozenset({SETTLE_ERROR, TABLE_UNREADABLE, SETTLE_TABLE_UNAVAILABLE, SETTLE_SAVE_FAILED})
+FACTS_UNCONFIRMED = "facts_unconfirmed"
+DEFERRED = "deferred"
+# 这几种是出了故障，不是正常等待:登记项从第一次起记 `since` 与 `fault`,供积压诊断判断持续多久。
+_FAILURE_REASONS = frozenset({SETTLE_ERROR, PREPARE_ERROR, TABLE_UNREADABLE, LEDGER_UNREADABLE, NAV_FETCH_FAILED,
+                              SETTLE_TABLE_UNAVAILABLE, SETTLE_SAVE_FAILED})
+# 走到「核对官净事实」说明这几步这次都已正常;保存与结算本身有没有恢复,要等真正跑通一次才知道。
+_CLEARED_AT_FACTS = _FAILURE_REASONS - {SETTLE_ERROR, SETTLE_SAVE_FAILED}
+
+
+class _Halted(owj.JournalDataError):
+    """本进程已停写:这一轮后面的步骤、已经进来的并发任务都不得再提交。"""
+
+
+class _JournalBusy(owj.JournalDataError):
+    """待办锁拿不到:本轮到此为止、什么都不提交，下一拍再来；不算停写，但一直拿不到要告警。"""
+
+
+class _SettleRaised(Exception):
+    """结算函数内部抛异常。有没有恢复，要等它真正跑通一次才知道。"""
+
+
+class _LedgerUnreadable(Exception):
+    """入账账本读不出来或核对时抛异常:不是「还没入账」。"""
 
 
 class _Superseded(Exception):
@@ -136,9 +163,13 @@ class OfficialWriter:
         self._last_tick = None
         self._last_resume = None
         self._last_prune = None
+        self._tick_failed_since: float | None = None
+        self._save_failed_since: float | None = None      # 待办从什么时候起写不进去(磁盘满等);写成功一次才清
         self._sweep_day = None
         self._funds_identities: dict[str, object] = {}
+        # 整个账户读不出时的补扫项。待办里有同一份(`owj.ACCOUNT_RESCAN`),重启先装回;写不进待办时照这里的重试。
         self._rescan_owners: dict[str, dict] = {}
+        self._rescans_restored = False
         self._evidence_swept = False
         self._counters: dict[str, int] = {}
         # 每拍末尾整体替换的积压读数,供日志与 /readyz 无锁读取。
@@ -158,6 +189,15 @@ class OfficialWriter:
             return False
         self._unavailable = None
         self._stopping = False
+        self._rescans_restored = False
+        self._tick_failed_since = None
+        try:
+            self._publish_backlog(self._read_journal())      # 上一代留下的失败从启动起就看得见,不等第一拍
+        except Exception as exc:  # noqa: BLE001
+            if self._unavailable is not None:                # 刚登记完就读不出来:与运行中同一处理,不带病上岗
+                self.stop()
+                return False
+            logger.warning("官净流写权启动时算积压失败: %s", exc)
         logger.info("官净流写权已登记,写者代次 %s", self._gen)
         return True
 
@@ -224,13 +264,51 @@ class OfficialWriter:
         from core.user_store import iter_user_stores
         return iter_user_stores()
 
+    @contextmanager
     def _fenced(self):
-        gen = self._gen
-        if gen is None:
-            raise owj.StaleWriter("写权未登记")
-        return self._journal.fenced(gen)
+        """围栏临界区。停写状态在待办锁内判断、也在锁内落下:一旦有线程停写,后面进来的提交一律拒绝,
+        不论它是不是更早开始的;已经在块内的那笔先提交完,停写在它之后才发生。"""
+        with self._journal_lock():
+            self._require_writable()
+            gen = self._gen
+            if gen is None:
+                raise owj.StaleWriter("写权未登记")
+            finished = False
+            try:
+                with self._journal.fenced(gen) as data:
+                    version = data["version"]
+                    yield data
+                    finished = True
+            except (owj.StaleWriter, owj.JournalDataError) as exc:
+                self._on_fence_error(exc)
+                raise
+            except Exception:
+                if finished and self._save_failed_since is None:      # 块内已做完、写回待办时失败
+                    self._save_failed_since = self._wall()
+                raise
+            if data["version"] != version:
+                self._save_failed_since = None
+
+    @contextmanager
+    def _journal_lock(self):
+        try:
+            lock = self._journal.lock()
+            lock.__enter__()
+        except (OSError, RuntimeError) as exc:
+            raise _JournalBusy(f"待办锁拿不到: {exc}") from exc
+        try:
+            yield
+        finally:
+            lock.__exit__(None, None, None)
+
+    def _require_writable(self) -> None:
+        if self._unavailable is not None:
+            raise _Halted(f"官净流已停写: {self._unavailable}")
 
     def _on_fence_error(self, exc) -> None:
+        """落下停写状态(同一次停写可能沿调用链多次到这里)。写者代次留着,正常停止时照常释放。"""
+        if isinstance(exc, (_Halted, _JournalBusy)):
+            return
         if isinstance(exc, owj.StaleWriter):
             self._unavailable = "stale_writer"
             self._gen = None
@@ -242,12 +320,20 @@ class OfficialWriter:
             self._unavailable = f"journal_unreadable: {exc}"
             logger.error("官净流待办文件读不出来或结构不合法,停止写入: %s", exc)
 
-    def _read_journal(self) -> dict | None:
-        try:
-            return self._journal.read()
-        except owj.JournalUnreadable as exc:
-            self._on_fence_error(exc)
-            return None
+    def _read_journal(self) -> dict:
+        """读待办。读不出来就停写并抛出,调用方不得当成「没有待办」继续;停写之后即使又读得出来也不再放行。"""
+        with self._journal_lock():
+            self._require_writable()
+            try:
+                data = self._journal.read()
+                writer = data.get("writer") or {}
+                if self._gen is None or writer.get("gen") != self._gen or writer.get("stopped_at") is not None:
+                    # 文件被删、被换成别的，或别的进程已接管:读到的不是自己的待办，不能当成「没有待办」
+                    raise owj.StaleWriter(f"待办里的写者代次不是 {self._gen}")
+                return data
+            except (owj.StaleWriter, owj.JournalUnreadable) as exc:
+                self._on_fence_error(exc)
+                raise
 
     # ── 一次官净观测 ────────────────────────────────────────────────
     def handle(self, code: str, act: Mapping, *, owners: Iterable[str] = (), name: str | None = None,
@@ -278,8 +364,6 @@ class OfficialWriter:
         disk = _cache_actual(raw, code)
         act, source = self._merge_disk_rate(disk, act, source)
         data = self._read_journal()
-        if data is None:
-            return {"status": "unavailable"}
         head = owj.head_task(data, code)
         trusted = (data["codes"].get(code) or {}).get("trusted")
         # 不论缓存有无、与本次是否相同，可信水位都独立生效。
@@ -417,8 +501,6 @@ class OfficialWriter:
 
     def _resume_all_entered(self) -> int:
         data = self._read_journal()
-        if data is None:
-            return 0
         codes = sorted({task["code"] for task in owj.open_tasks(data)} | set(data.get("settle_notify", {})))
         resumed = 0
         for code in codes:
@@ -434,8 +516,6 @@ class OfficialWriter:
 
     def _resume_code(self, code) -> int:
         data = self._read_journal()
-        if data is None:
-            raise owj.JournalUnreadable("续做待办不可读")
         pending = data.get("settle_notify", {}).get(code)
         if pending:
             self._deliver_settle(code, pending)
@@ -497,8 +577,8 @@ class OfficialWriter:
                 record["last_error"] = str(error)[:200]
                 record.setdefault("failed_since", now)       # 事件做完即离开未完成列表，不必清除
                 record["updated_at"] = now
-        except (owj.StaleWriter, owj.JournalDataError) as exc:
-            self._on_fence_error(exc)
+        except (owj.StaleWriter, owj.JournalDataError):
+            raise
         except Exception:  # noqa: BLE001 — 记不下错误不影响续做
             pass
 
@@ -538,9 +618,8 @@ class OfficialWriter:
             self._supersede([task["id"]], reason=str(exc))
             logger.info("官净流写入 %s 的事件 %s 已被取代(%s)", code, task["id"], exc)
             return True
-        except (owj.StaleWriter, owj.JournalDataError) as exc:
-            self._on_fence_error(exc)
-            return False
+        except (owj.StaleWriter, owj.JournalDataError):
+            raise                                            # 停写是全局的,不能只当这一只没做完
         except Exception as exc:  # noqa: BLE001 — 单只失败留待续做,不连累别的基金
             self._count("step_errors")
             logger.warning("官净流写入 %s 未完成,稍后续做: %s", code, exc)
@@ -695,7 +774,28 @@ class OfficialWriter:
 
     # ── 结算 ────────────────────────────────────────────────────────
     def _facts_confirmed(self, data, code, act) -> bool:
-        """启动无待办、事件已作废或回执已完成，都要以盘上实际官净和账本为准。"""
+        """启动无待办、事件已作废或回执已完成，都要以盘上实际官净和账本为准。没核对上(False)是正常等待。
+
+        不论这份官净走到哪一步都先读账本:读不出或核对时抛异常 → `_LedgerUnreadable`,由调用方按故障登记;能走到
+        「没核对上」就说明账本这次读得出来。"""
+        early = self._facts_without_ledger(data, code, act)
+        if early:
+            return True
+        try:
+            funds = nav_confirm_log.load_log_view((code,), strict=True).get("funds") or {}
+            seen = funds.get(code) or {}
+            matches = (_ymd(seen.get("last_seen_date")) == _ymd((act or {}).get("date"))
+                       and _number(seen.get("last_seen_nav")) == _number((act or {}).get("nav")))
+            if early is False or not matches:
+                return False
+            plan = nav_confirm_log.plan_events(copy.deepcopy(dict(funds)), {code: dict(act)}, self._today())
+            return code not in plan.baseline and not plan.events_by_code.get(code)
+        except Exception as exc:  # noqa: BLE001 — 账本读失败与不一致都保留订单
+            logger.warning("结算核对账本失败 %s: %s", code, exc)
+            raise _LedgerUnreadable from exc
+
+    def _facts_without_ledger(self, data, code, act) -> bool | None:
+        """不看账本就能定的部分:True 可以结算，False 还不行，None 还要核对账本。"""
         if not official_guard.basic_valid(act, parse_ymd(self._today())):
             return False
         head = owj.head_task(data, code)
@@ -711,17 +811,7 @@ class OfficialWriter:
                 return False
             if mutual_identity.price_only(code, act) or not nav_confirm_log.mutual_booking_days(act):
                 return True
-        try:
-            funds = nav_confirm_log.load_log_view((code,)).get("funds") or {}
-            seen = funds.get(code) or {}
-            if (_ymd(seen.get("last_seen_date")) != _ymd(act.get("date"))
-                    or _number(seen.get("last_seen_nav")) != _number(act.get("nav"))):
-                return False
-            plan = nav_confirm_log.plan_events(copy.deepcopy(dict(funds)), {code: dict(act)}, self._today())
-            return code not in plan.baseline and not plan.events_by_code.get(code)
-        except Exception as exc:  # noqa: BLE001 — 账本读失败与不一致都保留订单
-            logger.warning("结算核对账本失败 %s: %s", code, exc)
-            return False
+        return None
 
     @staticmethod
     def _waiting(item, now, event_sig):
@@ -738,8 +828,6 @@ class OfficialWriter:
         event_sig = task["id"] if task is not None else None
         # 同一基金已串行；每个账户只处理一次，锁外计划可共用这份重试快照，实际提交仍重新核对。
         snapshot = self._read_journal()
-        if snapshot is None:
-            raise owj.JournalUnreadable("结算待办不可读")
         for store in self._stores():
             owner = getattr(store, "username", None)
             if not owner or (only_owners is not None and owner not in only_owners):
@@ -797,7 +885,7 @@ class OfficialWriter:
         # 同一交易日的多笔可共用精确净值，尚未到期的仍原位保留。
         view = config.load_cache_view((code,))
         act = _cache_actual(view, code)
-        exact = self._exact_navs(rows, view, days={orders[key] for key in due})
+        nav = self._exact_navs(rows, view, days={orders[key] for key in due})
         prior = {row["code"]: _mutual_orders(row) for row in rows} if hk_mutual.is_mutual(code) else None
 
         def skip_orders(fresh):
@@ -825,12 +913,19 @@ class OfficialWriter:
                 # 本围栏失败时撤销操作也会回滚，之前的写前登记仍在。
                 self._ack_settle(data, code, {owner})
             # 沿用取价时的分片视图，settle_codes 进缓存锁后会再次核对该版本。
-            if not self._facts_confirmed(data, code, act):
-                self._wait_rows(data, owner, code, rows, today8, now, event_sig, reason="facts_unconfirmed",
+            try:
+                confirmed, reason = self._facts_confirmed(data, code, act), FACTS_UNCONFIRMED
+            except _LedgerUnreadable:
+                confirmed, reason = False, LEDGER_UNREADABLE
+            if not confirmed:
+                self._wait_rows(data, owner, code, rows, today8, now, event_sig, reason=reason, nav=nav, tried=due,
                                 all_pending=True)
                 return False
-            outcome = self._engine.settle_codes(store, {code}, view, exact, prior_orders=prior,
-                                                skip_orders=skip_orders)
+            try:
+                outcome = self._engine.settle_codes(store, {code}, view, nav.exact, prior_orders=prior,
+                                                    skip_orders=skip_orders)
+            except Exception as exc:  # noqa: BLE001 — 只标明出错的是哪一步,照常上抛
+                raise _SettleRaised from exc
             if outcome.saved:
                 if task is not None:
                     record["funds_changed"] = sorted(set(record.get("funds_changed", ())) | {owner})
@@ -838,23 +933,29 @@ class OfficialWriter:
                     self._queue_settle(data, code, {owner})
             if outcome.status != SETTLE_OK or code in outcome.deferred:
                 self._wait_rows(data, owner, code, rows, today8, now, event_sig,
-                                reason=outcome.status if outcome.status != SETTLE_OK else "deferred",
+                                reason=outcome.status if outcome.status != SETTLE_OK else DEFERRED, nav=nav, tried=due,
                                 all_pending=True)
             else:
                 fresh = [row for row in outcome.writable if isinstance(row, dict) and row.get("code") == code]
-                self._wait_rows(data, owner, code, fresh, today8, now, event_sig, reason=NAV_MISSING,
+                self._wait_rows(data, owner, code, fresh, today8, now, event_sig, reason=NAV_MISSING, nav=nav, tried=due,
                                 nav_day=(_ymd((act or {}).get("date")) or "").replace("-", ""))
         return outcome.saved
 
     def _settle_failed(self, owner, code, event_sig, exc) -> None:
         """结算抛异常:登记该账户该基金的补扫项,按同一梯度重试。待办里只留异常类型,正文只进日志。"""
+        reason = PREPARE_ERROR
+        if isinstance(exc, _SettleRaised):
+            exc, reason = exc.__cause__, SETTLE_ERROR
         self._count("settle_errors")
         logger.warning("官净流结算异常 %s %s,已隔离并登记重试: %s: %s", owner, code, type(exc).__name__, exc)
-        self._keep_waiting(owner, code, event_sig, reason=SETTLE_ERROR, error=type(exc).__name__, rescan=True)
+        self._keep_waiting(owner, code, event_sig, reason=reason, error=type(exc).__name__, rescan=True)
 
-    def _wait_rows(self, data, owner, code, rows, today8, now, event_sig, *, reason, nav_day=None,
-                   all_pending=False) -> None:
-        """围栏内:按账户、订单登记仍在等待的到期项;已结算 / 已消失的订单关掉。"""
+    def _wait_rows(self, data, owner, code, rows, today8, now, event_sig, *, reason, nav, tried,
+                   nav_day=None, all_pending=False) -> None:
+        """围栏内:按账户、订单登记仍在等待的到期项;已结算 / 已消失的订单关掉。
+
+        `nav` 是本次取价的结果(`_NavRound`):没问成的成交日,不能证明先前的取价故障已经恢复。
+        `tried` 是本轮真正试过的订单:取价这几十秒里才到期的，既没问价也没结算，登记原样留到下一拍。"""
         waiting = {}
         for row in rows:
             for order, entry, day in _order_keys(row):
@@ -869,23 +970,32 @@ class OfficialWriter:
         departed = _departed_bases(items, prefix, [order for row in rows for order, _, _ in _order_keys(row)])
         failing = _failing(items, prefix)
         # 下面会改写登记项,恢复日志要的次数与原因先取出来
-        attempts, cause = max((item.get("attempts", 0) for item in failing), default=0), failing and failing[0].get("reason")
-        # 补扫项交棒给逐笔登记时，失败从哪一刻起的不能丢。
-        since = min((item["since"] for item in failing), default=now if reason in _FAILURE_REASONS else None)
+        attempts, cause = max((item.get("attempts", 0) for item in failing), default=0), failing and failing[0].get("fault")
+        # 这次要关掉或换登记的失败项:从哪一刻起出错的不能丢,由接着等的订单继承。
+        closing = [item for item in failing if item["order"] not in waiting or _order_base(item["order"]) in departed]
         for key, item in items.items():
             if key.startswith(prefix) and item.get("done_at") is None and item["order"] not in waiting:
                 item["done_at"] = now
         for order, day in waiting.items():
-            key = owj.settle_item_id(owner, code, order)
+            key, base = owj.settle_item_id(owner, code, order), _order_base(order)
             item = items.get(key)
-            if item is None or item.get("done_at") is not None or _order_base(order) in departed:
+            if item is not None and item.get("done_at") is None and base not in departed and order not in tried:
+                continue
+            if item is None or item.get("done_at") is not None or base in departed:
                 # 已关闭的是以前那一笔;同身份有一笔离队后,剩下的分不清该接谁的等待时间。都按新订单从第一档起。
                 item = items[key] = {"owner": owner, "code": code, "order": order, "trade_day": day,
                                      "attempts": 0, "ladder_attempts": 0}
-            if self._waiting(item, now, event_sig):
-                continue
-            _note_reason(item, reason, since)
-            owj.settle_item_failed(item, now, code_event_sig=event_sig, error=reason)
+            why = NAV_FETCH_FAILED if day in nav.failed and reason not in _FAILURE_REASONS else reason
+            same = [old for old in closing if old["order"] == RESCAN or _order_base(old["order"]) == base]
+            # 改过数量等换了身份的订单:同一种故障接着算;取价失败只在同一个成交日之间接。
+            alike = [old for old in closing if old.get("fault") == why
+                     and (why != NAV_FETCH_FAILED or old["trade_day"] == day)]
+            passed = _FAILURE_REASONS if reason == NAV_MISSING else _CLEARED_AT_FACTS
+            if day in nav.unasked:        # 价都没问成，这一笔也就没有真正走到成交与保存
+                passed = _CLEARED_AT_FACTS - {NAV_FETCH_FAILED}
+            _note_reason(item, why, now, passed=passed, handed=same + alike,
+                         account=self._account_rescans(data).get(owner))
+            owj.settle_item_failed(item, now, code_event_sig=event_sig, error=why)
         if reason == NAV_MISSING and failing and not _failing(items, prefix):
             # 结算跑通、且这个账户这只基金没有任何一笔还在出错，才算恢复；没到期被跳过、改成存不进去都不算。
             self._count("settle_recovered")
@@ -904,10 +1014,9 @@ class OfficialWriter:
                         "trade_day": self._today().replace("-", "")}
                 data["settle"][owj.settle_item_id(owner, code, RESCAN)] = item
                 active.append(item)
-            since = min((item["since"] for item in _failing(data["settle"], prefix)), default=now)
             for item in active:
                 if owj.settle_item_due(item, now, code_event_sig=event_sig):
-                    _note_reason(item, reason, since)
+                    _note_reason(item, reason, now, account=self._account_rescans(data).get(owner))
                     owj.settle_item_failed(item, now, code_event_sig=event_sig, error=error or reason)
 
     def _close_items(self, owner, code, snapshot) -> None:
@@ -924,38 +1033,50 @@ class OfficialWriter:
     @staticmethod
     def _request_settle_nav(code, date, **kwargs):
         # 常规基金默认会话会在回调之下自动重试；这里与互认一样每次 HTTP 都要重新扣令牌。
-        return FETCHER.get_settle_nav(code, date, session=NAV_HISTORY_SESSION, **kwargs)
+        return FETCHER.get_settle_nav(code, date, session=NAV_HISTORY_SESSION, raise_errors=True, **kwargs)
 
-    def _exact_navs(self, rows, view, *, days) -> dict:
+    def _exact_navs(self, rows, view, *, days) -> "_NavRound":
+        """锁外逐日取精确净值。请求失败、没问成(被限速挡下、还没有官净)、净值确实还没有,三种分开记,后两种不算故障。"""
         need = self._engine._settle_navs_needed(rows, view)
-        out = {}
-        limit = {"on_request": self._before_request} if self._before_request is not None else {}
+        out = _NavRound({}, set(), set() if any(_cache_actual(view, row["code"]) for row in rows) else set(days))
         for (code, sd), settle_date in need.items():
             if sd not in days:
                 continue
+            denied = []
+
+            def on_request(denied=denied):
+                allowed = self._before_request()
+                if not allowed:
+                    denied.append(True)
+                return allowed
+
+            limit = {"on_request": on_request} if self._before_request is not None else {}
             try:
                 if hk_mutual.is_mutual(code):
                     res = self._fetch_settle_nav(code, settle_date, report_mutual_gap=True, **limit)
                 else:
                     res = self._fetch_settle_nav(code, settle_date, **limit)
             except Exception as exc:  # noqa: BLE001 — 取不到就留待重试
-                logger.warning("官净流结算取精确净值失败 %s %s: %s", code, settle_date, exc)
+                if not denied:
+                    logger.warning("官净流结算取精确净值失败 %s %s: %s", code, settle_date, exc)
+                (out.unasked if denied else out.failed).add(sd)
                 continue
             if isinstance(res, mutual_trades.MissingNav):
-                out[(code, sd)] = res
+                out.exact[(code, sd)] = res
             elif res:
-                out[(code, sd)] = (str(res[0]).replace("-", ""), res[1])
+                out.exact[(code, sd)] = (str(res[0]).replace("-", ""), res[1])
+            elif denied:
+                out.unasked.add(sd)
         return out
 
     def _settle_due_items(self, now: float) -> None:
         data = self._read_journal()
-        if data is None:
-            return
         due = {}
         for item in data["settle"].values():
             if owj.settle_item_due(item, now):
                 due.setdefault(item["code"], set()).add(item["owner"])
-        self._settle_owners(due)
+        for owner in self._settle_owners(due):
+            self._defer_rescan(owner, SETTLE_ERROR)
 
     def _settle_owners(self, by_code) -> set:
         """逐只结算。返回既没结算完、又没能登记重试的账户,由调用方改按账户补扫。"""
@@ -975,15 +1096,44 @@ class OfficialWriter:
         return lost
 
     def _defer_rescan(self, owner, error) -> None:
-        """账户一级的补扫退避(只在内存;重启必做一次全账户扫描)。"""
+        """账户一级的补扫退避。`since` 只在第一次失败时记,重启装回后接着算;由 `_save_rescans` 写进待办。"""
         now = self._wall()
         retry = self._rescan_owners.setdefault(owner, {"since": now})
         if owj.settle_item_due(retry, now):
+            retry["fault"] = error
             owj.settle_item_failed(retry, now, code_event_sig=None, error=error)
+
+    def _account_rescans(self, data) -> Mapping:
+        """整个账户的补扫项。第一次扫描装回之前(官净事件可能先到)看待办里上一代留下的。"""
+        return self._rescan_owners if self._rescans_restored else data.get(owj.ACCOUNT_RESCAN, {})
+
+    def _restore_rescans(self) -> None:
+        if self._rescans_restored:
+            return
+        for owner, item in self._read_journal().get(owj.ACCOUNT_RESCAN, {}).items():
+            self._rescan_owners.setdefault(owner, dict(item))
+        self._rescans_restored = True
+
+    def _save_rescans(self) -> None:
+        """账户补扫项有变就写进待办。写不进去(磁盘满等)时内存里照旧重试，下一拍再写。"""
+        if self._read_journal().get(owj.ACCOUNT_RESCAN, {}) == self._rescan_owners:
+            return
+        try:
+            with self._fenced() as data:
+                if self._rescan_owners:
+                    data[owj.ACCOUNT_RESCAN] = copy.deepcopy(self._rescan_owners)
+                else:
+                    data.pop(owj.ACCOUNT_RESCAN, None)
+        except (owj.StaleWriter, owj.JournalDataError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._count("rescan_save_errors")
+            logger.warning("账户补扫登记暂未写进待办,下一拍再写: %s: %s", type(exc).__name__, exc)
 
     def sweep_settlements(self, *, reason: str, only_owners: set | None = None) -> None:
         """全账户扫一遍有待结算项的基金并尝试结算(北京零点、启动、资金表变化)。正常返回时,每个账户要么扫描完成、
         要么已登记可恢复的重试,调用方据此才更新当日标记和资金表身份。"""
+        self._restore_rescans()
         by_code = {}
         scanned, present = set(), set()
         for store in self._stores():
@@ -993,7 +1143,7 @@ class OfficialWriter:
                 continue
             try:
                 table = store.load_funds_table()
-            except Exception:  # noqa: BLE001 — 还不知道基金代码时，账户补扫也要退避。重启总会全扫。
+            except Exception:  # noqa: BLE001 — 还不知道基金代码时，账户补扫也要退避。
                 table = None
             if table is None or table.status != config.FUNDS_STATUS_OK:
                 self._defer_rescan(owner, SETTLE_TABLE_UNAVAILABLE)
@@ -1002,9 +1152,8 @@ class OfficialWriter:
             for row in table.writable:
                 if isinstance(row, dict) and isinstance(row.get("code"), str) and _has_pending(row):
                     by_code.setdefault(row["code"], set()).add(owner)
+        self._save_rescans()                 # 先落盘再结算:别的账户取价可能要好几分钟，其间重启也不能丢起点
         data = self._read_journal()
-        if data is None:
-            raise owj.JournalUnreadable("结算待办不可读")
         for item in data["settle"].values():
             # 登记在等、但在途已全部撤销或成交的基金也过一遍,当场关掉旧登记,不留给之后录入的同身份订单。
             if item.get("done_at") is None and item["owner"] in scanned:
@@ -1012,8 +1161,12 @@ class OfficialWriter:
         lost = self._settle_owners(by_code)
         for owner in lost:
             self._defer_rescan(owner, SETTLE_ERROR)
-        for owner in [o for o in self._rescan_owners if o in scanned - lost or o not in present]:
+        # 读得出来的账户到这里才撤:逐只结算若仍出错,登记项已接过它的失败起点。
+        # 一个账户都列不出来多半是目录暂时不可见，不当成账户全被删了。
+        gone = {o for o in self._rescan_owners if o not in present} if present else set()
+        for owner in [o for o in self._rescan_owners if o in scanned - lost or o in gone]:
             del self._rescan_owners[owner]
+        self._save_rescans()
 
     @staticmethod
     def _queue_settle(data, code, owners):
@@ -1057,21 +1210,28 @@ class OfficialWriter:
             if not self._enter():
                 return
             try:
-                self._tick_entered(codes)
-            except (owj.StaleWriter, owj.JournalDataError) as exc:
-                self._on_fence_error(exc)
+                if self._tick_entered(codes):
+                    self._tick_failed_since = None
             except Exception as exc:  # noqa: BLE001
-                self._count("tick_errors")
-                logger.warning("官净流写权定时工作异常: %s", exc)
+                if isinstance(exc, (owj.StaleWriter, owj.JournalDataError)):
+                    self._on_fence_error(exc)
+                if self.available():
+                    # 没停写、但整拍没做完(待办锁拿不到、账户列表读不出等):到期结算都停在这里,同样要能告警
+                    self._count("tick_errors")
+                    if self._tick_failed_since is None:
+                        self._tick_failed_since = self._wall()
+                    self._backlog = {**self._backlog, "tick_failed": 1, "tick_failed_since": self._tick_failed_since}
+                    logger.warning("官净流写权定时工作异常: %s", exc)
             finally:
                 self._exit()
         finally:
             self._tick_lock.release()
 
-    def _tick_entered(self, codes=()) -> None:
+    def _tick_entered(self, codes=()) -> bool:
+        """返回这一拍是否真的做完(间隔没到直接返回 False)。"""
         now = self._wall()
         if self._last_tick is not None and now - self._last_tick < TICK_MIN_INTERVAL_SECONDS:
-            return
+            return False
         self._last_tick = now
         if self._last_resume is None or now - self._last_resume >= TASK_RESUME_SECONDS:
             self._last_resume = now
@@ -1102,11 +1262,19 @@ class OfficialWriter:
                 self.sweep_settlements(reason="funds_changed", only_owners=owners)
                 self._funds_identities.update({owner: stamps[owner] for owner in changed})
         self._settle_due_items(now)
-        self._refresh_backlog()
-        if self._last_prune is None or now - self._last_prune >= PRUNE_INTERVAL_SECONDS:
+        self._save_rescans()
+        if (self._save_failed_since is not None or self._last_prune is None
+                or now - self._last_prune >= PRUNE_INTERVAL_SECONDS):
             self._last_prune = now
-            if self._gen is not None:
-                self._journal.prune(self._gen, now=now)
+            try:
+                with self._fenced() as data:                 # 待办写不进去时也靠这次写入核实有没有恢复
+                    owj.prune_records(data, now)
+            except (owj.StaleWriter, owj.JournalDataError):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("待办暂时写不进去: %s: %s", type(exc).__name__, exc)
+        self._publish_backlog(self._read_journal())
+        return True
 
     def _funds_stamps(self) -> dict:
         """各账户资金表此刻的文件身份;取不到的账户不出现,留到下一拍再比。"""
@@ -1118,29 +1286,39 @@ class OfficialWriter:
                 continue
         return stamps
 
-    def _refresh_backlog(self) -> None:
+    def _publish_backlog(self, data) -> None:
         """从持久待办算一次积压。已删除账户留下的旧项不再重试,不计入。"""
-        data = self._read_journal()
-        if data is None:
-            return
         present = {store.username for store in self._stores()}
-        waiting = [item for item in data["settle"].values() if item.get("done_at") is None and item["owner"] in present]
+        # 一个账户都列不出来多半是目录暂时不可见:照旧全部计入，与补扫的判断一致。
+        waiting = [item for item in data["settle"].values()
+                   if item.get("done_at") is None and (not present or item["owner"] in present)]
         failing = [item for item in waiting if item.get("since") is not None]
-        since = [item["since"] for item in failing] + [item["since"] for item in self._rescan_owners.values()]
+        rescans = {owner: item for owner, item in self._account_rescans(data).items()
+                   if not present or owner in present}
+        since = [item["since"] for item in failing] + [item["since"] for item in rescans.values()]
         tasks = owj.open_tasks(data)
         stuck = [task["failed_since"] for task in tasks if task.get("failed_since") is not None]
         backlog = {
             "settle_waiting": sum(item["order"] != RESCAN for item in waiting),
             # 按账户 + 基金计数:同一只的补扫项与逐笔登记不重复算;整个账户读不出算一项。
-            "settle_failed": len({(item["owner"], item["code"]) for item in failing}) + len(self._rescan_owners),
+            "settle_failed": len({(item["owner"], item["code"]) for item in failing}) + len(rescans),
             "settle_failed_since": min(since, default=None),
             "open_tasks": len(tasks), "tasks_failed": len(stuck), "tasks_failed_since": min(stuck, default=None),
             "settle_notify": len(data.get("settle_notify", {})),
+            "journal_save_failed": self._save_failed_since is not None, "journal_save_failed_since": self._save_failed_since,
         }
         self._backlog = {key: value for key, value in backlog.items() if value}
 
 
 _MISSING = object()
+
+
+class _NavRound(NamedTuple):
+    """一次取价的结果:取到的精确净值,以及请求失败 / 没问成的成交日(YYYYMMDD)。"""
+
+    exact: dict
+    failed: set
+    unasked: set
 
 
 def _failing(items, prefix) -> list:
@@ -1150,13 +1328,23 @@ def _failing(items, prefix) -> list:
     return sorted(found, key=lambda item: item["since"])
 
 
-def _note_reason(item, reason, since) -> None:
-    """记这次没结成的原因。`since` = 从什么时候开始出故障(没有故障为 None)；只有结算跑通、单纯等净值才清掉。"""
+def _note_reason(item, reason, now, *, passed=frozenset(), handed=(), account=None) -> None:
+    """记这次没结成的原因，并维护 `since`(从什么时候起出故障)与 `fault`(是哪一种)。
+
+    出故障:保留第一次的时刻；第一次登记的接过 `handed`(交棒的补扫项、换登记的订单)与 `account`(整个账户的
+    补扫项)里最早的那个。正常等待:只清掉这次确实走通了的步骤(`passed`)的故障;整个账户先前的故障与它无关，不接。"""
     item["reason"] = reason
-    if reason == NAV_MISSING:
-        item.pop("since", None)
-    elif since is not None:
-        item.setdefault("since", since)
+    if reason in _FAILURE_REASONS:
+        item.setdefault("since", min([now, *(old["since"] for old in (*handed, *([account] if account else [])))]))
+        item["fault"] = reason
+    elif item.get("since") is None:
+        left = [old for old in handed if (old.get("fault") or SETTLE_ERROR) not in passed]
+        if left:
+            old = min(left, key=lambda old: old["since"])
+            item.update(since=old["since"], fault=old.get("fault") or SETTLE_ERROR)
+    elif (item.get("fault") or SETTLE_ERROR) in passed:
+        item.pop("since")
+        item.pop("fault", None)
 
 
 def _mutual_orders(row):

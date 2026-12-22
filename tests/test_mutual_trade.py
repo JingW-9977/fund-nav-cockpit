@@ -11,7 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 from core import config, hk_mutual
-from core.data import FETCHER
+from core.data import FETCHER, SettleNavError
 from core.engine import monitor
 from core.engine.monitor import LiveMonitorEngine
 from core.user_store import UserStore
@@ -644,10 +644,12 @@ def test_mutual_rejects_wrong_day_nav_identity_or_fee(store, monkeypatch):
 def test_exact_price_never_accepts_stale_or_shifted_values(store, monkeypatch):
     monkeypatch.setattr(hk_mutual, "history", lambda *a, **k: ({DAY: "1.2500"}, True))
     assert FETCHER.get_settle_nav(CODE, DAY) is None
+    with pytest.raises(SettleNavError):                 # 历史没取全:写权官净流按故障登记
+        FETCHER.get_settle_nav(CODE, DAY, raise_errors=True)
     with pytest.raises(HTTPException, match="未核实"):
         svc.buy_fund_entry(CODE, BuyPayload(date=DAY, shares=1, nav=NAV, fee_rate=0), store)
     monkeypatch.setattr(hk_mutual, "history", lambda *a, **k: ({"2026-07-03": "1.2500"}, False))
-    assert FETCHER.get_settle_nav(CODE, DAY) is None
+    assert FETCHER.get_settle_nav(CODE, DAY) is None and FETCHER.get_settle_nav(CODE, DAY, raise_errors=True) is None
 
 
 def test_exact_nav_above_four_places_kept_for_both_trade_modes(store, monkeypatch):

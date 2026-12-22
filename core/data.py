@@ -215,6 +215,10 @@ class _RequestDenied(Exception):
     """`get_ljjz_at_date(on_request=...)` 回调拒绝本次 HTTP,或该模式下收到 3xx 跳转:立即放弃本次取价(返回 None)。"""
 
 
+class SettleNavError(RuntimeError):
+    """`get_settle_nav(raise_errors=True)`:请求失败、响应读不懂或对不上，不是「这天的净值还没公布」。"""
+
+
 class NavHistoryBudgetExhausted(Exception):
     """历史官净总预算已用完：本次不再发请求。"""
 
@@ -1120,7 +1124,8 @@ class DataFetcher:
             logger.warning("获取历史LJJZ异常(%s %s): %s", fund_code, date_str, e)
         return None
 
-    def get_settle_nav(self, fund_code: str, date_str: str, *, session=None, on_request=None, report_mutual_gap=False):
+    def get_settle_nav(self, fund_code: str, date_str: str, *, session=None, on_request=None, report_mutual_gap=False,
+                       raise_errors=False):
         """结算取价(v1.14.3):`date_str` 当天的官方单位净值,或「当天没有净值」的官方证据。→ (净值日, dwjz) 或 None。
 
           - 互认只返回精确日净值。主流程可用 report_mutual_gap 请求完整历史的缺日证据 MissingNav，
@@ -1136,8 +1141,16 @@ class DataFetcher:
         (只认非负整数,0.5 / 1.5 这类一律不认):精确日那次要么恰好一行且 TotalCount=1,要么明确 0 条才去看之后的
         窗口;窗口那次必须一页取全、每行的日期都落在窗口内且互不重复、净值都读得出。
         `session` / `on_request` 与 `get_ljjz_at_date` 同一套(官净流影子逐请求限速;带 `on_request` 时不跟随重定向)。
+        `raise_errors`(写权官净流用):请求失败、响应不合法或历史没取全时抛 `SettleNavError`,只有「净值确实还没有」
+        和「被 `on_request` 限速挡下」才返回 None,调用方据此分开等待与故障。取价规则本身不变。
         """
         from datetime import datetime, timedelta
+
+        def failed(why):
+            if raise_errors:
+                raise SettleNavError(why)
+            return None
+
         if hk_mutual.is_mutual(fund_code):
             # 只用当日且无撤日疑点的同份额单价。没有记录不把其他净值日借作成交价。
             source = self.mutual_session if session is None else session
@@ -1150,7 +1163,7 @@ class DataFetcher:
             else:
                 prices, stale = hk_mutual.history(source, fund_code.strip())
             if stale or not prices:
-                return None
+                return failed("互认历史净值没有取全")
             if date_str in prices:
                 return date_str, Decimal(prices[date_str])
             # 首个可用净值之前可能是历史被截短，末日之后可能尚未披露，都不能据此判定缺日。
@@ -1169,6 +1182,7 @@ class DataFetcher:
                 raise _RequestDenied()
             resp = http.get(url, params=params, headers=headers, timeout=8, allow_redirects=False)
             if 300 <= int(getattr(resp, "status_code", 0) or 0) < 400:
+                failed("上游要求跳转")
                 raise _RequestDenied()
             return resp
 
@@ -1182,21 +1196,23 @@ class DataFetcher:
             base = {"fundCode": fund_code, "pageIndex": 1, "pageSize": _LSJZ_PAGE_CAP, "startDate": date_str}
             rows, total = _lsjz_rows(_safe_lsjz_json(_get({**base, "endDate": date_str})))
             if rows is None:
-                return None
+                return failed("响应结构不合法")
             if rows:
                 # 精确日:恰好一行、就是这一天、TotalCount 也是 1,才认
                 if len(rows) != 1 or total != 1 or rows[0].get("FSRQ") != date_str:
-                    return None
+                    return failed("当天的响应对不上")
                 nav = _positive_nav(rows[0].get("DWJZ"))
-                return (date_str, nav) if nav is not None else None
+                return (date_str, nav) if nav is not None else failed("当天的净值读不出")
             if total != 0:
-                return None      # 没有行、却也没明说 0 条:不当作「当天没有净值」
+                return failed("没有行却没有明说 0 条")      # 不当作「当天没有净值」
             end = min(today, (start + timedelta(days=_SETTLE_NEXT_WINDOW_DAYS)).strftime("%Y-%m-%d"))
             if end <= date_str:
                 return None
             rows, total = _lsjz_rows(_safe_lsjz_json(_get({**base, "endDate": end})))
+            if rows == [] and total == 0:
+                return None      # 之后还没有净值
             if not rows or total is None or total != len(rows):
-                return None      # 之后还没有净值 / 没取全
+                return failed("之后的净值没有取全")
             earliest = None
             seen = set()
             for row in rows:
@@ -1204,15 +1220,19 @@ class DataFetcher:
                 nav = _positive_nav(row.get("DWJZ"))
                 in_window = _iso_day(day) and date_str <= day <= end
                 if not in_window or nav is None or day in seen:
-                    return None      # 同一天出现两行时行数对得上 TotalCount 也不算取全
+                    return failed("之后的净值读不懂")      # 同一天出现两行时行数对得上 TotalCount 也不算取全
                 seen.add(day)
                 if earliest is None or day < earliest[0]:
                     earliest = (day, nav)
             return earliest
         except _RequestDenied:
             return None
+        except SettleNavError:
+            raise
         except Exception as e:  # noqa: BLE001 — 取不到按未知处理,调用方保留重试
             logger.warning("结算取价异常(%s %s): %s", fund_code, date_str, e)
+            if raise_errors:
+                raise SettleNavError(type(e).__name__) from e
             return None
 
     def get_nav_range(self, fund_code: str, start_date: str, end_date: str) -> list:
