@@ -18,6 +18,7 @@ v1.6.8 P0-2 locked_intraday 都在这两个函数里),但混在 fund_ops 一千�
 
 import decimal
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 
 from core.money import is_dirty_zero, strict_decimal
@@ -27,7 +28,7 @@ from core.safe_num import safe_finite, strict_finite
 # v1.10.21 T42:本模块所有「金额 / 比率 Decimal → float」出口一律走 safe_finite ——
 # Decimal 算术不溢出(1e310 份额是合法有限值),但 float(Decimal) 会静默成 inf,再到
 # DecimalJSONResponse(allow_nan=False)炸成 500。非有限 → None(缺值留空,不按 0)。
-from core.timeutil import parse_ymd
+from core.timeutil import BJT, parse_ymd
 from core.valuation import display_evidence, holding_basket, nav_alignment, official_sanity, overnight_identity, regions, session_schedule
 from core.valuation import overseas_sessions as osx
 from core.valuation import shadow as valuation_shadow
@@ -83,22 +84,40 @@ def _usable_intraday_snapshot(cache_entry, code=None):
     return snapshot
 
 
-def _today_snapshot(cache_entry, row, code, today_ymd):
+def _quote_moment(value):
+    """报价时刻(北京时间，到分或到秒)→ datetime;空的、读不懂的为 None。行情只给日期时引擎就只写日期，按当天零点算:
+    证明得了是哪天的行情，证明不了是不是收盘价。"""
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(value, fmt)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _today_snapshot(cache_entry, row, code, today_ymd, now):
     """展示可用的当日快照(「不估」的行恒 None)。
 
     快照按写入日记 date，盘前写下的一份装的可能还是上一交易日的行情。港股锚在开市日、引擎这轮又给不出当天估值时，
-    要看快照自己的报价时刻:不是今天的不用;指数行情明确停在更早日期的(`without_stale_quote` 打的标)，只认今天
-    收盘之后的报价。"""
+    要快照自己的报价时刻能证明是今天的行情才用:没写时刻、读不懂、不是今天、比现在还晚的都不用;指数行情明确停在更早
+    日期的(`without_stale_quote` 打的标)，只认今天收盘之后的报价。`now` 是本次投影的北京时间，None(旧调用)时只是不核
+    「比现在还晚」。"""
     if _no_estimate(row):
         return None
     snapshot = _usable_intraday_snapshot(cache_entry, code)
-    if snapshot is None or not isinstance(row, dict) or row.get("is_today_real") or not hk_open_day(row, today_ymd):
+    row = row if isinstance(row, dict) else {}
+    if snapshot is None or row.get("is_today_real") or not hk_open_day(row, today_ymd, cache_entry):
         return snapshot
-    quoted, today = str(snapshot.get("est_time") or ""), _today_dash(today_ymd)
+    quoted, today = _quote_moment(snapshot.get("est_time")), datetime.strptime(today_ymd, "%Y%m%d")
+    if quoted is None or quoted.date() != today.date():
+        return None
+    if now is not None and quoted > (now.astimezone(BJT).replace(tzinfo=None) if now.tzinfo else now):
+        return None
     if row.get(_QUOTE_STALE):
         close = session_schedule.session_close_hhmm("hk", today_ymd)
-        return snapshot if len(quoted) == 16 and quoted >= f"{today} {close[:2]}:{close[2:4]}" else None
-    return None if len(quoted) >= 10 and quoted[:10] < today else snapshot
+        if quoted < today.replace(hour=int(close[:2]), minute=int(close[2:4])):
+            return None
+    return snapshot
 
 
 def _official_echo_rate(value):
@@ -782,7 +801,7 @@ _NO_MODEL_TODAY = {
 
 
 def echo_valuation_override(cache_entry, row, today_ymd, code=None, closed_session=None,
-                            inflight_session=None):
+                            inflight_session=None, payload_now=None):
     'v1.6.60:海外 echo 行的估值块覆盖,让「估值涨跌」列(valuation payload 的 est_rate)。'
     row = row or {}
     cache_entry = cache_entry or {}
@@ -800,7 +819,7 @@ def echo_valuation_override(cache_entry, row, today_ymd, code=None, closed_sessi
             return None
     else:
         act = actual_of(cache_entry, code or row.get("code"))
-        snapshot = _today_snapshot(cache_entry, row, code or row.get("code"), today_ymd)
+        snapshot = _today_snapshot(cache_entry, row, code or row.get("code"), today_ymd, payload_now)
         snapshot_is_today = isinstance(snapshot, dict) and snapshot.get("date") == today_ymd
         today_dash = _today_dash(today_ymd)
         if not _should_echo_yesterday(act, row, snapshot_is_today, today_dash, name=name,
@@ -940,7 +959,7 @@ def _locked_snapshot_base_nav(snapshot, act, today_dash, fallback_nav, snap_rate
     return fallback_nav
 
 
-def _day_snapshot_kind(row, today_ymd, payload_now):
+def _day_snapshot_kind(row, today_ymd, payload_now, cache_entry):
     """白天市场「当日快照」路径的预览态:所属市场收盘前 ``live``,收盘后 ``locked``(v1.12.34)。
 
     monitor 在交易时段每轮都按 is_today_real 重写 intraday_pnl_snapshot,收盘前快照值仍随行情
@@ -949,10 +968,12 @@ def _day_snapshot_kind(row, today_ymd, payload_now):
     (``display_evidence.row_market_closed``:A 股 15:00、港股锚 16:00 各加落定缓冲,早收盘按
     公布表)。只决定标签,金额仍取快照。主行与卖出补差两处共用本函数、同一只 payload 钟,
     否则部分卖出按 preview_kind 匹配补差时会错配漏计。``payload_now`` 缺省(旧调用)或判不出
-    (美股锚 / 无时区时钟)时保持原 ``locked``。
+    (美股锚 / 无时区时钟)时保持原 ``locked``。引擎行里没有锚、缓存登记的是港股指数时，按港股判收盘。
     """
     if payload_now is None:
         return "locked"
+    if hk_open_day(row, today_ymd, cache_entry):
+        row = {**(row or {}), "anchor_code": row_anchor(row, cache_entry)}
     closed = display_evidence.row_market_closed(row, today_ymd, payload_now)
     return "live" if closed is False else "locked"
 
@@ -976,7 +997,7 @@ def _compute_position_daily_pnl(code, cache, row, today_ymd, shares, nav, market
             "pnl_est_reason": None, "pnl_model_confidence": None, "pnl_model_confidence_reason": None,
             "market_closed_today": None, "preview_daily_pnl": None, "preview_nav_date": None,
         }
-    snapshot = _today_snapshot(cache_entry, row, code, today_ymd)
+    snapshot = _today_snapshot(cache_entry, row, code, today_ymd, payload_now)
     snapshot_is_today = isinstance(snapshot, dict) and snapshot.get("date") == today_ymd
     row = row or {}
     # v1.6.58:today_dash 提前算(原 line 131),echo_official 短路需要在 snapshot 分支前
@@ -1300,7 +1321,7 @@ def _compute_position_daily_pnl(code, cache, row, today_ymd, shares, nav, market
             preview_est_pnl = None
     # v1.12.34:快照路径在所属市场收盘前仍随行情变化,标 live_row(盘中实时)而非锁定;金额与上面的
     # 预览重算照旧取快照,只改状态标签,locked_at 随之留空。卖出补差同用 _day_snapshot_kind。
-    if est_status == "locked_intraday" and _day_snapshot_kind(row, today_ymd, payload_now) == "live":
+    if est_status == "locked_intraday" and _day_snapshot_kind(row, today_ymd, payload_now, cache_entry) == "live":
         est_status = "live_row"
         est_locked_at = None
 
@@ -1390,10 +1411,15 @@ def _preview_target_nav_date(code, name, today_ymd, closed_session=None, infligh
     return _today_dash(target) if isinstance(target, str) and len(target) == 8 else today_dash
 
 
-def hk_open_day(row, today_ymd) -> bool:
-    """这一行跟的是真港股指数，且日历证实今天港股开市。"""
-    return bool(isinstance(row, dict) and regions.is_real_hk_anchor(row.get("anchor_code"))
-                and session_schedule.is_session_day("hk", today_ymd))
+def row_anchor(row, cache_entry):
+    """这一行跟的指数:看引擎行;行里没有(这轮没算到这只、或算出错被隔离)就看缓存里登记的。"""
+    anchor = row.get("anchor_code") if isinstance(row, dict) else None
+    return anchor or _overnight_anchor(None, cache_entry)
+
+
+def hk_open_day(row, today_ymd, cache_entry=None) -> bool:
+    """这一行跟的是真港股指数(见 `row_anchor`)，且日历证实今天港股开市。"""
+    return bool(regions.is_real_hk_anchor(row_anchor(row, cache_entry)) and session_schedule.is_session_day("hk", today_ymd))
 
 
 # 与引擎同一个缓冲:开盘后到这个时刻，指数行情还停在更早的日期才算断行情。
@@ -1529,7 +1555,7 @@ def _estimate_principal_nav(estimate, fallback_nav):
 
 
 def _resolve_today_est_rate(cache_entry, row, today_ymd, code=None, closed_session=None,
-                            name=None, inflight_session=None):
+                            name=None, inflight_session=None, payload_now=None):
     """v1.6.57:抽出 _compute_today_realized_sell_drift 的 inner 子函数到模块级,
     供 _build_cleared_today_virtual_position 复用。
 
@@ -1570,7 +1596,7 @@ def _resolve_today_est_rate(cache_entry, row, today_ymd, code=None, closed_sessi
                                       inflight_session=inflight_session, cache_entry=cache_entry)
     if target_sessions_closed(cache_entry, code, target):
         return _D_ZERO, True
-    snapshot = _today_snapshot(cache_entry, row, code, today_ymd)
+    snapshot = _today_snapshot(cache_entry, row, code, today_ymd, payload_now)
     if isinstance(snapshot, dict) and snapshot.get("date") == today_ymd and snapshot.get("est_rate") is not None:
         try:
             return D(snapshot.get("est_rate") or 0), True
@@ -1658,7 +1684,7 @@ def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_ses
             if _preview_target_closed(cache_entry, code, name, target, row.get("market_closed_today")):
                 source_kind = "closed"
         else:
-            snapshot = _today_snapshot(cache_entry, row, code, today_ymd)
+            snapshot = _today_snapshot(cache_entry, row, code, today_ymd, payload_now)
             if (
                 isinstance(snapshot, dict)
                 and snapshot.get("date") == today_ymd
@@ -1666,7 +1692,7 @@ def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_ses
             ):
                 try:
                     rate = D(snapshot.get("est_rate"))
-                    source_kind = _day_snapshot_kind(row, today_ymd, payload_now)
+                    source_kind = _day_snapshot_kind(row, today_ymd, payload_now, cache_entry)
                 except (TypeError, ValueError, decimal.InvalidOperation, ArithmeticError):
                     rate = None
             elif row.get("is_today_real") and row.get("est_rate") is not None:
@@ -1798,7 +1824,7 @@ def _build_cleared_today_virtual_position(item, cache, row_map, today_ymd, close
         row = {**row, "market_closed_today": None, "is_today_real": False}
     est_rate, has_est_rate = _resolve_today_est_rate(
         cache_entry, row, today_ymd, code=code, closed_session=closed_session,
-        name=name, inflight_session=inflight_session,
+        name=name, inflight_session=inflight_session, payload_now=payload_now,
     )
     row_estimate = _resolve_today_estimate(
         cache_entry, row, today_ymd, code=code, closed_session=closed_session,
@@ -1923,7 +1949,7 @@ def _build_cleared_today_virtual_position(item, cache, row_map, today_ymd, close
 
 
 def _compute_today_realized_sell_drift(fund_list, cache, today_ymd, row_map=None, with_presence=False,
-                                       closed_session=None, inflight_session=None):
+                                       closed_session=None, inflight_session=None, payload_now=None):
     """v1.6.56:今日已发起 sell 的「当日浮动 PnL」反补 summary。
 
     v1.6.57:**完全清仓**的 fund 由 _build_cleared_today_virtual_position 在 positions 列表
@@ -1967,7 +1993,7 @@ def _compute_today_realized_sell_drift(fund_list, cache, today_ymd, row_map=None
             continue
         est_rate, has_est_rate = _resolve_today_est_rate(
             cache_entry, row, today_ymd, code=code, closed_session=closed_session,
-            name=item.get("name"), inflight_session=inflight_session,
+            name=item.get("name"), inflight_session=inflight_session, payload_now=payload_now,
         )
         row_estimate = _resolve_today_estimate(
             cache_entry, row, today_ymd, code=code, closed_session=closed_session,
@@ -1990,7 +2016,7 @@ def _compute_today_realized_sell_drift(fund_list, cache, today_ymd, row_map=None
         #   + 600 sell adj;再加 drift = 双计 adj)。snapshot 不命中或 daily_est_pnl 字段缺
         #   失走 est_nav 回退路径(不含 adj),也要补。official 路径不读 snapshot 含 adj 的
         #   值,只读 act.nav/base_nav × 当前 shares 算 → 仍要补 off drift。
-        snapshot = _today_snapshot(cache_entry, row, code, today_ymd)
+        snapshot = _today_snapshot(cache_entry, row, code, today_ymd, payload_now)
         snapshot_has_adj = (
             isinstance(snapshot, dict)
             and snapshot.get("date") == today_ymd
@@ -2267,6 +2293,7 @@ def _compute_preview_partial_sell_pnl(positions, fund_list, cache, today_ymd, ro
         est_adj, off_adj, est_any, off_any = _compute_today_realized_sell_drift(
             [item], {code: cache_entry}, today_ymd, row_map={code: row},
             with_presence=True, closed_session=closed_session, inflight_session=inflight_session,
+            payload_now=payload_now,
         )
         if est_any:
             detail["estimated_amount"] = est_adj

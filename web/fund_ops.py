@@ -2165,7 +2165,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
         _build_cleared_today_virtual_position,
         _compute_position_daily_pnl,
         _with_partial_sell_adjustments,
-        compute_booked_daily_pnl, echo_valuation_override, without_stale_quote,
+        compute_booked_daily_pnl, echo_valuation_override, hk_open_day, without_stale_quote,
     )
     results = monitor_data.get("results", [])
     # v1.9.15:整个 portfolio payload 只取一次时钟。同一个 aware datetime 同时
@@ -2237,7 +2237,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
             elif code in row_map:
                 echo = echo_valuation_override(cache.get(code), row_map[code], today_ymd, code=code,
                                                closed_session=closed_us_session,
-                                               inflight_session=inflight_us_session)
+                                               inflight_session=inflight_us_session, payload_now=payload_now_bjt)
                 if echo and (not row_map[code].get("official_rate_unusable") or echo.get("est_source") != "官方"):
                     est_rate_val = echo.get("est_rate")
                     real_map[code] = False
@@ -2250,7 +2250,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
         tags = merged_tags(item, strategy=strat)
         facts = _ShareFacts(item)
         period = _holding_period(item, facts)
-        pos = {"code": item["code"], "name": item["name"], "shares": shares, "cost": cost_price, "nav": nav, "market_val": market_val, "total_cost": total_cost, "pnl_rate": pnl_rate, "pnl_method": holding.method, "pnl_fallback_reason": holding.fallback_reason, **_cash_dividend_fields(item, holding), "est_rate": est_rate, "holding_days": period.days, "holding_days_approx": period.approx, "is_today_real": real_map.get(item["code"], True), **_row_pending_fields(item), **_holding_data_fields(item, facts), "tags": tags}
+        pos = {"code": item["code"], "name": item["name"], "shares": shares, "cost": cost_price, "nav": nav, "market_val": market_val, "total_cost": total_cost, "pnl_rate": pnl_rate, "pnl_method": holding.method, "pnl_fallback_reason": holding.fallback_reason, **_cash_dividend_fields(item, holding), "est_rate": est_rate, "holding_days": period.days, "holding_days_approx": period.approx, "is_today_real": real_map.get(item["code"], not hk_open_day(None, today_ymd, cache.get(code) or {})), **_row_pending_fields(item), **_holding_data_fields(item, facts), "tags": tags}
         # v1.5.0:加 11 个 daily pnl 字段(estimated/official/error + meta + confidence/reason)
         pos.update(_mutual_row_fields(code, cache))
         pos.update(_compute_position_daily_pnl(

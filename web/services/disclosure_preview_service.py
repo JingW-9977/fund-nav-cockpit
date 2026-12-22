@@ -20,6 +20,7 @@ from web.services.daily_pnl_service import (
     _overseas_display_estimate,
     _shares_asof_nav_date,
     hk_open_day,
+    row_anchor,
     target_sessions_closed,
 )
 
@@ -48,7 +49,7 @@ def _quoted_at_close(entry, row, target) -> bool:
     """目标日的待配槽是不是用这只指数当天的收盘报价算的。"""
     day = target.replace("-", "")
     slot = (entry.get("pending_estimates") or {}).get(day)
-    return isinstance(slot, dict) and slot.get("hk_close") == {"anchor": row.get("anchor_code"), "session_date": day}
+    return isinstance(slot, dict) and slot.get("hk_close") == {"anchor": row_anchor(row, entry), "session_date": day}
 
 
 def _estimate(item, position, entry, row, target, now, closed_session):
@@ -64,7 +65,7 @@ def _estimate(item, position, entry, row, target, now, closed_session):
             and position.get("preview_kind") in {"live", "locked", "estimate", "pending", "cleared"}):
         return strict_decimal(position.get("preview_daily_pnl"))
     if (target == now.date().isoformat() and not row.get("is_today_real")
-            and hk_open_day(row, now.strftime("%Y%m%d")) and not _quoted_at_close(entry, row, target)):
+            and hk_open_day(row, now.strftime("%Y%m%d"), entry) and not _quoted_at_close(entry, row, target)):
         return None            # 港股开市却没有当天行情:可信的锁定值已由上面的持仓行给出，不拿盘前留下的展示章估
     code = item["code"]
     if _is_overnight(item.get("name"), row, entry, code):

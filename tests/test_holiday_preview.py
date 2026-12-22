@@ -277,7 +277,29 @@ def test_booking_preview_accepts_a_stamp_made_from_todays_close(monkeypatch, evi
     ("2026-12-22 16:30", "none", "2026-12-21 16:08", None),
     ("2026-12-22 11:00", "none", "2026-12-22 10:58", "live"),      # 刚断:快照自己的报价就是今天的
     ("2026-12-22 16:30", "none", "2026-12-22 16:08", "locked"),
+    ("2026-12-22 11:00", "none", "2026-12-22 10:58:30", "live"),
+    ("2026-12-22 11:00", "none", "2026-12-22 11:00", "live"),
+    ("2026-12-22 11:00", "none", "2026-12-22", "live"),            # 行情只给了日期:证明得了是今天的
+    ("2026-12-22 11:00", "none", "", None),                        # 说不清是哪天的行情:没写时刻、读不懂
+    ("2026-12-22 11:00", "none", None, None),
+    ("2026-12-22 11:00", "none", "2026-12-21", None),
+    ("2026-12-22 11:00", "none", "2026-12-22 25:61", None),
+    ("2026-12-22 11:00", "none", 202612221058, None),
+    ("2026-12-22 11:00", "none", "2026-12-23 16:08", None),        # 比现在还晚的报价
+    ("2026-12-22 11:00", "none", "2026-12-22 11:01", None),
+    ("2026-12-22 11:00", "no_row", "", None),                      # 引擎这轮没给出这只:按缓存里登记的锚判断
+    ("2026-12-22 11:00", "no_row", "2026-12-22 10:58", "live"),
+    ("2026-12-22 15:30", "no_row", "2026-12-22 15:29", "live"),    # 实时 / 锁定也按港股收盘，不按 A 股
+    ("2026-12-22 15:30", "no_anchor", "2026-12-22 15:29", "live"),
+    ("2026-12-22 16:30", "no_anchor", "2026-12-22 16:08", "locked"),
+    ("2026-12-24 13:30", "no_anchor", "2026-12-24 12:08", "locked"),
+    ("2026-12-22 11:00", "no_anchor", "2026-12-21 16:08", None),
+    ("2026-12-25 11:00", "none", "", "live"),                      # 今天港股不开市:不在这里判断
     ("2026-12-22 11:00", "own_index_stale", "2026-12-21 16:08", None),     # 恒指正常，自己跟的指数停在昨天
+    ("2026-12-24 13:30", "own_index_stale", "2026-12-24 12:08", "locked"),     # 半日市按提前收盘时间
+    ("2026-12-24 13:30", "own_index_stale", "2026-12-24 11:58", None),
+    ("2026-12-24 13:30", "own_index_stale", "2026-12-24", None),               # 只有日期证明不了是收盘价
+    ("2026-12-24 12:05", "own_index_stale", "2026-12-24 12:08", None),
     ("2026-12-22 09:40", "own_index_stale", "2026-12-21 16:08", "live"),   # 开盘缓冲内沿用原有判断
     ("2026-12-25 11:00", "own_index_stale", "2026-12-24 12:08", "live"),   # 日历说今天休市:不在这里判断
 ])
@@ -288,16 +310,30 @@ def test_hk_fund_without_todays_quote_is_missing(monkeypatch, text, feed, quoted
     real = feed == "own_index_stale"
     row = {"code": code, "name": name, "is_today_real": real, "anchor_code": "hkHSTECH", "region": "HK",
            "est_source": "拟合(海外)" if real else "官方", "est_rate": 1.2 if real else 0.56,
-           "est_nav": "1.8216" if real else "1.8", "est_time": quoted if real else None, "market_closed_today": None}
+           "est_nav": "1.8216" if real else "1.8", "market_closed_today": None,
+           "est_time": ("2026-12-23 16:08" if day == "2026-12-24" else quoted) if real else None}
     snapshot = {"date": day.replace("-", ""), "est_rate": 1.2, "est_nav": "1.8216", "est_source": "拟合(海外)",
                 "est_time": quoted, "daily_est_pnl": "2.16"}
     item = {**holding(kind, day), "code": code, "name": name}
-    out = fund_ops._build_positions_from_cache({
-        code: entry("2026-12-24" if day == "2026-12-25" else "2026-12-21", anchor="hkHSTECH", snapshot=snapshot)}, [item], {
-        "fund_list": [item], "results": [row], "_nav_log_view": {"funds": {}}})
+    act_day = {"2026-12-25": "2026-12-24", "2026-12-24": "2026-12-23"}.get(day, "2026-12-21")
+    stamped = {"rate": 1.2, "nav_date": day.replace("-", ""), "display_rate": 1.2, "display_source": "拟合(海外)",
+               "display_status": "recorded", "display_policy_version": _DISPLAY_POLICY_VERSION}
+    cached = {code: entry(act_day, {day.replace("-", ""): stamped}, anchor="hkHSTECH", snapshot=snapshot)}
+    if feed == "no_anchor":
+        row["anchor_code"] = None
+    results = [] if feed == "no_row" else [row]
+    out = fund_ops._build_positions_from_cache(cached, [item], {
+        "fund_list": [item], "results": results, "_nav_log_view": {"funds": {}}})
     (position,) = out["positions"]
     assert position.get("preview_source", position["preview_kind"]) == (shown or "missing")
     assert position["preview_daily_pnl"] is None if shown is None else float(position["preview_daily_pnl"]) == pytest.approx(2.16)
+    if kind != "cleared" and not real and day != "2026-12-25":
+        assert position["is_today_real"] is False                   # 引擎没给出当天行情，就不能标「今日真实」
+    # 入账日预览与持仓行同一结论
+    rows = {r["code"]: daily_pnl_service.without_stale_quote(r, day.replace("-", ""), now.strftime("%H%M")) for r in results}
+    booking = build_preview([item], out["positions"], cached, rows, {"booked_date": None, "per_code": {}}, {"funds": {}},
+                            {code: {"lag": 0, "status": "identified", "sample_count": 10}}, now, "20261221", D("100"))
+    assert (booking["amount"] is None) == (shown is None) == bool(booking["missing_count"])
 
 
 @pytest.mark.parametrize("kind", ["held", "part", "cleared"])

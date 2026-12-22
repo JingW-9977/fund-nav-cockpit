@@ -307,7 +307,7 @@ def project_valuation(data, cache, fund_rows):
         # 去掉 shares>0 门槛,零份额自选行与持仓行估值列同规则。
         override = echo_valuation_override(cache.get(code), row, today_ymd, code=code,
                                            closed_session=closed_us_session,
-                                           inflight_session=inflight_us_session)
+                                           inflight_session=inflight_us_session, payload_now=_now_et)
         if override:
             projected.update(override)
         capture_inputs.append((row.get("display_identity"), bool(override), row.get("market_closed_today")))
