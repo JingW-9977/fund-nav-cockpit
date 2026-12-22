@@ -25,6 +25,8 @@ _REASON_RE = re.compile(r"[a-z][a-z_]{0,47}")
 _MODE_LABEL = {official_mode.MODE_OFF: "off", official_mode.MODE_SHADOW: "shadow", official_mode.MODE_WRITE: "write"}
 # 写权模式下官净流不在时，本进程停掉的那几步(ERROR 日志与 /readyz 共用口径)。
 WRITE_DUTIES = "official NAV, ledger entries, due settlements and error pairing"
+# 结算或入账的失败项从第一次失败起超过这么久仍没恢复才报 warning；几分钟内自己重试成功的只进日志。
+SETTLE_BACKLOG_WARN_SECONDS = 1800.0
 
 _LOCK = threading.Lock()
 _STARTUP: dict | None = None
@@ -116,7 +118,25 @@ def readiness_check() -> dict:
                          reason=f"write takeover halted at runtime; {WRITE_DUTIES} are NOT being updated")
         else:
             check.update(status="ok", takeover="active")
+            settle, tasks = _overdue(state, "settle_failed"), _overdue(state, "tasks_failed")
+            if settle:
+                check.update(status="warning", cause="settle_retry_backlog", settle_failed=settle,
+                             reason="some due settlements keep failing; they are isolated and still being retried")
+            if tasks:
+                check.update(status="warning", cause="settle_retry_backlog" if settle else "write_task_backlog",
+                             tasks_failed=tasks)
+                check.setdefault("reason", "some official NAV entries keep failing; they are isolated and still being retried")
     return check
+
+
+def _overdue(state, key) -> int:
+    """持续失败的项数(`settle_failed` 结算 / `tasks_failed` 官净入账事件)；最早一项失败未满
+    `SETTLE_BACKLOG_WARN_SECONDS` 或读不到时为 0。只出数目，不出账户与代码。"""
+    backlog = state.get("backlog") if isinstance(state, dict) else None
+    since = backlog.get(f"{key}_since") if isinstance(backlog, dict) else None
+    if not isinstance(since, (int, float)) or time.time() - since < SETTLE_BACKLOG_WARN_SECONDS:
+        return 0
+    return int(backlog.get(key) or 0)
 
 
 def _write_state():

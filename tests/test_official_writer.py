@@ -78,6 +78,10 @@ def _fail(*_a, **_k):
     raise OSError("账本只读")
 
 
+class _Crash(BaseException):
+    """进程被强杀:不是普通业务异常,不该被逐账户隔离接住。"""
+
+
 def _act(day="2026-10-12", nav="1.1000", rate=0.5, base_day="2026-10-09", base_nav="1.0000", **extra):
     out = {"date": day, "nav": D(nav), "ljjz": D(nav), "rate": rate, "base_nav": D(base_nav), "base_date": base_day}
     out.update(extra)
@@ -985,10 +989,14 @@ def test_settled_account_notified_after_restart(data_root, monkeypatch, crash_at
 
         def crash_after_save(*args, **kwargs):
             assert real(*args, **kwargs).saved
-            raise OSError("资金已写，回执未写")
+            raise _Crash("资金已写，回执未写")
 
         monkeypatch.setattr(writer._engine, "settle_codes", crash_after_save)
-    assert writer.handle(CODE, _act())["status"] == "pending"
+    if crash_at == "receipt":
+        with pytest.raises(_Crash):
+            writer.handle(CODE, _act())
+    else:
+        assert writer.handle(CODE, _act())["status"] == "pending"
     assert not published
     writer.stop()
     fresh = _writer(clock, published, stores=lambda: [store])
@@ -1201,3 +1209,534 @@ def test_invalid_writer_registration_is_not_a_corrupt_file(data_root):
     assert bad.stats()["unavailable"].startswith("journal_write_invalid:")
     assert writer._journal.path().read_bytes() == before
     assert ow.OfficialWriter(wall=clock).start()
+
+
+# ── 单只 / 单账户异常隔离与恢复 ───────────────────────────────────────────────
+CODES = ("990901", "990902", "990903")
+LADDER = (60, 120, 300, 900, 1800, 3600)
+
+
+def _seed_many(codes=CODES, act=None):
+    """几只虚构基金都已有官净并入过账:到期项只等结算。"""
+    act = act or _act()
+    _save_cache({code: {"strategy": {"algo_id": "INDEX", "anchor": "sh000300"}, "actual": act,
+                        "actual_ts": time.time()} for code in codes})
+    ncl.observe_codes({code: act for code in codes}, today_iso=act["date"], booked_days=dict.fromkeys(codes, act["date"]))
+
+
+def _break(writer, bad, error=ValueError):
+    """`bad(账户, 代码)` 为真时结算抛异常;返回开关,置空即恢复。"""
+    switch, real, tried = {"on": True}, writer._engine.settle_codes, []
+
+    def settle(store, codes, *args, **kwargs):
+        (code,) = codes
+        tried.append((store.username, code))
+        if switch["on"] and bad(store.username, code):
+            raise error("虚构坏数据 12345.67")
+        return real(store, codes, *args, **kwargs)
+
+    writer._engine.settle_codes = settle
+    return switch, tried
+
+
+def _open_items():
+    return {key: item for key, item in _journal()["settle"].items() if item.get("done_at") is None}
+
+
+def _done(store, code):
+    row = next(row for row in store.load_funds_table().rows if row["code"] == code)
+    return len(row.get("history", [])) == 1 and not row.get("pending_sells")
+
+
+def _pending_rows(codes=CODES):
+    return [_row(code, pending_sells=[_sell()]) for code in codes]
+
+
+def test_one_broken_fund_never_blocks_others_and_retries_on_the_ladder(data_root):
+    """没有资金文件变化、没有新官净:失败的那只按 1/2/5/15/30 分钟、之后每小时自己重试,恢复后只成交一次。"""
+    _seed_many()
+    store, clock = _store("alice", _pending_rows()), Clock("2026-10-13 09:00")
+    writer = _writer(clock, [], stores=lambda: [store])
+    switch, tried = _break(writer, lambda owner, code: code == CODES[1])
+    before = store.load_funds_table().rows[1]
+    writer.tick()
+    assert [_done(store, code) for code in CODES] == [True, False, True]
+    assert store.load_funds_table().rows[1] == before
+    (key, item), = _open_items().items()
+    assert key == f"alice|{CODES[1]}|rescan" and item["reason"] == "settle_error"
+    assert item["last_error"] == "ValueError"              # 异常正文可能带金额,不进待办
+    stats = writer.stats()
+    assert stats["settle_failed"] == stats["settle_errors"] == 1 and stats["settle_failed_since"] == clock.now
+    clock.now += 31
+    writer.tick()                                          # 资金表因 1、3 成交而变化:复扫会再试一次,但不消耗失败项的次数
+    assert tried[-1] == ("alice", CODES[1]) and _open_items()[key] == item
+    clock.now -= 31
+    for step, delay in enumerate(LADDER, start=1):
+        item = _open_items()[key]
+        assert (item["ladder_attempts"], item["next_at"]) == (step, clock.now + delay)
+        clock.now += delay - 1
+        tried.clear()
+        writer._last_tick = None
+        writer.tick()
+        assert tried == []
+        clock.now += 1
+        writer._last_tick = None
+        writer.tick()
+        assert tried == [("alice", CODES[1])]
+    switch["on"] = False
+    clock.now += 3600
+    writer.tick()
+    assert _done(store, CODES[1]) and not _open_items()
+    assert writer.stats()["settle_recovered"] == 1 and "settle_failed" not in writer.stats()
+
+
+def _run_ticks(writer, clock, hours):
+    for _ in range(int(hours * 120)):
+        clock.now += 30
+        writer.tick()
+
+
+def test_unsaved_settlement_is_a_failure_until_it_really_settles(data_root, monkeypatch, caplog):
+    """先抛一次异常、随后资金表一直存不进去:失败时刻从头算起，不能因为补扫项换成逐笔登记就报「恢复」。"""
+    caplog.set_level("INFO")
+    _seed_many((CODE,))
+    store, clock = _store("alice", [_row(pending_sells=[_sell()])]), Clock("2026-10-13 09:00")
+    writer = _writer(clock, [], stores=lambda: [store])
+    switch, _tried = _break(writer, lambda owner, code: True)
+    writer.tick()
+    first, switch["on"] = clock.now, False
+    save = type(store).save_funds
+    monkeypatch.setattr(type(store), "save_funds", _fail)
+    _run_ticks(writer, clock, 1)
+    (item,) = _open_items().values()
+    assert (item["order"] != "rescan", item["reason"], item["since"]) == (True, "save_failed", first)
+    stats = writer.stats()
+    assert (stats["settle_failed"], stats["settle_failed_since"]) == (1, first) and "settle_recovered" not in stats
+    # 重启续接:失败时刻在待办里，不重新计时
+    writer.stop()
+    writer = _writer(clock, [], stores=lambda: [store])
+    _run_ticks(writer, clock, 0.1)
+    assert writer.stats()["settle_failed_since"] == first
+    monkeypatch.setattr(type(store), "save_funds", save)
+    _run_ticks(writer, clock, 1.1)
+    assert _done(store, CODE) and not _open_items()
+    assert writer.stats()["settle_recovered"] == 1 and "settle_failed" not in writer.stats()
+    assert sum("官净流结算恢复" in record.getMessage() for record in caplog.records) == 1
+
+
+def test_waiting_order_that_keeps_raising_never_counts_as_recovered(data_root):
+    """已有自己等待时间的订单反复抛异常:补扫项先到期、那笔没到期被跳过，不能算恢复，失败时长也不清零。"""
+    _seed(prev=_act())
+    store, clock = _store("alice", [_row(pending_buys=[_buy("100")])]), Clock("2026-10-13 09:00")
+    writer = _writer(clock, [], stores=lambda: [store], fetch_settle_nav=lambda code, day: None)
+    _run_ticks(writer, clock, 0.6)                              # 净值未到:正常等待，不算失败
+    assert writer.stats()["settle_waiting"] == 1 and "settle_failed" not in writer.stats()
+    real, broken = writer._engine.settle_codes, {"on": True}
+
+    def settle(target, codes, view, exact, **kwargs):
+        if broken["on"] and not kwargs["skip_orders"](target.load_funds_table().writable):
+            raise ValueError("虚构坏数据")
+        return real(target, codes, view, exact, **kwargs)
+
+    writer._engine.settle_codes = settle
+    writer._fetch_settle_nav = lambda code, day: (day, Decimal("1.0"))
+    _run_ticks(writer, clock, 1)
+    first = writer.stats()["settle_failed_since"]
+    _run_ticks(writer, clock, 4)
+    stats = writer.stats()
+    assert (stats["settle_failed"], stats["settle_failed_since"]) == (1, first) and "settle_recovered" not in stats
+    broken["on"] = False
+    _run_ticks(writer, clock, 1.1)
+    assert _done(store, CODE) and writer.stats()["settle_recovered"] == 1 and "settle_failed" not in writer.stats()
+
+
+def test_entry_that_never_gets_booked_is_reported_and_survives_restart(data_root, monkeypatch):
+    """入账账本一直写不进去:事件保留续做，并给出从什么时候开始失败；重启后接着算。"""
+    _seed(prev=_act(**PREV))
+    store, clock = _store("alice", [_row(pending_sells=[_sell()])]), Clock("2026-10-13 09:00")
+    writer = _writer(clock, [], stores=lambda: [store])
+    observe = ncl.observe_codes
+    monkeypatch.setattr(ncl, "observe_codes", _fail)
+    first = clock.now
+    writer.handle(CODE, _act(), owners=["alice"])
+    _run_ticks(writer, clock, 1)
+    assert (writer.stats()["tasks_failed"], writer.stats()["tasks_failed_since"]) == (1, first)
+    writer.stop()
+    again = _writer(clock, [], stores=lambda: [store])
+    _run_ticks(again, clock, 0.1)
+    assert again.stats()["tasks_failed_since"] == first
+    monkeypatch.setattr(ncl, "observe_codes", observe)
+    _run_ticks(again, clock, 1.1)
+    assert _done(store, CODE) and not {"open_tasks", "tasks_failed", "settle_failed"} & set(again.stats())
+
+
+@pytest.mark.parametrize("route", ["sweep", "event"])
+def test_one_broken_account_never_blocks_another_account(data_root, route):
+    stores = [_store(name, [_row(pending_sells=[_sell()])]) for name in ("alice", "bob")]
+    if route == "sweep":
+        _seed_many((CODE,))
+    else:
+        _seed(prev=_act(**PREV), pending={"20261012": {"rate": 0.8, "nav_date": "20261012", "source": "拟合"}})
+    clock, published = Clock("2026-10-13 09:00"), []
+    writer = _writer(clock, published, stores=lambda: stores)
+    switch, _ = _break(writer, lambda owner, code: owner == "alice")
+    if route == "sweep":
+        writer.tick()
+    else:
+        # 一个账户的坏数据不拖住这只基金的误差配对与通知
+        assert writer.handle(CODE, _act(), owners=["alice", "bob"])["status"] == "written"
+        assert [row["date"] for row in _disk_entry()["error_history"]] == ["2026-10-12"]
+        assert owj.open_tasks(_journal()) == [] and "bob" in published[-1].funds_changed
+    assert [_done(store, CODE) for store in stores] == [False, True]
+    assert list(_open_items()) == [f"alice|{CODE}|rescan"]
+    switch["on"] = False
+    clock.now += 61
+    writer.tick()
+    assert _done(stores[0], CODE) and not _open_items()
+    assert "settle_notify" not in _journal()
+
+
+@pytest.mark.parametrize("route", ["start", "midnight", "funds_changed", "timer"])
+def test_every_entry_isolates_registers_and_recovers(data_root, monkeypatch, route):
+    """启动补扫、北京零点、资金表变化、定时重试四条入口:失败的那只登记重试,其余照常,60 秒后恢复。"""
+    clock = Clock("2026-10-13 09:00")
+    _seed_many(act=_act("2026-10-13", base_day="2026-10-12") if route == "midnight" else None)
+    order = _sell("2026-10-13") if route == "midnight" else _sell()
+    rows = [_row(code, pending_sells=[order]) for code in CODES]
+    store = _store("alice", [_row(code) for code in CODES] if route == "funds_changed" else rows)
+    writer = _writer(clock, [], stores=lambda: [store])
+    if route == "midnight":
+        clock.now = _wall("2026-10-13 23:59")
+        writer._today_fn = lambda: owj.beijing_day(clock.now)
+        monkeypatch.setattr("core.engine.monitor.today_bjt", lambda: datetime.fromtimestamp(clock.now, BJT).date())
+        writer.tick()
+        assert not any(_done(store, code) for code in CODES)
+        clock.now = _wall("2026-10-14 00:00:30")
+    elif route == "funds_changed":
+        writer.tick()
+        with store.lock:
+            store.save_funds(rows)
+        clock.now += 31
+    elif route == "timer":
+        writer._engine.settle_codes = _fail
+        writer.tick()                                       # 三只都登记在等
+        del writer._engine.settle_codes
+        clock.now += 61
+    # 代码最小的那只持续失败,排在后面的不能一直轮不到
+    switch, _ = _break(writer, lambda owner, code: code == CODES[0])
+    writer.tick()
+    assert [_done(store, code) for code in CODES] == [False, True, True]
+    assert list(_open_items()) == [f"alice|{CODES[0]}|rescan"]
+    switch["on"] = False
+    clock.now += 121
+    writer.tick()
+    assert all(_done(store, code) for code in CODES) and not _open_items()
+
+
+def test_marks_follow_the_scan_result(data_root, monkeypatch):
+    """当日标记和资金表身份只在扫描完成、失败项已登记之后才更新。"""
+    _seed_many()
+    store, clock = _store("alice", _pending_rows()), Clock("2026-10-13 09:00")
+    boxes = {"fail": True}
+
+    def stores():
+        if boxes["fail"]:
+            raise OSError("账户目录暂时读不出")
+        return [store]
+
+    writer = _writer(clock, [], stores=stores)
+    writer.tick()
+    assert writer._sweep_day is None and writer.available()
+    boxes["fail"] = False
+    # 连补扫项都写不进待办:改按账户补扫,当日标记可以前进,但账户仍在重试
+    save = writer._journal._save
+    writer._journal._save = _fail
+    clock.now += 31
+    writer.tick()
+    assert writer._sweep_day == TODAY and set(writer._rescan_owners) == {"alice"}
+    assert writer.stats()["settle_failed"] == 1 and not any(_done(store, code) for code in CODES)
+    writer._journal._save = save
+    clock.now += 61
+    writer.tick()
+    assert all(_done(store, code) for code in CODES) and not writer._rescan_owners
+
+
+def test_order_added_while_scanning_is_found_next_tick(data_root):
+    _seed_many()
+    store, clock = _store("alice", [_row(CODES[0], pending_sells=[_sell()]), _row(CODES[1])]), Clock("2026-10-13 09:00")
+    writer = _writer(clock, [], stores=lambda: [store])
+    real = writer._engine.settle_codes
+
+    def settle(*args, **kwargs):
+        outcome = real(*args, **kwargs)
+        with store.lock:
+            rows = store.load_funds_table().rows
+            rows[1].setdefault("pending_sells", []).append(_sell())
+            store.save_funds(rows)
+        writer._engine.settle_codes = real
+        return outcome
+
+    writer._engine.settle_codes = settle
+    writer.tick()
+    assert _done(store, CODES[0]) and not _done(store, CODES[1])
+    clock.now += 31
+    writer.tick()
+    assert _done(store, CODES[1])
+
+
+@pytest.mark.parametrize("route", ["sweep", "event"])
+def test_crash_between_funds_and_receipt_never_trades_or_books_twice(data_root, route):
+    _seed_many((CODE,)) if route == "sweep" else _seed(prev=_act(**PREV))
+    store, clock, published = _store("alice", [_row(pending_sells=[_sell()])]), Clock("2026-10-13 09:00"), []
+    writer = _writer(clock, published, stores=lambda: [store])
+    real = writer._engine.settle_codes
+
+    def crash(*args, **kwargs):
+        assert real(*args, **kwargs).saved
+        raise _Crash
+
+    writer._engine.settle_codes = crash
+    with pytest.raises(_Crash):
+        writer.tick() if route == "sweep" else writer.handle(CODE, _act(), owners=["alice"])
+    saved, booked = store.load_funds_table().rows, _ledger(data_root)["events"]
+    assert _done(store, CODE) and not published
+    fresh = _writer(clock, published, stores=lambda: [store])       # 没有 stop:上一代没正常收尾
+    for _ in range(3):
+        clock.now += 61
+        fresh.tick()
+    assert [gap["kind"] for gap in _journal()["gaps"]] == ["writer_unclean_exit"]
+    assert store.load_funds_table().rows == saved and _ledger(data_root)["events"] == booked
+    assert len(published) == 1 and published[0].funds_changed == frozenset({"alice"})
+    assert not _open_items() and "settle_notify" not in _journal()
+
+
+@pytest.mark.parametrize("damage", ["stale", "unreadable"])
+def test_global_failures_still_stop_the_whole_writer(data_root, damage):
+    """写者代次失效、待办读不出来不是「单只异常」:立即停写,后面的基金不再动,原件保留。"""
+    _seed_many()
+    store, clock = _store("alice", _pending_rows()), Clock("2026-10-13 09:00")
+    writer = _writer(clock, [], stores=lambda: [store])
+    path, real, calls = owj.journal_path(), writer._exact_navs, []
+
+    def lose_control(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            if damage == "stale":
+                owj.Journal().claim(pid=999, now=clock.now)
+            else:
+                path.write_text("{broken", encoding="utf-8")
+        return real(*args, **kwargs)
+
+    writer._exact_navs = lose_control
+    writer.tick()
+    assert [_done(store, code) for code in CODES] == [True, False, False]
+    assert not writer.available() and writer._sweep_day is None and len(calls) == 2
+    clock.now += 3600
+    writer.tick()
+    assert writer.handle(CODES[1], _act(nav="1.2"))["status"] == "unavailable"
+    assert [_done(store, code) for code in CODES] == [True, False, False]
+    if damage == "unreadable":
+        assert writer.stats()["unavailable"].startswith("journal_unreadable")
+        assert path.read_text(encoding="utf-8") == "{broken"
+    else:
+        assert writer.stats()["unavailable"] == "stale_writer" and _journal()["writer"]["pid"] == 999
+
+
+def test_resume_failure_of_one_fund_does_not_skip_due_settlements(data_root, monkeypatch):
+    _seed_many()
+    store, clock = _store("alice", [_row(code) for code in CODES]), Clock("2026-10-13 09:00")
+    writer = _writer(clock, [], stores=lambda: [store])
+    with owj.Journal().fenced(writer._gen) as data:
+        writer._queue_settle(data, CODES[0], {"alice"})
+    writer.tick()
+    with owj.Journal().fenced(writer._gen) as data:
+        writer._queue_settle(data, CODES[0], {"alice"})
+    with store.lock:
+        store.save_funds(_pending_rows(CODES[1:]))
+    monkeypatch.setattr(writer, "_deliver_settle", lambda code, owners: _fail() if code == CODES[0] else None)
+    clock.now += 61
+    writer.tick()
+    assert all(_done(store, code) for code in CODES[1:]) and writer.stats()["resume_errors"] == 1
+
+
+# ── 申购订单身份与旧待办续接 ───────────────────────────────────────────────────
+AT = "2026-10-08T10:00:00+08:00"
+
+
+def _buy(amount="100", day="2026-10-08", at=AT, **extra):
+    return {"buy_date": day, "buy_amount": Decimal(amount), "fee_rate": Decimal("0"), "submitted_at": at,
+            "retry_count": 0, "last_error": None, **extra}
+
+
+def _waiting_buys(orders):
+    """订单日早于上一次官净,精确净值一直取不到:每笔按自己的梯度等。"""
+    _seed(prev=_act())
+    store, clock, asked = _store("alice", [_row(pending_buys=orders)]), Clock("2026-10-13 09:00"), []
+
+    def missing(code, day):
+        asked.append(day)
+
+    return store, clock, asked, _writer(clock, [], stores=lambda: [store], fetch_settle_nav=missing)
+
+
+def _save_buys(store, orders):
+    with store.lock:
+        store.save_funds([_row(pending_buys=orders)])
+
+
+def _advance(writer, clock, seconds):
+    clock.now += seconds
+    writer._last_tick = None
+    writer.tick()
+
+
+def _ladder():
+    return {item["order"].split("|")[2] + "#" + item["order"].rpartition("#")[2]: (item["ladder_attempts"], item["next_at"])
+            for item in _open_items().values()}
+
+
+@pytest.mark.parametrize("row", [
+    {"pending_buys": [_buy("100.00"), _buy("250.50"), _buy("100")]},
+    {"pending_buys": [_buy(), {**_buy("100.5"), "submitted_at": None}]},
+    {"pending_sells": [_sell(), _sell("2026-10-08", "15")], "pending_buys": [_buy("15")]},
+    {"pending_sell": _sell()},
+])
+def test_writer_and_shadow_agree_on_order_identity(row):
+    """写权的逐笔身份去掉「第几笔」就是影子身份;同秒同额两笔各有自己的身份。"""
+    from collections import Counter
+    keys = [key for key, _entry, _day in ow._order_keys(_row(**row))]
+    assert len(keys) == len(set(keys))
+    shadow = Counter({f"{kind}|{day.replace('-', '')}|{rest}": n for (kind, day, rest), n in
+                      ((tuple(pid.split("|", 2)), n) for pid, n in osm._pending_ids(_row(**row)).items())})
+    assert Counter(ow._order_base(key) for key in keys) == shadow
+
+
+def test_same_second_buys_of_different_amounts_wait_independently(data_root):
+    store, clock, _asked, writer = _waiting_buys([_buy("100")])
+    writer.tick()
+    _advance(writer, clock, 60)
+    assert _ladder() == {"100#1": (2, clock.now + 120)}
+    _save_buys(store, [_buy("100"), _buy("250.50")])
+    _advance(writer, clock, 31)
+    first = clock.now + 89
+    assert _ladder() == {"100#1": (2, first), "250.5#1": (1, clock.now + 60)}
+    second = clock.now + 60
+    _save_buys(store, [_buy("250.50")])                     # 前一笔撤销:后一笔仍按自己的时刻等
+    _advance(writer, clock, 31)
+    assert _ladder() == {"250.5#1": (1, second)}
+
+
+@pytest.mark.parametrize("left", ["settled", "voided", "corrected"])
+def test_identical_buys_stay_two_and_survivor_never_inherits(data_root, left):
+    orders = [_buy("100"), _buy("100"), _buy("250.5")]
+    store, clock, asked, writer = _waiting_buys(orders)
+    writer.tick()
+    _advance(writer, clock, 60)
+    _advance(writer, clock, 120)
+    deadline = clock.now + 300
+    assert _ladder() == {"100#1": (3, deadline), "100#2": (3, deadline), "250.5#1": (3, deadline)}
+    if left == "settled":
+        row = _row(pending_buys=orders[1:], history=[{"type": "buy", "date": "2026-10-08", "shares": D("100"), "nav": D("1")}],
+                   shares=D("200"), total_cost=D("200"))
+        with store.lock:
+            store.save_funds([row])
+    else:
+        _save_buys(store, orders[1:] if left == "voided" else [{**orders[0], "buy_date": "2026-10-07"}, *orders[1:]])
+    asked.clear()
+    _advance(writer, clock, 31)
+    ladder = _ladder()
+    assert ladder["250.5#1"] == (3, deadline)
+    assert (1, clock.now + 60) == ladder["100#1"]           # 留下的那笔从头等,不接前一笔的 5 分钟
+    assert asked[0] == "2026-10-08" or left == "corrected"
+    # 取到净值后每笔各成交一次
+    writer._fetch_settle_nav = lambda code, day: (day, D("1.0000"))
+    _advance(writer, clock, 3600)
+    history = store.load_funds_table().rows[0]["history"]
+    assert sorted(row["shares"] for row in history) == ([D("100"), D("100"), D("250.5")] if left != "voided"
+                                                        else [D("100"), D("250.5")])
+    assert not _open_items()
+
+
+def test_order_without_submit_time_never_reuses_a_closed_wait(data_root):
+    legacy = {**_buy("100"), "submitted_at": None}
+    store, clock, _asked, writer = _waiting_buys([legacy])
+    writer.tick()
+    _advance(writer, clock, 60)
+    _save_buys(store, [])
+    _advance(writer, clock, 31)
+    assert not _open_items()
+    _save_buys(store, [legacy])                             # 同日又录一笔同额:新的一笔从第一档起
+    _advance(writer, clock, 31)
+    assert _ladder() == {"100#1": (1, clock.now + 60)}
+
+
+@pytest.mark.parametrize("reset", ["event", "midnight"])
+def test_buy_ladder_restarts_on_new_nav_and_midnight(data_root, reset):
+    _store_, clock, _asked, writer = _waiting_buys([_buy("100")])
+    writer.tick()
+    _advance(writer, clock, 60)
+    assert _ladder()["100#1"][0] == 2
+    if reset == "event":
+        clock.now += 1
+        writer.handle(CODE, _act(nav="1.12"), name="测试")
+    else:
+        clock.now = _wall("2026-10-14 00:00:05")
+        writer._today_fn = lambda: "2026-10-14"
+        _advance(writer, clock, 0)
+    assert _ladder() == {"100#1": (1, clock.now + 60)}
+
+
+def _plant_legacy(clock, *items, owner="alice"):
+    """v1.17.0 写下的在途申购重试项:金额一律记成 None。"""
+    journal = owj.Journal()
+    gen = journal.claim(pid=1, now=clock.now)
+    with journal.fenced(gen) as data:
+        for number, attempts, wait, done in items:
+            order = f"buy|20261008|None|{AT}#{number}"
+            data["settle"][owj.settle_item_id(owner, CODE, order)] = {
+                "owner": owner, "code": CODE, "order": order, "trade_day": "20261008", "attempts": attempts,
+                "ladder_attempts": attempts, "ladder_day": "2026-10-13", "reset_sig": f"{CODE}|1", "reason": "nav_missing",
+                "last_error": "nav_missing", "last_try_at": clock.now, "next_at": clock.now + wait,
+                "done_at": clock.now if done else None}
+    journal.release(gen, now=clock.now)
+
+
+@pytest.mark.parametrize("items,orders,expected", [
+    # 逐笔对得上:次数与下一次时刻原样续接,不提前也不重来
+    ([(1, 3, 300, False), (2, 1, 45, False)], ["100", "250.5"], {"100#1": (3, 300), "250.5#1": (1, 45)}),
+    ([(1, 3, 300, False), (2, 2, 100, False)], ["100", "100"], {"100#1": (3, 300), "100#2": (2, 100)}),
+    # 有一笔已离队 / 旧组里已有关闭项:分不清属于谁,不沿用,立即试一次
+    ([(1, 3, 300, False), (2, 1, 45, False)], ["250.5"], {"250.5#1": (1, 60)}),
+    ([(1, 3, 300, False), (2, 2, 100, True)], ["250.5"], {"250.5#1": (1, 60)}),
+])
+def test_waiting_buys_from_previous_version_are_carried_over(data_root, items, orders, expected):
+    clock = Clock("2026-10-13 09:00")
+    _plant_legacy(clock, *items)
+    _plant_legacy(clock, *items, owner="bob")
+    others = {key: item for key, item in _journal()["settle"].items() if key.startswith("bob|")}
+    store, _c, asked, writer = _waiting_buys([_buy(amount) for amount in orders])
+    start = clock.now
+    writer.tick()
+    assert _ladder() == {key: (n, start + wait) for key, (n, wait) in expected.items()} | (
+        {} if not others else {k: v for k, v in _ladder().items() if k.startswith("None#")})
+    data = _journal()
+    assert data["schema"] == 2
+    kept = [item for key, item in data["settle"].items() if key.startswith("alice|") and "|None|" in key]
+    assert len(kept) == len(items) and all(item["done_at"] is not None for item in kept)      # 留底,不清空
+    assert {key: data["settle"][key] for key in others} == others                             # 别的账户不动
+    assert (asked == []) is (len(orders) == 2)
+
+
+def test_buy_booking_is_identical_to_direct_settlement(data_root):
+    """身份只决定何时重试:份额、成本与流水同直接结算逐项相等。"""
+    from core.engine.monitor import LiveMonitorEngine
+    orders = [_buy("100"), _buy("100"), _buy("250.50", fee_rate=Decimal("0.0012"))]
+    _seed(prev=_act())
+    ours, direct = _store("alice", [_row(pending_buys=orders)]), _store("bob", [_row(pending_buys=orders)])
+    clock = Clock("2026-10-13 09:00")
+    writer = _writer(clock, [], stores=lambda: [ours], fetch_settle_nav=lambda code, day: (day, D("1.2345")))
+    writer.tick()
+    view = config.load_cache_view((CODE,))
+    LiveMonitorEngine().settle_codes(direct, {CODE}, view, {(CODE, "20261008"): ("20261008", D("1.2345"))})
+    assert ours.load_funds_table().rows == direct.load_funds_table().rows
+    assert len(ours.load_funds_table().rows[0]["history"]) == 3

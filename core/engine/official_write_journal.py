@@ -263,6 +263,8 @@ def _validate_task(tid, task, digest) -> None:
         _fail(f"事件 {tid!r} 的写者 / 时刻不合法")
     if not _int(task.get("attempts")) or not _str(task.get("last_error"), optional=True):
         _fail(f"事件 {tid!r} 的重试记录不合法")
+    if not _num(task.get("failed_since"), optional=True):
+        _fail(f"事件 {tid!r} 的首次失败时刻不合法")
     if task.get("repair") not in (None, True, False):
         _fail(f"事件 {tid!r} 的补核标记不合法")
 
@@ -278,7 +280,7 @@ def _validate_item(key, item) -> None:
     for field in ("attempts", "ladder_attempts"):
         if not _int(item.get(field, 0)):
             _fail(f"结算项 {key!r} 的 {field} 不合法")
-    for field in ("next_at", "last_try_at", "done_at"):
+    for field in ("next_at", "last_try_at", "done_at", "since"):
         if not _num(item.get(field), optional=True):
             _fail(f"结算项 {key!r} 的 {field} 不合法")
     if not (item.get("ladder_day") is None or _day(item.get("ladder_day"))):
