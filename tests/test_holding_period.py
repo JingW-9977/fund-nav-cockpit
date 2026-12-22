@@ -18,6 +18,7 @@ CREATED = "2026-01-01"
 OPENING = "opening_shares_inferred"
 UNRECONCILED = "transactions_do_not_reconcile"
 ROUNDED = "rounding_residue_inferred"
+UNORDERED = "same_day_order_unknown"
 
 
 @pytest.fixture(autouse=True)
@@ -29,8 +30,8 @@ def buy(day, shares, **extra):
     return {"type": "buy", "date": day, "shares": D(shares), "nav": D("1"), **extra}
 
 
-def sell(day, shares):
-    return {"type": "sell", "date": day, "shares": D(shares), "nav": D("1"), "pnl": D("0")}
+def sell(day, shares, **extra):
+    return {"type": "sell", "date": day, "shares": D(shares), "nav": D("1"), "pnl": D("0"), **extra}
 
 
 def queued(day, shares):
@@ -76,6 +77,9 @@ def item(shares, history=(), *, created=CREATED, code="990801", **extra):
     (item("20", [buy("2026-03-02", "100"), sell("2026-04-07", "99.99"), buy("2026-05-06", "50"), sell("2026-05-20", "50.01"),
                  buy("2026-06-01", "20")]), "2026-06-01", None),
     (item("0.05", [buy("2026-03-02", "100"), sell("2026-04-07", "99.95")]), "2026-03-02", None),
+    # 差额盖得住剩下的，却超过真实舍入(多半手工改过份额):说不准，仍按原来那一轮并标近似;当天开仓当天卖的同样
+    (item("50", [buy("2026-03-02", "10"), sell("2026-04-07", "9.98"), buy("2026-05-06", "50")]), "2026-03-02", ROUNDED),
+    (item("50", [buy("2026-03-02", "10"), sell("2026-03-02", "9.97"), buy("2026-05-06", "50")]), "2026-03-02", ROUNDED),
 ])
 def test_start_of_current_round(row, start, reason):
     days = (TODAY - date.fromisoformat(start)).days
@@ -123,14 +127,191 @@ def test_small_frequent_buys_start_from_the_first_one(count):
         assert _holding_period(item("1.25", rows)).start_date == ("2026-05-06" if cleared else str(first))
 
 
-@pytest.mark.parametrize("order", [0, 1])
-def test_same_day_clear_and_rebuy_starts_that_day_in_either_order(order):
-    same_day = [sell("2026-05-06", "100"), buy("2026-05-06", "40")]
-    history = [buy("2026-03-02", "100"), *(same_day if order else same_day[::-1])]
-    assert _holding_period(item("40", history)).start_date == "2026-05-06"
-    # 当天卖出没有覆盖原持仓:仍是原来那一轮
-    partial = [buy("2026-03-02", "100"), sell("2026-05-06", "60"), buy("2026-05-06", "40")]
-    assert _holding_period(item("80", partial)).start_date == "2026-03-02"
+def trade(row, kind, shares, day):
+    """真实买卖函数各走一笔，流水、编号与份额都由它们自己写。"""
+    if kind == "buy":
+        fund_ops.buy_fund(row, D(shares), D("1"), fee_rate=D("0"), buy_date=day)
+    else:
+        nav = None if kind == "queue" else D("1")
+        sell_fund(row, SimpleNamespace(all=False, percent=None, shares=D(shares), nav=nav, date=day,
+                                       redeem_fee_rate=None, cutoff_mode=None), schedule=SCHEDULE)
+
+
+@pytest.mark.parametrize("trades,left,start", [
+    ([("buy", "50"), ("sell", "100")], "50", "2026-03-02"),                    # 先加仓再卖:从头到尾都持有
+    ([("sell", "100"), ("buy", "50")], "50", "2026-05-06"),                    # 先卖空再买:新一轮
+    ([("buy", "50"), ("queue", "100")], "50", "2026-03-02"),                   # 待结算卖出按提交时已扣份额参与
+    ([("queue", "100"), ("buy", "50")], "50", "2026-05-06"),
+    ([("sell", "60"), ("buy", "50"), ("sell", "40")], "50", "2026-03-02"),     # 分两笔卖、中间加过仓
+    ([("sell", "60"), ("sell", "40"), ("buy", "50")], "50", "2026-05-06"),
+    ([("buy", "50"), ("sell", "150"), ("buy", "20")], "20", "2026-05-06"),     # 加仓后全部卖空、当天又买
+    ([("buy", "50"), ("sell", "149.99"), ("buy", "20")], "20.01", "2026-03-02"),  # 差 0.01 份没卖空
+    ([("sell", "100"), ("buy", "50"), ("sell", "20")], "30", "2026-05-06"),
+])
+def test_same_day_trades_follow_their_real_order(trades, left, start):
+    row = item("0", created=None)
+    trade(row, "buy", "100", "2026-03-02")
+    for kind, shares in trades:
+        trade(row, kind, shares, "2026-05-06")
+    assert row["shares"] == D(left)
+    days = (TODAY - date.fromisoformat(start)).days
+    assert _holding_period(row) == HoldingPeriod(days, start)
+    # 流水换个排列、待结算卖出后来落账，都不影响:只认编号
+    settled = copy.deepcopy(row)
+    for pending in settled.pop("pending_sells", []):
+        settled["history"].append(sell("2026-05-06", pending["sell_shares"], cost_seq=pending["cost_seq"]))
+    for history in (settled["history"], settled["history"][::-1]):
+        assert _holding_period({**settled, "history": history}) == HoldingPeriod(days, start)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("numbers", [(None, None), (2, None), (None, 2), (2, 2)])
+def test_unknown_same_day_order_is_marked_and_uses_sell_first(numbers, reverse):
+    """旧流水没有编号、只有一笔有、编号重复:分不清先后，按先卖后买推断并标近似；列表先后不能当依据。"""
+    flows = [sell("2026-05-06", "100"), buy("2026-05-06", "40")]
+    for flow, number in zip(flows, numbers):
+        if number:
+            flow["cost_seq"] = number
+    row = item("40", [buy("2026-03-02", "100"), *(flows[::-1] if reverse else flows)])
+    assert _holding_period(row) == HoldingPeriod(55, "2026-05-06", True, UNORDERED)
+    # 之后又真正清仓重买:与那天的先后无关了
+    later = [*row["history"], sell("2026-05-20", "40"), buy("2026-06-01", "10")]
+    assert _holding_period(item("10", later)) == HoldingPeriod(29, "2026-06-01")
+
+
+@pytest.mark.parametrize("flows,left,start,reason", [
+    # 没有编号，但先后不影响结论:不标近似
+    ([sell("2026-05-06", "60"), buy("2026-05-06", "40")], "80", "2026-03-02", None),       # 没卖够原来持有的
+    ([buy("2026-05-06", "50"), sell("2026-05-06", "150")], "0", None, None),               # 当天收盘就是空的
+    # 卖得比原来持有的多:当天先买过，按一直持有算，标近似
+    ([sell("2026-05-06", "120"), buy("2026-05-06", "50")], "30", "2026-03-02", UNORDERED),
+    ([sell("2026-05-06", "120"), buy("2026-05-06", "20"), buy("2026-05-06", "40")], "40", "2026-03-02", UNORDERED),
+    # 编号说先卖后买、卖出却比流水推出的多:原来的都卖空了，只是流水没记全
+    ([sell("2026-05-06", "120", cost_seq=2), buy("2026-05-06", "50", cost_seq=3)], "30", "2026-05-06", UNORDERED),
+    # 一天十几笔
+    ([sell("2026-05-06", "100"), *[buy("2026-05-06", "1")] * 12], "12", "2026-05-06", UNORDERED),
+])
+def test_same_day_order_only_matters_when_it_changes_the_answer(flows, left, start, reason):
+    period = _holding_period(item(left, [buy("2026-03-02", "100"), *flows]))
+    assert (period.start_date, period.reason) == (start, reason)
+
+
+def correct(row, shares):
+    row["shares"] = D(shares)                # 手工校正份额:不留流水
+
+
+def test_selling_everything_after_a_manual_correction_still_ends_the_round():
+    """校正过份额再全部卖出、当天又买:卖出比流水推出的多，仍是卖空了;之后不相干的定投不会让起算日跳回上一轮。"""
+    row = item("0", created=None)
+    trade(row, "buy", "100", "2026-03-02")
+    correct(row, "100.05")
+    trade(row, "sell", "100.05", "2026-05-06")
+    trade(row, "buy", "20", "2026-05-06")
+    for day in ("2026-06-01", "2026-06-02", "2026-06-03", "2026-06-04"):
+        assert _holding_period(row).start_date == "2026-05-06"
+        trade(row, "buy", "5", day)
+    assert _holding_period(row).start_date == "2026-05-06"
+    # 差得更多(100 份校正成 120 份、最后又校正回来):同样算卖空，标近似
+    row = item("0", created=None)
+    trade(row, "buy", "100", "2026-03-02")
+    correct(row, "120")
+    trade(row, "sell", "120", "2026-05-06")
+    trade(row, "buy", "50", "2026-05-06")
+    correct(row, "30")
+    assert _holding_period(row) == HoldingPeriod(55, "2026-05-06", True, UNORDERED)
+
+
+def test_rounding_residue_counts_shares_added_that_morning():
+    """原持仓很小、当天大额加仓后全部卖空再重买:舍入残留按当天加仓后的规模判断，与前一天加仓同一结论。"""
+    for added in ("2026-05-05", "2026-05-06"):
+        row = item("0", created=None)
+        trade(row, "buy", "5", "2026-03-02")
+        correct(row, "4.98")
+        trade(row, "buy", "1000", added)
+        trade(row, "sell", "1004.98", "2026-05-06")
+        trade(row, "buy", "20", "2026-05-06")
+        assert _holding_period(row) == HoldingPeriod(55, "2026-05-06", True, ROUNDED)
+
+
+def test_round_opened_and_cleared_on_the_same_day_leaves_no_residue():
+    row = item("0", created=None)
+    trade(row, "buy", "100", "2026-03-02")
+    correct(row, "99.99")
+    trade(row, "sell", "99.99", "2026-03-02")
+    trade(row, "buy", "20", "2026-05-06")
+    assert _holding_period(row) == HoldingPeriod(55, "2026-05-06", True, ROUNDED)
+    # 对得平时那 0.01 份是真的还持有
+    exact = [buy("2026-03-02", "100"), sell("2026-03-02", "99.99"), buy("2026-05-06", "20")]
+    assert _holding_period(item("20.01", exact)) == HoldingPeriod(120, "2026-03-02")
+
+
+def test_actual_shares_above_the_records_are_never_silently_dropped():
+    """实际份额比流水多 0.01 份:可能是清仓前校正的(当时还剩一点)，也可能是之后校正的，流水上分不开，标近似。"""
+    row = item("0", created=None)
+    trade(row, "buy", "100", "2026-03-02")
+    correct(row, "100.01")
+    trade(row, "sell", "100", "2026-05-06")
+    trade(row, "buy", "50", "2026-06-01")
+    assert _holding_period(row) == HoldingPeriod(29, "2026-06-01", True, ROUNDED)
+
+
+@pytest.mark.parametrize("trades", [
+    [("sell", "199.99", "2026-04-07"), ("buy", "20", "2026-05-06")],
+    [("sell", "199.99", "2026-05-06"), ("buy", "50", "2026-05-06"), ("sell", "30", "2026-05-06")],
+])
+def test_imported_opening_shares_do_not_hide_a_later_rounding_gap(trades):
+    """最早一轮靠导入、没有买入流水:期初份额不算流水误差，后一轮差 0.01 份照样认得出来。"""
+    row = item("100", created="2026-01-01")
+    trade(row, "sell", "100", "2026-02-02")
+    trade(row, "buy", "200", "2026-03-02")
+    correct(row, "199.99")
+    for kind, shares, day in trades:
+        trade(row, kind, shares, day)
+    assert _holding_period(row) == HoldingPeriod(55, "2026-05-06", True, ROUNDED)
+
+
+@pytest.mark.parametrize("numbers", [(None, None), (2, None)])
+def test_emptied_day_without_an_order_leaves_no_doubt(numbers):
+    """旧流水没有编号、当天加仓后全部卖出:收盘就是空的，先后不影响结论，之后重买不标近似。"""
+    flows = [buy("2026-05-06", "50"), sell("2026-05-06", "150")]
+    for flow, number in zip(flows, numbers):
+        if number:
+            flow["cost_seq"] = number
+    for rows in (flows, flows[::-1]):
+        row = item("20", [buy("2026-03-02", "100"), *rows, buy("2026-06-01", "20")])
+        assert _holding_period(row) == HoldingPeriod(29, "2026-06-01")
+    legacy = item("20", [buy("2026-03-02", "100"), flows[0], buy("2026-06-01", "20")], pending_sell=queued("2026-05-06", "150"))
+    assert _holding_period(legacy) == HoldingPeriod(29, "2026-06-01")
+
+
+def test_correcting_a_mutual_sale_day_keeps_the_day_the_shares_left(monkeypatch):
+    """互认卖出按回单更正成交日:份额早在提交那天就扣完了，已经重买的持仓不会跳回上一轮。"""
+    from web.services import fund_service
+    row = item("50", [buy("2026-03-02", "100", cost_seq=1), buy("2026-05-07", "50", cost_seq=3)], code="968990")
+    pending = {**queued("2026-05-06", "100"), "cost_seq": 2}
+    payload = SimpleNamespace(date="2026-05-08", redeem_fee_rate=D("0"))
+    corrected = fund_service._correct_mutual_order(row, "sell_date", pending, payload, "2026-05-09")
+    assert (corrected["sell_date"], corrected["mutual_original_date"]) == ("2026-05-08", "2026-05-06")
+    settled = sell("2026-05-08", "100", cost_seq=2, mutual_original_date="2026-05-06")
+    for rows in ({"pending_sells": [pending]}, {"pending_sells": [corrected]}, {"history": [*row["history"], settled]}):
+        assert _holding_period({**row, **rows}) == HoldingPeriod(54, "2026-05-07")
+
+
+def test_deferred_settlement_keeps_the_day_the_shares_left():
+    """清仓提交后遇到没有净值的日子、顺延两天才成交:份额是提交那天扣的，结算前后起算日不变。"""
+    row = item("50", [buy("2026-03-02", "100", cost_seq=1), buy("2026-05-06", "50", cost_seq=3)],
+               pending_sells=[{**queued("2026-05-06", "100"), "cost_seq": 2}])
+    settled = item("50", [*row["history"], sell("2026-05-08", "100", cost_seq=2, applied_date="2026-05-06")])
+    assert _holding_period(row) == _holding_period(settled) == HoldingPeriod(55, "2026-05-06")
+    assert _share_timeline(settled).events[-1][0] == "2026-05-08"      # 分红、计费仍按成交日
+
+
+def test_first_day_never_needs_an_order():
+    """本来就没有持仓的那天买了又卖:起算日就是当天，先后分不清也不算近似；期初份额恒在当天最前。"""
+    flows = [buy("2026-05-06", "100"), sell("2026-05-06", "100"), buy("2026-05-06", "40")]
+    assert _holding_period(item("40", flows, created=None)) == HoldingPeriod(55, "2026-05-06")
+    opening = [sell("2026-05-06", "30"), sell("2026-05-06", "20"), buy("2026-05-06", "100", src="opening")]
+    assert _holding_period(item("50", opening, created=None)) == HoldingPeriod(55, "2026-05-06")
 
 
 @pytest.mark.parametrize("where", [
@@ -227,11 +408,11 @@ def test_fee_rates_and_basis_are_unchanged(name, own, generic, basis, approx, no
 
 
 def test_fallback_fee_still_uses_created_while_display_uses_first_buy():
-    # 同日先记卖出、再记买入且卖出超过原批次:天数能算准，批次对不上，费率仍按 created 走原兜底。
+    # 同日先记卖出、再记买入且卖出超过原批次:当天先买过，按没有清仓算并标近似；批次对不上，费率仍按 created 走原兜底。
     row = item("15", [buy("2026-06-01", "100"), sell("2026-06-22", "105"), buy("2026-06-22", "20")], created="2026-05-20")
     got = fund_ops._resolve_redeem_fee(row, SimpleNamespace(redeem_fee_rate=None), "2026-06-30", D("15"), SCHEDULE)
     assert (got.basis, got.fee_rate) == ("generic_first_buy", D("0.0025"))      # 05-20 起 41 天
-    assert _holding_period(row).start_date == "2026-06-22"
+    assert _holding_period(row) == HoldingPeriod(29, "2026-06-01", True, UNORDERED)
     assert fund_ops._holding_days_until(row, "2026-06-30") == 41
 
 

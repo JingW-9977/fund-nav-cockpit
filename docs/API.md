@@ -77,7 +77,7 @@
 - `POST /api/login`
 - `POST /api/logout`
 - `GET /api/portfolio`
-  - `holding_days` 是本轮持仓的自然日天数，买入当天为 0，全部卖出后重新买入从重买日算，当前没有份额时为 `null`。`holding_days_approx` 为真表示流水与份额没能完全对上，天数按现有记录估算。`redeem_fee_approx` 为真表示不填费率时赎回费只能近似估算。这几个字段只用于展示，不参与计费和收益。
+  - `holding_days` 是本轮持仓的自然日天数，买入当天为 0，全部卖出后重新买入从重买日算，当前没有份额时为 `null`。同一天先加仓再卖出一部分不算全部卖出。`holding_days_approx` 为真表示流水与份额没能完全对上，或旧流水分不清同一天的买卖先后，天数按现有记录估算。`redeem_fee_approx` 为真表示不填费率时赎回费只能近似估算。这几个字段只用于展示，不参与计费和收益。
   - 目标净值日对应的场次全部由交易日历证实休市时，已核实只跟踪单一美股市场的基金预估为 0，`preview_kind=closed`，入账日预览为 `reason=market_closed`。其余基金保持缺失或待确认。港股开市但指数行情停在更早的日期时按缺失处理，只保留带当天收盘报价的锁定值。
   - 当天清仓的行 `preview_kind` 固定为 `cleared`，金额取自哪一档见 `preview_source`。选中的净值日早于今天时，金额按那一天的适用份额计算。
 - `GET /api/portfolio/earnings/monthly`

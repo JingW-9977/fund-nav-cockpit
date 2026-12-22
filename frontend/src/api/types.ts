@@ -457,7 +457,7 @@ export interface Position extends Partial<DailyPnlFields> {
   est_rate: Num
   /** 本轮持仓的自然日天数(买入当天为 0)；当前没有份额时为 null。 */
   holding_days: number | null
-  /** 流水与份额没能完全对上，天数按现有记录估算；旧快照缺字段按 false。 */
+  /** 流水与份额没能完全对上，或分不清同一天的买卖先后，天数按现有记录估算；旧快照缺字段按 false。 */
   holding_days_approx?: boolean
   /** 批次资料不全，不填费率时赎回费只能近似估算；只用于卖出弹窗提示。 */
   redeem_fee_approx?: boolean

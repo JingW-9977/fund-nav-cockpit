@@ -361,7 +361,7 @@ describe('我的收益默认精简', () => {
     fireEvent.click(screen.getByRole('button', { name: '持仓明细' }))
     const region = screen.getByRole('region', { name: '持仓明细' })
     expect(within(region).getByText(text)).toBeTruthy()
-    expect(within(region).queryByText(/流水与份额未完全对上，按现有记录估算/) !== null).toBe(hint)
+    expect(within(region).queryByText(/买卖流水不足以确定起算日，按现有记录估算/) !== null).toBe(hint)
   })
   it('低可信只在状态行标「模型低可信」，原因长句不常显', () => {
     render(<DailyPnlPanel position={{ ...basePosition, estimated_daily_pnl: 20,
