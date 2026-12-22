@@ -2243,11 +2243,17 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
     # 数字对不上。默认 True 是为了老缓存兜底(results 里没有该基金),正常情况后端总会显式给出。
     # v1.5.0:row_map per code 给 _compute_position_daily_pnl 用(同 results 列表,索引化省 O(n²))
     today_ymd, now_hhmm = payload_now_bjt.strftime("%Y%m%d"), payload_now_bjt.strftime("%H%M")
-    row_map = {r.get("code"): without_stale_quote(r, today_ymd, now_hhmm) for r in results if r.get("code")}
+    market_times = monitor_data.get("market_times")
+    row_map = {r.get("code"): without_stale_quote(r, today_ymd, now_hhmm, cache.get(r.get("code")), market_times)
+               for r in results if r.get("code")}
     real_map = {code: r.get("is_today_real", True) for code, r in row_map.items()}
     est_rate_map = {
         code: (None if r.get("official_rate_unusable") else r.get("est_rate")) for code, r in row_map.items()
     }
+    for code in funds_schema.view_codes(fund_list) - row_map.keys():
+        # 引擎这轮没给出这只:只带上「指数断行情」的判断，旧快照才不会顶成实时
+        if unlisted := without_stale_quote({}, today_ymd, now_hhmm, cache.get(code), market_times):
+            row_map[code] = unlisted
     # 顶层一次性预算加权 LJJZ/DWJZ,与 build_funds_payload 同口径
     nav_index = {item["code"]: _weighted_buy_navs_details(item, cache) for item in fund_list}
     positions = []

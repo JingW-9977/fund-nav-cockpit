@@ -135,3 +135,13 @@ def test_quote_sampling_window_keeps_its_buffer():
     """后台行情采集沿用原来的开收盘缓冲，不随展示状态缩短。"""
     for text in ("2026-12-24 13:00", "2027-01-01 10:00", "2026-12-22 16:10", "2026-12-22 09:20"):
         assert quote_stream.session_active(at(text)) is True
+
+
+def test_hong_kong_slot_lists_only_quotes_that_arrived():
+    """各港股指数这一轮的行情日:取不到的不列，不拿上次留下的回显冒充，别的市场也不带。"""
+    prices = {"hkHSI": {"price": 1.0, "date": "20261221"}, "hkHSTECH": {"price": 1.0, "date": "20261222"},
+              "hkHSCEI": {"price": 1.0}, "hkHSF": None, "usIXIC": {"price": 1.0, "date": "20261221"}}
+    times = market_times("2026-12-22 11:00", prices)
+    assert times["hk"]["quote_dates"] == {"hkHSI": "20261221", "hkHSTECH": "20261222"}
+    assert "quote_dates" not in market_times("2026-12-22 11:00")["hk"]
+    assert not any("quote_dates" in times[market] for market in ("cn", "us", "jp"))

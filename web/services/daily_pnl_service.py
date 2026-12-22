@@ -95,6 +95,12 @@ def _quote_moment(value):
     return None
 
 
+def _after_hk_close(moment, today_ymd) -> bool:
+    """报价时刻是不是港股今天收盘之后的(半日市按提前收盘)。"""
+    close = session_schedule.session_close_hhmm("hk", today_ymd)
+    return moment >= datetime.strptime(today_ymd + close[:4], "%Y%m%d%H%M")
+
+
 def _today_snapshot(cache_entry, row, code, today_ymd, now):
     """展示可用的当日快照(「不估」的行恒 None)。
 
@@ -113,10 +119,8 @@ def _today_snapshot(cache_entry, row, code, today_ymd, now):
         return None
     if now is not None and quoted > (now.astimezone(BJT).replace(tzinfo=None) if now.tzinfo else now):
         return None
-    if row.get(_QUOTE_STALE):
-        close = session_schedule.session_close_hhmm("hk", today_ymd)
-        if quoted < today.replace(hour=int(close[:2]), minute=int(close[2:4])):
-            return None
+    if row.get(_QUOTE_STALE) and not _after_hk_close(quoted, today_ymd):
+        return None
     return snapshot
 
 
@@ -1426,15 +1430,32 @@ def hk_open_day(row, today_ymd, cache_entry=None) -> bool:
 _HK_QUOTE_GRACE_HHMM = "1000"
 
 
-def without_stale_quote(row, today_ymd, hhmm):
+def _round_quote_stale(anchor, today_ymd, market_times) -> bool:
+    """同一轮行情里这只港股指数是否明确停在更早的日期。整个没取到不算:说不清停在哪天，由快照自己的报价时刻证明。"""
+    slot = market_times.get("hk") if isinstance(market_times, dict) else None
+    if not isinstance(slot, dict):
+        return False
+    quoted = _digits8((slot.get("quote_dates") or {}).get(anchor))
+    return bool(quoted and quoted < today_ymd) or (anchor == "hkHSI" and slot.get("quote_stale") is True)
+
+
+def without_stale_quote(row, today_ymd, hhmm, cache_entry=None, market_times=None):
     """港股开市日行情断档的行，按缺失展示:去掉归零或过期的估值，不冒充已知的 0 或当天的实时值，也不许下游拿当天的
     旧快照顶上(`_today_snapshot`)。两种情形:引擎按「恒指行情停在上一交易日」把整行记成休市;或这只基金自己跟的指数
     停在更早的日期(恒指可能正常，互认份额则没有休市标记)。引擎已回显官方涨跌幅的行只打标，官方数值照旧。
+    估值出错被隔离的行、引擎这轮没给出的基金(传空行)自己不带报价日期，按缓存登记的锚看同一轮的行情日;晚间引擎把当天
+    冻结的估值原样放出来时，行上写着今天，指数若已停住，同样只认收盘后的报价。
     `today_ymd` / `hhmm` 是本次投影的北京日期与时分。只改展示用的行，不回写引擎结果;日历没覆盖时沿用引擎判定。"""
-    if not hk_open_day(row, today_ymd):
+    if not hk_open_day(row, today_ymd, cache_entry):
         return row
-    quoted = str(row.get("est_time") or "")[:10]
-    own_stale = hhmm >= _HK_QUOTE_GRACE_HHMM and len(quoted) == 10 and quoted < _today_dash(today_ymd)
+    quoted, moment = _digits8(row.get("est_time")), _quote_moment(row.get("est_time"))
+    if quoted and quoted != today_ymd:
+        own_stale = quoted < today_ymd
+    elif row.get("is_today_real") and (moment is None or _after_hk_close(moment, today_ymd)):
+        own_stale = False
+    else:
+        own_stale = _round_quote_stale(row_anchor(row, cache_entry), today_ymd, market_times)
+    own_stale = own_stale and hhmm >= _HK_QUOTE_GRACE_HHMM
     if not (row.get("market_closed_today") or own_stale):
         return row
     if not (row.get("market_closed_today") or row.get("is_today_real")):

@@ -464,3 +464,98 @@ def test_placeholder_zero_never_enters_evidence():
     row = {"code": CODE, "name": NAME, "est_rate": 0.0, "est_source": "拟合(海外)", "effective_date": "2026-12-25",
            "market_closed_today": "美股", "region": "US"}
     assert display_evidence._capture_intent(row, scope="alice", now=now, official_day="20261224") is None
+
+
+@pytest.mark.parametrize("kind", ["held", "part", "cleared"])
+@pytest.mark.parametrize("output", ["normal", "isolated", "absent"])
+@pytest.mark.parametrize("text,anchor,quotes,quoted,shown", [
+    ("2026-12-22 11:00", "hkHSI", {"hkHSI": "20261221"}, "2026-12-22 09:36", None),
+    ("2026-12-22 12:30", "hkHSI", {"hkHSI": "20261221"}, "2026-12-22 09:36", None),         # 午休、收盘后没有「陈旧」标记，结论不变
+    ("2026-12-22 16:30", "hkHSI", {"hkHSI": "20261221"}, "2026-12-22 09:36", None),
+    ("2026-12-22 16:30", "hkHSI", {"hkHSI": "20261221"}, "2026-12-22 16:08", "locked"),     # 已核实的当日收盘报价照常保留
+    ("2026-12-24 13:30", "hkHSI", {"hkHSI": "20261223"}, "2026-12-24 12:08", "locked"),     # 半日市按提前收盘时间
+    ("2026-12-24 13:30", "hkHSI", {"hkHSI": "20261223"}, "2026-12-24 11:58", None),
+    ("2026-12-22 11:00", "hkHSTECH", {"hkHSI": "20261222", "hkHSTECH": "20261221"}, "2026-12-22 09:36", None),
+    ("2026-12-22 11:00", "hkHSTECH", {"hkHSI": "20261221"}, "2026-12-22 10:58", "live"),    # 恒指停住不等于别的港股指数也停住
+    ("2026-12-22 11:00", "hkHSTECH", {"hkHSI": "20261221", "hkHSTECH": "20261222"}, "2026-12-22 10:58", "live"),
+    ("2026-12-22 11:00", "hkHSI", {}, "2026-12-22 10:58", "live"),                          # 整个取不到:快照自己证明是今天的
+    ("2026-12-22 11:00", "hkHSI", {}, "2026-12-21 16:08", None),
+    ("2026-12-22 09:45", "hkHSI", {"hkHSI": "20261221"}, "2026-12-22 09:36", "live"),       # 开盘缓冲内
+])
+def test_missing_engine_row_still_knows_the_index_is_stale(monkeypatch, text, anchor, quotes, quoted, shown, output, kind):
+    """估值出错被隔离、引擎这轮没给出这只:按缓存登记的指数和同一轮行情判断，与正常行同一结论。"""
+    from web.services import api_service
+    now = datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=BJT)
+    monkeypatch.setattr(fund_ops, "now_bjt", lambda: now)
+    monkeypatch.setattr(api_service, "today_bjt", now.date)
+    monkeypatch.setattr(nav_alignment, "now_us_eastern", lambda: now.astimezone(ZoneInfo("America/New_York")))
+    code, name, day = "999302", "示例恒生指数(QDII)A", text[:10]
+    prices = {qt: {"price": 100.0, "change_pct": 0.5, "date": quote_day} for qt, quote_day in quotes.items()}
+    market_times = LiveMonitorEngine.market_times_from(prices, {}, now=now)
+    snapshot = {"date": day.replace("-", ""), "est_rate": 1.2, "est_nav": "1.8216", "est_source": "拟合(海外)",
+                "est_time": quoted, "daily_est_pnl": "2.16"}
+    stamped = {"rate": 1.2, "nav_date": day.replace("-", ""), "display_rate": 1.2, "display_source": "拟合(海外)",
+               "display_status": "recorded", "display_policy_version": _DISPLAY_POLICY_VERSION}
+    act_day = "2026-12-23" if day == "2026-12-24" else "2026-12-21"
+    cached = entry(act_day, {day.replace("-", ""): stamped}, anchor=anchor, snapshot=snapshot)
+    item, before = {**holding(kind, day), "code": code, "name": name}, copy.deepcopy(cached)
+    own_day = quotes.get(anchor)
+    row = {"normal": {"code": code, "name": name, "region": "HK", "anchor_code": anchor, "is_today_real": False,
+                      "est_source": "官方", "est_rate": 0.56, "est_nav": "1.8", "market_closed_today": None,
+                      "est_time": f"{own_day[:4]}-{own_day[4:6]}-{own_day[6:]} 16:08" if own_day else None},
+           "isolated": LiveMonitorEngine._degraded_row(item, cached, ValueError("虚构")), "absent": None}[output]
+    results = [row] if row else []
+    data = {"fund_list": [item], "results": results, "market_times": market_times, "_nav_log_view": {"funds": {}}}
+    out = fund_ops._build_positions_from_cache({code: cached}, [item], data)
+    (position,) = out["positions"]
+    assert position.get("preview_source", position["preview_kind"]) == (shown or "missing")
+    assert position["preview_daily_pnl"] is None if shown is None else float(position["preview_daily_pnl"]) == pytest.approx(2.16)
+    if kind != "cleared":
+        assert position["is_today_real"] is False and out["preview_missing_count"] == (shown is None)
+    booking = build_preview([item], out["positions"], {code: cached}, {code: row} if row else {},
+                            {"booked_date": None, "per_code": {}}, {"funds": {}},
+                            {code: {"lag": 0, "status": "identified", "sample_count": 10}}, now, "20261221", D("100"))
+    assert (booking["amount"] is None) == (shown is None) == bool(booking["missing_count"])
+    funds, _capture, _dates = api_service.project_valuation(data, {code: cached}, [item])
+    assert [fund["est_rate"] for fund in funds] == ([] if not row else [0.56] if output == "normal" else [None])
+    assert cached == before and "_quote_stale" not in str(out)
+
+
+@pytest.mark.parametrize("kind", ["held", "part", "cleared"])
+@pytest.mark.parametrize("text,anchor,quotes,quoted,shown", [
+    ("2026-12-22 22:35", "hkHSI", {"hkHSI": "20261221"}, "2026-12-22 09:36", None),
+    ("2026-12-22 23:50", "hkHSTECH", {"hkHSI": "20261222", "hkHSTECH": "20261221"}, "2026-12-22 09:36", None),
+    ("2026-12-22 22:35", "hkHSI", {"hkHSI": "20261221"}, "2026-12-22 16:08", "locked"),     # 收盘后才停住:锁定值有收盘报价
+    ("2026-12-24 22:35", "hkHSI", {"hkHSI": "20261223"}, "2026-12-24 12:08", "locked"),     # 半日市
+    ("2026-12-24 22:35", "hkHSI", {"hkHSI": "20261223"}, "2026-12-24 11:58", None),
+    ("2026-12-22 22:35", "hkHSI", {"hkHSI": "20261222"}, "2026-12-22 16:08", "locked"),     # 行情正常的晚上照旧
+    ("2026-12-22 22:35", "hkHSTECH", {"hkHSI": "20261221"}, "2026-12-22 16:08", "locked"),
+])
+def test_evening_replay_of_a_morning_estimate_is_not_todays_result(monkeypatch, text, anchor, quotes, quoted, shown, kind):
+    """美股盘中引擎把当天冻结的估值原样放出来(标着「今天」):指数当天早就停住时，早盘的值不能变回锁定收益。"""
+    from web.services import api_service
+    now = datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=BJT)
+    monkeypatch.setattr(fund_ops, "now_bjt", lambda: now)
+    monkeypatch.setattr(api_service, "today_bjt", now.date)
+    monkeypatch.setattr(nav_alignment, "now_us_eastern", lambda: now.astimezone(ZoneInfo("America/New_York")))
+    code, name, day = "999302", "示例恒生指数(QDII)A", text[:10]
+    prices = {qt: {"price": 100.0, "date": quote_day} for qt, quote_day in quotes.items()}
+    snapshot = {"date": day.replace("-", ""), "est_rate": 1.2, "est_nav": "1.8216", "est_source": "拟合(海外)",
+                "est_time": quoted, "daily_est_pnl": "2.16"}
+    act_day = "2026-12-23" if day == "2026-12-24" else "2026-12-21"
+    cached = entry(act_day, anchor=anchor, snapshot=snapshot)
+    item = {**holding(kind, day), "code": code, "name": name}
+    row = {"code": code, "name": name, "region": "HK", "anchor_code": anchor, "is_today_real": True, "est_source": "拟合(海外)",
+           "est_rate": 1.2, "est_nav": "1.8216", "est_time": quoted, "market_closed_today": None}
+    data = {"fund_list": [item], "results": [row], "_nav_log_view": {"funds": {}},
+            "market_times": LiveMonitorEngine.market_times_from(prices, {}, now=now)}
+    out = fund_ops._build_positions_from_cache({code: cached}, [item], data)
+    (position,) = out["positions"]
+    assert position.get("preview_source", position["preview_kind"]) == (shown or "missing")
+    assert position["preview_daily_pnl"] is None if shown is None else float(position["preview_daily_pnl"]) == pytest.approx(2.16)
+    assert position["is_today_real"] is (shown is not None)
+    booking = build_preview([item], out["positions"], {code: cached}, {code: row}, {"booked_date": None, "per_code": {}},
+                            {"funds": {}}, {code: {"lag": 0, "status": "identified", "sample_count": 10}}, now, "20261221", D("100"))
+    assert (booking["amount"] is None) == (shown is None) == bool(booking["missing_count"])
+    (fund,), _capture, _dates = api_service.project_valuation(data, {code: cached}, [item])
+    assert (fund["est_rate"], fund["is_today_real"]) == ((1.2, True) if shown else (None, False))

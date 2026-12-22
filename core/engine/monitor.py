@@ -2169,6 +2169,11 @@ class LiveMonitorEngine:
             if quote_stale:
                 # 只标在行上，不进首页时钟桶：行情恢复与否不该让覆盖层被拒。
                 market_times[mkt]["quote_stale"] = True
+        # 港股各指数这一轮的行情日，没取到的不列:引擎没给出估值的基金，展示侧据此分清「停在更早的日期」与「取不到」。
+        hk_dates = {code: quote["date"] for code, quote in quotes.items()
+                    if regions.is_real_hk_anchor(code) and isinstance(quote, dict) and quote.get("date")}
+        if hk_dates:
+            market_times["hk"]["quote_dates"] = hk_dates
 
         # 附加指数行情（有新数据则更新缓存，休市时回退到缓存）
         p = prices or {}

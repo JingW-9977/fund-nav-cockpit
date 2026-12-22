@@ -197,6 +197,8 @@ export interface MarketSlot {
   indices?: MarketIndex[]
   /** 日历确认今天开市、但指数行情仍停在更早的日期:行情陈旧，不是休市。 */
   quote_stale?: boolean
+  /** 仅港股:各指数这一轮的行情日(YYYYMMDD)，没取到的不列。页面不直接使用。 */
+  quote_dates?: Record<string, string>
 }
 
 /** /api/valuation 的 market_times:各市场状态 + 指数行情 + A股是否交易日。 */

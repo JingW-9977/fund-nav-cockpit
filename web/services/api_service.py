@@ -288,7 +288,7 @@ def project_valuation(data, cache, fund_rows):
     unusable_labels = set()
     for row in (data.get("results") or []):
         # 港股开市却断行情:引擎归零的估值不是今天的涨跌，按缺失展示；证据采集仍按引擎的休市标记跳过。
-        shown = without_stale_quote(row, today_ymd, now_hhmm)
+        shown = without_stale_quote(row, today_ymd, now_hhmm, cache.get(row.get("code")), data.get("market_times"))
         projected = {k: shown.get(k) for k in _VALUATION_FIELDS}
         code = projected.get("code")
         # ★ v1.9.40 UI-SEMANTICS:模型质量必须取 **echo override 之前** 的真实模型判断。
