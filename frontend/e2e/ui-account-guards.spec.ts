@@ -232,7 +232,7 @@ for (const changed of [false, true]) {
     await page.route('**/api/funds/batch-update', route => {
       const body = route.request().postDataJSON()
       requests.push(body)
-      return route.fulfill({ json: { ok: true, succeeded: body.codes, failed: [], succeeded_count: 1, failed_count: 0 } })
+      return route.fulfill({ json: { ok: true, succeeded: body.codes, failed: [], total: body.codes.length, succeeded_count: body.codes.length, failed_count: 0 } })
     })
     const startRefresh = async () => {
       pause = new Promise<void>(resolve => { release = resolve })

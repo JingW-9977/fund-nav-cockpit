@@ -23,12 +23,18 @@ async function isMissing(code: string): Promise<boolean> {
 /** 单只删除的回应是否明确写着已删除；空对象、别的结构都不算，按结果未知处理。 */
 export const isDeleted = (body: unknown): boolean => (body as { ok?: unknown } | null)?.ok === true
 
+interface BatchReply {
+  ok?: unknown; total?: unknown; succeeded?: unknown; failed?: unknown; succeeded_count?: unknown; failed_count?: unknown
+}
+
 /** 批量删除 / 移动分组(同一种回应)的逐项结果，代码按页面上的原样给出；与本次请求的代码对不上(漏报、多报、
- *  重复、数量不符、结构不对)时返回 null，按结果未知处理。盘上的代码可能带首尾空格，服务端按去掉空格后的代码回报。 */
+ *  重复、数量不符、结构不对)，或总数、总体结果与逐项结果自相矛盾时返回 null，按结果未知处理。服务端的约定是:`total` 为
+ *  请求的只数，全部成功 `ok` 才为 true。盘上的代码可能带首尾空格，服务端按去掉空格后的代码回报。 */
 export function batchOutcome(codes: string[], body: unknown): { succeeded: string[]; failed: string[] } | null {
-  const r = body as { succeeded?: unknown; failed?: unknown; succeeded_count?: unknown; failed_count?: unknown } | null
+  const r = body as BatchReply | null
   if (!r || !Array.isArray(r.succeeded) || !Array.isArray(r.failed)) return null
   if (r.succeeded_count !== r.succeeded.length || r.failed_count !== r.failed.length) return null
+  if (r.total !== codes.length || r.ok !== (r.failed.length === 0)) return null
   const waiting = new Map(codes.map((code) => [code.trim(), code]))
   if (waiting.size !== codes.length) return null
   const take = (reported: unknown): string | null => {

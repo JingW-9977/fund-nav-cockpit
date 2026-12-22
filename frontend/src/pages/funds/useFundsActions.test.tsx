@@ -162,7 +162,9 @@ describe('批量操作按当前筛选全集确认', () => {
     const onToast = vi.fn()
     const confirm = vi.fn(async () => true)
     const prompt = vi.fn(async () => '样例组')
-    postMock.mockReset().mockResolvedValue({ failed_count: 0, succeeded_count: 1 })
+    postMock.mockReset().mockResolvedValue({
+      ok: true, total: 1, succeeded: ['990001'], failed: [], succeeded_count: 1, failed_count: 0, message: '',
+    })
     const hook = renderHook((state: { fetching: boolean; fundsRevision?: string; batchUpdating?: boolean; refreshFailed?: boolean }) =>
       useFundsActions({ sorted: rows, confirm, prompt, reload: vi.fn(), onToast, fundsRevision: 'r1', ...state }),
     { initialProps: { fetching } })
@@ -265,7 +267,9 @@ describe('批量操作按当前筛选全集确认', () => {
   })
 
   it('同一只基金的记录已更新也要重审，重新确认后携带最新版本', async () => {
-    postMock.mockReset().mockResolvedValue({ failed_count: 0, succeeded_count: 1 })
+    postMock.mockReset().mockResolvedValue({
+      ok: true, total: 1, succeeded: ['990001'], failed: [], succeeded_count: 1, failed_count: 0, message: '',
+    })
     const { result, rerender } = renderHook(fundsRevision => useFundsActions({
       sorted: rows, confirm: async () => true, prompt: vi.fn(), reload: vi.fn(), onToast: vi.fn(), fundsRevision,
     }), { initialProps: 'v1' })
@@ -420,9 +424,11 @@ describe('删除结果分成功、拒绝与未知', () => {
     expect(hook.toasts()).toEqual(['⚠ 成功 1 只,失败 2 只 — 失败项已保留选中'])
   })
 
-  // 回应 200 却认不出逐项结果:空对象、漏报、多报、重复、数量对不上、结构不对。
-  const report = (succeeded: unknown, failed: unknown, sc: unknown, fc: unknown) =>
-    ({ ok: true, succeeded, failed, total: 3, succeeded_count: sc, failed_count: fc, message: '' })
+  // 回应 200 却认不出逐项结果:空对象、漏报、多报、重复、数量对不上、结构不对、总数或总体结果自相矛盾。
+  // 默认按服务端约定给出 total 与 ok，要造矛盾时用 over 覆盖。
+  const report = (succeeded: unknown, failed: unknown, sc: unknown, fc: unknown, over: object = {}) =>
+    ({ ok: fc === 0, succeeded, failed, total: 3, succeeded_count: sc, failed_count: fc, message: '', ...over })
+  const all = ['990001', '990002', '990003']
   it.each([
     ['空对象', {}], ['空回应', undefined], ['文本', 'ok'],
     ['漏报一只', report(['990001', '990002'], [], 2, 0)],
@@ -434,6 +440,11 @@ describe('删除结果分成功、拒绝与未知', () => {
     ['缺数量', report(['990001', '990002', '990003'], [], undefined, undefined)],
     ['失败项没有代码', report(['990001', '990002'], [{}], 2, 1)],
     ['失败项不是列表', report(['990001', '990002', '990003'], null, 3, 0)],
+    ['总数多一只', report(all, [], 3, 0, { total: 4 })], ['总数少一只', report(all, [], 3, 0, { total: 2 })],
+    ['总数是文字', report(all, [], 3, 0, { total: '3' })], ['缺总数', report(all, [], 3, 0, { total: undefined })],
+    ['逐项全成功、总体却说没成功', report(all, [], 3, 0, { ok: false })], ['缺总体结果', report(all, [], 3, 0, { ok: undefined })],
+    ['总数与总体结果都对不上', report(all, [], 3, 0, { ok: false, total: 4 })],
+    ['逐项有失败、总体却说成功', report(['990001', '990003'], [{ code: '990002', error: 'x' }], 2, 1, { ok: true })],
   ])('批量删除回应 200 但%s：按结果未知核对，不按回应隐藏', async (_label, body) => {
     postMock.mockResolvedValue(body)
     getMock.mockResolvedValue(listOf('990002'))
@@ -485,7 +496,9 @@ describe('删除结果分成功、拒绝与未知', () => {
   })
 
   it.each([
-    ['回应是空对象', () => postMock.mockResolvedValue({})], ['超时', () => postMock.mockRejectedValue(new ApiError(408, ''))],
+    ['回应是空对象', () => postMock.mockResolvedValue({})],
+    ['总数对不上', () => postMock.mockResolvedValue(report(all, [], 3, 0, { total: 4 }))],
+    ['总体结果自相矛盾', () => postMock.mockResolvedValue(report(all, [], 3, 0, { ok: false }))], ['超时', () => postMock.mockRejectedValue(new ApiError(408, ''))],
     ['网关错误', () => postMock.mockRejectedValue(new ApiError(502, ''))], ['断网', () => postMock.mockRejectedValue(new TypeError('Failed to fetch'))],
   ])('批量移动%s：可能已经移动，不断言失败，保留选中并刷新', async (_label, answer) => {
     answer()
@@ -527,11 +540,11 @@ describe('删除结果分成功、拒绝与未知', () => {
     await bulk(many)
     expect(many.onRemoved).toHaveBeenCalledWith([])
     expect([...many.result.current.selCodes]).toEqual([' 990001 ', '990002'])
-    postMock.mockResolvedValue(report(['990001'], [{ code: '990002', error: 'x' }], 1, 1))
+    postMock.mockResolvedValue(report(['990001'], [{ code: '990002', error: 'x' }], 1, 1, { total: 2 }))
     await act(async () => { await many.result.current.bulkMove() })
     expect(many.toasts().at(-1)).toBe('⚠ 成功 1 只,失败 1 只 — 失败项已保留选中')
     expect([...many.result.current.selCodes]).toEqual(['990002'])
-    postMock.mockResolvedValue(report(['990001', '990002'], [], 2, 0))
+    postMock.mockResolvedValue(report(['990001', '990002'], [], 2, 0, { total: 2 }))
     act(() => many.result.current.toggleSelAll())
     await act(async () => { await many.result.current.bulkDelete() })
     expect(many.onRemoved).toHaveBeenLastCalledWith([' 990001 ', '990002'])
