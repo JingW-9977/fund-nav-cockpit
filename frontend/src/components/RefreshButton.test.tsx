@@ -72,7 +72,7 @@ describe('RefreshButton 手动 vs 后台自动(v1.6.45)', () => {
     expect(screen.queryByText(/已更新|数据未变/)).toBeNull()
     // 本轮重算发布:轮询请求在途时不抢先下结论,落地拿到 fresh 才补
     rerender(<RefreshButton {...props} dataVersion="before" loading={true} refreshState="refreshing" />)
-    rerender(<RefreshButton {...props} dataVersion="after" loading={false} refreshState="fresh" lastFetched={new Date(2026, 9, 13, 12, 43, 18)} />)
+    rerender(<RefreshButton {...props} dataVersion="after" loading={false} refreshState="fresh" lastFetched={new Date('2026-10-13T12:43:18+08:00')} />)
     expect(screen.getByText('已更新 · 截至 12:43:18')).toBeTruthy()
     act(() => { vi.advanceTimersByTime(3100) })
     expect(screen.queryByText(/已更新/)).toBeNull()
@@ -148,7 +148,7 @@ describe('RefreshButton 手动 vs 后台自动(v1.6.45)', () => {
     expect(screen.getByText('刷新中')).toBeTruthy()
     expect(btn.getAttribute('aria-busy')).toBe('true')
     expect(btn.disabled).toBe(true)
-    rerender(<RefreshButton {...props} dataVersion="after" loading={false} lastFetched={new Date(2026, 5, 10, 14, 28, 31)} />)
+    rerender(<RefreshButton {...props} dataVersion="after" loading={false} lastFetched={new Date('2026-06-10T14:28:31+08:00')} />)
     expect(screen.getByText('已更新 · 截至 14:28:31')).toBeTruthy()
     act(() => { vi.advanceTimersByTime(3100) })
     expect(screen.queryByText(/已更新/)).toBeNull()
@@ -168,7 +168,7 @@ describe('RefreshButton 手动 vs 后台自动(v1.6.45)', () => {
     const { rerender } = render(<RefreshButton {...props} loading={false} />)
     fireEvent.click(screen.getByRole('button'))
     rerender(<RefreshButton {...props} loading={true} />)
-    rerender(<RefreshButton {...props} dataVersion="after" loading={false} lastFetched={new Date(2026, 5, 10, 14, 28, 31)} />)
+    rerender(<RefreshButton {...props} dataVersion="after" loading={false} lastFetched={new Date('2026-06-10T14:28:31+08:00')} />)
     expect(screen.getByText('已更新')).toBeTruthy()
     expect(screen.queryByText(/截至/)).toBeNull()
     fireEvent.click(screen.getByRole('button'))
@@ -237,7 +237,7 @@ describe('RefreshButton 手动 vs 后台自动(v1.6.45)', () => {
 describe('v1.15.3 完整重建失败与行情时间分开写', () => {
   afterEach(() => cleanup())
   it('error 状态的提示带上上次完整重建时间', () => {
-    const rebuiltAt = new Date(2026, 10, 13, 9, 30, 5)
+    const rebuiltAt = new Date('2026-11-13T09:30:05+08:00')
     render(<RefreshButton {...base} loading={false} refreshSec={5} nextRefreshAt={null} refreshState="error" rebuiltAt={rebuiltAt} />)
     expect(screen.getByRole('button').getAttribute('title')).toContain('完整重建失败，展示上次数据(上次完整重建 09:30:05，行情另行更新)')
   })

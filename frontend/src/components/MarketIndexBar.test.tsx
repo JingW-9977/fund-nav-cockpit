@@ -30,8 +30,15 @@ const groupByLabel = (container: HTMLElement, label: string) =>
   Array.from(container.querySelectorAll('.mkt-group')).find((g) => g.querySelector('.mkt-group-label')?.textContent === label)
 
 describe('MarketIndexBar 按市场分组', () => {
-  beforeEach(() => { localStorage.clear() })
-  afterEach(cleanup)
+  beforeEach(() => {
+    localStorage.clear()
+    // 北京已是 29 日，纽约仍是 28 日。让相对日期断言与测试机的时区、运行日期无关。
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-05-29T09:07:07+08:00') })
+  })
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+  })
 
   it('v1.13.3 Review final P2:黄金 ETF 三位小数报价在点位、悬停与读屏里都不丢精度', () => {
     const mt: MarketTimes = { ...MT, gold: { status: '实时', text: '黄金行情', indices: [{ name: '黄金ETF', price: 8.127, change_pct: -1.33 }] } }
@@ -159,15 +166,14 @@ describe('MarketIndexBar 按市场分组', () => {
   })
 
   it('#6 无行情条自带刷新按钮(主刷新在顶栏);非当天截至时间带月日', () => {
-    render(<MarketIndexBar marketTimes={MT} lastFetched={new Date(2026, 4, 28, 14, 30, 5)} />)
+    render(<MarketIndexBar marketTimes={MT} lastFetched={new Date('2026-05-28T14:30:05+08:00')} />)
     expect(screen.queryByRole('button', { name: '刷新行情' })).toBeNull()
     expect(screen.getByText('截至 05-28 14:30:05')).toBeTruthy()
     expect(screen.queryByText(/页面截至|行情 \d/)).toBeNull()
   })
 
   it('当天截至时间只给时分秒，异常提示排在截至之前', () => {
-    const now = new Date()
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 9, 5, 7)
+    const today = new Date('2026-05-29T09:05:07+08:00')
     const { container } = render(<MarketIndexBar marketTimes={MT} lastFetched={today}
       alert={{ text: '行情延迟 2 分钟', title: '交易时段行情超过 1 分钟未更新' }} />)
     expect(container.querySelector('.mkt-updated')!.textContent).toBe('截至 09:05:07')
@@ -243,8 +249,7 @@ describe('MarketIndexBar 按市场分组', () => {
   })
 
   it('组内报价日不一致时，旧报价那只单独标日期(读屏标签也带上)', () => {
-    const now = new Date()
-    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+    const today = '2026-05-29'
     localStorage.setItem('fc-mkt-ticker', JSON.stringify(['上证指数', '科创50']))
     const { container } = render(<MarketIndexBar marketTimes={{
       ...MT,
@@ -285,12 +290,12 @@ describe('MarketIndexBar 按市场分组', () => {
 })
 
 describe('分组与简称纯函数', () => {
+  const now = new Date('2026-10-13T13:45:00+08:00')
   const ix = (name: string, marketKey: TickerIndex['marketKey'], marketLabel: string, date?: string): TickerIndex => ({
     name, marketKey, marketLabel, price: 1, change_pct: 0, date,
   })
 
   it('组内报价日一致：不是当天才在组头标一次，兼容紧凑与 ISO 日期', () => {
-    const now = new Date(2026, 9, 13, 13, 45)
     const groups = groupIndices([
       ix('上证指数', 'cn', 'A股', '2026-10-13'), ix('深证成指', 'cn', 'A股', '20261013'),
       ix('纳斯达克', 'us', '美股', '20261012'), ix('标普500', 'us', '美股', '2026-10-12'),
@@ -301,7 +306,6 @@ describe('分组与简称纯函数', () => {
   })
 
   it('Review P2：组内报价日不一致时不取最新一只掩盖旧报价，改为逐只标出非当天日期', () => {
-    const now = new Date(2026, 9, 13, 13, 45)
     const [cn, us] = groupIndices([
       ix('上证指数', 'cn', 'A股', '2026-10-13'), ix('科创50', 'cn', 'A股', '2026-10-12'),
       ix('纳斯达克', 'us', '美股', '20261012'), ix('标普500', 'us', '美股', '2026-10-09'),
@@ -312,7 +316,6 @@ describe('分组与简称纯函数', () => {
   })
 
   it('整组都没有报价日期时在组头标一次；黄金行情本身不带日期，不标', () => {
-    const now = new Date(2026, 9, 13, 13, 45)
     const [cn, us, gold] = groupIndices([
       ix('上证指数', 'cn', 'A股'), ix('深证成指', 'cn', 'A股'),
       ix('纳斯达克', 'us', '美股'),
