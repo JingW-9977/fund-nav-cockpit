@@ -160,7 +160,8 @@ export default function SellModal({ code, name, shares: held, feeApprox = false,
     // v1.6.35:nav 留空时不发字段 → 后端 SellPayload.nav 为 None → 进入 pending_sells 队列
     const body: Record<string, unknown> = {
       nav: nav.trim() ? nav : undefined, date,
-      cutoff_mode: mutual && dateResolveState !== 'auto_ready' ? undefined : cutoffMode,
+      // 自动成交日附带所选时段；手改过的日期不附时段，由后端按今天 / 下一交易日校验，避免日期与时段互相矛盾。
+      cutoff_mode: dateResolveState === 'auto_ready' ? cutoffMode : undefined,
       redeem_fee_rate: byChannel ? undefined : feeRate || undefined,
     }
     if (byChannel) {

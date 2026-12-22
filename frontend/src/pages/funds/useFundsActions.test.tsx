@@ -2,13 +2,18 @@
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { ApiError } from '../../api/client'
+import { DELETE_UNKNOWN, DELETE_UNVERIFIED, deleteKeptText } from '../../components/deleteCheck'
 import { useFundsActions } from './useFundsActions'
 
-const { getMock, postMock } = vi.hoisted(() => ({ getMock: vi.fn(), postMock: vi.fn() }))
+const { getMock, postMock, delMock } = vi.hoisted(() => ({ getMock: vi.fn(), postMock: vi.fn(), delMock: vi.fn() }))
 
 vi.mock('../../api/client', () => ({
-  api: { get: getMock, post: postMock },
-  ApiError: class ApiError extends Error { status = 500 },
+  api: { get: getMock, post: postMock, del: delMock },
+  ApiError: class ApiError extends Error {
+    status: number
+    constructor(status = 500, message = '') { super(message); this.status = status }
+  },
 }))
 
 describe('useFundsActions 演示建仓日期', () => {
@@ -271,5 +276,156 @@ describe('批量操作按当前筛选全集确认', () => {
     expect(postMock).not.toHaveBeenCalled()
     await act(async () => { await result.current.bulkDelete() })
     expect(postMock).toHaveBeenCalledWith('/api/funds/batch-delete', { codes: ['990001'], expected_revision: 'v2' })
+  })
+})
+
+describe('删除结果分成功、拒绝与未知', () => {
+  const rows = ['990001', '990002', '990003'].map((code) => ({ code, name: '样例' + code.slice(-1) })) as never[]
+  const listOf = (...codes: string[]) => ({ funds: codes.map((code) => ({ code })) })
+
+  beforeEach(() => { getMock.mockReset(); postMock.mockReset(); delMock.mockReset() })
+  afterEach(cleanup)
+
+  function setup(reload = vi.fn().mockResolvedValue(undefined)) {
+    const onToast = vi.fn()
+    const onRemoved = vi.fn()
+    const { result } = renderHook(() => useFundsActions({
+      sorted: rows, reload, onToast, onRemoved, fundsRevision: 'r1',
+      confirm: vi.fn().mockResolvedValue(true), prompt: vi.fn().mockResolvedValue(null),
+    }))
+    const toasts = () => onToast.mock.calls.map(([text]) => text as string)
+    return { result, reload, toasts, onRemoved }
+  }
+  const remove = async (hook: ReturnType<typeof setup>) => {
+    await act(async () => { await hook.result.current.rowDelete('990001', '样例1') })
+  }
+
+  // 超时、网关错误、断网、回应读不出:都可能已经删掉。
+  it.each([
+    ['超时', new ApiError(408, '请求超时')], ['服务端异常', new ApiError(502, '')],
+    ['断网', new TypeError('Failed to fetch')], ['回应读不出', new SyntaxError('bad json')],
+  ])('%s：核对列表后按实际结果提示，不重发删除请求', async (_label, error) => {
+    for (const [body, last, removed] of [
+      [listOf('990002'), '✓ 已删除「样例1」', [['990001']]],
+      [listOf('990001', '990002'), deleteKeptText('样例1'), []],
+    ] as const) {
+      delMock.mockReset().mockRejectedValue(error)
+      getMock.mockReset().mockResolvedValue(body)
+      const hook = setup()
+      await remove(hook)
+      expect(hook.toasts()).toEqual([DELETE_UNKNOWN, last])
+      expect(hook.toasts().join()).not.toContain('删除失败')
+      expect(hook.onRemoved.mock.calls.map(([codes]) => codes)).toEqual(removed)
+      expect(hook.reload).toHaveBeenCalledTimes(1)
+      expect(delMock).toHaveBeenCalledTimes(1)
+      expect(getMock.mock.calls).toEqual([['/api/funds']])
+      cleanup()
+    }
+  })
+
+  it('列表也取不到，或列表为空而单只查询不是「查无此基金」时，结果仍算未知', async () => {
+    delMock.mockRejectedValue(new ApiError(408, ''))
+    getMock.mockRejectedValue(new ApiError(503, ''))
+    let hook = setup()
+    await remove(hook)
+    expect(hook.toasts()).toEqual([DELETE_UNKNOWN, DELETE_UNVERIFIED])
+    expect(hook.onRemoved).not.toHaveBeenCalled()
+    cleanup()
+    // 持仓文件损坏时列表是空的，单只查询回 409。
+    getMock.mockReset().mockResolvedValueOnce(listOf()).mockRejectedValueOnce(new ApiError(409, '持仓表处于损坏态'))
+    hook = setup()
+    await remove(hook)
+    expect(hook.toasts().at(-1)).toBe(DELETE_UNVERIFIED)
+    cleanup()
+    // 删的是最后一只:空列表 + 404 = 确实删掉了。
+    getMock.mockReset().mockResolvedValueOnce(listOf()).mockRejectedValueOnce(new ApiError(404, '未找到基金'))
+    hook = setup()
+    await remove(hook)
+    expect(hook.toasts().at(-1)).toBe('✓ 已删除「样例1」')
+  })
+
+  it('明确拒绝照实说明原因，不去核对；查无此基金按已不在列表处理', async () => {
+    delMock.mockRejectedValue(new ApiError(409, '持仓表处于损坏态'))
+    let hook = setup()
+    await remove(hook)
+    expect(hook.toasts()).toEqual(['删除失败：持仓表处于损坏态'])
+    expect(getMock).not.toHaveBeenCalled()
+    expect(hook.onRemoved).not.toHaveBeenCalled()
+    cleanup()
+    delMock.mockReset().mockRejectedValue(new ApiError(404, '未找到基金 990001'))
+    hook = setup()
+    await remove(hook)
+    expect(hook.toasts()).toEqual(['「样例1」已不在基金列表中'])
+    expect(hook.onRemoved).toHaveBeenCalledWith(['990001'])
+    cleanup()
+    delMock.mockReset().mockRejectedValue(new ApiError(401, '未登录'))
+    hook = setup()
+    await remove(hook)
+    expect(hook.toasts()).toEqual([])
+  })
+
+  it('删除成功后刷新失败，仍报告已删除', async () => {
+    delMock.mockResolvedValue({ ok: true })
+    const hook = setup(vi.fn().mockRejectedValue(new Error('reload failed')))
+    await act(async () => { await hook.result.current.rowDelete('990001', '样例1').catch(() => {}) })
+    expect(hook.toasts()).toEqual(['✓ 已删除「样例1」'])
+  })
+
+  const bulk = async (hook: ReturnType<typeof setup>) => {
+    act(() => hook.result.current.toggleSelAll())
+    await act(async () => { await hook.result.current.bulkDelete().catch(() => {}) })
+  }
+
+  it('批量删除结果未知：逐只核对，仍在的保留选中，不重发请求', async () => {
+    postMock.mockRejectedValue(new ApiError(504, ''))
+    getMock.mockResolvedValue(listOf('990002'))
+    const hook = setup()
+    await bulk(hook)
+    expect(postMock).toHaveBeenCalledTimes(1)
+    expect(hook.onRemoved).toHaveBeenCalledWith(['990001', '990003'])
+    expect([...hook.result.current.selCodes]).toEqual(['990002'])
+    expect(hook.toasts()).toEqual([DELETE_UNKNOWN, '⚠ 已核对：删除 2 只，仍在列表 1 只，仍在的已保留选中，请稍后刷新再看'])
+    cleanup()
+    getMock.mockReset().mockRejectedValue(new TypeError('Failed to fetch'))
+    const unknown = setup()
+    await bulk(unknown)
+    expect(unknown.toasts()).toEqual([DELETE_UNKNOWN, DELETE_UNVERIFIED])
+    expect(unknown.result.current.selCodes.size).toBe(3)
+  })
+
+  it('整页刷新一直没返回时，核对出的结论已经给出', async () => {
+    const never = () => new Promise<undefined>(() => {})
+    delMock.mockRejectedValue(new ApiError(408, ''))
+    postMock.mockRejectedValue(new ApiError(504, ''))
+    getMock.mockResolvedValue(listOf('990002'))
+    const single = setup(vi.fn(never))
+    await act(async () => { void single.result.current.rowDelete('990001', '样例1'); await new Promise((r) => setTimeout(r, 0)) })
+    expect(single.toasts()).toEqual([DELETE_UNKNOWN, '✓ 已删除「样例1」'])
+    cleanup()
+    const many = setup(vi.fn(never))
+    act(() => many.result.current.toggleSelAll())
+    await act(async () => { void many.result.current.bulkDelete(); await new Promise((r) => setTimeout(r, 0)) })
+    expect(many.toasts()).toEqual([DELETE_UNKNOWN, '⚠ 已核对：删除 2 只，仍在列表 1 只，仍在的已保留选中，请稍后刷新再看'])
+  })
+
+  it('批量部分成功保留逐项结果；刷新失败也不改口', async () => {
+    postMock.mockResolvedValue({
+      ok: false, succeeded: ['990001'], failed: [{ code: '990002', error: 'x' }, { code: '990003', error: 'y' }],
+      total: 3, succeeded_count: 1, failed_count: 2, message: '',
+    })
+    const hook = setup(vi.fn().mockRejectedValue(new Error('reload failed')))
+    await bulk(hook)
+    expect(hook.onRemoved).toHaveBeenCalledWith(['990001'])
+    expect([...hook.result.current.selCodes]).toEqual(['990002', '990003'])
+    expect(hook.toasts()).toEqual(['⚠ 成功 1 只,失败 2 只 — 失败项已保留选中'])
+  })
+
+  it('版本冲突仍按原保护处理，不当作结果未知', async () => {
+    postMock.mockRejectedValue(new ApiError(409, '基金记录已变化'))
+    const hook = setup()
+    await bulk(hook)
+    expect(getMock).not.toHaveBeenCalled()
+    expect(hook.toasts()).toEqual(['基金记录已变化，本次未执行，请刷新后重新选择'])
+    expect(hook.result.current.selCodes.size).toBe(0)
   })
 })

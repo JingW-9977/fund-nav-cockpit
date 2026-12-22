@@ -3,6 +3,8 @@ import { ApiError, api } from '../../api/client'
 import type { CostReview, MutualProfile, Position } from '../../api/types'
 import PositionBasis from '../PositionBasis'
 import { useAuth } from '../AuthContext'
+import { checkDeleted, DELETE_UNKNOWN, DELETE_UNVERIFIED, deleteKeptText } from '../deleteCheck'
+import { isUncertainWriteError } from '../tradeSubmit'
 import BuyModal from '../BuyModal'
 import SellModal from '../SellModal'
 import SetPositionModal from '../SetPositionModal'
@@ -79,18 +81,29 @@ export default function DrawerActions({ code, name, position, unavailable, onRet
   const doDelete = async () => {
     setDeleting(true)
     setDelError(null)
+    let removed = false
     try {
       await api.del(`/api/funds/${code}`)
-      // v1.6.18 #10:删除走独立 onDeleted —— 父组件关闭抽屉(基金已删,不能原地刷新)。
-      setAction(null)
-      onDeleted?.()
+      removed = true
     } catch (e) {
-      if (!(e instanceof ApiError && e.status === 401)) {
+      if (e instanceof ApiError && e.status === 404) {
+        removed = true   // 服务端明确没有这只基金(例如上次删除已生效)
+      } else if (isUncertainWriteError(e)) {
+        // 没收到明确回应:可能已删除。只核对实际列表，不重发删除请求。
+        setDelError(DELETE_UNKNOWN)
+        const checked = await checkDeleted([code])
+        removed = !!checked?.gone.length
+        if (!removed) setDelError(checked ? deleteKeptText(name) : DELETE_UNVERIFIED)
+      } else if (!(e instanceof ApiError && e.status === 401)) {
         setDelError(e instanceof Error ? e.message : '删除失败')
       }
     } finally {
       setDeleting(false)
     }
+    if (!removed) return
+    // v1.6.18 #10:删除走独立 onDeleted —— 父组件关闭抽屉(基金已删,不能原地刷新)。
+    setAction(null)
+    onDeleted?.()
   }
 
   // v1.6.57 codex round-2 P2:cleared_today 虚拟行 shares=0,卖出/调整都无效。视作"非持仓"对待,

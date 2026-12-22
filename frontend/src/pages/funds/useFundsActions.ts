@@ -3,6 +3,9 @@ import { ApiError, api } from '../../api/client'
 import type { FundSearchPayload, ValuationPayload } from '../../api/types'
 import { bjtDateDaysAgo } from '../../businessDate'
 import { toNum } from '../../format'
+import { isSessionEnding } from '../../api/sessionLifecycle'
+import { checkDeleted, DELETE_UNKNOWN, DELETE_UNVERIFIED, deleteKeptText } from '../../components/deleteCheck'
+import { isUncertainWriteError } from '../../components/tradeSubmit'
 import { useMask } from '../../components/MaskContext'
 import { DEMO_QUERIES } from './constants'
 import type { FundsRow } from './types'
@@ -198,14 +201,33 @@ export function useFundsActions({ sorted, fundsRevision, fetching = false, refre
     }))
     if (!ok || !stillSelected()) return
     setBulkBusy(true)
+    const codes = Array.from(selCodes)
     try {
-      const codes = Array.from(selCodes)
-      const r = await api.post<BatchResult>('/api/funds/batch-delete', { codes, expected_revision: fundsRevision })
+      let r: BatchResult
+      try {
+        r = await api.post<BatchResult>('/api/funds/batch-delete', { codes, expected_revision: fundsRevision })
+        if (!r || typeof r !== 'object') throw new TypeError('批量删除响应无法确认')
+      } catch (e) {
+        if (!isUncertainWriteError(e)) return await batchFailure(e, '批量删除失败')
+        // 没收到明确回应:可能已删除。只核对实际列表，不重发删除请求。
+        onToast(DELETE_UNKNOWN)
+        const checked = await checkDeleted(codes)
+        if (isSessionEnding()) return
+        if (checked) {
+          setSelCodes(new Set(checked.kept))
+          onRemoved?.(checked.gone)
+        }
+        // 核对完先报结论再刷新:整页刷新可能要等很久，不让用户一直看不到结果。
+        if (!checked) onToast(DELETE_UNVERIFIED)
+        else if (!checked.kept.length) onToast(`✓ 已核对，${checked.gone.length} 只基金均已删除`)
+        else onToast(`⚠ 已核对：删除 ${checked.gone.length} 只，仍在列表 ${checked.kept.length} 只，仍在的已保留选中，请稍后刷新再看`)
+        await reload()
+        return
+      }
       // 选择保留:把失败 code 设回 selected,成功 code 从 selection 移除
-      const failedCodes = new Set((r.failed ?? []).map((f) => f.code))
-      setSelCodes(failedCodes)
+      setSelCodes(new Set((r.failed ?? []).map((f) => f.code)))
       onRemoved?.(r.succeeded ?? [])
-      await reload()
+      // 先报删除结果再刷新:刷新失败由顶栏刷新钮提示，不影响这里已经明确的删除结果。
       if (r.failed_count === 0) {
         onToast(`✓ 已删除 ${r.succeeded_count} 只基金`)
       } else if (r.succeeded_count === 0) {
@@ -213,8 +235,7 @@ export function useFundsActions({ sorted, fundsRevision, fetching = false, refre
       } else {
         onToast(`⚠ 成功 ${r.succeeded_count} 只,失败 ${r.failed_count} 只 — 失败项已保留选中`)
       }
-    } catch (e) {
-      await batchFailure(e, '批量删除失败')
+      await reload()
     } finally { setBulkBusy(false) }
   }, [selCodes, reload, confirm, onToast, onRemoved, pendingInfoOf, askForBatch, stillSelected, targets, fundsRevision, batchFailure])
 
@@ -288,12 +309,30 @@ export function useFundsActions({ sorted, fundsRevision, fetching = false, refre
     if (!ok) return
     try {
       await api.del(`/api/funds/${code}`)
-      onRemoved?.([code])
-      await reload()
-      onToast(`✓ 已删除「${name}」`)
     } catch (e) {
-      if (!(e instanceof ApiError && e.status === 401)) onToast('删除失败')
+      if (e instanceof ApiError && e.status === 401) return
+      if (isUncertainWriteError(e)) {
+        // 没收到明确回应:可能已删除。只核对实际列表，不重发删除请求。
+        onToast(DELETE_UNKNOWN)
+        const checked = await checkDeleted([code])
+        if (isSessionEnding()) return
+        if (checked?.gone.length) onRemoved?.([code])
+        onToast(!checked ? DELETE_UNVERIFIED : checked.gone.length ? `✓ 已删除「${name}」` : deleteKeptText(name))
+        await reload()
+      } else if (e instanceof ApiError && e.status === 404) {
+        // 服务端明确没有这只基金(例如上次删除已生效):从列表去掉即可。
+        onRemoved?.([code])
+        onToast(`「${name}」已不在基金列表中`)
+        await reload()
+      } else {
+        onToast(e instanceof Error && e.message ? `删除失败：${e.message}` : '删除失败')
+      }
+      return
     }
+    // 删除已明确成功:先报结果再刷新，刷新失败不改口说删除失败。
+    onRemoved?.([code])
+    onToast(`✓ 已删除「${name}」`)
+    await reload()
   }, [reload, confirm, onToast, onRemoved, pendingInfoOf, mask])
 
   return {

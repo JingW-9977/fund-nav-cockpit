@@ -19,6 +19,8 @@ export const UNCERTAIN_SUBMIT_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const SLOT_CAPACITY = 8
 /** 服务端「上次那笔去核对」的三种 409(已记账但内容不同 / 结果无法确认 / 记录已清掉)都以这几个字开头，见 write_requests.py。 */
 const CHECK_LEDGER_PREFIX = '上一次提交'
+/** 服务端拒绝未来成交日的提示开头(web/fund_ops.py `_validate_sell_date`、web/services/fund_service.py)。 */
+const PENDING_DATE_PREFIX = '待结算成交日须为'
 
 interface StoredSubmit { key: string; digest: string; at: number; autoDate?: string; soft?: string | null }
 
@@ -226,14 +228,17 @@ export function isUncertainWriteError(e: unknown): boolean {
 }
 
 /** 提交出错后维护本地记录。结果不确定、或 401:留着。明确没有写入:这个标识是头一回发出就清掉；此前发过(结果未知的
- *  重试)则留着 —— 之前那次若已写入，仍要靠它认出来；唯独服务端答复「上次那笔去核对」时清掉(留着只会一直被拒)。 */
+ *  重试)则留着 —— 之前那次若已写入，仍要靠它认出来；唯独服务端答复「上次那笔去核对」或待结算日期不合法时清掉
+ *  (留着只会一直被拒)。 */
 export function submitFailed(action: TradeAction, code: string, plan: SubmitPlan, e: unknown): void {
   if (isUncertainWriteError(e)) return
   // 401 不说明这笔没写进去:会话在请求途中结束(别处退出 / 换了账户)时，请求层在收到回应**之后**本地抛 401，
   //   服务端可能已经记了账。留着记录，重新登录后原样重提仍沿用这个标识。
   if (e instanceof ApiError && e.status === 401) return
   const mustCheck = e instanceof ApiError && e.status === 409 && e.message.startsWith(CHECK_LEDGER_PREFIX)
-  if (!plan.retry || mustCheck) forgetSubmitKey(action, code, plan.key)
+  // 日期校验排在「这笔是否已记过」之后:重试收到它，说明上次没有记账，而且同样的内容再发也一直会被拒。
+  const badDate = e instanceof ApiError && e.status === 400 && e.message.startsWith(PENDING_DATE_PREFIX)
+  if (!plan.retry || mustCheck || badDate) forgetSubmitKey(action, code, plan.key)
 }
 
 /** 买卖提交出错时给用户的话:结果不确定与明确失败分开说。401 由会话层处理，返回 null(不提示)。 */

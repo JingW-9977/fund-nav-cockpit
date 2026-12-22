@@ -1,14 +1,25 @@
 /** @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '../../api/client'
 import { AuthProvider } from '../AuthContext'
+import { DELETE_UNKNOWN, DELETE_UNVERIFIED, deleteKeptText } from '../deleteCheck'
 import DrawerActions from './DrawerActions'
 
 const apiPut = vi.fn()
+const apiDel = vi.fn()
+const apiGet = vi.fn()
 const authStatus = vi.fn()
 vi.mock('../../api/client', () => ({
-  api: { put: (...args: unknown[]) => apiPut(...args) },
-  ApiError: class extends Error { status = 500 },
+  api: {
+    put: (...args: unknown[]) => apiPut(...args),
+    del: (...args: unknown[]) => apiDel(...args),
+    get: (...args: unknown[]) => apiGet(...args),
+  },
+  ApiError: class extends Error {
+    status: number
+    constructor(status = 500, message = '') { super(message); this.status = status }
+  },
 }))
 vi.mock('../../api/authRole', () => ({ fetchAuthStatus: () => authStatus() }))
 
@@ -114,5 +125,57 @@ describe('DrawerActions 管理员基准维护', () => {
     expect((within(dialog).getByRole('button', { name: '关闭' }) as HTMLButtonElement).disabled).toBe(false)
     fireEvent.click(within(dialog).getByRole('button', { name: '关闭' }))
     expect(screen.queryByRole('dialog')).toBeNull()
+  })
+})
+
+describe('DrawerActions 删除结果', () => {
+  const NAME = '测试基金'
+  beforeEach(() => { apiDel.mockReset(); apiGet.mockReset() })
+
+  async function confirmDelete() {
+    const onDeleted = vi.fn()
+    render(<AuthProvider><DrawerActions code="009860" name={NAME} position={null} onDeleted={onDeleted} /></AuthProvider>)
+    fireEvent.click(await screen.findByRole('button', { name: '更多' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '删除基金' }))
+    fireEvent.click(screen.getByRole('button', { name: '确认删除' }))
+    return onDeleted
+  }
+
+  it('结果未知时先说明正在核对，核对到已删除才关闭，不重发删除', async () => {
+    let answer!: (body: unknown) => void
+    apiDel.mockRejectedValue(new ApiError(408, '请求超时'))
+    apiGet.mockImplementation(() => new Promise((resolve) => { answer = resolve }))
+    const onDeleted = await confirmDelete()
+    expect(await screen.findByText(DELETE_UNKNOWN)).toBeTruthy()
+    expect(screen.getByRole('button', { name: '删除中…' })).toBeTruthy()
+    expect(onDeleted).not.toHaveBeenCalled()
+    await act(async () => { answer({ funds: [{ code: '990001' }] }) })
+    expect(onDeleted).toHaveBeenCalledTimes(1)
+    expect(apiDel).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it.each([
+    ['仍在列表', { funds: [{ code: '009860' }] }, deleteKeptText(NAME)],
+    ['核对失败', null, DELETE_UNVERIFIED],
+  ])('结果未知且%s：保留弹窗并照实提示', async (_label, body, text) => {
+    apiDel.mockRejectedValue(new TypeError('Failed to fetch'))
+    apiGet.mockResolvedValue(body)
+    const onDeleted = await confirmDelete()
+    expect(await screen.findByText(text)).toBeTruthy()
+    expect(onDeleted).not.toHaveBeenCalled()
+    expect((screen.getByRole('button', { name: '确认删除' }) as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('明确拒绝显示服务端原因；查无此基金按已删除关闭', async () => {
+    apiDel.mockRejectedValue(new ApiError(409, '持仓表处于损坏态'))
+    let onDeleted = await confirmDelete()
+    expect(await screen.findByText('持仓表处于损坏态')).toBeTruthy()
+    expect(onDeleted).not.toHaveBeenCalled()
+    cleanup()
+    apiDel.mockReset().mockRejectedValue(new ApiError(404, '未找到基金 009860'))
+    onDeleted = await confirmDelete()
+    await waitFor(() => expect(onDeleted).toHaveBeenCalledTimes(1))
+    expect(apiGet).not.toHaveBeenCalled()
   })
 })

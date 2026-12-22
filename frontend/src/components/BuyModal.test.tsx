@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '../api/client'
 import BuyModal from './BuyModal'
 import SellModal from './SellModal'
-import { REPLAYED_NOTE, resetSubmitMemory } from './tradeSubmit'
+import { planSubmit, rememberSubmit, REPLAYED_NOTE, resetSubmitMemory } from './tradeSubmit'
 
 const apiPost = vi.fn()
 const apiPostOpts = vi.fn()
@@ -821,6 +821,122 @@ describe('SellModal 成交日竞态 (v1.12.22 Review R4 同类)', () => {
     expect(signals.every((s) => s.aborted)).toBe(true)
     expect(input.value).toBe('2026-06-05')
     expect(screen.queryByText(/自动计算失败/)).toBeNull()
+  })
+})
+
+describe('SellModal 赎回费近似提示', () => {
+  const APPROX = /赎回费为近似估算/
+  const open = (props: { code?: string; feeApprox?: boolean }) =>
+    render(<SellModal code="000001" name="示例" shares={200} onClose={vi.fn()} onDone={vi.fn()} {...props} />)
+
+  it('批次资料不全时提前说明，填写费率后收起；不拦提交，也不改请求内容', async () => {
+    open({ feeApprox: true })
+    await screen.findByDisplayValue('2026-06-08')
+    expect(screen.getByText(APPROX)).toBeTruthy()
+    const fee = screen.getByLabelText('赎回费率(可选)')
+    fireEvent.change(fee, { target: { value: '0.005' } })
+    expect(screen.queryByText(APPROX)).toBeNull()
+    fireEvent.change(fee, { target: { value: '' } })
+    expect(screen.getByText(APPROX)).toBeTruthy()
+    fireEvent.change(screen.getByLabelText('卖出份额'), { target: { value: '100' } })
+    fireEvent.click(screen.getByRole('button', { name: '确认卖出' }))
+    await flushAsync()
+    expect(apiPost).toHaveBeenCalledTimes(1)
+    expect(apiPost.mock.calls[0][1].redeem_fee_rate).toBeUndefined()
+    expect(Object.keys(apiPost.mock.calls[0][1])).not.toContain('feeApprox')
+  })
+
+  it('批次齐全、旧快照缺字段或互认份额不显示', async () => {
+    for (const props of [{ feeApprox: false }, {}, { code: '968998', feeApprox: true }]) {
+      open(props)
+      await flushAsync()
+      expect(screen.queryByText(APPROX)).toBeNull()
+      cleanup()
+    }
+  })
+})
+
+describe('SellModal 手改成交日不附带自动时段', () => {
+  const nextDay = '2026-06-09'
+  const bodyOf = (i: number) => apiPost.mock.calls[i][1] as Record<string, unknown>
+  const submit = async () => {
+    fireEvent.click(screen.getByRole('button', { name: '确认卖出' }))
+    await flushAsync()
+  }
+  const open = async () => {
+    render(<SellModal code="000001" name="华夏成长" shares={200} onClose={vi.fn()} onDone={vi.fn()} />)
+    await screen.findByDisplayValue('2026-06-08')
+    fireEvent.change(screen.getByLabelText('卖出份额'), { target: { value: '100' } })
+  }
+  const pickNextDay = () => fireEvent.change(screen.getByLabelText('成交日期'), { target: { value: nextDay } })
+
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(Date.UTC(2026, 5, 8, 6)) })   // 北京 14:00
+  afterEach(() => vi.useRealTimers())
+
+  it('自动日期照旧带时段；手改为下一交易日且净值留空时只带日期', async () => {
+    await open()
+    await submit()
+    expect(bodyOf(0)).toMatchObject({ date: '2026-06-08', cutoff_mode: 'before15' })
+    cleanup()
+    await open()
+    pickNextDay()
+    await submit()
+    expect(bodyOf(1).date).toBe(nextDay)
+    expect(bodyOf(1).cutoff_mode).toBeUndefined()
+    expect(bodyOf(1).nav).toBeUndefined()
+  })
+
+  it('手改后再切时段会重新算日期并重新带上时段', async () => {
+    await open()
+    pickNextDay()
+    apiGet.mockResolvedValueOnce({ from: '2026-06-08', delta: 1, date: nextDay, fallback: false })
+    fireEvent.click(screen.getByRole('radio', { name: /15:00 后/ }))
+    await screen.findByDisplayValue(nextDay)
+    await submit()
+    expect(bodyOf(0)).toMatchObject({ date: nextDay, cutoff_mode: 'after15' })
+  })
+
+  it('手改日期的提交超时后重试、重开弹窗再提，沿用原标识与原请求内容', async () => {
+    const keyOf = (i: number) => apiPostOpts.mock.calls[i][0] as { idempotencyKey: string; idempotencyRetry: boolean }
+    apiPost.mockRejectedValue(new ApiError(408, '请求超时'))
+    await open()
+    pickNextDay()
+    await submit()
+    await submit()
+    cleanup()
+    await open()
+    pickNextDay()
+    await submit()
+    expect(apiPost).toHaveBeenCalledTimes(3)
+    expect(new Set([0, 1, 2].map((i) => keyOf(i).idempotencyKey)).size).toBe(1)
+    expect([0, 1, 2].map((i) => keyOf(i).idempotencyRetry)).toEqual([false, true, true])
+    expect([1, 2].map(bodyOf)).toEqual([bodyOf(0), bodyOf(0)])
+  })
+
+  it('升级前已发出、带着时段的手改日期请求，重提仍认得是同一笔', async () => {
+    const legacy = { nav: undefined, date: nextDay, cutoff_mode: 'after15', redeem_fee_rate: undefined, shares: '100' }
+    rememberSubmit('sell', '000001', planSubmit('sell', '000001', legacy, 'legacy-key-0123456789'))
+    await open()
+    pickNextDay()
+    await submit()
+    expect(apiPostOpts.mock.calls[0][0]).toMatchObject({ idempotencyKey: 'legacy-key-0123456789', idempotencyRetry: true })
+    expect(bodyOf(0).cutoff_mode).toBe('after15')
+  })
+
+  it('升级前那笔日期与时段冲突、服务端明确拒绝时，不再一直沿用，下一次按新内容提交', async () => {
+    const legacy = { nav: undefined, date: nextDay, cutoff_mode: 'before15', redeem_fee_rate: undefined, shares: '100' }
+    rememberSubmit('sell', '000001', planSubmit('sell', '000001', legacy, 'legacy-key-0123456789'))
+    apiPost.mockRejectedValueOnce(new ApiError(400, '待结算成交日须为当前下单时段按交易日历计算的目标日期'))
+    await open()
+    pickNextDay()
+    await submit()
+    expect(bodyOf(0).cutoff_mode).toBe('before15')
+    await submit()
+    expect(bodyOf(1)).toMatchObject({ date: nextDay, shares: '100' })
+    expect(bodyOf(1).cutoff_mode).toBeUndefined()
+    const second = apiPostOpts.mock.calls[1][0] as { idempotencyKey: string; idempotencyRetry: boolean }
+    expect(second.idempotencyKey).not.toBe('legacy-key-0123456789')
+    expect(second.idempotencyRetry).toBe(false)
   })
 })
 
