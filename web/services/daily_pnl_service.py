@@ -1759,7 +1759,7 @@ def _build_cleared_today_virtual_position(item, cache, row_map, today_ymd, close
         "shares": _D_ZERO, "cost": _D_ZERO,
         "nav": today_nav, "market_val": _D_ZERO, "total_cost": _D_ZERO,
         "pnl_rate": 0.0, "est_rate": safe_finite(est_rate) if has_est_rate else None,
-        "holding_days": 0,
+        "holding_days": None,
         "is_today_real": bool(row.get("is_today_real")),
         "pending": bool(pending),
         "tags": [],

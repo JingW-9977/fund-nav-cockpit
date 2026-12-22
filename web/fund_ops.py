@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
+from functools import cached_property
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
@@ -38,6 +39,7 @@ from core.portfolio_returns import (
     PRECISION_UNAVAILABLE,
     REASON_OPENING_SHARES_INFERRED,
     REASON_TRANSACTIONS_UNRECONCILED,
+    SHARES_DUST,
     SHARES_RECONCILE_TOLERANCE,
     build_share_timeline,
 )
@@ -437,7 +439,22 @@ PNL_WARNING_HISTORY_INCOMPLETE = "history_basis_incomplete"   # 买入流水未�
 PNL_WARNING_UNKNOWN = "unknown"                              # 流水不自洽 / 脏,无法判定
 
 
-def _pnl_data_warning(item):
+class _ShareFacts:
+    """一行持仓的份额事件与时间线，一次页面投影内共用，免得资料诊断、持有天数、批次提示各重放一遍流水。"""
+
+    def __init__(self, item):
+        self._item = item
+
+    @cached_property
+    def events(self):
+        return _share_timeline(self._item)
+
+    @cached_property
+    def timeline(self):
+        return build_share_timeline(self._item)
+
+
+def _pnl_data_warning(item, facts=None):
     """→ (pnl_data_warning, pnl_history_shares)。规则逐条对应 `_share_timeline` 的分支(设计稿 E.2):
 
     - 脏流水(timeline None;含有份额却无 buy 也无 created 兜底)→ unknown,份额 None(方法侧已是
@@ -453,7 +470,7 @@ def _pnl_data_warning(item):
     - 否则 null。份额只给「所收集买入份额」(与分红修正 70% 覆盖率的分母同一个数),不算百分比。
     不阻断、不改任何金额。
     """
-    tl = _share_timeline(item)
+    tl = (facts or _ShareFacts(item)).events
     if tl is None:
         return PNL_WARNING_UNKNOWN, None
     history_shares = sum((D(sh) for _d, sh in tl.collected), _D_ZERO)
@@ -471,10 +488,21 @@ def _pnl_data_warning(item):
     return None, history_shares
 
 
-def _holding_data_fields(item) -> dict:
-    """行级透出:{pnl_data_warning, pnl_history_shares}(/api/funds 与 /api/portfolio 同源)。"""
-    warning, shares = _pnl_data_warning(item)
-    return {"pnl_data_warning": warning, "pnl_history_shares": shares}
+def _redeem_fee_approx(item, facts=None) -> bool:
+    """卖出弹窗的提前提示：不填费率时，批次资料是否只够近似计费。只读，不参与计费，也不拦卖出。
+
+    判据与 `_resolve_redeem_fee` 取的是同一份批次。互认只认渠道费率，恒 False。"""
+    if hk_mutual.is_mutual(item.get("code")) or D(item.get("shares")) <= 0:
+        return False
+    lots = _redeem_fifo_lots(item, facts)
+    return lots is None or lots.quality != redeem_fee.LOTS_EXACT or lots.opening_inferred
+
+
+def _holding_data_fields(item, facts=None) -> dict:
+    """行级透出:{pnl_data_warning, pnl_history_shares, redeem_fee_approx}(/api/funds 与 /api/portfolio 同源)。"""
+    facts = facts or _ShareFacts(item)
+    warning, shares = _pnl_data_warning(item, facts)
+    return {"pnl_data_warning": warning, "pnl_history_shares": shares, "redeem_fee_approx": _redeem_fee_approx(item, facts)}
 
 
 # v1.6.16(deep-audit):LJJZ 预取过去整块在 CACHE_LOCK 内做并发阻塞 HTTP(单条最坏 ~16s),
@@ -1168,7 +1196,8 @@ def lookup_fund_name(code):
 
 def _resolve_first_buy_date(item):
     """返回最早买入日期字符串 (created 优先,其次 history 中最早 buy)。无则 None。
-    与 _calc_holding_days 不同:不依赖当前份额,清仓也能查持仓起始日(用于赎回费档判断)。"""
+    不依赖当前份额,清仓也能查持仓起始日。只用于赎回费兜底定档,以及流水读不出时的展示兜底;页面展示的
+    持有天数按本轮持仓算,见 `_holding_period`,两者不能互相替换(取值顺序一变，兜底费率就跟着变)。"""
     # R20-P1#3:归一成 dash 再取最早 —— 裸 min 在混格式时选错(字典序 "2026-12-31"
     # < "20260102"),int 日期直接 TypeError。created 解析不出按缺失处理走 history。
     first_date = ymd_dash(item.get("created"))
@@ -1180,23 +1209,85 @@ def _resolve_first_buy_date(item):
     return first_date
 
 
-def _calc_holding_days(item):
-    # 清仓后 shares=0，持仓天数无意义；非清仓优先 created，其次最早买入日期
+HOLDING_RECORDS_UNREADABLE = "records_unreadable"
+
+
+@dataclass(frozen=True)
+class HoldingPeriod:
+    """页面展示的本轮持有期。只供展示，不进计费、分红和收益，也不回写 `created`。
+
+    `approx` 为真表示份额与流水没能可靠还原(期初靠倒推、流水对不平、读不出)，`reason` 说明是哪一种。"""
+
+    days: int | None = None
+    start_date: str | None = None
+    approx: bool = False
+    reason: str | None = None
+
+
+def _clear_residue_limit(count, peak):
+    """卖出后剩多少份仍算清仓：逐笔舍入上限(0.01 份 × 本轮笔数)，且不超过本轮最高份额的千分之一(至少 0.01 份)。
+
+    只按笔数累加会把几百笔小额定投后真实留下的两三份当成舍入残留。"""
+    return min(SHARES_RECONCILE_TOLERANCE * max(1, count),
+               max(SHARES_RECONCILE_TOLERANCE, peak / Decimal(1000)))
+
+
+def _current_round_start(item, facts):
+    """→ (本轮持仓起算日 YYYY-MM-DD | None, 近似原因 | None)。
+
+    不另造流水算法：每日收盘份额、期初锚点与「近似」的判定取 `build_share_timeline`(收益日历、
+    赎回批次同一判定)，当天卖出了多少取 `_share_timeline`(分红、加权 LJJZ 同一份事件，含已扣份额的待结算卖出)。
+    原持仓当天已全部卖出即算清仓，同日再买入从当天开始新一轮；部分卖出不改起算日。在途买入不是持仓，不参与。
+    有份额就算开始持有，舍入容差只用来判断「卖出后剩下的是不是舍入残留」(`_clear_residue_limit`)。"""
+    events = facts.events
+    if events is None:
+        return _resolve_first_buy_date(item), HOLDING_RECORDS_UNREADABLE
+    if events.synthetic:                  # 只有导入持仓、没有买入流水：沿用建仓日
+        return events.collected[0][0], None
+    timeline = facts.timeline
+    if timeline.precision == PRECISION_UNAVAILABLE or not timeline.steps:
+        return _resolve_first_buy_date(item), HOLDING_RECORDS_UNREADABLE
+    sold: dict[date, Decimal] = {}
+    flows: dict[date, int] = {}
+    for day, kind, shares in events.events:
+        key = date.fromisoformat(day)
+        flows[key] = flows.get(key, 0) + 1
+        if kind == "sell":
+            sold[key] = sold.get(key, _D_ZERO) + shares
+    start, empty, from_opening = None, True, False
+    held = residue = peak = _D_ZERO
+    count = 0                             # 本轮到当天为止的流水笔数与最高份额，只用来估舍入残留的上限
+    for index, (day, after) in enumerate(timeline.steps):
+        count += flows.get(day, 0)
+        left = held - sold.get(day, _D_ZERO)
+        if day in sold and left <= _clear_residue_limit(count, peak):
+            empty, residue = True, max(left, _D_ZERO)
+        if empty and after - residue > SHARES_DUST:
+            start, empty, residue = day, False, _D_ZERO
+            from_opening = index == 0 and timeline.opening_shares is not None
+            count, peak = flows.get(day, 0), _D_ZERO
+        held, peak = after, max(peak, after)
+    if start is None:                     # 流水里从来没有份额，按流水分不出轮次
+        return _resolve_first_buy_date(item), HOLDING_RECORDS_UNREADABLE
+    if timeline.reason == REASON_TRANSACTIONS_UNRECONCILED:
+        return start.isoformat(), REASON_TRANSACTIONS_UNRECONCILED
+    return start.isoformat(), REASON_OPENING_SHARES_INFERRED if from_opening else None
+
+
+def _holding_period(item, facts=None) -> HoldingPeriod:
+    """本轮持有天数：北京时间自然日差，买入当天为 0 天；当前没有份额时不给天数。"""
     if D(item.get("shares")) <= 0:
-        return None, None
-    first_date = _resolve_first_buy_date(item)
-    if not first_date:
-        return None, None
-    try:
-        days = (today_bjt() - date.fromisoformat(first_date)).days
-    except (ValueError, TypeError):
-        return None, None
-    return first_date, days
+        return HoldingPeriod()
+    start, reason = _current_round_start(item, facts or _ShareFacts(item))
+    days = (today_bjt() - date.fromisoformat(start)).days if start else None
+    if days is None or days < 0:          # 没有起算日，或起算日在未来：资料有误，不显示天数
+        return HoldingPeriod(approx=True, reason=reason or HOLDING_RECORDS_UNREADABLE)
+    return HoldingPeriod(days, start, reason is not None, reason)
 
 
 def _holding_days_until(item, end_date_str):
     """从最早买入到 end_date 的持仓天数(用于赎回费档判断)。返回 int 或 None。
-    与 _calc_holding_days 区别:① 不要求当前还有持仓 ② end_date 可指定为卖出日,
+    与展示用的 `_holding_period` 区别:① 不要求当前还有持仓 ② end_date 可指定为卖出日,
     保证'卖出时锁定费率'语义,settlement 推迟也不会让费档跳档。"""
     first_date = _resolve_first_buy_date(item)
     if not first_date or not end_date_str:
@@ -1302,7 +1393,8 @@ def normalize_fund(item, cache=None, weighted_navs=None, store=None):
     if total_cost is None:
         total_cost = _D_ZERO
     effective_cost = total_cost / shares if shares > 0 and total_cost > 0 else _D_ZERO
-    first_buy, holding_days = _calc_holding_days(item)
+    facts = _ShareFacts(item)
+    period = _holding_period(item, facts)
     holding = _calc_holding_pnl(nav, effective_cost, act, item, cache, weighted_navs)
     pnl_rate = holding.rate
     # 展示域口径:缺 actual.rate(新基金 / 抓取失败 / 老缓存)必须透出 None,前端才会渲染
@@ -1312,7 +1404,7 @@ def normalize_fund(item, cache=None, weighted_navs=None, store=None):
     # 会一路传到 core.tags.classify_fund 的 `strategy.get("algo_id")` 抛 AttributeError。
     strat = cache_schema.strategy_of(cache, item["code"])
     tags = merged_tags(item, strategy=strat)
-    out = {**item, "nav": nav, "market_val": market_val, "total_cost": total_cost, "pnl_rate": pnl_rate, "pnl_method": holding.method, "pnl_fallback_reason": holding.fallback_reason, **_cash_dividend_fields(item, holding), "est_rate": est_rate, "history_count": len(history_rows(item)), **_row_pending_fields(item), **_holding_data_fields(item), "first_buy": first_buy, "holding_days": holding_days, "tags": tags}
+    out = {**item, "nav": nav, "market_val": market_val, "total_cost": total_cost, "pnl_rate": pnl_rate, "pnl_method": holding.method, "pnl_fallback_reason": holding.fallback_reason, **_cash_dividend_fields(item, holding), "est_rate": est_rate, "history_count": len(history_rows(item)), **_row_pending_fields(item), **_holding_data_fields(item, facts), "first_buy": period.start_date, "holding_days": period.days, "holding_days_approx": period.approx, "tags": tags}
     # ★ v1.9.23 codex R11-P1#1:写链(update/detail 的 service 路径)传进来的是**原始** item,
     # 不经 sanitizer 投影 —— 缺 name / 空白 name 行 `{**item}` 展开后响应就缺必填 name,
     # 前端 FundInfo 契约(name: string)当场破。展示域统一 display_name_or_code 兜底成 code;
@@ -1578,7 +1670,7 @@ def _resolve_redeem_fee_rate(item, payload, sell_date_str):
 _FIFO_TIMELINE_REASONS = frozenset({None, REASON_OPENING_SHARES_INFERRED, REASON_TRANSACTIONS_UNRECONCILED})
 
 
-def _redeem_fifo_lots(item):
+def _redeem_fifo_lots(item, facts=None):
     """卖出计费用的先进先出批次(当前持仓，最老在前);流水脏 / 对不上 → None(调用方回退首笔买入定档)。
 
     不另造口径：事件、排序与清仓点直接取 `_share_timeline`(与 pnl_data_warning、加权 LJJZ 同一份事件流，
@@ -1591,7 +1683,7 @@ def _redeem_fifo_lots(item):
     tl = _share_timeline(item, fifo_order=True)
     if tl is None or tl.cur <= 0:
         return None
-    timeline = build_share_timeline(item)
+    timeline = (facts or _ShareFacts(item)).timeline
     if (timeline.precision == PRECISION_UNAVAILABLE or timeline.reason not in _FIFO_TIMELINE_REASONS
             or not timeline.steps):
         return None
@@ -2150,8 +2242,9 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
         # {} 与 None 同为假,标签结果逐字不变。
         strat = cache_schema.strategy_of(cache, item["code"])
         tags = merged_tags(item, strategy=strat)
-        _, holding_days = _calc_holding_days(item)
-        pos = {"code": item["code"], "name": item["name"], "shares": shares, "cost": cost_price, "nav": nav, "market_val": market_val, "total_cost": total_cost, "pnl_rate": pnl_rate, "pnl_method": holding.method, "pnl_fallback_reason": holding.fallback_reason, **_cash_dividend_fields(item, holding), "est_rate": est_rate, "holding_days": holding_days, "is_today_real": real_map.get(item["code"], True), **_row_pending_fields(item), **_holding_data_fields(item), "tags": tags}
+        facts = _ShareFacts(item)
+        period = _holding_period(item, facts)
+        pos = {"code": item["code"], "name": item["name"], "shares": shares, "cost": cost_price, "nav": nav, "market_val": market_val, "total_cost": total_cost, "pnl_rate": pnl_rate, "pnl_method": holding.method, "pnl_fallback_reason": holding.fallback_reason, **_cash_dividend_fields(item, holding), "est_rate": est_rate, "holding_days": period.days, "holding_days_approx": period.approx, "is_today_real": real_map.get(item["code"], True), **_row_pending_fields(item), **_holding_data_fields(item, facts), "tags": tags}
         # v1.5.0:加 11 个 daily pnl 字段(estimated/official/error + meta + confidence/reason)
         pos.update(_mutual_row_fields(code, cache))
         pos.update(_compute_position_daily_pnl(

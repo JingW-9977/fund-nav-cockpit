@@ -777,7 +777,7 @@ def test_fund_row_helpers_survive_broken_containers(field, value):
     # 这些都是「收 item、内部取子容器」的 helper —— 扫描器的盲区形态
     fund_ops._collect_buy_dates(row)
     fund_ops._resolve_first_buy_date(row)
-    fund_ops._calc_holding_days(row)
+    fund_ops._holding_period(row)
     fund_ops.normalize_fund(row, cache={})
 
 
@@ -907,7 +907,7 @@ def test_update_created_is_fail_closed_on_broken_history(field, value, monkeypat
     ★ codex R7-P2:R6 把取值换成 `history_rows` 后不再崩,但 history 坏掉时它返回
     空列表 → `earliest_buy=None` → 「created 不得晚于最早买入日」这条业务约束被当成
     「没有买入流水」直接放行。fail-open 比 500 更坏:500 会被发现,静默放行不会
-    (`_calc_holding_days` 从此按更短天数算,赎回费档位一直显示错)。
+    (没有买入流水的持仓从此按更短天数算,赎回费兜底档位一直错)。
     """
     from fastapi import HTTPException
     from web.services import fund_service as fs

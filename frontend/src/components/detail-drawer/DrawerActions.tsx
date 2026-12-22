@@ -154,7 +154,7 @@ export default function DrawerActions({ code, name, position, unavailable, onRet
       {action === 'sell' || action === 'adjust' ? (
         <PositionBasis key={code} code={code} position={position} onClose={() => setAction(null)}>
           {basis => action === 'sell'
-            ? <SellModal code={code} name={name} shares={basis?.shares ?? null} onClose={() => setAction(null)} onDone={handleDone} />
+            ? <SellModal code={code} name={name} shares={basis?.shares ?? null} feeApprox={basis?.redeem_fee_approx} onClose={() => setAction(null)} onDone={handleDone} />
             : <SetPositionModal costReview={costReview} code={code} name={name} position={basis} officialNav={officialNav} onClose={() => setAction(null)} onDone={(summary) => handleDone(summary)} />}
         </PositionBasis>
       ) : null}

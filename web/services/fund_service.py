@@ -1179,7 +1179,7 @@ def update_fund_entry(code, payload, allow_anchor=False, *, store):
         # (created ≤ 最早买入日)。R6 把取值换成 `history_rows` 后不再 500,但 history
         # 为显式 null / 非 list 时它返回空列表 → `earliest_buy=None` → 业务约束被当成
         # 「没有买入流水」直接放行,用户可以把建仓日改到任意晚于真实首买的日期,
-        # `_calc_holding_days` 从此按更短天数算、赎回费档位显示错。**fail-open 比 500 更坏**:
+        # 赎回费兜底定档与期初份额的批次日期从此按更短天数算。**fail-open 比 500 更坏**:
         # 500 会被发现,静默放行不会。改成与其余写路径同一道守门(fail-closed 409)。
         #
         # 位置必须在**第一处 mutation 之前**:下面 name/shares/cost 先改、到 created 才抛,
@@ -1268,8 +1268,8 @@ def update_fund_entry(code, payload, allow_anchor=False, *, store):
             item.pop(CASH_DIVIDEND_FIELD, None)
             item.pop(CASH_DIVIDEND_DATE_FIELD, None)
         if payload.created is not None:
-            # created 必须 ≤ 最早 buy 日期:否则 _calc_holding_days 会按更短的天数算(持仓天数显示偏短)。
-            # 卖出赎回费按先进先出批次计费后,created 只决定「不被买入流水解释的期初份额」那一批的日期
+            # created 必须 ≤ 最早 buy 日期。页面展示的持有天数按本轮首次买入算(`_holding_period`)，只有没有买入
+            # 流水或份额靠倒推时才用 created。卖出赎回费按先进先出批次计费后,created 只决定「不被买入流水解释的期初份额」那一批的日期
             # (锚点 = min(created, 首笔流水)),以及批次对不上时整笔按首笔买入日兜底的定档。
             # schema 层只校验"非未来 + 非太古",这里补业务一致性。
             # earliest_buy 已在**任何 mutation 之前**算好(见函数开头),坏条目那时就 409 了。

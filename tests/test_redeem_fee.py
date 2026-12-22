@@ -462,7 +462,7 @@ def test_approx_large_basis_and_note():
                                  sell_date=_d("2026-10-19"), first_buy_rate=_never)
     assert generic.basis == BASIS_GENERIC_FIFO
     assert fee_note(generic) == ("未取到本基金赎回费率表，按通用费率档估算；"
-                                 "买入流水合计多于当前份额，批次已按比例缩放，赎回费率为近似值")
+                                 "买入流水合计多于当前份额，批次已按比例缩放，赎回费为近似估算")
 
 
 def test_explicit_and_exchange_traded_take_priority():
@@ -486,7 +486,7 @@ def test_falls_back_to_first_buy_rule(lots, sell_date):
     fee = resolve_redeem_fee(explicit=None, schedule=_S990101, lots=lots, sell_shares=D("10"),
                              sell_date=sell_date, first_buy_rate=lambda: D("0.0025"))
     assert fee == RedeemFee(D("0.0025"), BASIS_GENERIC_FIRST_BUY)
-    assert fee_note(fee) == "买入流水无法与当前份额逐批对应，按首笔买入日与通用费率档估算"
+    assert fee_note(fee) == "买入流水无法与当前份额逐批对应，按首笔买入日与通用费率档计算，赎回费为近似估算"
 
 
 def test_sell_within_epsilon_of_lots_is_absorbed():

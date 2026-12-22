@@ -17,6 +17,8 @@ interface Props {
   code: string
   name: string
   shares?: Num // 当前持仓份额(用于快捷份额换算与提示)
+  /** 批次资料不全:不填费率时赎回费只能近似估算。只提示，不要求填写、不拦提交。 */
+  feeApprox?: boolean
   onClose: () => void
   // v1.6.4:onDone 接 summary 字符串(基金名 + 卖出份额或"全部"),给父组件做 toast。
   onDone: (summary?: string) => void
@@ -29,7 +31,7 @@ const FRACTIONS = [
   { label: '1/2', pct: 50 },
 ]
 
-export default function SellModal({ code, name, shares: held, onClose, onDone }: Props) {
+export default function SellModal({ code, name, shares: held, feeApprox = false, onClose, onDone }: Props) {
   // a11y(v1.6.28 #10):label↔input 显式关联(htmlFor/id),读屏点 label 聚焦对应输入框。
   const uid = useId()
   const mutual = isMutualFund(code)
@@ -359,7 +361,9 @@ export default function SellModal({ code, name, shares: held, onClose, onDone }:
           <label className="form-label" htmlFor={`${uid}-fee`}>{mutual ? '赎回费率' : '赎回费率(可选)'}</label>
           <input id={`${uid}-fee`} className="input" type="number" step="0.0001" min="0" max="1" value={feeRate} onChange={(e) => setFeeRate(e.target.value)} placeholder="如 0.005" inputMode="decimal" aria-describedby={`${uid}-fee-conv ${uid}-fee-hint`} />
           <div id={`${uid}-fee-conv`} className="form-hint fee-convert" aria-live="polite">{feeRateConversion(feeRate, '0.005')}</div>
-          <div id={`${uid}-fee-hint`} className="form-hint muted">{mutual ? '填写本次实际综合费率，免手续费填 0' : '留空按费率表自动计算'}</div>
+          <div id={`${uid}-fee-hint`} className="form-hint muted">{mutual ? '填写本次实际综合费率，免手续费填 0'
+            : feeApprox && !feeRate.trim() ? '留空按费率表自动计算。买入流水与当前份额未完全对上，赎回费为近似估算（场内份额不收）'
+              : '留空按费率表自动计算'}</div>
           </>}
         </div>
       </div>

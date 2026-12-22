@@ -221,10 +221,11 @@ LOT_BUY = "buy"
 LOTS_EXACT = "exact"                # 批次与当前份额的差不超过逐笔舍入
 LOTS_APPROX_LARGE = "approx_large"  # 流水多于当前份额且超过逐笔舍入，已按比例缩放
 
+_OPENING_INFERRED_NOTE = "买入流水少于当前份额，差额按期初持仓倒推，赎回费为近似估算"
 _NOTES = {
-    BASIS_APPROX_LARGE: "买入流水合计多于当前份额，批次已按比例缩放，赎回费率为近似值",
+    BASIS_APPROX_LARGE: "买入流水合计多于当前份额，批次已按比例缩放，赎回费为近似估算",
     BASIS_GENERIC_FIFO: "未取到本基金赎回费率表，按通用费率档估算",
-    BASIS_GENERIC_FIRST_BUY: "买入流水无法与当前份额逐批对应，按首笔买入日与通用费率档估算",
+    BASIS_GENERIC_FIRST_BUY: "买入流水无法与当前份额逐批对应，按首笔买入日与通用费率档计算，赎回费为近似估算",
     BASIS_EXCHANGE_TRADED: "场内交易份额不收赎回费，按 0 计",
 }
 
@@ -239,11 +240,12 @@ class Lot:
 @dataclass(frozen=True)
 class FifoLots:
     """当前持仓的批次(最老在前，份额合计已等于当前份额)。`residual` = 当前份额 − 流水推出的批次合计
-    (缩放前;负数 = 流水多于持仓)。"""
+    (缩放前;负数 = 流水多于持仓)。`opening_inferred` = 仍有倒推出来的期初批次(买入流水少于当前份额)，只供提示。"""
 
     lots: tuple[Lot, ...]
     quality: str
     residual: Decimal
+    opening_inferred: bool = False
 
 
 @dataclass(frozen=True)
@@ -263,6 +265,7 @@ class RedeemFee:
     basis: str
     parts: tuple[FeePart, ...] = ()
     lot_quality: str | None = None
+    opening_inferred: bool = False
 
 
 def _plain(value: Decimal) -> Decimal:
@@ -315,7 +318,8 @@ def replay_fifo_lots(events: Sequence[tuple[date, str, Decimal]], *, current: De
         return None
     quality = LOTS_APPROX_LARGE if -residual > tolerance else LOTS_EXACT
     factor = current / total
-    return FifoLots(tuple(Lot(day, shares * factor, origin) for day, shares, origin in lots), quality, residual)
+    return FifoLots(tuple(Lot(day, shares * factor, origin) for day, shares, origin in lots), quality, residual,
+                    opening_inferred=any(origin == LOT_OPENING for _day, _shares, origin in lots))
 
 
 def _fifo_fee(lots: FifoLots, *, sell_shares: Decimal, sell_date: date,
@@ -354,7 +358,7 @@ def _fifo_fee(lots: FifoLots, *, sell_shares: Decimal, sell_date: date,
         basis = BASIS_APPROX_LARGE
     else:
         basis = BASIS_FUND_SCHEDULE_FIFO
-    return RedeemFee(fee_rate, basis, tuple(parts), lots.quality)
+    return RedeemFee(fee_rate, basis, tuple(parts), lots.quality, lots.opening_inferred)
 
 
 def resolve_redeem_fee(*, explicit: Decimal | None, schedule: RedeemSchedule | None, lots: FifoLots | None,
@@ -377,10 +381,13 @@ def resolve_redeem_fee(*, explicit: Decimal | None, schedule: RedeemSchedule | N
 
 
 def fee_note(fee: RedeemFee) -> str | None:
-    """非精确依据的一句话说明(接口返回、弹窗显示);显式与本基金费率表 + 精确批次时为 None。只陈述，不命令。"""
+    """非精确依据的一句话说明(接口返回、弹窗显示);显式填写、或本基金费率表 + 流水能逐笔对上的批次时为 None。只陈述，不命令。"""
     note = _NOTES.get(fee.basis)
     if fee.basis == BASIS_GENERIC_FIFO and fee.lot_quality == LOTS_APPROX_LARGE:
         note = f"{note}；{_NOTES[BASIS_APPROX_LARGE]}"
+    # 渠道阶梯(互认)的费率与确认周期由用户按渠道填写，不附本地流水的说明。
+    if fee.opening_inferred and fee.basis != BASIS_CHANNEL_SCHEDULE_FIFO:
+        note = f"{note}；{_OPENING_INFERRED_NOTE}" if note else _OPENING_INFERRED_NOTE
     return note
 
 

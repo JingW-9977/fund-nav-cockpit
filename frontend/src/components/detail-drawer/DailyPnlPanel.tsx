@@ -155,7 +155,11 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
       <Row label="持仓金额">{mm(fmtMoney(position.market_val))}</Row>
       <Row label="持仓份额">{fmtMoney(position.shares)}</Row>
       <DetailGroup title="持仓明细">
-        <Row label="持有天数">{position.holding_days == null ? '—' : `${position.holding_days} 天`}</Row>
+        <Row label="持有天数">
+          {position.holding_days == null ? '—' : <span>{`${position.holding_days_approx ? '约 ' : ''}${position.holding_days} 天`}</span>}
+          {position.holding_days != null && position.holding_days_approx
+            ? <span className="myret-hint"> · 流水与份额未完全对上，按现有记录估算</span> : null}
+        </Row>
         {hasDividend ? <Row label="原始投入">{mm(fmtMoney(position.total_cost))}</Row> : null}
         <Row label={hasDividend ? '每份原始成本' : '成本净值'}>{fmtNav(position.cost)}</Row>
       </DetailGroup>

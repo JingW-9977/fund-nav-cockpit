@@ -774,7 +774,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
         ) : null}
         <div className="form-note">
           {create ? '留空按今天算'
-            : !dateOpen && position?.holding_days != null ? `已持有 ${position.holding_days} 天，不改就沿用`
+            : !dateOpen && position?.holding_days != null ? `已持有${position.holding_days_approx ? '约' : ''} ${position.holding_days} 天，不改就沿用`
               : '留空沿用原日期'}
         </div>
       </div>}

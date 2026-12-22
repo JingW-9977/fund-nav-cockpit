@@ -331,6 +331,18 @@ describe('我的收益默认精简', () => {
     expect(within(region).getByText('1.0000')).toBeTruthy()
     expect(screen.queryByRole('button', { name: '收益对照 · 预估与确认' })).toBeNull()
   })
+  it.each([
+    [{ holding_days: 0 }, '0 天', false],
+    [{ holding_days: 55, holding_days_approx: false }, '55 天', false],
+    [{ holding_days: 55, holding_days_approx: true }, '约 55 天', true],
+    [{ holding_days: null, holding_days_approx: true }, '—', false],
+  ])('持有天数 %o 显示 %s，只有估算的才附说明', (days, text, hint) => {
+    render(<DailyPnlPanel position={{ ...basePosition, ...days }} />)
+    fireEvent.click(screen.getByRole('button', { name: '持仓明细' }))
+    const region = screen.getByRole('region', { name: '持仓明细' })
+    expect(within(region).getByText(text)).toBeTruthy()
+    expect(within(region).queryByText(/流水与份额未完全对上，按现有记录估算/) !== null).toBe(hint)
+  })
   it('低可信只在状态行标「模型低可信」，原因长句不常显', () => {
     render(<DailyPnlPanel position={{ ...basePosition, estimated_daily_pnl: 20,
       pnl_model_confidence: 'low', pnl_model_confidence_reason: '样本误差较大',
