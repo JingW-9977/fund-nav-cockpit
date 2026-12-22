@@ -41,7 +41,7 @@ from decimal import Decimal
 from functools import partial
 from typing import NamedTuple
 
-from core import config, fund_sanitizer, hk_mutual, mutual_identity, mutual_trades, nav_confirm_log
+from core import config, dca_records, fund_sanitizer, hk_mutual, mutual_identity, mutual_trades, nav_confirm_log
 from core.data import FETCHER, NAV_HISTORY_SESSION
 from core.engine import official_events, official_fetch
 from core.engine import official_write_journal as owj
@@ -109,9 +109,9 @@ class _Pass:
     def skip(self, fresh) -> set:
         """`settle_codes` 的 `skip_orders`:这次不试的条目。几个相同的坏条目(如两个 null)是同一个对象，有一个到期就一起试。"""
         listed = list(self._listed(fresh))
-        self._entries = {order: entry for order, entry, _ in listed}
-        return ({id(entry) for _, entry, _ in listed}
-                - {id(entry) for order, entry, _ in listed if order in self.orders})
+        self._entries = {order: entry for order, entry, _, _ in listed}
+        return ({id(entry) for _, entry, _, _ in listed}
+                - {id(entry) for order, entry, _, _ in listed if order in self.orders})
 
     def before(self, order, entry) -> str:
         """结算后的条目在结算前的身份:同身份的前一笔离队后，「第几笔」会前移。"""
@@ -949,9 +949,6 @@ class OfficialWriter:
             self._keep_waiting(owner, code, event_sig, reason=SETTLE_TABLE_UNAVAILABLE)
             return False
         rows = [row for row in peek.writable if isinstance(row, dict) and row.get("code") == code]
-        if not rows or not any(_has_pending(row) for row in rows):
-            self._close_items(owner, code, snapshot)
-            return False
         now = self._wall()
         prefix = f"{owner}|{code}|"
         if any(key.startswith(prefix) and item.get("done_at") is None and _LEGACY_BUY.fullmatch(item["order"])
@@ -959,8 +956,12 @@ class OfficialWriter:
             with self._fenced() as data:
                 _adopt_legacy_buys(data["settle"], owner, code, rows, now)
             snapshot = data
-        listed = partial(_listed, items=snapshot["settle"], prefix=prefix)
-        orders = {order: day for order, _, day in listed(rows)}
+        _, unsaved = self._account_faults(snapshot, owner, code)
+        listed = partial(_listed, items=snapshot["settle"], prefix=prefix, unsaved=unsaved)
+        orders = {order: day for order, _, day, _ in listed(rows)}
+        if not orders:
+            self._close_items(owner, code, snapshot)
+            return False
         departed = _departed_bases(snapshot["settle"], prefix, orders)
         due = {order for order in orders if _order_base(order) in departed or not self._waiting(
             snapshot["settle"].get(owj.settle_item_id(owner, code, order)), now, event_sig)}
@@ -1060,14 +1061,17 @@ class OfficialWriter:
             item = items.get(owj.settle_item_id(owner, code, order)) or {}
             return (item.get("done_at") is None and item.get("attempted")) or unsaved.get(order, {}).get("attempted")
 
-        listed = list(_listed(rows, items, prefix))
+        listed = list(_listed(rows, items, prefix, unsaved))
         waiting = {}
-        for order, entry, day in listed:
-            before, broken = run.before(order, entry), day == BAD_DAY or not isinstance(entry, dict)
+        for order, entry, day, damaged in listed:
+            # 引擎在检查结算窗之前就能发现撤销资料损坏，不能把 blocked 过滤成正常等待。
+            before = run.before(order, entry)
+            step = run.step(before) if run.done else None
+            broken = damaged or step == ORDER_BLOCKED
             if (not run.done or broken or unwritten(before) or unfinished(order)
                     or (not settle_wait_reason(today8, day, nav_day) and mutual_trades.can_settle(code, entry))):
-                waiting[order] = day, before, broken
-        departed = _departed_bases(items, prefix, [order for order, _, _ in listed])
+                waiting[order] = day, before, step, broken
+        departed = _departed_bases(items, prefix, [order for order, _, _, _ in listed])
         failing = _failing(items, prefix)
         # 下面会改写登记项,恢复日志要的次数与原因先取出来
         attempts, cause = max((item.get("attempts", 0) for item in failing), default=0), "/".join(
@@ -1081,17 +1085,14 @@ class OfficialWriter:
         loose = [old for old in closing if old["order"] == RESCAN] + ([unsaved[RESCAN]] if RESCAN in unsaved else [])
         untried = []
         reached = () if reason in _FAILURE_REASONS else _CLEARED_AT_FACTS       # 走到这里就说明已经正常的那几步
-        for order, (day, before, broken) in waiting.items():
+        for order, (day, before, step, broken) in waiting.items():
             key, base = owj.settle_item_id(owner, code, order), _order_base(order)
-            item, step = items.get(key), run.step(before) if run.done else None
-            broken = broken or step == ORDER_BLOCKED
+            item = items.get(key)
             tried = before in run.orders or (broken and ORDER_ERROR not in _faults(item or {}))
             own = [unsaved[order]] if order in unsaved else []
             if item is not None and item.get("done_at") is None and base not in departed and not tried:
                 untried.append(item)
                 _take_faults(item, own, now, set(reached) - {NAV_FETCH_FAILED})
-                if run.saved and item.get("attempted"):      # 同一份资金表已写成:这一笔下次只要没再失败，就算恢复
-                    item["attempted"] = [fault for fault in item["attempted"] if fault != SETTLE_SAVE_FAILED]
                 continue
             if item is None or item.get("done_at") is not None or base in departed:
                 # 已关闭的是以前那一笔;同身份有一笔离队后,剩下的分不清该接谁的等待时间。都按新订单从第一档起。
@@ -1117,8 +1118,6 @@ class OfficialWriter:
                 passed.discard(NAV_FETCH_FAILED)
             if reason == NAV_MISSING:        # 没试过成交时出的，引擎这次正常跑完就算恢复;试过才出的要等这一笔办完
                 passed |= _UNPROVEN.difference(*(old.get("attempted", ()) for old in (item, *handed)))
-            if run.saved:                    # 同一份资金表这次写成了:存盘这一步已核实恢复
-                passed.add(SETTLE_SAVE_FAILED)
             _note_reason(item, why, now, now_failing, passed=passed if tried else (), handed=handed, account=account,
                          attempted=step in _ATTEMPTED)
             owj.settle_item_failed(item, now, code_event_sig=event_sig, error=why)
@@ -1126,6 +1125,14 @@ class OfficialWriter:
             # 这次一笔都没到期:补扫项要关掉了，还没证实恢复的故障先由等着的各笔接住。
             for item in untried:
                 _take_faults(item, loose, now, {*reached, *(_UNPROVEN if reason == NAV_MISSING else ())})
+        if run.saved:
+            # 同账户同基金的保存已核实。等补扫和换身份的故障都交接完再清，未到期、另有故障的订单也算。
+            # 保留原重试时间和其它故障的起点，不能等到下一次试这笔单才停止告警。
+            for item in _failing(items, prefix):
+                if SETTLE_SAVE_FAILED in _faults(item):
+                    why = item.get("reason")
+                    _note_reason(item, DEFERRED if why == SETTLE_SAVE_FAILED else why, now, (),
+                                 passed={SETTLE_SAVE_FAILED})
         if reason == NAV_MISSING and failing and not _failing(items, prefix):
             # 结算跑通、且这个账户这只基金没有任何一笔还在出错，才算恢复；没到期被跳过、改成存不进去都不算。
             if any(run.step(item["order"]) == ORDER_ARCHIVED for item in failing):
@@ -1583,6 +1590,8 @@ def _has_pending(row) -> bool:
 _QUEUES = (("sell", fund_sanitizer.FIELD_PENDING_SELLS, "sell_date", "sell_shares"),
            ("buy", fund_sanitizer.FIELD_PENDING_BUYS, "buy_date", "buy_amount"))
 _QUEUE_ORDERS = frozenset(f"{kind}|{BAD_DAY}|*|#1" for kind, *_ in _QUEUES)
+# 不把坏容器本身交给按 id 识别订单的引擎。比如 null 可能与另一方向队列里的坏条目是同一对象。
+_UNREADABLE_QUEUE = object()
 
 
 def _order_keys(row):
@@ -1593,7 +1602,7 @@ def _order_keys(row):
     seen = Counter()
     for kind, field, date_key, qty_key in _QUEUES:
         entries, ok = fund_sanitizer.container_entries(row, field)
-        if not ok and row[field]:                # 显式空值里没有订单，不算
+        if not ok:      # 显式空值也可能遮住已登记的订单，由 _listed 核实
             yield f"{kind}|{BAD_DAY}|*|#1", row[field], BAD_DAY
             continue
         if kind == "sell" and row.get("pending_sell"):
@@ -1609,18 +1618,30 @@ def _order_keys(row):
             yield f"{base}#{seen[base]}", entry, day8
 
 
-def _listed(rows, items, prefix):
-    """这只基金的全部在途 `(订单, 条目, 成交日)`。整个队列读不懂时，由登记在等的那几笔各自代表(条目给队列原值):它们没有办完
-    也没有撤销，故障仍记在自己名下;一笔都没登记过才用队列自己的身份。"""
+def _listed(rows, items, prefix, unsaved):
+    """逐笔列出 (订单, 条目, 成交日, 资料损坏)。即使尚无官净、引擎还没运行，也能识别坏容器和坏定投资料。"""
     for row in rows:
+        exclusions_valid = None
         for order, entry, day in _order_keys(row):
-            side = order.partition("|")[0] + "|"
-            known = [item for key, item in items.items() if key.startswith(prefix) and item.get("done_at") is None
-                     and item["order"].startswith(side)] if order in _QUEUE_ORDERS else ()
-            if known:
-                yield from ((item["order"], entry, item["trade_day"]) for item in known)
-            else:
-                yield order, entry, day
+            if order in _QUEUE_ORDERS:
+                # 队列不可读不能证明已成交或撤销。保留同方向已有的逐笔登记，包括还在账户补扫项里的。
+                side = order.partition("|")[0] + "|"
+                known = {key: record["trade_day"] for key, record in unsaved.items() if key.startswith(side)}
+                known.update((item["order"], item["trade_day"]) for key, item in items.items()
+                             if key.startswith(prefix) and item.get("done_at") is None and item["order"].startswith(side))
+                if known:
+                    for identity, trade_day in known.items():
+                        yield identity, _UNREADABLE_QUEUE, trade_day, True
+                elif entry or (side == "sell|" and row.get("pending_sell")):
+                    # 既没有登记也没有内容的空值不新造订单。
+                    yield order, _UNREADABLE_QUEUE, day, True
+                continue
+            damaged = day == BAD_DAY or not isinstance(entry, dict)
+            if order.startswith("buy|") and dca_records.is_dca_pending_row(entry):
+                if exclusions_valid is None:
+                    _, exclusions_valid = dca_records.excluded_days(row)
+                damaged = damaged or not exclusions_valid or dca_records.scheduled_day(row, entry, "buy_date") is None
+            yield order, entry, day, damaged
 
 
 def _order_base(order) -> str:
@@ -1646,6 +1667,8 @@ def _adopt_legacy_buys(items, owner, code, rows, now) -> None:
 
     旧身份只能靠第几笔区分。同组已有离队的(有已关闭项,或现存笔数更少)就分不清等待时间属于哪一笔,不沿用,
     这些申购按新订单立即试一次。金额本来就缺的坏单身份没变,原样保留。"""
+    if any(not fund_sanitizer.container_entries(row, fund_sanitizer.FIELD_PENDING_BUYS)[1] for row in rows):
+        return  # 队列修复前无法对应旧身份，保留原登记
     prefix = f"{owner}|{code}|"
     groups: dict[str, dict[int, str]] = {}
     closed = set()

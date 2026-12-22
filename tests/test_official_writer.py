@@ -3091,6 +3091,27 @@ def test_waiting_for_another_order_is_not_a_fault(data_root, monkeypatch):
     assert _done(store, CODE) and len(_open_items()) == 2 and _readiness(monkeypatch, writer, clock)["status"] == "ok"
 
 
+@pytest.mark.parametrize("day", ["2026-10-13", "2026-10-12"])
+def test_blocked_dca_is_reported_before_nav_catches_up(data_root, monkeypatch, day):
+    """当天或隔天官净尚未到，撤销资料损坏都要当场计时。旁边的普通申购正常等待。"""
+    _seed(prev=_act(**PREV))
+    row = _row(pending_buys=[_dca(day), _buy("50", day)], dca_accounted=None)
+    store, clock = _store("alice", [row]), Clock("2026-10-13 10:00")
+    before = store.load_funds_table().rows
+    writer, first = _writer(clock, [], stores=lambda: [store]), clock.now
+    writer.tick()
+    (item,) = _open_items().values()
+    assert "|100|" in item["order"] and item["faults"] == {"order_error": first}
+    _run_ticks(writer, clock, 0.25)
+    writer = _restart(writer, clock, store, _next_day_nav)
+    _run_ticks(writer, clock, 0.25)
+    assert _readiness(monkeypatch, writer, clock)["status"] == "warning"
+    assert _item("buy")["since"] == first and store.load_funds_table().rows == before
+    _set_row(store, dca_accounted=[])
+    _run_ticks(writer, clock, 1.1)
+    assert not _open_items() and _readiness(monkeypatch, writer, clock)["status"] == "ok"
+
+
 @pytest.mark.parametrize("before", [False, True])
 @pytest.mark.parametrize("damage", [{"dca_accounted": None}, {"dca_voided": ["2026-09-31"]}])
 def test_damaged_dca_exclusions_are_a_fault(data_root, monkeypatch, damage, before):
@@ -3300,6 +3321,35 @@ def test_unsaved_change_before_the_settlement_window_is_reported(data_root, monk
     assert _readiness(monkeypatch, writer, clock)["status"] == "ok"
 
 
+@pytest.mark.parametrize("damaged", [False, True])
+def test_other_save_clears_only_the_save_fault_before_retry(data_root, monkeypatch, damaged):
+    """第 24 分钟另一笔卖出写成，原定投第 53 分钟才到期。第 30 分钟不应因保存失败报警。"""
+    _seed(prev=_act())
+    store, clock = _store("alice", [_row(pending_buys=[_dca()])]), Clock("2026-10-13 10:00")
+    writer = _writer(clock, [], stores=lambda: [store], fetch_settle_nav=_next_day_nav)
+    with monkeypatch.context() as patch:
+        patch.setattr(UserStore, "save_funds", _fail)
+        writer.tick()
+        _run_ticks(writer, clock, 23 / 60)
+    due = _item("buy")["next_at"]
+    _set_row(store, pending_buys=[_dca(), _buy("50", "2026-09-28")], pending_sells=[_sell()],
+             dca_accounted=None if damaged else [])
+    clock.now += 60
+    writer.tick()
+    assert _done(store, CODE)
+    item = _item("buy", "20260929")
+    assert item.get("faults", {}) == ({"order_error": clock.now} if damaged else {})
+    assert item.get("since") == (clock.now if damaged else None)
+    assert not item.get("attempted") and item["reason"] != "save_failed"
+    if not damaged:
+        assert item["next_at"] == due
+    writer = _restart(writer, clock, store, _next_day_nav)
+    _run_ticks(writer, clock, 6 / 60)
+    assert _readiness(monkeypatch, writer, clock)["status"] == "ok"
+    _run_ticks(writer, clock, 24 / 60)
+    assert _readiness(monkeypatch, writer, clock)["status"] == ("warning" if damaged else "ok")
+
+
 @pytest.mark.parametrize("other", [False, True])
 def test_a_successful_save_proves_the_save_step_recovered(data_root, monkeypatch, other):
     """定投存不进去、之后转为等别的订单:资金表恢复后，同一份表由另一笔成交写成过，保存故障就算核实恢复;没写成过不解除。"""
@@ -3368,6 +3418,89 @@ def test_damaged_orders_are_reported_even_without_an_official_nav(data_root, mon
         "invalid": ("order_error", True), "20261008": ("facts_unconfirmed", False)}
     assert len(_open_items()) == 3 and _readiness(monkeypatch, writer, clock)["status"] == "warning"
     assert store.load_funds_table().rows[0]["pending_buys"][0]["retry_count"] == 0
+
+
+def test_legacy_buy_keeps_identity_while_queue_is_unreadable(data_root, monkeypatch):
+    """升级时读不到原申购队列，不能把旧待办当成已撤销。读得到后再匹配新身份。"""
+    clock = Clock("2026-10-13 09:00")
+    _plant_legacy(clock, (1, 3, 300, False))
+    _seed(prev=_act())
+    store = _store("alice", [_row(pending_buys=None)])
+    writer = _writer(clock, [], stores=lambda: [store], fetch_settle_nav=lambda code, day: (day, D("1")))
+    writer.tick()
+    item = _item("buy")
+    assert "|None|" in item["order"] and item["faults"] == {"order_error": clock.now}
+    _set_row(store, pending_buys=[_buy()])
+    _advance(writer, clock, 30)
+    assert "|100|" in _item("buy")["order"] and _item("buy")["since"] == item["since"]
+    _run_ticks(writer, clock, 1.1)
+    assert not _open_items() and len(store.load_funds_table().rows[0]["history"]) == 1
+    assert _readiness(monkeypatch, writer, clock)["status"] == "ok"
+
+
+@pytest.mark.parametrize("bad", [None, {}])
+def test_dca_damage_without_any_nav(data_root, bad):
+    _seed()
+    row = _row(pending_buys=[_dca(), _buy("50")], dca_voided=bad)
+    store, clock = _store("alice", [row]), Clock("2026-10-13 10:00")
+    writer = _writer(clock, [], stores=lambda: [store])
+    writer.tick()
+    assert _item("buy", "20260929")["faults"] == {"order_error": clock.now}
+    assert "faults" not in _item("buy", "20261008")
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize("broken", [None, {}, {"虚构": 1}])
+def test_invalid_queue_keeps_known_order_until_repaired(data_root, monkeypatch, side, broken):
+    """显式空的坏容器也不能证明待办已撤销。修复后能继续按原身份成交一次。"""
+    _seed(prev=_act())
+    field = f"pending_{side}s"
+    orders = [_sell()] if side == "sell" else [_buy("100", "2026-10-12")]
+    store, clock = _store("alice", [_row(**{field: orders})]), Clock("2026-10-13 10:00")
+    writer, first = _writer(clock, [], stores=lambda: [store]), clock.now
+    with monkeypatch.context() as patch:
+        patch.setattr(UserStore, "save_funds", _fail)
+        writer.tick()
+        _run_ticks(writer, clock, 0.5)
+    order = _item(side)["order"]
+    assert _readiness(monkeypatch, writer, clock)["status"] == "warning"
+    _set_row(store, **{field: broken})
+    clock.now += 30
+    writer.tick()
+    item = _item(side)
+    assert item["order"] == order and item["faults"] == {"save_failed": first, "order_error": clock.now}
+    writer = _restart(writer, clock, store, _next_day_nav)
+    _run_ticks(writer, clock, 1 / 60)
+    assert _readiness(monkeypatch, writer, clock)["status"] == "warning" and _item(side)["since"] == first
+    assert store.load_funds_table().rows[0][field] == broken
+    _set_row(store, **{field: orders})
+    _run_ticks(writer, clock, 1.1)
+    assert not _open_items() and len(store.load_funds_table().rows[0]["history"]) == 1
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+def test_known_queue_damage_before_first_nav(data_root, monkeypatch, side):
+    """无官净时还走不到引擎，坏字典容器仍须在资金表变化那一拍登记。合法空队列才关闭。"""
+    _seed()
+    field = f"pending_{side}s"
+    store = _store("alice", [_row(**{field: [_sell() if side == "sell" else _buy()]})])
+    clock = Clock("2026-10-13 10:00")
+    writer = _writer(clock, [], stores=lambda: [store])
+    writer.tick()
+    _run_ticks(writer, clock, 2)
+    prior = _item(side)
+    assert prior["reason"] == "facts_unconfirmed" and prior["next_at"] > clock.now + 1800
+    _set_row(store, **{field: {"虚构": 1}})
+    clock.now += 30
+    writer.tick()
+    item = _item(side)
+    assert item["order"] == prior["order"] and item["faults"] == {"order_error": clock.now}
+    assert item["next_at"] == clock.now + 60
+    _run_ticks(writer, clock, 0.5)
+    assert _readiness(monkeypatch, writer, clock)["status"] == "warning"
+    _set_row(store, **{field: []})
+    _run_ticks(writer, clock, 1 / 60)
+    assert not _open_items() and _readiness(monkeypatch, writer, clock)["status"] == "ok"
 
 
 @pytest.mark.parametrize("empty", [None, {}, []])
