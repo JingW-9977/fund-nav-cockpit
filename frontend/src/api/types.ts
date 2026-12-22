@@ -336,6 +336,8 @@ export interface DailyPnlFields {
    *  海外 session 对应的待披露估值；closed 是已知 0，missing 才是应有数但缺失。 */
   preview_daily_pnl?: number | null
   preview_kind?: PreviewKind
+  /** 只有清仓行带:`preview_kind` 固定为 cleared，这里是金额实际取自哪一档(closed = 目标净值日确定休市)。 */
+  preview_source?: PreviewKind
   preview_nav_date?: string | null
   /** 海外分场累计明细(与 ValuationFund.est_accumulation 同结构,当日收益口径:晚间只到
    *  已收盘场、零点后含在途);非真外盘 us 锚为 null。 */

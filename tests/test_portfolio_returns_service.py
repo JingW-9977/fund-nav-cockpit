@@ -1228,9 +1228,9 @@ YEAR_END, NEW_YEAR, FIRST_SESSION = date(2026, 12, 31), date(2027, 1, 1), date(2
 
 
 def _year_end_book(monkeypatch, positions, *, today, overseas_published=True, a_first=False, sells=None,
-                   a_shares="100"):
+                   a_shares="100", o_shares="100"):
     """一只 A 股、一只海外各 100 份;曲线基线是 2026-12-31 的官净。"""
-    funds = [_fund("990001", shares=a_shares), _fund("990002", name="示例海外(QDII)", market_group="海外")]
+    funds = [_fund("990001", shares=a_shares), _fund("990002", name="示例海外(QDII)", market_group="海外", shares=o_shares)]
     for fund in funds:
         fund["created"] = "2026-12-01"
         fund["history"][0]["date"] = "2026-12-01"
@@ -1350,10 +1350,12 @@ def test_closed_zero_is_neither_missing_nor_a_participant(monkeypatch):
 
 
 @pytest.mark.parametrize("line,legacy", [
-    ({"kind": "closed"}, False), ({"kind": "cleared", "cleared_today": True}, False), ({"kind": "closed"}, True),
+    ({"kind": "closed"}, False), ({"kind": "cleared", "cleared_today": True, "preview_source": "closed"}, False),
+    ({"kind": "closed"}, True),
 ])
 def test_closed_zero_never_mixes_dates_and_needs_a_target_day(monkeypatch, line, legacy):
-    """海外目标日休市为 0、A 股是另一天的预估:不提示日期不一；没有目标日的休市行(周末)不产生预估点。"""
+    """海外目标日休市为 0、A 股是另一天的预估:不提示日期不一；没有目标日的休市行(周末)不产生预估点。
+    清仓行看它底层的来源，与持有时同一口径。"""
     kind, extra = line["kind"], {k: v for k, v in line.items() if k != "kind"}
     earlier = date(2027, 1, 1)
 
@@ -1366,14 +1368,26 @@ def test_closed_zero_never_mixes_dates_and_needs_a_target_day(monkeypatch, line,
         if legacy:
             rows[1] = _line("990002", "2", YEAR_END)          # 区间外，不计
             sells = {"990002": {"amount": "0", "kind": kind, "nav_date": day and str(day)}}
-        _year_end_book(monkeypatch, rows, today=FIRST_SESSION, sells=sells)
+        _year_end_book(monkeypatch, rows, today=FIRST_SESSION, sells=sells, o_shares="0" if extra else "100")
         return _previews(period="ytd")
 
     preview = book(earlier)
-    assert preview[SCOPE_ALL]["daily_pnl"] == 5 and preview[SCOPE_ALL]["mixed_nav_dates"] is False
-    assert preview[SCOPE_OVERSEAS]["daily_pnl"] == 0
-    if kind == "closed":
-        assert book(None)[SCOPE_OVERSEAS] is None
+    whole, alone = preview[SCOPE_ALL], preview[SCOPE_OVERSEAS]
+    assert (whole["daily_pnl"], whole["mixed_nav_dates"], whole["contribution_count"]) == (5, False, 1)
+    assert (alone["daily_pnl"], alone["contribution_count"]) == (0, 0)
+    assert (book(None)[SCOPE_OVERSEAS] or {"daily_pnl": None})["daily_pnl"] is None
+
+
+@pytest.mark.parametrize("extra", [{"kind": "live"}, {"kind": "cleared", "cleared_today": True, "preview_source": "live"},
+                                   {"kind": "cleared", "cleared_today": True}])
+def test_flat_day_on_an_open_market_still_counts(monkeypatch, extra):
+    """正常开市、恰好没有涨跌的 0 是参与了的:照常计入只数和对应日期。最后一例是旧快照里没有来源的清仓行。"""
+    kind = extra["kind"]
+    flat = _line("990002", "0", date(2027, 1, 1), kind, **{k: v for k, v in extra.items() if k != "kind"})
+    _year_end_book(monkeypatch, [_line("990001", "5", FIRST_SESSION, "live"), flat], today=FIRST_SESSION)
+    preview = _previews(period="ytd")
+    assert (preview[SCOPE_ALL]["contribution_count"], preview[SCOPE_ALL]["mixed_nav_dates"]) == (2, True)
+    assert (preview[SCOPE_OVERSEAS]["daily_pnl"], preview[SCOPE_OVERSEAS]["contribution_count"]) == (0, 1)
 
 
 @pytest.mark.parametrize("query", [{"days": 30}, {"period": "ytd"}, {"period": "holding"}])

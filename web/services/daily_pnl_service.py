@@ -48,6 +48,10 @@ def _holding_runtime_source_allowed(
     return valuation_shadow.holding_runtime_state_allowed(cache_entry, state, code)
 
 
+# 展示行标记:所属市场今天开市、指数行情却停在更早的日期。只在本次投影内使用，不进页面数据。
+_QUOTE_STALE = "_quote_stale"
+
+
 def _no_estimate(row) -> bool:
     """v1.15.2「不估」:引擎行带了这个标记(展示开关设成不估、官方净值还没公布),下游就不从盘中快照、
     待配对槽里取模型值——今日预估、海外估值列、卖出补差、披露预览都只回显官方。"""
@@ -77,6 +81,24 @@ def _usable_intraday_snapshot(cache_entry, code=None):
     ):
         return None
     return snapshot
+
+
+def _today_snapshot(cache_entry, row, code, today_ymd):
+    """展示可用的当日快照(「不估」的行恒 None)。
+
+    快照按写入日记 date，盘前写下的一份装的可能还是上一交易日的行情。港股锚在开市日、引擎这轮又给不出当天估值时，
+    要看快照自己的报价时刻:不是今天的不用;指数行情明确停在更早日期的(`without_stale_quote` 打的标)，只认今天
+    收盘之后的报价。"""
+    if _no_estimate(row):
+        return None
+    snapshot = _usable_intraday_snapshot(cache_entry, code)
+    if snapshot is None or not isinstance(row, dict) or row.get("is_today_real") or not hk_open_day(row, today_ymd):
+        return snapshot
+    quoted, today = str(snapshot.get("est_time") or ""), _today_dash(today_ymd)
+    if row.get(_QUOTE_STALE):
+        close = session_schedule.session_close_hhmm("hk", today_ymd)
+        return snapshot if len(quoted) == 16 and quoted >= f"{today} {close[:2]}:{close[2:4]}" else None
+    return None if len(quoted) >= 10 and quoted[:10] < today else snapshot
 
 
 def _official_echo_rate(value):
@@ -745,6 +767,20 @@ def _mutual_close_echo(entry, row, today_ymd, code):
     }
 
 
+# 这一行今天没有可用的模型估值时，跟着它一起作废的衍生字段(区间、偏移、校准、候选、汇率调整)。
+_NO_MODEL_TODAY = {
+    "is_today_real": False,
+    "est_rate_low": None, "est_rate_high": None,
+    "est_rate_band": None, "est_rate_band_source": None, "est_rate_band_n": None,
+    "error_offset": None,
+    # v1.9.27 codex review:β 元数据同属「今日模型估值」衍生物。api_service 是**先投影
+    # 再 update**,不清就会出现「官方/昨日 echo 的数值 + 今日 β」,历史 pending 还可能配
+    # 上另一日的 β。与上面 band/offset/candidates 同批清掉。
+    "fit_amp_beta": None, "fit_amp_mae": None, "fit_amp_n": None,
+    "candidates": None, "fx_adjustment_pp": 0.0, "fx_pair": None,
+}
+
+
 def echo_valuation_override(cache_entry, row, today_ymd, code=None, closed_session=None,
                             inflight_session=None):
     'v1.6.60:海外 echo 行的估值块覆盖,让「估值涨跌」列(valuation payload 的 est_rate)。'
@@ -764,7 +800,7 @@ def echo_valuation_override(cache_entry, row, today_ymd, code=None, closed_sessi
             return None
     else:
         act = actual_of(cache_entry, code or row.get("code"))
-        snapshot = None if _no_estimate(row) else _usable_intraday_snapshot(cache_entry, code or row.get("code"))
+        snapshot = _today_snapshot(cache_entry, row, code or row.get("code"), today_ymd)
         snapshot_is_today = isinstance(snapshot, dict) and snapshot.get("date") == today_ymd
         today_dash = _today_dash(today_ymd)
         if not _should_echo_yesterday(act, row, snapshot_is_today, today_dash, name=name,
@@ -773,17 +809,7 @@ def echo_valuation_override(cache_entry, row, today_ymd, code=None, closed_sessi
     # codex P2-2:覆盖 est_rate/source 后,原 monitor row 的「今日模型估值」衍生元数据(候选
     # 快照 / FX 调整)若残留,detail 抽屉会用今日 candidates/FX 解释一个昨日官方或 06-16 估值
     # 的数值 → 自相矛盾。一并清掉(band/offset 上面已清)。
-    base = {
-        "is_today_real": False,
-        "est_rate_low": None, "est_rate_high": None,
-        "est_rate_band": None, "est_rate_band_source": None, "est_rate_band_n": None,
-        "error_offset": None,
-        # v1.9.27 codex review:β 元数据同属「今日模型估值」衍生物。api_service 是**先投影
-        # 再 update**,不清就会出现「官方/昨日 echo 的数值 + 今日 β」,历史 pending 还可能配
-        # 上另一日的 β。与上面 band/offset/candidates 同批清掉。
-        "fit_amp_beta": None, "fit_amp_mae": None, "fit_amp_n": None,
-        "candidates": None, "fx_adjustment_pp": 0.0, "fx_pair": None,
-    }
+    base = dict(_NO_MODEL_TODAY)
     if daytime:
         return {**base, **daytime}
     # 未确认净值日的统一展示派生(方案 §5,estimate 为 None = 目标已确认 / 无可展示值):
@@ -864,6 +890,8 @@ def _classify_pnl_confidence(row, snapshot_is_today, est_pnl, name=None):
         mkt_closed = row.get("market_closed_today")
         if mkt_closed:
             return None, f"{mkt_closed}今日休市,当日收益不计入"
+        if row.get(_QUOTE_STALE):
+            return None, "港股今天开市,指数行情未更新,暂无当日估值"
         if not snapshot_is_today and not row.get("is_today_real"):
             return None, "今日无实时估值"
         return None, "缺少估值净值"
@@ -948,7 +976,7 @@ def _compute_position_daily_pnl(code, cache, row, today_ymd, shares, nav, market
             "pnl_est_reason": None, "pnl_model_confidence": None, "pnl_model_confidence_reason": None,
             "market_closed_today": None, "preview_daily_pnl": None, "preview_nav_date": None,
         }
-    snapshot = None if _no_estimate(row) else _usable_intraday_snapshot(cache_entry, code)
+    snapshot = _today_snapshot(cache_entry, row, code, today_ymd)
     snapshot_is_today = isinstance(snapshot, dict) and snapshot.get("date") == today_ymd
     row = row or {}
     # v1.6.58:today_dash 提前算(原 line 131),echo_official 短路需要在 snapshot 分支前
@@ -1051,6 +1079,8 @@ def _compute_position_daily_pnl(code, cache, row, today_ymd, shares, nav, market
                         if item is None
                         else official_shares * nav * D(act.get("rate") or 0) / _D_HUNDRED
                     )
+                # 已按那个净值日的适用份额算(含其后卖出的部分)，卖出补差层据此不再加一遍。
+                estimated_uses_asof, estimated_asof_date = official_uses_asof, act.get("date")
                 # v1.6.59(codex round-1 P2):echo 分支数值来自 actual NAV(昨日已确认),source 必须
                 # 标识为 "官方",**不能**透出 row.est_source。v1.6.58 时 echo 条件保证 est_source=="官方"
                 # 才命中,row.est_source 复用安全;v1.6.59 简化条件后 echo 也覆盖 row.est_source=
@@ -1360,13 +1390,31 @@ def _preview_target_nav_date(code, name, today_ymd, closed_session=None, infligh
     return _today_dash(target) if isinstance(target, str) and len(target) == 8 else today_dash
 
 
-def without_false_closure(row, today_ymd):
-    """港股行情断档时，引擎按「行情停在上一交易日」把整行记成休市。日历证实今天港股开市就不是休市：去掉休市标记，
-    按缺失展示，不冒充已知的 0。只改本次展示用的行，不回写引擎结果；日历没覆盖时沿用引擎判定。"""
-    if (isinstance(row, dict) and row.get("market_closed_today") and regions.is_real_hk_anchor(row.get("anchor_code"))
-            and session_schedule.is_session_day("hk", today_ymd)):
-        return {**row, "market_closed_today": None, "is_today_real": False}
-    return row
+def hk_open_day(row, today_ymd) -> bool:
+    """这一行跟的是真港股指数，且日历证实今天港股开市。"""
+    return bool(isinstance(row, dict) and regions.is_real_hk_anchor(row.get("anchor_code"))
+                and session_schedule.is_session_day("hk", today_ymd))
+
+
+# 与引擎同一个缓冲:开盘后到这个时刻，指数行情还停在更早的日期才算断行情。
+_HK_QUOTE_GRACE_HHMM = "1000"
+
+
+def without_stale_quote(row, today_ymd, hhmm):
+    """港股开市日行情断档的行，按缺失展示:去掉归零或过期的估值，不冒充已知的 0 或当天的实时值，也不许下游拿当天的
+    旧快照顶上(`_today_snapshot`)。两种情形:引擎按「恒指行情停在上一交易日」把整行记成休市;或这只基金自己跟的指数
+    停在更早的日期(恒指可能正常，互认份额则没有休市标记)。引擎已回显官方涨跌幅的行只打标，官方数值照旧。
+    `today_ymd` / `hhmm` 是本次投影的北京日期与时分。只改展示用的行，不回写引擎结果;日历没覆盖时沿用引擎判定。"""
+    if not hk_open_day(row, today_ymd):
+        return row
+    quoted = str(row.get("est_time") or "")[:10]
+    own_stale = hhmm >= _HK_QUOTE_GRACE_HHMM and len(quoted) == 10 and quoted < _today_dash(today_ymd)
+    if not (row.get("market_closed_today") or own_stale):
+        return row
+    if not (row.get("market_closed_today") or row.get("is_today_real")):
+        return {**row, _QUOTE_STALE: True}
+    return {**row, **_NO_MODEL_TODAY, "market_closed_today": None, _QUOTE_STALE: True,
+            "est_rate": None, "est_rate_raw": None, "est_nav": None}
 
 
 def target_sessions_closed(cache_entry, code, target) -> bool:
@@ -1522,7 +1570,7 @@ def _resolve_today_est_rate(cache_entry, row, today_ymd, code=None, closed_sessi
                                       inflight_session=inflight_session, cache_entry=cache_entry)
     if target_sessions_closed(cache_entry, code, target):
         return _D_ZERO, True
-    snapshot = None if _no_estimate(row) else _usable_intraday_snapshot(cache_entry, code)
+    snapshot = _today_snapshot(cache_entry, row, code, today_ymd)
     if isinstance(snapshot, dict) and snapshot.get("date") == today_ymd and snapshot.get("est_rate") is not None:
         try:
             return D(snapshot.get("est_rate") or 0), True
@@ -1541,7 +1589,7 @@ def _resolve_today_est_rate(cache_entry, row, today_ymd, code=None, closed_sessi
 
 
 def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_session=None,
-                                   inflight_session=None, payload_now=None):
+                                   inflight_session=None, payload_now=None, cleared=False):
     """v1.9.15:按组合预览的目标净值日计算单只基金当日卖出 adjustment。
 
     旧 ``_resolve_today_est_rate`` 服务「sell_date 今日」的历史 actual 口径，会在海外
@@ -1552,6 +1600,9 @@ def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_ses
     返回 ``(amount, has_value, source_kind, nav_date)``。金额始终是 Decimal；kind 只在
     本模块内用于校验部分卖出与持仓行选源一致，cleared 虚拟行对外仍固定为 ``cleared``。
     当日快照的 locked/live 与持仓行同走 ``_day_snapshot_kind``(须传同一只 payload_now)。
+
+    选中的净值日早于今天时，那天的收益与今天的成交无关：本金一律用净值链，不用今天的成交净值。``cleared``(清仓行，
+    没有对应的持仓行)还要按那一天的适用份额整笔重算，与持仓行、部分卖出后的行同一口径，不能拿今天卖出的份额代替。
     """
     cache_entry = cache_entry if isinstance(cache_entry, dict) else {}
     row = row if isinstance(row, dict) else {}
@@ -1568,7 +1619,6 @@ def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_ses
     source_date = target
     rate = None
     official_exact = False
-    actual_nav = _D_ZERO
     principal_estimate = None
 
     # 目标净值日整日休市时卖出调整按 0(同目标日官净已出则以官净为准)；是否休市与持仓行同一判据，按目标净值日
@@ -1581,7 +1631,6 @@ def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_ses
         source_kind = "official"
         source_date = target
         try:
-            actual_nav = D(act.get("nav") or 0)
             official_exact = _official_per_share_delta(act) is not None
             if not official_exact and act.get("rate") is not None:
                 rate = D(act.get("rate"))
@@ -1609,7 +1658,7 @@ def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_ses
             if _preview_target_closed(cache_entry, code, name, target, row.get("market_closed_today")):
                 source_kind = "closed"
         else:
-            snapshot = None if _no_estimate(row) else _usable_intraday_snapshot(cache_entry, code)
+            snapshot = _today_snapshot(cache_entry, row, code, today_ymd)
             if (
                 isinstance(snapshot, dict)
                 and snapshot.get("date") == today_ymd
@@ -1640,8 +1689,30 @@ def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_ses
     if not official_exact and rate is None:
         return _D_ZERO, False, "missing", source_date
 
+    earlier = source_date < today_dash
+    try:
+        latest_nav = D(act.get("nav") or 0)
+    except (TypeError, ValueError, decimal.InvalidOperation, ArithmeticError):
+        latest_nav = _D_ZERO
+    if earlier and cleared:
+        held = _shares_asof_nav_date(item, source_date)
+        if held is None:
+            return _D_ZERO, False, "missing", source_date      # 那天有多少份说不清，不猜
+        if held == 0:
+            return _D_ZERO, True, source_kind, source_date
+        if official_exact:
+            amount = held * _official_per_share_delta(act)
+        elif principal_estimate is not None:
+            amount = principal_estimate.amount(held, held * latest_nav)
+        else:
+            amount = held * latest_nav * rate / _D_HUNDRED
+        if amount is None:
+            return _D_ZERO, False, "missing", source_date
+        return amount, True, source_kind, source_date
+
     total = _D_ZERO
     any_value = False
+    earning = _earning_sales(item, today_dash) if cleared else (lambda shares: shares)
     for history_row in history_rows(item):
         if history_row.get("type") != "sell" or history_row.get("date") != today_dash:
             continue
@@ -1652,6 +1723,9 @@ def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_ses
             continue
         if sold_shares <= 0 or sell_nav <= 0:
             continue
+        if earlier:
+            sell_nav = latest_nav
+        sold_shares = earning(sold_shares)
         total += (
             sold_shares * _official_per_share_delta(act, nav_override=sell_nav)
             if official_exact
@@ -1669,25 +1743,37 @@ def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_ses
         if sold_shares <= 0:
             continue
         # pending sell 没有成交 NAV，以最近 official NAV 作本金；缺 NAV 时宁缺勿造。
-        if actual_nav <= 0:
-            try:
-                actual_nav = D(act.get("nav") or 0)
-            except (TypeError, ValueError, decimal.InvalidOperation, ArithmeticError):
-                actual_nav = _D_ZERO
-        if actual_nav <= 0:
+        if latest_nav <= 0:
             continue
+        sold_shares = earning(sold_shares)
         total += (
             sold_shares * _official_per_share_delta(act)
             if official_exact
-            else sold_shares * _estimate_principal_nav(principal_estimate, actual_nav) * rate / _D_HUNDRED
+            else sold_shares * _estimate_principal_nav(principal_estimate, latest_nav) * rate / _D_HUNDRED
         )
         any_value = True
 
     return total, any_value, source_kind, source_date
 
 
+def _earning_sales(item, today_dash):
+    """清仓行当天卖出的份额里，有多少参与当天收益:当天买入的份额当天没有收益，按今天的适用份额封顶(先卖的先计)。
+
+    返回逐笔扣减的函数。没有当天买入时封顶恰好等于全部卖出，结果不变;流水说不清时不封顶。"""
+    left = [_shares_asof_nav_date(item, today_dash)]
+
+    def take(shares):
+        if left[0] is None:
+            return shares
+        taken = min(shares, left[0])
+        left[0] -= taken
+        return taken
+
+    return take
+
+
 def _build_cleared_today_virtual_position(item, cache, row_map, today_ymd, closed_session=None,
-                                          inflight_session=None):
+                                          inflight_session=None, payload_now=None):
     'v1.6.57:今日有 sell 且**完全清仓**(shares<=0)→ 在 positions 加虚拟行。'
     today_dash = _today_dash(today_ymd)
     code = item.get("code")
@@ -1732,6 +1818,7 @@ def _build_cleared_today_virtual_position(item, cache, row_map, today_ymd, close
 
     est_drift = _D_ZERO
     off_drift = _D_ZERO
+    earning = _earning_sales(item, today_dash)
     # 即时 sell 与 pending sell 都只在今日官方 NAV 已确认时贡献 official；未确认时保持
     # None，而非误报 0.0（数据缺失与零贡献必须区分）。
     has_official = False
@@ -1745,6 +1832,7 @@ def _build_cleared_today_virtual_position(item, cache, row_map, today_ymd, close
             continue
         if ss <= 0 or sn <= 0:
             continue
+        ss = earning(ss)
         if has_est_rate:
             est_drift += ss * _estimate_principal_nav(row_estimate, sn) * est_rate / _D_HUNDRED
         elif official_ready:
@@ -1761,6 +1849,7 @@ def _build_cleared_today_virtual_position(item, cache, row_map, today_ymd, close
             continue
         if ss <= 0 or today_nav <= 0:
             continue
+        ss = earning(ss)
         if has_est_rate:
             est_drift += ss * _estimate_principal_nav(row_estimate, today_nav) * est_rate / _D_HUNDRED
         elif official_ready:
@@ -1769,16 +1858,29 @@ def _build_cleared_today_virtual_position(item, cache, row_map, today_ymd, close
             off_drift += ss * _official_per_share_delta(act)
             has_official = True
 
-    # v1.9.15:虚拟行只承载 sell adjustment，不属于当前持仓。官方值仍
+    # v1.9.15:虚拟行只承载清仓当天的收益，不属于当前持仓。官方值仍
     # 要过「净值日 == 本轮目标日」闸；否则用与持仓预览同源的估值率。
-    # preview_kind 固定为 cleared，底层是 pending/locked/live/closed 由旧字段
-    # 与 preview_nav_date 保留，避免前端把已卖行算进任一市场卡。
-    preview_pnl, preview_any, _preview_source, preview_nav_date = (
+    # preview_kind 固定为 cleared，避免前端把已卖行算进任一市场卡；底层是 pending/locked/live/closed
+    # 由 preview_source 透出，收益走势凭它分清「确定休市的 0」与「开市但刚好没涨跌」。
+    preview_pnl, preview_any, preview_source, preview_nav_date = (
         _compute_item_preview_sell_pnl(
             item, cache_entry, row, today_ymd, closed_session=closed_session,
-            inflight_session=inflight_session,
+            inflight_session=inflight_session, payload_now=payload_now, cleared=True,
         )
     )
+    est_day = (row_estimate.target_dash if row_estimate is not None and not row.get("market_closed_today")
+               else today_dash if has_est_rate or has_official else None)
+    if preview_nav_date is not None and preview_nav_date < today_dash and preview_source != "closed":
+        # 收益属于更早的净值日:「当日预估」旧字段不再用今天卖出的份额另算一个数。待公布的回显那一天的预估，与持仓行
+        # 一致;官净已出或算不出的留空，由预览字段说明计入了哪一天、多少。
+        has_est_rate = preview_source == "pending" and preview_any
+        est_drift = preview_pnl if has_est_rate else _D_ZERO
+        est_day = preview_nav_date if has_est_rate else today_dash if has_official else None
+        if has_est_rate:
+            est_rate = _resolve_today_estimate(
+                cache_entry, row, today_ymd, code=code, closed_session=closed_session,
+                name=name, inflight_session=inflight_session,
+            ).rate
 
     # v1.12.14:不再因「无任何可显示数据」丢弃虚拟行(原 has_data 闸)。无估值率、官方未确认、
     # 无 preview 时下面的金额字段自然为 None,由前端显示「—」。
@@ -1796,10 +1898,7 @@ def _build_cleared_today_virtual_position(item, cache, row_map, today_ymd, close
         "estimated_daily_pnl": safe_finite(est_drift) if (has_est_rate or est_drift != 0) else None,
         "estimated_daily_pnl_pct": None,  # total_cost=0,百分比无意义
         "estimated_daily_pnl_source": "今日已卖",
-        "estimated_daily_pnl_time": (
-            row_estimate.target_dash if row_estimate is not None and not row.get("market_closed_today")
-            else today_dash if has_est_rate or has_official else None
-        ),
+        "estimated_daily_pnl_time": est_day,
         "estimated_daily_pnl_status": "cleared_today",  # 三态外的特殊态,前端识别
         "estimated_daily_pnl_locked_at": None,
         "official_daily_pnl": safe_finite(off_drift) if has_official else None,
@@ -1818,6 +1917,7 @@ def _build_cleared_today_virtual_position(item, cache, row_map, today_ymd, close
         "market_closed_today": row.get("market_closed_today"),
         "preview_daily_pnl": preview_pnl if preview_any else None,
         "preview_kind": "cleared",
+        "preview_source": preview_source,
         "preview_nav_date": preview_nav_date,
     }
 
@@ -1890,7 +1990,7 @@ def _compute_today_realized_sell_drift(fund_list, cache, today_ymd, row_map=None
         #   + 600 sell adj;再加 drift = 双计 adj)。snapshot 不命中或 daily_est_pnl 字段缺
         #   失走 est_nav 回退路径(不含 adj),也要补。official 路径不读 snapshot 含 adj 的
         #   值,只读 act.nav/base_nav × 当前 shares 算 → 仍要补 off drift。
-        snapshot = None if _no_estimate(row) else _usable_intraday_snapshot(cache_entry, code)
+        snapshot = _today_snapshot(cache_entry, row, code, today_ymd)
         snapshot_has_adj = (
             isinstance(snapshot, dict)
             and snapshot.get("date") == today_ymd

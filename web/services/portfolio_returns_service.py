@@ -816,7 +816,8 @@ def _preview_payload(
         if not value.is_finite():
             missing_count += 1
             continue
-        if value == 0 and position.get("preview_kind") == "closed":
+        kind = position.get("preview_source") if position.get("cleared_today") else position.get("preview_kind")
+        if value == 0 and kind == "closed":
             # 契约明确给出的休市 0：不是缺失，也不算参与只数。带目标日的是「那一天确定没有收益」，单独成范围时
             # 预估就是 0；没有目标日的是当天本就没有净值日(周末、A 股休市)，不产生预估点。
             known_zero = known_zero or target_day is not None
@@ -827,8 +828,7 @@ def _preview_payload(
             continue
         total += value
         contribution_count += 1
-        if value != 0 or not position.get("cleared_today"):
-            contribution_dates.append(target_day)      # 已清仓且为 0 的行不影响增量，不凭它判「预估日期不一」
+        contribution_dates.append(target_day)
 
     held_codes = set()
     for fund in funds:

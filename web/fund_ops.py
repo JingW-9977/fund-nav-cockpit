@@ -2159,7 +2159,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
         _build_cleared_today_virtual_position,
         _compute_position_daily_pnl,
         _with_partial_sell_adjustments,
-        compute_booked_daily_pnl, echo_valuation_override, without_false_closure,
+        compute_booked_daily_pnl, echo_valuation_override, without_stale_quote,
     )
     results = monitor_data.get("results", [])
     # v1.9.15:整个 portfolio payload 只取一次时钟。同一个 aware datetime 同时
@@ -2173,17 +2173,16 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
     inflight_us_session = nav_alignment.us_session_in_progress(_payload_now_et)
 
 
-    est_rate_map = {
-        r["code"]: (None if r.get("official_rate_unusable") else r.get("est_rate"))
-        for r in results if r.get("code")
-    }
     # v0.5.47: 透出 is_today_real,持仓 tab 对 stale 行(官方/均值 fallback)做与 monitor 一致的剔除 —
     # 否则 sc-pos 卡(读 state.totalEstRate, real-only)跟 positions 表 summary 行(本地算 all-held)
     # 数字对不上。默认 True 是为了老缓存兜底(results 里没有该基金),正常情况后端总会显式给出。
-    real_map = {r["code"]: r.get("is_today_real", True) for r in results if r.get("code")}
     # v1.5.0:row_map per code 给 _compute_position_daily_pnl 用(同 results 列表,索引化省 O(n²))
-    today_ymd = payload_now_bjt.strftime("%Y%m%d")
-    row_map = {r.get("code"): without_false_closure(r, today_ymd) for r in results if r.get("code")}
+    today_ymd, now_hhmm = payload_now_bjt.strftime("%Y%m%d"), payload_now_bjt.strftime("%H%M")
+    row_map = {r.get("code"): without_stale_quote(r, today_ymd, now_hhmm) for r in results if r.get("code")}
+    real_map = {code: r.get("is_today_real", True) for code, r in row_map.items()}
+    est_rate_map = {
+        code: (None if r.get("official_rate_unusable") else r.get("est_rate")) for code, r in row_map.items()
+    }
     # 顶层一次性预算加权 LJJZ/DWJZ,与 build_funds_payload 同口径
     nav_index = {item["code"]: _weighted_buy_navs_details(item, cache) for item in fund_list}
     positions = []
@@ -2195,7 +2194,8 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
 
             virtual = _build_cleared_today_virtual_position(item, cache, row_map, today_ymd,
                                                             closed_session=closed_us_session,
-                                                            inflight_session=inflight_us_session)
+                                                            inflight_session=inflight_us_session,
+                                                            payload_now=payload_now_bjt)
             if virtual is not None:
                 # final_consistency P3-4(v1.10.17):行级在途四字段与 §3.1 / 主路径同一 helper ——
                 # 虚拟行 builder 里的 `pending` 仍是旧「只看赎回」口径,且缺三个计数(builder 在

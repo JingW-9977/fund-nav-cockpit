@@ -2,7 +2,7 @@ import type { Position } from '../../api/types'
 import { isDailyExcluded, dirClass, estimateDateTime, fmtMD, fmtMoney, fmtNav, fmtPct } from '../../format'
 import { maskMoney, useMask } from '../MaskContext'
 import {
-  dailyPnlBigLabel, dailyPnlTagClass, dailyPnlTooltip, disclosureTimingText, displayDailyPnl, explainDailyPnl,
+  clearedPreviewNote, dailyPnlBigLabel, dailyPnlTagClass, dailyPnlTooltip, disclosureTimingText, displayDailyPnl, explainDailyPnl,
   holdingPnlMethodHint,
   holdingPnlRate, pnlAmount, signed,
 } from '../../pages/funds/utils'
@@ -123,6 +123,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
           </div>
         }
         const ex = explainDailyPnl(position)
+        const clearedNote = clearedPreviewNote(position)
         const statusCls = ex.status === 'confirmed' ? 'tag-pnl-official'
           : ex.status === 'estimated' ? dailyPnlTagClass(meta)
           : ex.status === 'stale' ? 'tag-pnl-stale'
@@ -135,6 +136,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
               {briefStatus ? <span className="myret-hint" data-testid="daily-pnl-conclusion"> · {briefStatus}</span> : null}
             </Row>
 
+            {clearedNote && !clearedNote.inRow ? <Row label="计入今日预估">{mm(signed(clearedNote.value))}（净值日 {fmtMD(clearedNote.navDate)}）</Row> : null}
             {ex.estTime && ex.estTime === ex.officialNavDate ? null
               : <Row label="官方净值日期">{ex.officialNavDate ?? <span className="muted">—</span>}</Row>}
             {ex.estTime ? <Row label={meta.echo === 'official' ? '最近确认净值日' : meta.echo === 'estimate' ? '待披露净值日' : '盘中估值时间'}>
