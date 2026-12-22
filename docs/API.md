@@ -79,7 +79,7 @@
 - `GET /api/portfolio`
 - `GET /api/portfolio/earnings/monthly`
 - `GET /api/portfolio/history` 历史残缺点沿用当前持仓反推口径。互认份额按当日可还原份额与已核实历史单价补市值、资产成本、市场分桶和持仓只数。仅在成本、现金流和分红依据可核对时，纳入回算收益率与对应成本。缺少可靠单价时保留残缺标记，不降低应覆盖只数。
-- `GET /api/portfolio/returns`
+- `GET /api/portfolio/returns` `preview` 只计目标净值日在请求区间内的预估。起点以前那份官方净值只作计算起点，它当天的收益不计入本区间，也不算缺失。目标净值日确定休市的持仓按 0 处理，不计入 `contribution_count`，也不算缺失。
 - `GET /api/portfolio/returns/bootstrap`
 - `GET /api/portfolio/returns/cache-token`
 - `GET /api/valuation` `market_times` 按交易日历给出各市场状态，含全日休市和提前收盘。`quote_stale=true` 表示当天正常开市、但指数行情仍停在更早的日期。

@@ -25,6 +25,7 @@ import Modal from '../../../components/Modal'
 import EarningsCalendar, { MONTHLY_EARNINGS_URL } from '../../../components/EarningsCalendar'
 import { useMediaQuery } from '../../../useMediaQuery'
 import { moneyAxisLabels, niceAxis } from './returnsAxis'
+import { degradedNotes, type DataNote } from './returnsQuality'
 
 type ChartMode = 'rate' | 'pnl'
 type RangeKey = '7' | '30' | '90' | 'ytd' | 'holding'
@@ -79,12 +80,6 @@ interface ReturnsDataStatus {
   tone: 'ok' | 'waiting' | 'risk'
   freshness: string
   freshnessKind: 'live' | 'cache'
-}
-
-interface DataNote {
-  key: string
-  label: string
-  detail: string
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1145,17 +1140,9 @@ export default function PortfolioReturnsChart({
   const afterCutoffOfficialPoints = visiblePayload?.points.filter(isAfterCommonCutoff) ?? []
   const partial = partialPoints.length > 0
   const hasAfterCutoffOfficial = afterCutoffOfficialPoints.length > 0
-  const unavailablePrecision = visiblePayload?.quality.precision === 'unavailable'
   const gapNote = mutualGapNote(visiblePayload)
   const overviewGap = mutualGapNote(overviewPayload)
   const mutualGaps = gapNote?.count ?? 0
-  const reasons = visiblePayload?.quality.degraded_reasons ?? {}
-  const cashFlowGaps = Object.values(reasons).filter((reason) => reason === 'cash_flow_nav_missing').length
-  const inferredCount = visiblePayload?.quality.degraded_codes.filter((code) => (
-    reasons[code] !== 'mutual_return_unverified' && reasons[code] !== 'cash_flow_nav_missing'
-  )).length ?? 0
-  const approximate = visiblePayload?.quality.precision === 'inferred' || inferredCount > 0
-  const navUnavailableCount = visiblePayload?.quality.nav_unavailable_codes.length ?? 0
   const partialCoverages = partialPoints
     .map((point) => point.coverage_pct)
     .filter((value): value is number => value != null)
@@ -1173,33 +1160,7 @@ export default function PortfolioReturnsChart({
       detail: gapNote.detail,
     })
   }
-  if (cashFlowGaps) {
-    notes.push({
-      key: 'cash-flow-nav',
-      label: `交易日缺净值 ${cashFlowGaps} 只`,
-      detail: '买入或卖出当天缺少官方净值，无法区分交易前后的收益。从该日起累计收益留空，等官方净值补齐后重算。',
-    })
-  }
-  if (approximate) {
-    const count = inferredCount
-    notes.push({
-      key: 'approximate',
-      label: '近似',
-      detail: count > 0
-        ? `交易流水或公司行动需要推断，涉及 ${count} 只基金。`
-        : '交易流水或公司行动需要推断，结果不冒充精确值。',
-    })
-  }
-  if (unavailablePrecision) {
-    notes.push({ key: 'precision', label: '流水不完整', detail: '无法可靠计算的收益区间保持留空。' })
-  }
-  if (navUnavailableCount > 0) {
-    notes.push({
-      key: 'nav-unavailable',
-      label: `官净缺 ${navUnavailableCount} 只`,
-      detail: `历史官净抓取失败涉及 ${navUnavailableCount} 只基金；本金覆盖只使用服务端已有的最近官方净值。`,
-    })
-  }
+  notes.push(...degradedNotes(visiblePayload?.quality))
   if (partial) {
     const coverageText = minimumPartialCoverage == null
       ? '仓位覆盖比例暂无可用值'
@@ -1587,7 +1548,8 @@ export default function PortfolioReturnsChart({
                 <div className="returns-kpi">
                   <span>曲线预估增量 {visiblePayload?.preview && (
                     <>
-                      <em>计入 {visiblePayload.preview.contribution_count} 只</em>
+                      <em>{visiblePayload.preview.contribution_count === 0 && visiblePayload.preview.missing_count === 0
+                        && visiblePayload.preview.daily_pnl != null ? '休市' : `计入 ${visiblePayload.preview.contribution_count} 只`}</em>
                       {visiblePayload.preview.missing_count > 0 && <> · <em>缺 {visiblePayload.preview.missing_count} 只</em></>}
                     </>
                   )}</span>
