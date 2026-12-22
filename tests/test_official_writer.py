@@ -1321,7 +1321,8 @@ def test_unsaved_settlement_is_a_failure_until_it_really_settles(data_root, monk
     _run_ticks(writer, clock, 1.1)
     assert _done(store, CODE) and not _open_items()
     assert writer.stats()["settle_recovered"] == 1 and "settle_failed" not in writer.stats()
-    assert sum("官净流结算恢复" in record.getMessage() for record in caplog.records) == 1
+    recovered = [record.getMessage() for record in caplog.records if "官净流结算恢复" in record.getMessage()]
+    assert len(recovered) == 1 and recovered[0].endswith("(save_failed)")
 
 
 def test_waiting_order_that_keeps_raising_never_counts_as_recovered(data_root):

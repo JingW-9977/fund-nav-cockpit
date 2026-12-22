@@ -868,6 +868,8 @@ class OfficialWriter:
         prefix = f"{owner}|{code}|"
         departed = _departed_bases(items, prefix, [order for row in rows for order, _, _ in _order_keys(row)])
         failing = _failing(items, prefix)
+        # 下面会改写登记项,恢复日志要的次数与原因先取出来
+        attempts, cause = max((item.get("attempts", 0) for item in failing), default=0), failing and failing[0].get("reason")
         # 补扫项交棒给逐笔登记时，失败从哪一刻起的不能丢。
         since = min((item["since"] for item in failing), default=now if reason in _FAILURE_REASONS else None)
         for key, item in items.items():
@@ -887,8 +889,7 @@ class OfficialWriter:
         if reason == NAV_MISSING and failing and not _failing(items, prefix):
             # 结算跑通、且这个账户这只基金没有任何一笔还在出错，才算恢复；没到期被跳过、改成存不进去都不算。
             self._count("settle_recovered")
-            logger.info("官净流结算恢复 %s %s,此前失败 %s 次(%s)", owner, code,
-                        max(item.get("attempts", 0) for item in failing), failing[0].get("reason"))
+            logger.info("官净流结算恢复 %s %s,此前失败 %s 次(%s)", owner, code, attempts, cause)
 
     def _keep_waiting(self, owner, code, event_sig, *, reason, error=None, rescan=False) -> None:
         """只推进到期订单的退避；第一次就读不到订单时另记该账户的补扫。
