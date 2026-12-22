@@ -307,12 +307,12 @@ def _validate_retry(key, item) -> None:
 
 
 def _validate_faults(key, item) -> None:
-    """还没恢复的故障 `{原因: 首次时刻}`,以及失败时已能了结的成交日。"""
-    faults, days = item.get("faults", {}), item.get("ready_days", [])
+    """还没恢复的故障 `{原因: 首次时刻}`,以及其中哪几种是试过成交之后出的。"""
+    faults, attempted = item.get("faults", {}), item.get("attempted", [])
     if not isinstance(faults, dict) or not all(_str(k) and _num(v) for k, v in faults.items()):
         _fail(f"结算项 {key!r} 的故障起点不合法")
-    if not isinstance(days, list) or not all(_str(day) for day in days):
-        _fail(f"结算项 {key!r} 的成交日不合法")
+    if not isinstance(attempted, list) or not all(_str(fault) for fault in attempted):
+        _fail(f"结算项 {key!r} 的成交故障不合法")
 
 
 def validate(data) -> dict:
@@ -419,6 +419,8 @@ def _validate(data, previous, checked) -> None:
         _fail("缺口记录")
     if not _num(data.get("pruned_at"), optional=True):
         _fail("清理时刻")
+    if not _int(data.get("settle_tries", 0)):
+        _fail("结算次数")
 
 
 def finished(task: Mapping) -> bool:

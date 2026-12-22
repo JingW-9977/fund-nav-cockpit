@@ -819,6 +819,14 @@ SETTLE_OK = "ok"
 SETTLE_TABLE_UNAVAILABLE = "table_unavailable"
 SETTLE_SAVE_FAILED = "save_failed"
 
+# 结算时每笔在途走到了哪一步(`settle_codes(trace=)` 按 `id(条目)` 记录)。整行没处理的条目不在表里。
+ORDER_WAITING = "waiting"       # 还没到能成交的时候:日期、净值或条款
+ORDER_HELD = "held"             # 价格已到，要等同一只基金的另一笔在途先定下落点
+ORDER_BLOCKED = "blocked"       # 资料损坏，说不准该不该成交:原样保留，不计重试
+ORDER_FAILED = "failed"         # 试着成交时出错，已计一次重试
+ORDER_ARCHIVED = "archived"     # 转入失败归档，等人工处理
+ORDER_CLOSED = "closed"         # 已成交，或这笔定投预判不该记、已撤掉
+
 
 @dataclass(frozen=True)
 class SettleOutcome:
@@ -1491,7 +1499,7 @@ class LiveMonitorEngine:
                 out[key] = (str(res[0]).replace("-", ""), res[1])
         return out
 
-    def _settle_pending_sells(self, fund_list, cache, exact_navs=None, *, skip_ids=()):
+    def _settle_pending_sells(self, fund_list, cache, exact_navs=None, *, skip_ids=(), trace=None):
         """处理 pending_sells 队列（兼容旧 pending_sell 单值），写回 history 并删除已结算条目。
 
         exact_navs: 锁外预取的 {(code, sell_date_digits): (净值日, Decimal(dwjz))},供"多日 gap"情形
@@ -1512,6 +1520,7 @@ class LiveMonitorEngine:
         """
         settled_msgs = []
         dirty = False
+        steps = {} if trace is None else trace
         today_settle = re.sub(r"\D", "", str(today_bjt()))[:8]
         for item in fund_list:
             if cost_order.review_invalid(item):
@@ -1582,6 +1591,7 @@ class LiveMonitorEngine:
             for ps in pending_list:
                 if id(ps) in skip_ids or not mutual_trades.can_settle(code, ps):
                     remaining.append(ps)
+                    steps[id(ps)] = ORDER_WAITING
                     continue
                 # v0.5.54:非 dict 条目(磁盘脏数据 / 跨版本写错)在原版 except 分支里
                 # ps["retry_count"] = ... 会再抛 TypeError,把整只基金的结算搞崩。
@@ -1593,6 +1603,7 @@ class LiveMonitorEngine:
                         "last_error": "pending_sells 条目非 dict,无法解析",
                     })
                     dirty = True
+                    steps[id(ps)] = ORDER_ARCHIVED
                     logger.critical("结算异常 %s: pending_sells 含非 dict 条目 type=%s raw=%r",
                                     disp, type(ps).__name__, ps)
                     continue
@@ -1610,6 +1621,7 @@ class LiveMonitorEngine:
                         if wait == "nav_day":
                             _log_settle_wait("sell", code, disp, nav_date, sell_date)
                         remaining.append(ps)
+                        steps[id(ps)] = ORDER_WAITING
                         continue
                     # v1.6.16(deep-audit):同日→act.nav;紧邻下一发布日(base_date==sell_date)→
                     # act.base_nav;多日 gap→锁外预取的精确 sell_date 净值;取不到→None 保留重试。
@@ -1620,8 +1632,10 @@ class LiveMonitorEngine:
                         if _archive_mutual_gap("sell", code, disp, act, sell_date_dash, ps, exact_navs):
                             failed.append(ps)
                             dirty = True
+                            steps[id(ps)] = ORDER_ARCHIVED
                         else:
                             remaining.append(ps)
+                            steps[id(ps)] = ORDER_WAITING
                         continue
                     sell_nav, nav_day = resolved
                     # v1.14.3:sell_date 当天没有净值 → 顺延到其后最早的净值日成交,净值与日期配套入账
@@ -1703,6 +1717,7 @@ class LiveMonitorEngine:
                                            else f"  (原定 {sell_date_dash} 无净值,顺延到 {trade_date_dash})"))
                     item.setdefault("history", []).append(history_entry)
                     dirty = True
+                    steps[id(ps)] = ORDER_CLOSED
                 except Exception as e:
                     # v0.5.53:加 retry_count 上限,>= PENDING_SELL_MAX_RETRY 时把条目
                     # 移到 failed_pending 并打 CRITICAL,避免每 5s 一次 ERROR 永不退出。
@@ -1720,6 +1735,7 @@ class LiveMonitorEngine:
                     ps["retry_count"] = prev_retry + 1
                     ps["last_error"] = f"{type(e).__name__}: {e}"
                     dirty = True
+                    steps[id(ps)] = ORDER_ARCHIVED if ps["retry_count"] >= PENDING_SELL_MAX_RETRY else ORDER_FAILED
                     if ps["retry_count"] >= PENDING_SELL_MAX_RETRY:
                         failed.append(ps)
                         logger.critical("结算重试 %d 次仍失败,归档 failed_pending: %s ps=%s err=%s", ps["retry_count"], disp, ps, e)
@@ -1827,10 +1843,11 @@ class LiveMonitorEngine:
             return True
         return None if undecided else False
 
-    def _settle_pending_buys(self, fund_list, cache, exact_navs=None, dropped=None, *, skip_ids=()):
+    def _settle_pending_buys(self, fund_list, cache, exact_navs=None, dropped=None, *, skip_ids=(), trace=None):
         'v1.8.5:处理 pending_buys 队列,官净公布后算份额、加权落账 cost、写 history,删除已结算条目。'
         settled_msgs = []
         dirty = False
+        steps = {} if trace is None else trace
         today_settle = re.sub(r"\D", "", str(today_bjt()))[:8]
         for item in fund_list:
             if cost_order.review_invalid(item):
@@ -1877,6 +1894,8 @@ class LiveMonitorEngine:
             for pb in pending_list:
                 if id(pb) in skip_ids or not mutual_trades.can_settle(code, pb):
                     remaining.append(pb)
+                    steps[id(pb)] = (ORDER_WAITING if exclusions_valid or not dca_records.is_dca_pending_row(pb)
+                                     else ORDER_BLOCKED)
                     continue
                 if not isinstance(pb, dict):
                     archived.append({
@@ -1885,6 +1904,7 @@ class LiveMonitorEngine:
                         "last_error": "pending_buys 条目非 dict,无法解析",
                     })
                     dirty = True
+                    steps[id(pb)] = ORDER_ARCHIVED
                     logger.critical("买入结算异常 %s: pending_buys 含非 dict 条目 type=%s raw=%r",
                                     disp, type(pb).__name__, pb)
                     continue
@@ -1900,9 +1920,11 @@ class LiveMonitorEngine:
                         if not exclusions_valid or scheduled_day is None:
                             # 撤销证据损坏不能猜测成功或失败，不消耗重试次数。
                             remaining.append(pb)
+                            steps[id(pb)] = ORDER_BLOCKED
                             continue
                         if scheduled_day in excluded:
                             dirty = True
+                            steps[id(pb)] = ORDER_CLOSED
                             if dropped is not None:
                                 dropped.append(pb)
                             continue
@@ -1911,14 +1933,17 @@ class LiveMonitorEngine:
                         if wait == "nav_day":
                             _log_settle_wait("buy", code, disp, nav_date, buy_date)
                         remaining.append(pb)
+                        steps[id(pb)] = ORDER_WAITING
                         continue
                     resolved = self._resolve_settle_nav(act, nav_date, buy_date, code, exact_navs)
                     if resolved is None:
                         if _archive_mutual_gap("buy", code, disp, act, buy_date_dash, pb, exact_navs):
                             archived.append(pb)
                             dirty = True
+                            steps[id(pb)] = ORDER_ARCHIVED
                         else:
                             remaining.append(pb)
+                            steps[id(pb)] = ORDER_WAITING
                         continue
                     settle_nav, nav_day = resolved
                     trade_date_dash = buy_date_dash
@@ -1932,10 +1957,12 @@ class LiveMonitorEngine:
                             logger.info("定投预判 %s 的扣款日 %s 没有净值,顺延日 %s 是否已有买入还说不准,保留待下轮",
                                         disp, buy_date_dash, trade_date_dash)
                             remaining.append(pb)
+                            steps[id(pb)] = ORDER_HELD
                             continue
                         if taken:
                             # 定投预判日休市:顺延到的净值日已有买入(日定投当天自己的那笔),这一笔不记
                             dirty = True
+                            steps[id(pb)] = ORDER_CLOSED
                             if dropped is not None:
                                 dropped.append(pb)
                             logger.info("定投预判 %s 的扣款日 %s 没有净值,顺延日 %s 已有买入或已人工处理,这一笔不记",
@@ -2028,6 +2055,7 @@ class LiveMonitorEngine:
                                            else f"  (原定 {buy_date_dash} 无净值,顺延到 {trade_date_dash})"))
                     item.setdefault("history", []).append(history_entry)
                     dirty = True
+                    steps[id(pb)] = ORDER_CLOSED
                 except Exception as e:
                     # 对齐 sell:retry_count 上限内重试,达 PENDING_BUY_MAX_RETRY 归档 failed_pending_buys。
                     # retry_count 容错读取(磁盘可能写 None/"bad"/float,int() 会再抛把整轮搞崩)。
@@ -2038,6 +2066,7 @@ class LiveMonitorEngine:
                     pb["retry_count"] = prev_retry + 1
                     pb["last_error"] = f"{type(e).__name__}: {e}"
                     dirty = True
+                    steps[id(pb)] = ORDER_ARCHIVED if pb["retry_count"] >= PENDING_BUY_MAX_RETRY else ORDER_FAILED
                     if pb["retry_count"] >= PENDING_BUY_MAX_RETRY:
                         archived.append(pb)
                         logger.critical("买入结算重试 %d 次仍失败,归档 failed_pending_buys: %s pb=%s err=%s", pb["retry_count"], disp, pb, e)
@@ -3436,13 +3465,15 @@ class LiveMonitorEngine:
             ))
         return prices
 
-    def settle_codes(self, store, codes, cache, exact_navs, *, prior_orders=None, skip_orders=None) -> "SettleOutcome":
+    def settle_codes(self, store, codes, cache, exact_navs, *, prior_orders=None, skip_orders=None,
+                     trace=None) -> "SettleOutcome":
         """在缓存分片身份核对与持仓锁下,重读该账户资金表并结算 `codes` 的到期待结算卖出 + 买入(W2)。
 
         周期 `_try_settle_pending` 与写权官净流共用。锁序:缓存状态文件锁 → `store.lock`;锁内不出网
         (精确净值 `exact_navs` 由调用方在锁外按 `_settle_navs_needed` 取好)。只结算锁内刚读出的可写原件,
         撤掉或改过的订单不会因调用方手里的旧视图复活。`prior_orders`:互认份额在取价前读到的订单队列,
         锁内队列与之不同(期间被更正)的该只延后。保存失败不向调用方传播内存变更。
+        `trace`(可选 dict):逐笔记下这次走到哪一步(`ORDER_*`)，中途抛异常、保存失败时已走过的也留着。
 
         返回 `SettleOutcome`:`status` 为 `SETTLE_OK` / `SETTLE_TABLE_UNAVAILABLE` / `SETTLE_SAVE_FAILED`;
         `deferred` 是本次因分片身份变化或互认队列变化延后的代码;`saved` 表示本次确实写了 funds.json。
@@ -3475,6 +3506,8 @@ class LiveMonitorEngine:
                                  & {row.get("code") for row in writable})
             # 写权模式在锁内用刚重读的原件标出尚未到重试时间的订单。保留其队列位置与定投顺延依据。
             options = {"skip_ids": skip_orders(settleable_fresh)} if skip_orders else {}
+            if trace is not None:
+                options["trace"] = trace
             settled_msgs, dirty = self._settle_pending_sells(settleable_fresh, cache, exact_navs, **options)
             # v1.8.5:同一 fresh 列表上接着结算 pending_buys(选价共用 exact_navs);msgs/dirty 合并。
             buy_msgs, buy_dirty = self._settle_pending_buys(settleable_fresh, cache, exact_navs, **options)
