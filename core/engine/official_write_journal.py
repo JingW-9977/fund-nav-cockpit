@@ -313,6 +313,9 @@ def _validate_faults(key, item) -> None:
         _fail(f"结算项 {key!r} 的故障起点不合法")
     if not isinstance(attempted, list) or not all(_str(fault) for fault in attempted):
         _fail(f"结算项 {key!r} 的成交故障不合法")
+    if "order_data_only" in item and (item["order_data_only"] is not True
+                                      or "order_error" not in faults or "order_error" in attempted):
+        _fail(f"结算项 {key!r} 的订单资料故障来源不合法")
 
 
 def validate(data) -> dict:

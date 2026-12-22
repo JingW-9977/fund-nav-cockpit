@@ -3432,7 +3432,9 @@ def test_legacy_buy_keeps_identity_while_queue_is_unreadable(data_root, monkeypa
     assert "|None|" in item["order"] and item["faults"] == {"order_error": clock.now}
     _set_row(store, pending_buys=[_buy()])
     _advance(writer, clock, 30)
-    assert "|100|" in _item("buy")["order"] and _item("buy")["since"] == item["since"]
+    restored = _item("buy")
+    assert "|100|" in restored["order"] and "since" not in restored
+    assert (restored["attempts"], restored["next_at"]) == (item["attempts"], item["next_at"])
     _run_ticks(writer, clock, 1.1)
     assert not _open_items() and len(store.load_funds_table().rows[0]["history"]) == 1
     assert _readiness(monkeypatch, writer, clock)["status"] == "ok"
@@ -3476,6 +3478,90 @@ def test_invalid_queue_keeps_known_order_until_repaired(data_root, monkeypatch, 
     _set_row(store, **{field: orders})
     _run_ticks(writer, clock, 1.1)
     assert not _open_items() and len(store.load_funds_table().rows[0]["history"]) == 1
+
+
+@pytest.mark.parametrize("unbooked", [False, True])
+@pytest.mark.parametrize("field,bad", [
+    ("dca_accounted", None), ("dca_voided", ["坏日期"]),
+    ("pending_buys", None), ("pending_buys", {"虚构": 1}), ("pending_sells", {}), ("pending_sells", {"虚构": 1}),
+])
+def test_repaired_order_data_recovers_without_confirmed_nav(data_root, monkeypatch, unbooked, field, bad):
+    """首次官净没到或账本没核对上。修好资料的下一拍解除这一项，保留原单和等待时间。"""
+    _seed(prev=_act(**PREV) if unbooked else None, ledger=False)
+    side = "sell" if field == "pending_sells" else "buy"
+    row = _row(**{f"pending_{side}s": [_sell() if side == "sell" else _dca("2026-10-12")]})
+    store, clock = _store("alice", [row]), Clock("2026-10-13 10:00")
+    writer = _writer(clock, [], stores=lambda: [store])
+    writer.tick()
+    order = _item(side)["order"]
+    _set_row(store, **{field: bad})
+    _advance(writer, clock, 30)
+    first = clock.now
+    _run_ticks(writer, clock, 0.6)
+    assert _item(side)["faults"] == {"order_error": first}
+    assert _readiness(monkeypatch, writer, clock)["status"] == "warning"
+    due = _item(side)["next_at"]
+    assert due > clock.now + 30
+    writer = _restart(writer, clock, store, _next_day_nav)
+    _set_row(store, **{field: row.get(field, [])})
+    before = store.load_funds_table().rows
+    _advance(writer, clock, 30)
+    (item,) = _open_items().values()
+    assert (item["order"], item["next_at"], item["reason"]) == (order, due, "facts_unconfirmed")
+    assert "faults" not in item and "since" not in item
+    assert _readiness(monkeypatch, writer, clock)["status"] == "ok"
+    _run_ticks(writer, clock, 3.6)
+    assert _readiness(monkeypatch, writer, clock)["status"] == "ok"
+    assert store.load_funds_table().rows == before and _item(side)["order"] == order
+
+
+def test_damaged_queue_then_engine_block_keeps_the_alarm(data_root, monkeypatch):
+    """先登记资料损坏，队列恢复时引擎又因流水损坏整行跳过。再丢失官净时仍须等引擎核实。"""
+    _seed()
+    store, clock = _store("alice", [_row(pending_sells=[_sell()])]), Clock("2026-10-13 10:00")
+    writer = _writer(clock, [], stores=lambda: [store])
+    writer.tick()
+    _set_row(store, pending_sells=None)
+    _advance(writer, clock, 30)
+    _run_ticks(writer, clock, 0.6)
+    first = _item("sell")["since"]
+    _seed(prev=_act())
+    _set_row(store, pending_sells=[_sell()], history=None)
+    _advance(writer, clock, 30)
+    _seed()
+    writer = _restart(writer, clock, store, _next_day_nav)
+    _run_ticks(writer, clock, 1.1)
+    assert _item("sell")["faults"] == {"order_error": first}
+    assert _readiness(monkeypatch, writer, clock)["status"] == "warning"
+    _seed(prev=_act())
+    _set_row(store, history=[])
+    _run_ticks(writer, clock, 1.1)
+    assert _done(store, CODE) and not _open_items()
+
+
+@pytest.mark.parametrize("fault", ["history", "attempt", "save"])
+def test_repaired_data_does_not_clear_unverified_engine_fault(data_root, monkeypatch, fault):
+    """同一单先被引擎拦下、成交出错或存不进去，再遇到队列损坏。只修队列不能证明原故障已恢复。"""
+    _seed(prev=_act())
+    order = {**_sell(), "old_cost": "坏成本"} if fault == "attempt" else _sell()
+    row = _row(pending_sells=[order], **({"history": None} if fault == "history" else {}))
+    store, clock = _store("alice", [row]), Clock("2026-10-13 10:00")
+    writer, first = _writer(clock, [], stores=lambda: [store]), clock.now
+    with monkeypatch.context() as patch:
+        if fault == "save":
+            patch.setattr(UserStore, "save_funds", _fail)
+        writer.tick()
+    original = store.load_funds_table().rows[0]["pending_sells"]
+    _seed()
+    _set_row(store, pending_sells=None)
+    _run_ticks(writer, clock, 0.6)
+    assert "order_error" in _item("sell")["faults"]
+    writer = _restart(writer, clock, store, _next_day_nav)
+    _set_row(store, pending_sells=original)
+    _run_ticks(writer, clock, 1.1)
+    cause = "save_failed" if fault == "save" else "order_error"
+    assert _item("sell")["faults"] == {cause: first}
+    assert _readiness(monkeypatch, writer, clock)["status"] == "warning"
 
 
 @pytest.mark.parametrize("side", ["buy", "sell"])

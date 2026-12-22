@@ -185,6 +185,20 @@ def test_prune_keeps_heads_and_open_tasks(journal):
     assert sorted(journal.read()["tasks"]) == ["000001|2", "000002|1"]
 
 
+@pytest.mark.parametrize("invalid", [{"order_data_only": "true"}, {"faults": {}}, {"attempted": ["order_error"]}])
+def test_order_data_proof_cannot_override_an_engine_failure(journal, invalid):
+    gen = journal.claim(pid=1, now=_wall("2026-10-12 09:00"))
+    order = "buy|20261012|100|#1"
+    key = owj.settle_item_id("alice", "999123", order)
+    record = {"owner": "alice", "code": "999123", "trade_day": "20261012", "order": order,
+              "faults": {"order_error": 1}, "since": 1}
+    with journal.fenced(gen) as data:
+        data["settle"][key] = record  # 旧记录没有来源标记，仍可读
+    with pytest.raises(owj.JournalWriteInvalid), journal.fenced(gen) as data:
+        data["settle"][key].update({"order_data_only": True, **invalid})
+    assert journal.read()["settle"][key] == record
+
+
 def test_settle_ladder_resets_at_midnight_and_on_new_official_event():
     item = {}
     now = _wall("2026-10-12 21:00")

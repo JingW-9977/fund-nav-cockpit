@@ -104,6 +104,7 @@ class _Pass:
         self.done = False            # 引擎跑完了这一轮(资金表不一定存进去了)
         self.saved = False           # 这一轮确实写成了资金表
         self.noted = {}              # 已认出的各笔故障 `{订单: {原因}}`:待办没写成，这些不能跟着丢
+        self.data_errors = set()     # 仅凭重读订单资料就能核实的 order_error
         self._entries = {}           # 锁内重读到的 `{订单: 条目}`;留住条目，它的 `id` 才不会被别的对象复用
 
     def skip(self, fresh) -> set:
@@ -124,6 +125,12 @@ class _Pass:
         if order not in self._entries:
             return ORDER_WAITING if self.done else None
         return self.trace.get(id(self._entries[order]), ORDER_BLOCKED if self.done else None)
+
+    def blocked_by_engine(self, order) -> bool:
+        """整行跳过（例如 history 损坏）只由引擎核实。坏队列没有真实条目，定投排除资料损坏有逐笔报告。"""
+        entry = self._entries.get(order)
+        return (self.step(order) == ORDER_BLOCKED and entry is not _UNREADABLE_QUEUE
+                and id(entry) not in self.trace)
 
     def attempted(self, order) -> bool:
         """引擎有没有试过这一笔(成交、撤掉或转人工)。价格在手不算:还没到结算窗、在等别的订单的都没试过。"""
@@ -1067,6 +1074,8 @@ class OfficialWriter:
             # 引擎在检查结算窗之前就能发现撤销资料损坏，不能把 blocked 过滤成正常等待。
             before = run.before(order, entry)
             step = run.step(before) if run.done else None
+            if damaged and step not in _ATTEMPTED and not run.blocked_by_engine(before):
+                run.data_errors.add(before)
             broken = damaged or step == ORDER_BLOCKED
             if (not run.done or broken or unwritten(before) or unfinished(order)
                     or (not settle_wait_reason(today8, day, nav_day) and mutual_trades.can_settle(code, entry))):
@@ -1088,7 +1097,10 @@ class OfficialWriter:
         for order, (day, before, step, broken) in waiting.items():
             key, base = owj.settle_item_id(owner, code, order), _order_base(order)
             item = items.get(key)
-            tried = before in run.orders or (broken and ORDER_ERROR not in _faults(item or {}))
+            # 已登记的资料故障后来又被引擎整行拦下，必须升级为需要引擎核实的故障。
+            prior = item if item and item.get("done_at") is None else {}
+            new_block = prior.get("order_data_only") and before not in run.data_errors
+            tried = before in run.orders or (broken and (new_block or ORDER_ERROR not in _faults(prior)))
             own = [unsaved[order]] if order in unsaved else []
             if item is not None and item.get("done_at") is None and base not in departed and not tried:
                 untried.append(item)
@@ -1111,7 +1123,7 @@ class OfficialWriter:
                 why = OTHER_ORDER if step == ORDER_HELD else NAV_MISSING if run.done else reason
             handed = [*loose, *own, *(old for old in closing if _order_base(old["order"]) == base)]
             # 改过数量等换了身份的订单:同一种故障接着算;取价失败只在同一个成交日之间接。
-            handed += [{"faults": {fault: old["since"]}} for old in closing for fault in now_failing & set(_faults(old))
+            handed += [_fault_record(old, {fault: old["since"]}) for old in closing for fault in now_failing & set(_faults(old))
                        if fault != NAV_FETCH_FAILED or old["trade_day"] == day]
             passed = set(_CLEARED_AT_FACTS)
             if day in run.nav.unasked:
@@ -1119,12 +1131,19 @@ class OfficialWriter:
             if reason == NAV_MISSING:        # 没试过成交时出的，引擎这次正常跑完就算恢复;试过才出的要等这一笔办完
                 passed |= _UNPROVEN.difference(*(old.get("attempted", ()) for old in (item, *handed)))
             _note_reason(item, why, now, now_failing, passed=passed if tried else (), handed=handed, account=account,
-                         attempted=step in _ATTEMPTED)
+                         attempted=step in _ATTEMPTED, data_error=before in run.data_errors)
             owj.settle_item_failed(item, now, code_event_sig=event_sig, error=why)
         if len(untried) == len(waiting):
             # 这次一笔都没到期:补扫项要关掉了，还没证实恢复的故障先由等着的各笔接住。
             for item in untried:
                 _take_faults(item, loose, now, {*reached, *(_UNPROVEN if reason == NAV_MISSING else ())})
+        if reason in (FACTS_UNCONFIRMED, NAV_MISSING):
+            # 资料检查已做完，即使官净未到或还在退避也能核实恢复。不重排下一次取价，不清引擎判定的故障。
+            for order, (_, _, _, broken) in waiting.items():
+                item = items[owj.settle_item_id(owner, code, order)]
+                if not broken and item.get("order_data_only"):
+                    why = reason if item.get("reason") == ORDER_ERROR else item.get("reason")
+                    _note_reason(item, why, now, (), passed={ORDER_ERROR})
         if run.saved:
             # 同账户同基金的保存已核实。等补扫和换身份的故障都交接完再清，未到期、另有故障的订单也算。
             # 保留原重试时间和其它故障的起点，不能等到下一次试这笔单才停止告警。
@@ -1168,7 +1187,7 @@ class OfficialWriter:
                 for order, day in known.run.orders.items():
                     item = open_item(order, day)
                     _note_reason(item, reason, now, known.faults(order), handed=loose, account=account,
-                                 attempted=known.run.attempted(order))
+                                 attempted=known.run.attempted(order), data_error=order in known.run.data_errors)
                     owj.settle_item_failed(item, now, code_event_sig=event_sig, error=error or reason)
                 if whole is not None:
                     whole["done_at"] = now
@@ -1290,7 +1309,8 @@ class OfficialWriter:
                     record = records[order] = dict(records.get(order) or {"trade_day": day})
                     whole = order == RESCAN
                     _note_reason(record, reason, now, {reason} if whole else known.faults(order),
-                                 attempted=not whole and known.run.attempted(order))
+                                 attempted=not whole and known.run.attempted(order),
+                                 data_error=not whole and order in known.run.data_errors)
                 retry["codes"] = {**retry.get("codes", {}), code: records}
             if owj.settle_item_due(retry, now):
                 retry["fault"] = error
@@ -1529,10 +1549,16 @@ def _faults(item) -> dict:
     return {item.get("fault") or SETTLE_ERROR: item["since"]} if item.get("since") is not None else {}
 
 
+def _fault_record(old, faults):
+    """交接部分故障时只带相应的成交进度和资料核验标记。"""
+    return {"faults": faults, "attempted": [fault for fault in old.get("attempted", ()) if fault in faults],
+            "order_data_only": old.get("order_data_only", False)}
+
+
 def _take_faults(item, records, now, proven=()) -> None:
     """把失败记录(扣掉这次已证实恢复的 `proven`)并进一项这次没试过的登记，故障起点要留住。它本来只是在正常等待的，
     改为下一拍就重试:有没有恢复早点见分晓，不必顶着故障等到下一个整点。"""
-    left = [{"faults": faults, "attempted": old.get("attempted", ())} for old in records
+    left = [_fault_record(old, faults) for old in records
             if (faults := {fault: since for fault, since in _faults(old).items() if fault not in proven})]
     if left:
         if not _faults(item):
@@ -1547,7 +1573,8 @@ def _failing(items, prefix) -> list:
     return sorted(found, key=lambda item: item["since"])
 
 
-def _note_reason(item, reason, now, failing=None, *, passed=(), handed=(), account=None, attempted=False) -> None:
+def _note_reason(item, reason, now, failing=None, *, passed=(), handed=(), account=None, attempted=False,
+                 data_error=False) -> None:
     """记这次没结成的原因(`reason`,当前在等什么)，并维护还没恢复的故障(`faults`,逐种记首次时刻;`since` 是其中最早的)。
 
     两者分开:后来又出了别的故障、或转入正常等待，都不冲掉先前没证实恢复的。`failing` 是这次出的各种故障(缺省看 `reason`)，
@@ -1561,8 +1588,13 @@ def _note_reason(item, reason, now, failing=None, *, passed=(), handed=(), accou
     faults, hard = _faults(item), set(item.get("attempted", ())) | (failing & _UNPROVEN if attempted else set())
     if failing and not faults and item.get("ladder_attempts", 0) >= len(owj.SETTLE_LADDER_SECONDS) - 1:
         item["ladder_attempts"] = 0
+    # 只有全部来源都明确可由资料重读核实，才允许在引擎运行前解除。旧登记缺标志时保守等引擎。
+    data_only = ((ORDER_ERROR not in faults or item.get("order_data_only"))
+                 and (ORDER_ERROR not in failing or data_error))
     for old in handed:
         for fault, since in _faults(old).items():
+            if fault == ORDER_ERROR and not old.get("order_data_only"):
+                data_only = False
             faults[fault] = min(since, faults.get(fault, since))
         hard.update(old.get("attempted", ()))
     for fault in failing:
@@ -1570,12 +1602,14 @@ def _note_reason(item, reason, now, failing=None, *, passed=(), handed=(), accou
     if not failing:
         faults = {fault: since for fault, since in faults.items() if fault not in passed}
     item["reason"] = reason
-    for key in ("fault", "faults", "since", "attempted"):
+    for key in ("fault", "faults", "since", "attempted", "order_data_only"):
         item.pop(key, None)
     if faults:
         item.update(faults=faults, since=min(faults.values()))
         if hard & set(faults):
             item["attempted"] = sorted(hard & set(faults))
+        if data_only and ORDER_ERROR in faults and ORDER_ERROR not in hard:
+            item["order_data_only"] = True
 
 
 def _mutual_orders(row):
