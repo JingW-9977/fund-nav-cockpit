@@ -41,6 +41,9 @@ logger = logging.getLogger(__name__)
 SCHEMA = 2
 FILE_NAME = "official_stream_write.json"
 
+# 整个账户读不出(还不知道有哪些基金)时的补扫登记 `{账户: 重试项}`；`since` 是连续失败的起点,重启后接着算。
+ACCOUNT_RESCAN = "account_rescan"
+
 STEPS = ("actual", "ledger", "settle", "pair", "notify")
 STEP_DONE = "done"
 STEP_SKIPPED = "skipped"
@@ -263,6 +266,8 @@ def _validate_task(tid, task, digest) -> None:
         _fail(f"事件 {tid!r} 的写者 / 时刻不合法")
     if not _int(task.get("attempts")) or not _str(task.get("last_error"), optional=True):
         _fail(f"事件 {tid!r} 的重试记录不合法")
+    if not _num(task.get("failed_since"), optional=True):
+        _fail(f"事件 {tid!r} 的首次失败时刻不合法")
     if task.get("repair") not in (None, True, False):
         _fail(f"事件 {tid!r} 的补核标记不合法")
 
@@ -275,17 +280,42 @@ def _validate_item(key, item) -> None:
             _fail(f"结算项 {key!r} 缺少 {field}")
     if key != settle_item_id(item["owner"], item["code"], item["order"]):
         _fail(f"结算项 {key!r} 的键与内容不符")
+    _validate_retry(key, item)
+
+
+def _validate_retry(key, item) -> None:
+    """重试登记共用的字段(逐笔 / 逐基金的结算项,以及整个账户的补扫项)。"""
     for field in ("attempts", "ladder_attempts"):
         if not _int(item.get(field, 0)):
             _fail(f"结算项 {key!r} 的 {field} 不合法")
-    for field in ("next_at", "last_try_at", "done_at"):
+    for field in ("next_at", "last_try_at", "done_at", "since"):
         if not _num(item.get(field), optional=True):
             _fail(f"结算项 {key!r} 的 {field} 不合法")
     if not (item.get("ladder_day") is None or _day(item.get("ladder_day"))):
         _fail(f"结算项 {key!r} 的梯度日期不合法")
-    for field in ("reset_sig", "last_error", "reason"):
+    for field in ("reset_sig", "last_error", "reason", "fault"):
         if not _str(item.get(field), optional=True):
             _fail(f"结算项 {key!r} 的 {field} 不合法")
+    _validate_faults(key, item)
+    codes = item.get("codes", {})                # 只有账户补扫项会带:没能登记下来的失败记录 {基金: {订单: 记录}}
+    if not isinstance(codes, dict) or not all(_str(code) and isinstance(orders, dict) for code, orders in codes.items()):
+        _fail(f"结算项 {key!r} 的失败记录不合法")
+    for order, record in ((order, record) for orders in codes.values() for order, record in orders.items()):
+        if not _str(order) or not isinstance(record, dict) or not _str(record.get("trade_day")):
+            _fail(f"结算项 {key!r} 的失败记录不合法")
+        _validate_faults(key, record)
+
+
+def _validate_faults(key, item) -> None:
+    """还没恢复的故障 `{原因: 首次时刻}`,以及其中哪几种是试过成交之后出的。"""
+    faults, attempted = item.get("faults", {}), item.get("attempted", [])
+    if not isinstance(faults, dict) or not all(_str(k) and _num(v) for k, v in faults.items()):
+        _fail(f"结算项 {key!r} 的故障起点不合法")
+    if not isinstance(attempted, list) or not all(_str(fault) for fault in attempted):
+        _fail(f"结算项 {key!r} 的成交故障不合法")
+    if "order_data_only" in item and (item["order_data_only"] is not True
+                                      or "order_error" not in faults or "order_error" in attempted):
+        _fail(f"结算项 {key!r} 的订单资料故障来源不合法")
 
 
 def validate(data) -> dict:
@@ -375,6 +405,13 @@ def _validate(data, previous, checked) -> None:
             _fail(f"事件 {tid!r} 的序号超出该基金登记")
     for key, item in data["settle"].items():
         _validate_item(key, item)
+    rescans = data.get(ACCOUNT_RESCAN, {})  # 旧待办无此键
+    if not isinstance(rescans, dict):
+        _fail("账户补扫表")
+    for owner, item in rescans.items():
+        if not _str(owner) or not isinstance(item, dict) or not _num(item.get("since")):
+            _fail(f"账户 {owner!r} 的补扫登记不合法")
+        _validate_retry(owner, item)
     notices = data.get("settle_notify", {})  # 旧待办无此键
     if not isinstance(notices, dict):
         _fail("结算通知表")
@@ -385,6 +422,8 @@ def _validate(data, previous, checked) -> None:
         _fail("缺口记录")
     if not _num(data.get("pruned_at"), optional=True):
         _fail("清理时刻")
+    if not _int(data.get("settle_tries", 0)):
+        _fail("结算次数")
 
 
 def finished(task: Mapping) -> bool:
@@ -437,7 +476,8 @@ class Journal:
     def path(self) -> Path:
         return Path(self._path_fn())
 
-    def _lock(self):
+    def lock(self):
+        """待办的事务锁(同线程可重入)。写者在同一把锁里判断停写状态与读写待办,两者之间插不进别的线程。"""
         return config.state_file_lock(self.path())
 
     def _read_locked(self) -> dict:
@@ -461,7 +501,7 @@ class Journal:
         return raw
 
     def read(self) -> dict:
-        with self._lock():
+        with self.lock():
             return self._read_locked()
 
     def _write_locked(self, data: dict) -> None:
@@ -480,7 +520,7 @@ class Journal:
 
     def claim(self, *, pid: int, now: float) -> int:
         """启动写权:代次加一并登记本进程。读不出来时抛 `JournalUnreadable`,不覆盖原件。"""
-        lock = self._lock()
+        lock = self.lock()
         with lock:
             lock.require_process_lock()
             data = self._read_locked()
@@ -497,7 +537,7 @@ class Journal:
 
     def release(self, gen: int, *, now: float) -> bool:
         """正常停机:代次仍是自己的才标停。返回是否标停。标停之后本代的任何围栏提交都会被拒。"""
-        with self._lock():
+        with self.lock():
             data = self._read_locked()
             writer = data.get("writer") or {}
             if writer.get("gen") != gen or writer.get("stopped_at") is not None:
@@ -511,7 +551,7 @@ class Journal:
         """围栏临界区:持待办锁核对代次 → 交出可改的待办数据(业务提交在块内做)→ 内容有变才原子写回。
 
         块内抛异常则待办不写回(业务提交若已做,由调用方的续做按盘上事实核实后补回执)。"""
-        lock = self._lock()
+        lock = self.lock()
         with lock:
             lock.require_process_lock()
             data = self._read_locked()
@@ -530,25 +570,25 @@ class Journal:
         self.transact(gen, lambda data: add_gap(data, gap))
 
     def prune(self, gen: int, *, now: float) -> int:
-        """清理已完成且超过保留期的事件与结算项;每只基金的最新事件与未完成的一律保留。"""
-        cutoff = now - TASK_RETENTION_DAYS * 86400.0
+        return self.transact(gen, lambda data: prune_records(data, now))
 
-        def apply(data):
-            heads = {entry.get("head") for entry in data["codes"].values()}
-            tasks = data["tasks"]
-            drop = [tid for tid, r in tasks.items()
-                    if tid not in heads and finished(r) and r.get("updated_at", now) < cutoff]
-            for tid in drop:
-                tasks.pop(tid, None)
-            settle = data["settle"]
-            stale = [k for k, item in settle.items()
-                     if item.get("done_at") is not None and item["done_at"] < cutoff]
-            for key in stale:
-                settle.pop(key, None)
-            data["pruned_at"] = now
-            return len(drop) + len(stale)
 
-        return self.transact(gen, apply)
+def prune_records(data: dict, now: float) -> int:
+    """清理已完成且超过保留期的事件与结算项;每只基金的最新事件与未完成的一律保留。"""
+    cutoff = now - TASK_RETENTION_DAYS * 86400.0
+    heads = {entry.get("head") for entry in data["codes"].values()}
+    tasks = data["tasks"]
+    drop = [tid for tid, r in tasks.items()
+            if tid not in heads and finished(r) and r.get("updated_at", now) < cutoff]
+    for tid in drop:
+        tasks.pop(tid, None)
+    settle = data["settle"]
+    stale = [k for k, item in settle.items()
+             if item.get("done_at") is not None and item["done_at"] < cutoff]
+    for key in stale:
+        settle.pop(key, None)
+    data["pruned_at"] = now
+    return len(drop) + len(stale)
 
 
 # ── 结算重试梯度(纯函数)──────────────────────────────────────────────

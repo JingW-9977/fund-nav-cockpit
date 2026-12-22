@@ -583,6 +583,33 @@ describe('v1.12.16 D02 今日已卖行「计入今日预估」补充', () => {
     expect(clearedPreviewNote(cleared())).toEqual({ value: 16.75, navDate: '2026-09-11' })
   })
 
+  it('行内就是更早净值日的待披露收益：标明是哪一天，不说成今天卖出的浮动', () => {
+    const p = cleared({
+      preview_source: 'pending', estimated_daily_pnl: 16.75, estimated_daily_pnl_status: 'cleared_today',
+      estimated_daily_pnl_time: '2026-09-11',
+    })
+    expect(displayDailyPnl(p)).toMatchObject({ value: 16.75, label: '待披露', echo: 'estimate', date: '2026-09-11' })
+    const note = clearedPreviewNote(p)!
+    expect(note).toEqual({ value: 16.75, navDate: '2026-09-11', inRow: true })
+    expect(clearedPreviewText(note, (text) => text)).toBe('净值日 09-11 · 待披露')
+    expect(clearedTodayTitle(p)).toBe('今日已清仓 — 净值日 2026-09-11 的待披露收益，按那一天的适用份额计算，不是今天卖出的浮动')
+    expect(explainDailyPnl(p)).toMatchObject({ status: 'estimated', statusLabel: '待披露', estTime: '2026-09-11' })
+    // 今天的实时 / 锁定值照旧
+    const live = { ...p, preview_source: 'live' as const, estimated_daily_pnl_time: '2026-09-14 10:30' }
+    expect(displayDailyPnl(live).echo).toBeNull()
+    expect(clearedPreviewNote(live)).toBeNull()
+    expect(clearedTodayTitle(live)).toContain('卖出当日的净值浮动收益')
+  })
+
+  it('行内留空、官净已出并计入今日预估：详情说明计入了哪一天，不说缺失或抓数失败', () => {
+    const explained = explainDailyPnl(cleared({ preview_source: 'official', official_nav_date: '2026-09-11' }))
+    expect(explained).toMatchObject({ status: 'estimated', statusLabel: '最近确认', estTime: null })
+    expect(explained.reason).toContain('净值日 2026-09-11')
+    expect(explained.reason).not.toMatch(/缺失|抓数失败/)
+    // 预览也缺失:仍按原来的缺失口径
+    expect(explainDailyPnl(cleared({ preview_source: 'missing', preview_daily_pnl: null })).statusLabel).toBe('缺失')
+  })
+
   it('有效的 0(休市卖出调整)照常返回，不与缺失混同', () => {
     expect(clearedPreviewNote(cleared({ preview_daily_pnl: 0 }))).toEqual({ value: 0, navDate: '2026-09-11' })
   })

@@ -135,6 +135,25 @@ describe('SecurityModal', () => {
   })
 })
 
+describe('操作日志中文名', () => {
+  it.each([true, false])('定投与互认待结算四种操作显示中文(成功 = %s)，未知操作不暴露原始内容', async (ok) => {
+    const entry = (action: string, i: number) => ({
+      ts: `2026-06-10T12:0${i}:00+08:00`, user: 'alice', action, ok, ip: null,
+      details: { code: '990001', date: '2026-06-09', void_id: 'raw-id', mode: 'manual', ...(ok ? {} : { error: 'raw error' }) },
+    })
+    const actions = ['dca_check', 'dca_void', 'void_mutual_pending', 'correct_mutual_pending', 'brand_new_action']
+    apiGet.mockImplementation((p: unknown) => Promise.resolve(String(p).startsWith('/api/auth/sessions')
+      ? { sessions: [] } : { entries: actions.map(entry), offset: 0, limit: 20, has_more: false }))
+    render(<SecurityModal onClose={vi.fn()} />)
+    await screen.findByText(`核对定投记录${ok ? '' : ' ✗'}`)
+    const shown = Array.from(document.querySelectorAll('.audit-act')).map((el) => el.textContent)
+    const mark = ok ? '' : ' ✗'
+    expect(shown).toEqual(['核对定投记录', '撤销定投记录', '撤销互认待结算记录', '更正互认待结算记录', '其他操作'].map((t) => t + mark))
+    const text = document.querySelector('.audit-list')!.textContent ?? ''
+    for (const raw of ['raw-id', 'raw error', 'manual', 'brand_new_action']) expect(text).not.toContain(raw)
+  })
+})
+
 describe('formatAuditDetails(v1.9.47 安全日志字段化)', () => {
   it('交易数值始终遮蔽，代码和受控计数按标签输出', () => {
     const details = { code: '000001', shares: 21.88, nav: 4.6188, amount: 5000, cost: 1.23, pnl: -45.6 }

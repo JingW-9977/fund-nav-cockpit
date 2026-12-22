@@ -77,6 +77,19 @@ function compareRow(label: string): [string, string] {
   return [cells[0].textContent ?? '', cells[1].textContent ?? '']
 }
 
+it('对照表的收益率按显示结果着色，持有收益按金额着色', async () => {
+  renderHeld({ shares: 1_000_000, total_cost: 1_000_000, nav: 0.99996, pnl_rate: -0.004 }, {}, { nav: '0.99996', date: '2026-10-26' })
+  const cls = (label: string) => within(screen.getByTestId('setpos-compare')).getByText(label).closest('tr')!.querySelector('td')!
+  expect([cls('收益率').textContent, cls('收益率').className]).toEqual(['0.00%', 'flat'])
+  expect([cls('持有收益').textContent, cls('持有收益').className]).toEqual(['-40.00', 'down'])
+  // 改了份额，保存后的收益要由后端重算:「待重算」不带涨跌颜色
+  fireEvent.change(screen.getByLabelText('持仓份额'), { target: { value: '2000000' } })
+  for (const label of ['持有收益', '收益率']) {
+    const after = cls(label).nextElementSibling!
+    expect([after.textContent, after.classList.contains('flat')]).toEqual(['待重算', true])
+  }
+})
+
 describe('expandExponent 科学计数写法展开成普通十进制文本', () => {
   it.each([
     ['1e-7', '0.0000001'], ['1.5e-7', '0.00000015'], ['2.5E-7', '0.00000025'], ['1e-07', '0.0000001'],

@@ -27,6 +27,7 @@ from web.fund_ops import (
     _enqueue_pending_buy,
     _resolve_redeem_fee_rate,
     _row_pending_fields,
+    _validate_sell_date,
     buy_fund,
     normalize_fund,
     resolve_sell_shares,
@@ -332,6 +333,31 @@ class TestSellFundPending:
         with pytest.raises(HTTPException, match='按交易日历计算'):
             sell_fund(invalid, invalid_payload)
         assert invalid['shares'] == D('1000')
+
+    @pytest.mark.parametrize("today,sell_day,mutual,accepted", [
+        (date(2026, 12, 22), "2026-12-23", False, True),     # 普通工作日 → 下一交易日
+        (date(2026, 12, 22), "2026-12-24", False, False),    # 再远一天仍拒绝
+        (date(2026, 12, 25), "2026-12-28", False, True),     # 周五 → 下周一
+        (date(2026, 12, 25), "2026-12-26", False, False),    # 周六不开市
+        (date(2026, 12, 27), "2026-12-28", False, True),     # 周日当天首个交易日
+        (date(2026, 12, 27), "2026-12-29", False, False),
+        (date(2026, 12, 31), "2027-01-01", False, False),    # 元旦休市
+        (date(2026, 12, 31), "2027-01-04", False, True),
+        (date(2026, 12, 24), "2026-12-25", False, True),     # 香港圣诞休市不影响普通基金
+        (date(2026, 12, 24), "2026-12-25", True, False),     # 互认按内地与香港共同交易日
+        (date(2026, 12, 24), "2026-12-28", True, True),
+        (date(2026, 12, 24), "2026-12-29", True, False),
+    ])
+    def test_manual_date_without_cutoff_mode_uses_real_calendar(self, today, sell_day, mutual, accepted):
+        # 手改日期后前端不再附带时段:后端按真实日历只放行今天 / 下一交易日，即时成交仍不接受未来日期。
+        for nav, ok in ((None, accepted), (D("1.5"), False)):
+            payload = SimpleNamespace(nav=nav, cutoff_mode=None)
+            if ok:
+                _validate_sell_date(payload, sell_day, today=today, mutual=mutual)
+            else:
+                with pytest.raises(HTTPException) as caught:
+                    _validate_sell_date(payload, sell_day, today=today, mutual=mutual)
+                assert caught.value.status_code == 400
 
     def test_future_immediate_date_rejected_before_mutating_holding(self, monkeypatch):
         monkeypatch.setattr('web.fund_ops.today_bjt', lambda: date(2026, 8, 2))

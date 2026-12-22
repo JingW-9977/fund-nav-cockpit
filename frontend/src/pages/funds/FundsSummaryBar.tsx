@@ -1,6 +1,7 @@
 import { useId } from 'react'
 import type { PortfolioSummary, Position } from '../../api/types'
-import { isMutualFund, dirClass, fmtMoney, fmtPct, toNum } from '../../format'
+import { bjtClock } from '../../businessDate'
+import { isMutualFund, dirClass, fmtMoney, fmtPct, toNum, pctDir } from '../../format'
 import PortfolioReturnsChart from './summary/PortfolioReturnsChart'
 import TodayFocus from './summary/TodayFocus'
 import { holdingCoverage, pnlCoverageTitle, unpricedTitle } from './summary/computeGroupStat'
@@ -33,11 +34,6 @@ interface Props {
   compact?: boolean
   /** compact 条整条点击(跳汇总)。 */
   onCompactTap?: () => void
-}
-
-function fmtHMS(d: Date | null): string {
-  if (!d) return ''
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
 }
 
 /**
@@ -167,9 +163,9 @@ export default function FundsSummaryBar(p: Props) {
         ) : (
           <span
             className="asset-compact-fresh"
-            title={`数据状态正常 · ${p.cached ? '缓存' : '实时'}${p.lastFetched ? ` ${fmtHMS(p.lastFetched)}` : ''}`}
+            title={`数据状态正常 · ${p.cached ? '缓存' : '实时'}${p.lastFetched ? ` ${bjtClock(p.lastFetched)}` : ''}`}
           >
-            {p.cached ? '缓存' : '实时'}{p.lastFetched ? ` ${fmtHMS(p.lastFetched)}` : ''}
+            {p.cached ? '缓存' : '实时'}{p.lastFetched ? ` ${bjtClock(p.lastFetched)}` : ''}
           </span>
         )}
         <span className="asset-compact-arrow" aria-hidden>›</span>
@@ -197,7 +193,7 @@ export default function FundsSummaryBar(p: Props) {
               </div>
               <div className="official-holding-value">
                 <strong className={dirClass(totalPnl)}>{totalPnlText}</strong>
-                <b className={dirClass(p.summary.total_rate)}>{fmtPct(p.summary.total_rate)}</b>
+                <b className={pctDir(p.summary.total_rate)}>{fmtPct(p.summary.total_rate)}</b>
                 {pnlNote}
               </div>
             </div>
@@ -207,7 +203,7 @@ export default function FundsSummaryBar(p: Props) {
             <div className="returns-detail-account" aria-label="账户收益补充信息">
               <div className="asset-kv" title={`按最新官方净值计算；盘中或待披露估值不计入持有收益${officialDateHint}`}>
                 <span className="asset-k">全账户持有收益{p.profitAmt ? '金额' : '率'}（官方）</span>
-                <span className={dirClass(p.summary.total_rate)}>
+                <span className={p.profitAmt ? dirClass(p.summary.total_rate) : pctDir(p.summary.total_rate)}>
                   {p.profitAmt ? mm(totalPnl === null ? '—' : signed(totalPnl)) : fmtPct(p.summary.total_rate)}
                 </span>
                 {pnlNote}
@@ -239,7 +235,7 @@ export default function FundsSummaryBar(p: Props) {
             label: `全账户${dataStatusText}`,
             detail: dataStatusTitle,
             tone: dataStatusTone,
-            freshness: `${p.cached ? '缓存' : '实时'}${p.lastFetched ? ` ${fmtHMS(p.lastFetched)}` : ''}${p.elapsedMs != null ? ` · 服务端 ${p.elapsedMs}ms` : ''}`,
+            freshness: `${p.cached ? '缓存' : '实时'}${p.lastFetched ? ` ${bjtClock(p.lastFetched)}` : ''}${p.elapsedMs != null ? ` · 服务端 ${p.elapsedMs}ms` : ''}`,
             freshnessKind: p.cached ? 'cache' : 'live',
           }}
         />

@@ -65,9 +65,13 @@ _dividend_retry: dict[str, tuple[Path, float]] = {}
 _ERRORS = (requests.RequestException, ValueError, OSError, RuntimeError, ArithmeticError)
 
 
+class RequestDenied(ValueError):
+    """本地限速没放行，请求没有发出去:不是上游故障，不进失败退避。"""
+
+
 def _fetch(session, params, on_request=None):
     if on_request is not None and not on_request():
-        raise ValueError("本轮无请求额度")
+        raise RequestDenied("本轮无请求额度")
     response = session.get(_URL, params={"api": "HKFDApi", **params}, headers=_HEADERS,
                            timeout=5, allow_redirects=False)
     if response.status_code != 200 or len(response.content) > 1024 * 1024:
@@ -959,7 +963,8 @@ def _history(session, code, row, expected_date, expected_nav, *, on_request=None
             return prices, True
         return prices, not prices or not matches(prices, expected_date, expected_nav)
     except _ERRORS as exc:
-        _history_retry[code] = (path, time.monotonic() + _RETRY_SECONDS)
+        if not isinstance(exc, RequestDenied):
+            _history_retry[code] = (path, time.monotonic() + _RETRY_SECONDS)
         logger.warning("香港基金历史净值暂不可用 %s (%s)", code, type(exc).__name__)
         return prices, True
 

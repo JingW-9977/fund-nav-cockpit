@@ -1,5 +1,5 @@
 import { useErrorHistory } from '../../pages/funds/useErrorHistory'
-import { dirClass, fmtSignedNum, srcShort } from '../../format'
+import { pctDir, fmtSignedNum, srcShort } from '../../format'
 import { incomparableReasonLabel } from '../../pages/funds/summary/incomparableReasons'
 
 interface Props {
@@ -75,13 +75,13 @@ export default function FundErrorHistory({
           {ordered.map((record, index) => (
             <tr key={`${record.date}-${index}`}>
               <td>{record.date}</td>
-              <td className={record.est_raw != null ? dirClass(record.est_raw) : ''}>
+              <td className={record.est_raw != null ? pctDir(record.est_raw) : ''}>
                 {record.est_raw != null ? `${fmtSignedNum(record.est_raw)}%` : '—'}
               </td>
-              <td className={record.official != null ? dirClass(record.official) : ''}>
+              <td className={record.official != null ? pctDir(record.official) : ''}>
                 {record.official != null ? `${fmtSignedNum(record.official)}%` : '—'}
               </td>
-              <td className={record.diff != null ? dirClass(record.diff) : ''}>
+              <td className={record.diff != null ? pctDir(record.diff) : ''}>
                 {record.diff != null ? `${fmtSignedNum(record.diff)} pp` : '—'}
               </td>
               <td className="err-history-src" title={record.source ?? ''}>{srcShort(record.source) || '—'}</td>
@@ -118,7 +118,8 @@ function diagnosticReason(reason: string, block: string): string {
     official_label_unusable: '官方涨幅不可用',
     official_skipped_pending: '待配对日期已越过',
     pending_capacity_evicted: '待配对记录超出保留窗口',
+    market_closed_zero_capture: '休市当天的占位 0，不是有效估值',
   }
   const detail = block ? ` · ${incomparableReasonLabel(block)}` : ''
-  return `未纳入评估 · ${labels[reason] ?? reason}${detail}`
+  return `未纳入评估 · ${Object.prototype.hasOwnProperty.call(labels, reason) ? labels[reason] : '其他原因，暂不可比'}${detail}`
 }

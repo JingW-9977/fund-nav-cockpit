@@ -757,7 +757,8 @@ def build_portfolio_return_series(
         states.append(FundReturnState(code, fund_scope, timeline, nav, fallback_nav))
         if timeline.precision != PRECISION_EXACT:
             degraded[code] = timeline.reason or timeline.precision
-        if not nav.points:
+        if not nav.points and timeline.precision != PRECISION_UNAVAILABLE:
+            # 流水读不出时整段无法计算，保留那个原因；官净取不到另有 nav_unavailable_codes 名单。
             degraded[code] = (
                 "nav_history_unavailable_fallback_exposure"
                 if fallback_nav is not None
@@ -1055,6 +1056,8 @@ def build_portfolio_return_series(
         "points": points,
         # 只供 preview 按基金官净日去重，HTTP 投影必须丢弃。
         "preview_covered_through_by_code": preview_covered_through_by_code,
+        # 起点当天有官净的基金：起点收益不属于本区间。起点只是买卖日期、没有官净时不在此列。HTTP 不投影。
+        "baseline_nav_codes": sorted(state.code for state in states if state.nav.exact(baseline_day) is not None),
         "degraded_codes": sorted(degraded),
         "degraded_reasons": degraded,
     }

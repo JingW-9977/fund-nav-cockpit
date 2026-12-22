@@ -8,6 +8,7 @@ from core.valuation import overseas_sessions as osx
 from tests.store_helpers import FakeStore
 from web.services.daily_pnl_service import (
     _aggregate_preview_daily_pnl,
+    _compound_block_text,
     _compute_item_preview_sell_pnl,
     _compute_position_daily_pnl,
     _preview_target_nav_date,
@@ -559,11 +560,38 @@ class TestIncompleteAndDegraded:
         e = entry(pending)
         o = valuation(e, today="20261003", closed="20261002", inflight=None)
         assert o["est_source"] == "拟合·累计(海外)" and o["est_rate"] is None
-        assert o["confidence_reason"] == "2026-10-08 累计不可用:来源不可复利(source_incompatible:20261002)"
+        assert o["confidence_reason"] == "2026-10-08 累计不可用:来源不可复利(2026-10-02)"
         assert o["est_accumulation"]["partial_rate"] is None
         r = pnl(e, today="20261003", closed="20261002", inflight=None)
         assert r["estimated_daily_pnl"] is None and r["preview_kind"] == "missing"
         assert "来源不可复利" in r["pnl_est_reason"]
+
+    @pytest.mark.parametrize("target,closed,records,reason,text", [
+        # 应有的两场都在，另有一条记录归错净值日
+        (T1008, "20261002", [rec("20260930", T1008, 0.2), rec("20261001", T1008, 1.0), rec("20261002", T1008, 0.5)],
+         "mapping_mismatch", "2026-10-08 累计估值不完整:有场次记录对应的净值日与现行规则不符(已记录 2 场)"),
+        # 美股感恩节全天休市却有记录
+        ("20261126", "20261127", [rec("20261126", "20261126", 1.0)],
+         "unexpected_session", "2026-11-26 估值不完整:记录里有不属于这个净值日的场次(已记录 1 场)"),
+        ("20261126", "20261127", [{**rec("20261126", "20261126", 1.0), "nav_day_mode": "us_next_cn_trading_day"}],
+         "mode_mismatch", "2026-11-26 估值不完整:有场次记录的净值日口径与当前设置不同(已记录 0 场)"),
+    ])
+    def test_mismatched_records_are_explained_in_chinese(self, target, closed, records, reason, text):
+        """不缺场、只是有记录对不上:照实说原因，不写「缺少 0 场」，也不露出内部代号。"""
+        e = entry({target: slot(*records)}, act_date="2026-09-30" if target == T1008 else "2026-11-25")
+        o = valuation(e, today=closed, closed=closed, inflight=None)
+        assert o["est_rate"] is None and o["est_accumulation"]["completeness_reason"] == reason
+        assert o["confidence_reason"] == text
+
+    @pytest.mark.parametrize("block,text", [
+        ("source_incompatible:20261001,20261002", "来源不可复利(2026-10-01、2026-10-02)"),
+        ("formula_mismatch:fit_fx_nav_v3,fit_fx_nav_v4", "各场估值算法版本不一致"),
+        ("anchor_mismatch:usIXIC,usINX", "各场跟踪锚不一致"),
+        ("index_rate_missing", "缺少指数涨跌幅"), ("arithmetic_error", "累计计算异常"),
+        ("brand_new_kind:raw", "场次记录异常"), (None, "场次记录异常"),
+    ])
+    def test_compound_block_never_leaks_internal_codes(self, block, text):
+        assert _compound_block_text(block) == text
 
     def test_corrupted_sessions_structure_degrades_safely(self):
         pending = dict(PRIOR)

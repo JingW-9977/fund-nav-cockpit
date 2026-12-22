@@ -2,7 +2,7 @@ import { useMask } from './MaskContext'
 import { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { ApiError, api } from '../api/client'
 import type { CostReview, NavHistoryPayload, Position } from '../api/types'
-import { dirClass, fmtMoney, fmtNav, fmtPct, isMutualFund, toNum } from '../format'
+import { dirClass, fmtMoney, fmtNav, fmtPct, isMutualFund, pctDir, toNum } from '../format'
 import { bjtDateDaysAgo } from '../businessDate'
 import { holdingPnlRate, pnlAmount, signed } from '../pages/funds/utils'
 import Modal from './Modal'
@@ -277,8 +277,8 @@ function holdingView(sharesText: string, totalText: string, dividendText: string
     total: fmtMoney(total),
     value: nav !== null ? fmtMoney(shares * nav) : '—',
     profit: signed(pnl),
-    profitNum: pnl,
     rate: fmtPct(pnlRate),
+    dir: { profit: dirClass(pnl), rate: pctDir(pnlRate) },
   }
 }
 
@@ -591,16 +591,17 @@ export default function SetPositionModal({ code, name, position: livePosition, c
   // 或清除了已收现金分红(改回按官方分红记录)。只改成本时这些基线都不变,按原每份价值估算是准的。
   const recompute = exactProfit === undefined && (mutual || !!createdPreview.created
     || (!!current && !!target && (!sameDecimalText(target.shares, current.shares) || dividendChanged)))
-  const after = afterBase && recompute ? { ...afterBase, profit: '待重算', profitNum: null, rate: '待重算' } : afterBase
+  const after = afterBase && recompute ? { ...afterBase, profit: '待重算', rate: '待重算', dir: { profit: 'flat', rate: 'flat' } as const } : afterBase
   const showDividendRows = !!before && (before.hasDividend || !!after?.hasDividend)
-  const compareRows: [string, string, string | null, boolean][] = before ? [
-    ['持仓份额', before.shares, after?.shares ?? null, false],
-    ['成本价', before.unit, after?.unit ?? null, false],
-    ...(showDividendRows ? [['已收分红', before.dividend, after?.dividend ?? null, false] as [string, string, string | null, boolean]] : []),
-    [showDividendRows ? '原始投入' : '持仓成本', before.total, after?.total ?? null, false],
-    ['持有金额', before.value, after?.value ?? null, false],
-    ['持有收益', before.profit, after?.profit ?? null, true],
-    ['收益率', before.rate, after?.rate ?? null, true],
+  // 末位:这一行按哪个数定涨跌颜色(金额看金额，收益率看显示出来的百分比)。
+  const compareRows: [string, string, string | null, ('profit' | 'rate')?][] = before ? [
+    ['持仓份额', before.shares, after?.shares ?? null],
+    ['成本价', before.unit, after?.unit ?? null],
+    ...(showDividendRows ? [['已收分红', before.dividend, after?.dividend ?? null] as [string, string, string | null]] : []),
+    [showDividendRows ? '原始投入' : '持仓成本', before.total, after?.total ?? null],
+    ['持有金额', before.value, after?.value ?? null],
+    ['持有收益', before.profit, after?.profit ?? null, 'profit'],
+    ['收益率', before.rate, after?.rate ?? null, 'rate'],
   ] : []
   // 新录入没有对照表,只在填完后给一行折算结果。
   const createPreview = !current && target
@@ -665,11 +666,11 @@ export default function SetPositionModal({ code, name, position: livePosition, c
             <tr><td /><th scope="col">当前</th><th scope="col">保存后</th></tr>
           </thead>
           <tbody>
-            {compareRows.map(([label, was, will, isProfit]) => (
+            {compareRows.map(([label, was, will, tone]) => (
               <tr key={label}>
                 <th scope="row">{label}</th>
-                <td className={isProfit ? dirClass(before.profitNum) : undefined}>{was}</td>
-                <td className={[will !== null && will !== was ? 'chg' : 'same', isProfit && after ? dirClass(after.profitNum) : ''].filter(Boolean).join(' ')}>
+                <td className={tone && before.dir[tone]}>{was}</td>
+                <td className={[will !== null && will !== was ? 'chg' : 'same', tone && after ? after.dir[tone] : ''].filter(Boolean).join(' ')}>
                   {will ?? '—'}
                 </td>
               </tr>
@@ -774,7 +775,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
         ) : null}
         <div className="form-note">
           {create ? '留空按今天算'
-            : !dateOpen && position?.holding_days != null ? `已持有 ${position.holding_days} 天，不改就沿用`
+            : !dateOpen && position?.holding_days != null ? `已持有${position.holding_days_approx ? '约' : ''} ${position.holding_days} 天，不改就沿用`
               : '留空沿用原日期'}
         </div>
       </div>}

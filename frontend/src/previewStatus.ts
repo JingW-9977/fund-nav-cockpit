@@ -45,7 +45,7 @@ export const PREVIEW_STATUS: Record<PreviewKind, {
   closed: {
     short: '休市',
     label: '市场休市',
-    description: '目标市场当日休市，本次今日预估按 0 计算',
+    description: '目标净值日对应的市场休市，本次今日预估按 0 计算',
   },
   missing: {
     short: '缺失',
@@ -68,7 +68,7 @@ const BOOKING_PREVIEW_STATUS: typeof PREVIEW_STATUS = {
   closed: {
     short: '无待确认',
     label: '无待确认收益',
-    description: '目标日已在此前入账、目标日无持仓，或今天没有预计更新；本部分金额为零',
+    description: '目标日已在此前入账、目标日无持仓、目标净值日休市，或今天没有预计更新；本部分金额为零',
   },
   missing: { ...PREVIEW_STATUS.missing, description: '更新节奏尚未识别，或缺少可靠的同日期数据；金额仅含已有部分' },
 }

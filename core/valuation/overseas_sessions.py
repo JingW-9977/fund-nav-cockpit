@@ -437,6 +437,12 @@ def multi_session_gate(target_nav_date, mode):
     return "multi_session_target"
 
 
+def all_sessions_confirmed_closed(target_nav_date, mode) -> bool:
+    """映射到该净值日的场次非空，且全部是交易所公布的全日休市。映射未知、日历没覆盖、有任一场开市 → False。"""
+    cands = session_candidates(target_nav_date, mode)
+    return bool(cands) and all(c["status"] == CANDIDATE_HOLIDAY for c in cands)
+
+
 def hk_multi_session_gate(target_nav_date):
     """港股真外盘锚(`regions.is_real_hk_anchor`)学习闸:目标净值日与上一个 A 股交易日之间
     夹着 A 股休市的工作日 → 港股可能另有场次累进该净值日 → `multi_session_target`;中国日历

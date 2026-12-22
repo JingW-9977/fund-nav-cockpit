@@ -36,6 +36,15 @@ describe('按入账日预览', () => {
     expect(learning).not.toContain('（）')
     expect(learning).not.toContain('有效样本')
   })
+  it('目标净值日休市显示「休市」与已知 0，不写成无预计更新或缺失', () => {
+    const p = { ...position, preview_kind: 'closed' as const, preview_daily_pnl: 0, booking_preview: { ...booking,
+      amount: 0, kind: 'closed' as const, nav_dates: [], target_nav_date: '2025-04-18', reason: 'market_closed' } }
+    expect(displayDailyPnl(p)).toMatchObject({ value: 0, kind: 'closed', label: '休市' })
+    expect(displayPreviewPnl(p)?.value).toBe(0)
+    expect(dailyPnlTooltip(p)).toContain('按入账日预览 · 休市')
+    const idle = { ...p, booking_preview: { ...p.booking_preview, reason: null } }
+    expect(displayDailyPnl(idle).label).toBe('无预计更新')
+  })
   it('新基金缺样不回退到另一天的实时金额', () => {
     const p = { ...position, booking_preview: { ...booking, amount: null, kind: 'missing' as const,
       complete: false, policy: { lag: null, status: 'learning' as const, sample_count: 2 } } }

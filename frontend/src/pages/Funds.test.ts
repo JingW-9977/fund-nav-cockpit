@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { formatMarketAlert, marketStatusAt, QUOTE_DELAY_ALERT_MS, relevantQuotesLive } from './Funds'
+import { formatMarketAlert, marketStatusAt, QUOTE_DELAY_ALERT_MS, relevantQuotesLive, staleMarketAlert } from './Funds'
 import type { MarketTimes } from '../api/types'
 
 // 本轮 monitor 计算市场状态的时钟(market_times.as_of)与同轮行情快照发布时间(snapshot.as_of)都是服务器时间。
@@ -51,5 +51,28 @@ describe('v1.12.22 行情条异常提示', () => {
     expect(relevantQuotesLive(mt, ['cn', 'us'])).toBe(false)
     expect(relevantQuotesLive(mt, ['cn', 'hk'])).toBe(true)
     expect(relevantQuotesLive(null, ['cn'])).toBe(false)
+  })
+})
+
+describe('休市与行情陈旧分开提示', () => {
+  const slot = (status: string, quote_stale = false) => ({ status, text: status, ...(quote_stale ? { quote_stale } : {}) })
+  const times = (over: Partial<MarketTimes>) => ({
+    cn: slot('已休市'), hk: slot('已休市'), us: slot('已休市'), jp: slot('已休市'), gold: slot('实时'), ...over,
+  }) as MarketTimes
+
+  it('港股半日市收盘后只看港股的持仓不提示延迟;A 股仍在交易时只覆盖 A 股', () => {
+    const halfDay = times({ cn: slot('交易中') })
+    expect(relevantQuotesLive(halfDay, ['hk'])).toBe(false)
+    expect(formatMarketAlert(snap(QUOTE_DELAY_ALERT_MS * 3), BUILT, relevantQuotesLive(halfDay, ['hk', 'us']))).toBeNull()
+    expect(relevantQuotesLive(halfDay, ['cn', 'hk'])).toBe(true)
+  })
+
+  it('正常开市但指数行情停在旧日期:点名对应市场;休市、不相关或已跟上的市场不提', () => {
+    const stale = times({ cn: slot('交易中', true), hk: slot('交易中', true), us: slot('已休市', true) })
+    expect(staleMarketAlert(stale, ['cn', 'hk', 'us', 'gold'])?.text).toBe('A股、港股行情未更新')
+    expect(staleMarketAlert(stale, ['hk'])?.title).toBe('港股今天正常开市，指数行情仍停在更早的交易日')
+    expect(staleMarketAlert(stale, ['us'])).toBeNull()
+    expect(staleMarketAlert(times({ hk: slot('交易中') }), ['hk'])).toBeNull()
+    expect(staleMarketAlert(null, ['cn'])).toBeNull()
   })
 })

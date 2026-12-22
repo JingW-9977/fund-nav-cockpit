@@ -182,3 +182,64 @@ def test_stream_write_state_and_failure_reason_are_lock_free(monkeypatch, tmp_pa
     assert stream.stats()["unavailable"].startswith("journal_unreadable")
     with stream._lock:                          # 持着官净流的锁也能读,说明不取锁
         assert stream.write_state()["available"] is False
+
+
+@pytest.mark.parametrize("age,failed,status", [(1799, 2, "ok"), (1801, 2, "warning"), (1801, 0, "ok"), (None, 2, "ok")])
+def test_long_settle_backlog_is_visible_but_takeover_stays_active(monkeypatch, age, failed, status):
+    """结算失败项长时间没恢复才报 warning;接管仍算在岗，只出数目。"""
+    import time
+    backlog = {"settle_failed": failed, "settle_waiting": 5}
+    if age is not None:
+        backlog["settle_failed_since"] = time.time() - age
+    monkeypatch.setenv(official_mode.MODE_ENV, "1")
+    monkeypatch.setattr(official_stream, "STREAM", SimpleNamespace(
+        is_running=lambda: True, write_state=lambda: {"available": True, "unavailable": None, "backlog": backlog}))
+    official_status.record_startup(True)
+    check = official_status.readiness_check()
+    assert (check["status"], check["takeover"]) == (status, "active")
+    if status == "warning":
+        assert (check["cause"], check["settle_failed"]) == ("settle_retry_backlog", failed)
+    else:
+        assert "cause" not in check and "settle_failed" not in check
+
+
+@pytest.mark.parametrize("settle_age,tasks_age,cause,keys", [
+    (60, 1801, "write_task_backlog", {"tasks_failed"}),
+    (1801, 1801, "settle_retry_backlog", {"settle_failed", "tasks_failed"}),
+    (1801, None, "settle_retry_backlog", {"settle_failed"}),
+    (60, 60, None, set()),
+])
+def test_stuck_official_entries_are_visible_too(monkeypatch, settle_age, tasks_age, cause, keys):
+    import time
+    backlog = {"settle_failed": 1, "settle_failed_since": time.time() - settle_age, "open_tasks": 3}
+    if tasks_age is not None:
+        backlog |= {"tasks_failed": 2, "tasks_failed_since": time.time() - tasks_age}
+    monkeypatch.setenv(official_mode.MODE_ENV, "1")
+    monkeypatch.setattr(official_stream, "STREAM", SimpleNamespace(
+        is_running=lambda: True, write_state=lambda: {"available": True, "unavailable": None, "backlog": backlog}))
+    official_status.record_startup(True)
+    check = official_status.readiness_check()
+    assert (check["status"], check.get("cause"), check["takeover"]) == ("warning" if cause else "ok", cause, "active")
+    assert {"settle_failed", "tasks_failed"} & set(check) == keys and ("reason" in check) is bool(cause)
+
+
+def test_stream_exposes_writer_backlog_without_locks():
+    stream = official_stream.OfficialStream()
+    stream._writer = SimpleNamespace(_gen=3, _unavailable=None, _backlog={"settle_failed": 1})
+    with stream._lock:
+        assert stream.write_state() == {"available": True, "unavailable": None, "backlog": {"settle_failed": 1},
+                                        "round_done_at": None}
+        stream._writer._round_done_at = 5.0
+        assert stream.write_state()["round_done_at"] == 5.0
+
+
+@pytest.mark.parametrize("age,status", [(0, "ok"), (1799, "ok"), (1801, "warning"), (None, "ok")])
+def test_schedule_without_a_finished_round_is_visible(monkeypatch, age, status):
+    """定时工作上次做完的时刻停着不动:不管是卡住、抛异常还是没被调度，过半小时都报 warning。"""
+    import time
+    state = {"available": True, "unavailable": None, "backlog": {}, "round_done_at": None if age is None else time.time() - age}
+    monkeypatch.setenv(official_mode.MODE_ENV, "1")
+    monkeypatch.setattr(official_stream, "STREAM", SimpleNamespace(is_running=lambda: True, write_state=lambda: state))
+    official_status.record_startup(True)
+    check = official_status.readiness_check()
+    assert (check["status"], check.get("cause")) == (status, "settle_schedule_stuck" if status == "warning" else None)

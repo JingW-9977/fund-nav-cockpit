@@ -412,7 +412,7 @@ describe('compact 一行条(v1.9.4 M6 移动首屏减法)', () => {
         summary={baseSummary()} rows={[]} posMap={{}}
         compact onCompactTap={onTap}
           mask={false} profitAmt={false}
-        cached={false} elapsedMs={null} lastFetched={new Date(2026, 6, 21, 22, 49, 23)}
+        cached={false} elapsedMs={null} lastFetched={new Date('2026-07-21T22:49:23+08:00')}
       />,
     )
   }

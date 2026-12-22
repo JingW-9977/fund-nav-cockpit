@@ -95,16 +95,36 @@ def _invalidate_log_memo(path: Path) -> None:
             _LOG_MEMO.pop(key, None)
 
 
-def _load_log_snapshot() -> tuple[dict, tuple | None]:
-    """读取并 memo 完整账本，返回内部只读快照及其身份。"""
+class LogUnreadable(RuntimeError):
+    """账本文件在、却读不出来或内容损坏(不是「还没有账本」)。"""
+
+
+def _entry_problem(code, entry) -> str | None:
+    """一只基金的账本项结构坏在哪里，没坏返回 None。写事务与严格读取共用同一判据，不能一边拒写、一边照常采信。"""
+    if not isinstance(entry, dict):
+        return f"基金项结构损坏({code}: {type(entry).__name__})"
+    if "events" in entry and not isinstance(entry["events"], list):
+        return f" events 结构损坏({code}: {type(entry['events']).__name__})"
+    return None
+
+
+def _load_log_snapshot(*, strict: bool = False) -> tuple[dict, tuple | None]:
+    """读取并 memo 完整账本，返回内部只读快照及其身份。
+
+    读不出或内容损坏时身份为 None、返回空表,且不进缓存:一次 I/O 错误不能在文件恢复后仍被当成空账本。
+    `strict`:这种情况改抛 `LogUnreadable`,供要区分「没入账」与「账本坏了」的调用方使用。"""
     path = Path(_LOG_FILE)
     path_key = str(path.resolve())
+    problem = "读取期间反复变化"
     for _attempt in range(3):
         before = _log_file_identity(path)
         if before[0] != "file":
             # 缺失、权限变化或损坏后的身份绝不能退回旧快照。
             _invalidate_log_memo(path)
-            return {}, None
+            if before[0] == "missing":
+                return {}, None
+            problem = "取不到文件状态"
+            break
         memo_key = (path_key, *before[1:])
         with _LOG_MEMO_GUARD:
             cached = _LOG_MEMO.get(memo_key)
@@ -112,23 +132,29 @@ def _load_log_snapshot() -> tuple[dict, tuple | None]:
                 _LOG_MEMO.move_to_end(memo_key)
                 return cached, memo_key
         try:
-            data = load_json_file(path, {})
-        except (OSError, UnicodeError, ValueError, TypeError, RecursionError):
-            data = {}
-        normalized = data if isinstance(data, dict) else {}
+            data = load_json_file(path, None)
+            problem = "内容不是合法的账本"
+        except (OSError, UnicodeError, ValueError, TypeError, RecursionError) as exc:
+            data = None
+            problem = type(exc).__name__
         after = _log_file_identity(path)
         if before != after:
             continue
+        if not isinstance(data, dict) or not isinstance(data.get("funds", {}), dict):
+            _invalidate_log_memo(path)
+            break
         with _LOG_MEMO_GUARD:
             # 同一路径只保留当前身份；其余槽给测试 monkeypatch 路径和并行账户使用。
             stale = [key for key in _LOG_MEMO if key[0] == path_key and key != memo_key]
             for key in stale:
                 _LOG_MEMO.pop(key, None)
-            _LOG_MEMO[memo_key] = normalized
+            _LOG_MEMO[memo_key] = data
             _LOG_MEMO.move_to_end(memo_key)
             while len(_LOG_MEMO) > _LOG_MEMO_MAX_ENTRIES:
                 _LOG_MEMO.popitem(last=False)
             return _LOG_MEMO[memo_key], memo_key
+    if strict:
+        raise LogUnreadable(f"净值入账账本读不出来: {problem}")
     return {}, None
 
 
@@ -138,9 +164,12 @@ def load_log() -> dict:
     return copy.deepcopy(data)
 
 
-def load_log_view(codes) -> dict:
-    """只复制指定基金的账本视图，保留其余顶层元数据。"""
-    data, _identity = _load_log_snapshot()
+def load_log_view(codes, *, strict: bool = False) -> dict:
+    """只复制指定基金的账本视图，保留其余顶层元数据。
+
+    `strict` 时账本读不出、或指定的基金项结构损坏都抛 `LogUnreadable`(命中内存缓存也照查);没有这只基金、合法的空
+    记录都不算损坏，别的基金坏了也不影响这几只。"""
+    data, _identity = _load_log_snapshot(strict=strict)
     requested = {code for code in codes if isinstance(code, str)}
     view = {
         key: copy.deepcopy(value)
@@ -153,6 +182,11 @@ def load_log_view(codes) -> dict:
         for code, entry in (funds.items() if isinstance(funds, dict) else ())
         if code in requested
     }
+    if strict:
+        for code, entry in view["funds"].items():
+            problem = _entry_problem(code, entry)
+            if problem:
+                raise LogUnreadable(f"净值入账账本{problem}")
     return view
 
 
@@ -214,8 +248,11 @@ def booking_pairs_from(data, today: str) -> dict:
     return out
 
 
-def _load_log_for_update() -> dict:
-    """写事务专用严格读取；已有文件损坏时拒绝拿空账本覆盖原文件。"""
+def _load_log_for_update(codes=None) -> dict:
+    """写事务专用严格读取；已有文件损坏时拒绝拿空账本覆盖原文件。
+
+    `codes`:只核这几只的账本项(官净流逐只入账用)。别的基金项坏了由它自己的事件报错重试，这里原样写回，不连累这几只;
+    缺省整本都要合法。"""
     if not _LOG_FILE.exists():
         return {}
     try:
@@ -232,15 +269,11 @@ def _load_log_for_update() -> dict:
             f"净值入账账本 funds 结构损坏({type(data['funds']).__name__})，已拒绝覆盖: {_LOG_FILE}"
         )
     for code, entry in data.get("funds", {}).items():
-        if not isinstance(entry, dict):
-            raise RuntimeError(
-                f"净值入账账本基金项结构损坏({code}: {type(entry).__name__})，已拒绝覆盖: {_LOG_FILE}"
-            )
-        if "events" in entry and not isinstance(entry["events"], list):
-            raise RuntimeError(
-                f"净值入账账本 events 结构损坏({code}: {type(entry['events']).__name__})，"
-                f"已拒绝覆盖: {_LOG_FILE}"
-            )
+        if codes is not None and code not in codes:
+            continue
+        problem = _entry_problem(code, entry)
+        if problem:
+            raise RuntimeError(f"净值入账账本{problem}，已拒绝覆盖: {_LOG_FILE}")
     return data
 
 
@@ -777,6 +810,7 @@ def observe_codes(acts: Mapping[str, Mapping], *, today_iso: str,
       `plan_events`);例:23:32 已可入账、次日 00:05 才写入,入账日仍是前一天。`acts` 里每只基金都必须给出
       归属日,`today_iso` 必须显式给出(写入当天,北京日期);
     - 不走进程内快路径,每次都在锁内按盘上账本重判:同一净值重复到达不产事件,重启后重放同一批 act 是幂等的;
+    - 只核 `acts` 这几只的账本项:别的基金项结构损坏时原样保留、不改不删，也不挡住这几只入账;
     - 任何失败(参数非法、账本损坏、写盘失败)一律上抛,不吞:调用方据此保留未完成任务、稍后重试。
       写盘是原子替换,失败时原文件原样保留,不会留下半份账本;
     - 写完清掉这些基金在 `observe_batch` 快路径里的镜像,切回旧流程后第一次观测一定按盘上账本重判。
@@ -798,7 +832,7 @@ def observe_codes(acts: Mapping[str, Mapping], *, today_iso: str,
         raise ValueError(f"缺少入账归属日: {missing}")
     if not batch:
         return ObserveResult()
-    plan, funds = _commit(batch, today_iso, days)
+    plan, funds = _commit(batch, today_iso, days, only=set(batch))
     with _MEM_GUARD:
         for code in batch:
             _MEM_LAST_SEEN.pop(code, None)
@@ -813,12 +847,13 @@ def observe_codes(acts: Mapping[str, Mapping], *, today_iso: str,
     return ObserveResult(sum(len(events) for events in kept.values()), kept)
 
 
-def _commit(acts: dict, today: str, booked_days: Mapping[str, str] | None = None) -> tuple[PlanResult, dict]:
+def _commit(acts: dict, today: str, booked_days: Mapping[str, str] | None = None, *,
+            only=None) -> tuple[PlanResult, dict]:
     """账本写事务:锁内严格读 → `plan_events` → 整项替换 → 剪枝 → 有改动才原子写。返回 (本次计划, 写后的 funds)。
 
     任何异常原样上抛(`observe_batch` 在外层吞掉,`observe_codes` 交给调用方重试)。"""
     with _log_lock():
-        data = _load_log_for_update()
+        data = _load_log_for_update(only)
         funds = data.setdefault("funds", {})
         if not isinstance(funds, dict):
             funds = {}

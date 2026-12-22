@@ -11,7 +11,7 @@ from decimal import Decimal
 
 import pytest
 
-from core.data import FETCHER
+from core.data import FETCHER, SettleNavError
 from core.engine.monitor import LiveMonitorEngine
 from core.money import D, subscription_shares
 from core.pending_projection import BUY_ORIGIN_DCA_PREDICTION, PENDING_OVERDUE_DAYS, pending_stage_meta
@@ -108,6 +108,8 @@ class TestGetSettleNav:
     def test_unclear_exact_answer_is_none_without_looking_further(self, fetch, exact):
         got, sess = fetch(exact, _lsjz(_rows((NEXT, "1.28"))))
         assert got is None and len(sess.calls) == 1
+        with pytest.raises(SettleNavError):           # 写权官净流要知道这是故障，不是还没披露
+            fetch(exact, _lsjz(_rows((NEXT, "1.28"))), raise_errors=True)
 
     @pytest.mark.parametrize("window", [
         _lsjz([]),                                                    # 之后还没有净值
@@ -129,6 +131,19 @@ class TestGetSettleNav:
     def test_unclear_window_answer_is_none(self, fetch, window):
         got, sess = fetch(_lsjz([]), window)
         assert got is None and len(sess.calls) == 2
+        if isinstance(window, dict) and window["TotalCount"] == 0:
+            assert fetch(_lsjz([]), window, raise_errors=True)[0] is None      # 确实还没有净值
+        else:
+            with pytest.raises(SettleNavError):
+                fetch(_lsjz([]), window, raise_errors=True)
+
+    def test_raise_errors_keeps_answers_and_local_throttle_unchanged(self, fetch):
+        assert fetch(_lsjz(_rows((DAY, "1.2345"))), raise_errors=True)[0] == (DAY, Decimal("1.2345"))
+        assert fetch(_lsjz([]), _lsjz(_rows((NEXT, "1.28"))), raise_errors=True)[0] == (NEXT, Decimal("1.28"))
+        denied, sess = fetch(_lsjz([]), raise_errors=True, on_request=lambda: False)
+        assert denied is None and sess.calls == []
+        with pytest.raises(SettleNavError):
+            fetch(_Resp({}, status=302), raise_errors=True, on_request=lambda: True)
 
     @pytest.mark.parametrize("total", [1, "1"])
     def test_total_count_may_be_an_integer_or_digit_string(self, fetch, total):

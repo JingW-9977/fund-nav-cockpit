@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { dirClass, fmtPct, fmtQuote } from '../format'
+import { fmtPct, fmtQuote, pctDir } from '../format'
 import type { TickerIndex } from '../pages/funds/useMarketIndexPrefs'
 import { useBodyScrollLock, useDialogA11y, useEscapeStack } from './useDialog'
 
@@ -93,7 +93,7 @@ export default function MarketIndexSettingsDrawer({ ordered, selected, previewNa
                   </label>
                   <span className="mkt-set-quote">
                     <span className="mkt-set-price">{fmtQuote(ix.price)}</span>
-                    <span className={`mkt-set-chg ${dirClass(ix.change_pct)}`}>{fmtPct(ix.change_pct)}</span>
+                    <span className={`mkt-set-chg ${pctDir(ix.change_pct)}`}>{fmtPct(ix.change_pct)}</span>
                   </span>
                   <span className="mkt-set-move">
                     <button type="button" onClick={() => onMove(i, i - 1)} disabled={i === 0} aria-label={`${ix.name} 上移`}>▲</button>

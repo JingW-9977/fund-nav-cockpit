@@ -1,5 +1,5 @@
 import type { ValuationFund } from '../../api/types'
-import { dirClass, fmtNum, fmtPct, methodLabel } from '../../format'
+import { fmtNum, fmtPct, methodLabel, pctDir } from '../../format'
 
 /** v1.6.8 P1-4:从 DetailDrawer 主体拆出 —— 候选源对比表。
  *  candidates 为空时显示「暂无候选快照」空态。
@@ -40,7 +40,7 @@ export default function CandidateTable({ candidates, unavailableReason }: {
             {list.map((c) => (
               <tr key={c.method} className={c.selected ? 'cand-winner' : ''}>
                 <td>{methodLabel(c.method)}</td>
-                <td className={dirClass(c.rate)}>{fmtPct(c.rate)}</td>
+                <td className={pctDir(c.rate)}>{fmtPct(c.rate)}</td>
                 <td>{c.error_recent == null ? '—' : `${fmtNum(c.error_recent)} pp`}</td>
                 <td>{c.win_rate_recent == null ? (singleCandidate ? na : '—') : `${(c.win_rate_recent * 100).toFixed(0)}%`}</td>
                 <td>{c.sample_n ? `n=${c.sample_n}` : (singleCandidate ? na : '—')}</td>

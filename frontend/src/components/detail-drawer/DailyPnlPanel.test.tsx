@@ -47,6 +47,26 @@ describe('DailyPnlPanel', () => {
     expect(screen.queryByText(/\+4,000\.00/)).toBeNull()
   })
 
+  it('清仓行的收益算在更早净值日上：抽屉写明计入哪一天、多少，不显示缺失', () => {
+    const { container } = render(<DailyPnlPanel position={{
+      ...basePosition, shares: 0, total_cost: 0, market_val: 0, cleared_today: true, estimated_daily_pnl: null, official_daily_pnl: null,
+      estimated_daily_pnl_status: 'cleared_today', official_nav_date: '2026-12-25',
+      preview_kind: 'cleared', preview_source: 'official', preview_daily_pnl: 1, preview_nav_date: '2026-12-25',
+    }} />)
+    expect(container.textContent).toContain('计入今日预估+1.00（净值日 12-25）')
+    expect(container.textContent).toContain('最近确认')
+    expect(container.textContent).not.toMatch(/缺失|抓数失败/)
+  })
+
+  it.each([[-0.004, 'down', 'flat', '0.00%'], [0.004, 'up', 'flat', '0.00%'], [-0.005, 'down', 'down', '-0.01%']])(
+    '持有收益率 %s：金额按金额着色，旁边的百分比按显示结果着色', (rate, amount, percent, text) => {
+      const { container } = render(<DailyPnlPanel position={{ ...basePosition, pnl_rate: rate, total_cost: 1_000_000, market_val: 1_000_000 }} />)
+      const pct = container.querySelector('.myret-pct')!
+      expect(pct.textContent).toBe(text)
+      expect(pct.classList.contains(percent)).toBe(true)
+      expect(pct.closest('.myret-v')!.classList.contains(amount)).toBe(true)
+    })
+
   it('confirmed 态(official 已出):大字"今日确认收益" + status chip "确认"', () => {
     const position: Position = {
       ...basePosition,
@@ -330,6 +350,18 @@ describe('我的收益默认精简', () => {
     expect(within(region).getByText('成本净值')).toBeTruthy()
     expect(within(region).getByText('1.0000')).toBeTruthy()
     expect(screen.queryByRole('button', { name: '收益对照 · 预估与确认' })).toBeNull()
+  })
+  it.each([
+    [{ holding_days: 0 }, '0 天', false],
+    [{ holding_days: 55, holding_days_approx: false }, '55 天', false],
+    [{ holding_days: 55, holding_days_approx: true }, '约 55 天', true],
+    [{ holding_days: null, holding_days_approx: true }, '—', false],
+  ])('持有天数 %o 显示 %s，只有估算的才附说明', (days, text, hint) => {
+    render(<DailyPnlPanel position={{ ...basePosition, ...days }} />)
+    fireEvent.click(screen.getByRole('button', { name: '持仓明细' }))
+    const region = screen.getByRole('region', { name: '持仓明细' })
+    expect(within(region).getByText(text)).toBeTruthy()
+    expect(within(region).queryByText(/买卖流水不足以确定起算日，按现有记录估算/) !== null).toBe(hint)
   })
   it('低可信只在状态行标「模型低可信」，原因长句不常显', () => {
     render(<DailyPnlPanel position={{ ...basePosition, estimated_daily_pnl: 20,

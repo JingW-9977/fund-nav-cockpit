@@ -148,7 +148,7 @@ export default function FundsModals(p: Props) {
       {p.buyFund ? <BuyModal code={p.buyFund.code} name={p.buyFund.name} onClose={() => p.setBuyFund(null)} onDone={(text, masked) => { p.setBuyFund(null); p.onReload(); p.setToast({ text, masked }) }} /> : null}
       {sellFund ? (
         <PositionBasis key={sellFund.code} code={sellFund.code} position={p.posMap[sellFund.code] ?? null} onClose={() => p.setSellFund(null)}>
-          {basis => <SellModal code={sellFund.code} name={sellFund.name} shares={sellFund.shares ?? basis?.shares ?? null}
+          {basis => <SellModal code={sellFund.code} name={sellFund.name} shares={sellFund.shares ?? basis?.shares ?? null} feeApprox={basis?.redeem_fee_approx}
             onClose={() => p.setSellFund(null)} onDone={(msg) => { p.setSellFund(null); p.onReload(); if (msg) p.setToast(msg) }} />}
         </PositionBasis>
       ) : null}

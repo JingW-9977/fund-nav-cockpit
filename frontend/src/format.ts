@@ -68,8 +68,20 @@ export function toNum(v: unknown): number | null {
 }
 
 /** 按十进制四舍五入(五入远离 0)定 digits 位小数。取数值的最短十进制写法再进位，不受二进制浮点影响:
- *  例如 1.005 按十进制保留两位为 1.01。科学计数写法退回 toFixed。 */
+ *  例如 1.005 按十进制保留两位为 1.01。科学计数写法退回 toFixed。舍入后为 0 时不留负号。 */
 export function toFixedHalfUp(n: number, digits: number): string {
+  return withoutNegativeZero(roundHalfUp(n, digits))
+}
+
+/** 「-0.00」→「0.00」:负号只在舍入后仍有非零数字时保留。 */
+function withoutNegativeZero(text: string): string {
+  return text.startsWith('-') && !/[1-9]/.test(text) ? text.slice(1) : text
+}
+
+/** 舍入后的文本是否该加正号:原值为正，且舍入后不是 0。 */
+const plusFor = (n: number, text: string): string => (n > 0 && /[1-9]/.test(text) ? '+' : '')
+
+function roundHalfUp(n: number, digits: number): string {
   const text = String(Math.abs(n))
   if (!/^\d+(\.\d+)?$/.test(text)) return n.toFixed(digits)
   const [whole, frac = ''] = text.split('.')
@@ -81,11 +93,12 @@ export function toFixedHalfUp(n: number, digits: number): string {
   return sign + (digits > 0 ? `${raw.slice(0, -digits)}.${raw.slice(-digits)}` : raw)
 }
 
-/** 涨跌幅与收益率使用带符号的百分数，按十进制舍入。null 显示占位符。 */
+/** 涨跌幅与收益率使用带符号的百分数，按十进制舍入，符号由舍入后的结果决定(±0.004 → 0.00%)。null 显示占位符。 */
 export function fmtPct(v: unknown, digits = 2): string {
   const n = toNum(v)
   if (n === null) return '—'
-  return (n > 0 ? '+' : '') + toFixedHalfUp(n, digits) + '%'
+  const text = toFixedHalfUp(n, digits)
+  return plusFor(n, text) + text + '%'
 }
 
 /** 小数费率文本 → 百分比文本(0.0012 → 0.12%,0.012 → 1.2%)。 */
@@ -107,17 +120,18 @@ export function fmtNav(v: unknown, digits = 4): string {
   return n === null ? '—' : n.toFixed(digits)
 }
 
-/** 普通数值(pp 等)。 */
+/** 普通数值(pp 等)，舍入口径与 fmtPct 一致，舍入后为 0 时不留负号。 */
 export function fmtNum(v: unknown, digits = 2): string {
   const n = toNum(v)
-  return n === null ? '—' : n.toFixed(digits)
+  return n === null ? '—' : toFixedHalfUp(n, digits)
 }
 
-/** 带符号的普通数值(pp / 误差等):正数加 `+`,0 与负数不加(负号由 toFixed 自带)。
- *  符号口径与 fmtPct 一致(`> 0` 才加 `+`),统一散落在各处的 `${v > 0 ? '+' : ''}${fmtNum(v)}`
+/** 带符号的普通数值(pp / 误差等):正数加 `+`,负数带 `-`,舍入后为 0 时都不带。
+ *  符号口径与 fmtPct 一致,统一散落在各处的 `${v > 0 ? '+' : ''}${fmtNum(v)}`
  *  写法 —— 调用方各自拼自己的单位后缀(" pp"/"%"/""),不在这里附带。 */
 export function fmtSignedNum(v: number, digits = 2): string {
-  return (v > 0 ? '+' : '') + fmtNum(v, digits)
+  const text = fmtNum(v, digits)
+  return plusFor(v, text) + text
 }
 
 /** 行情报价的小数位：按报价本身保留(至少 2 位、至多 4 位，去掉末尾 0)。黄金 ETF 等 A 股 ETF 报价有 3 位小数，
@@ -149,6 +163,12 @@ export function dirClass(v: unknown): 'up' | 'down' | 'flat' {
   const n = toNum(v)
   if (n === null || n === 0) return 'flat'
   return n > 0 ? 'up' : 'down'
+}
+
+/** 百分比文字旁的涨跌方向:按 fmtPct 显示出来的数判断，显示 0.00% 时为中性，不带涨跌颜色与箭头。 */
+export function pctDir(v: unknown, digits = 2): 'up' | 'down' | 'flat' {
+  const n = toNum(v)
+  return n === null ? 'flat' : dirClass(toFixedHalfUp(n, digits))
 }
 
 /** yyyymmdd → yyyy-mm-dd;已带横线或非 8 位数字原样返回。 */

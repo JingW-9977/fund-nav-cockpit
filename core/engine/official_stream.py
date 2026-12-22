@@ -41,6 +41,8 @@ ADMISSION_LIMIT = FETCH_WORKERS
 MIN_SLEEP_SECONDS = 1.0
 MAX_SLEEP_SECONDS = 60.0
 CODESET_REFRESH_SECONDS = 600.0
+# 新增基金的轻量检查间隔:只加不删,没变的账户只付一次文件 stat。移除基金仍等上面的全量核对。
+CODESET_ADD_SECONDS = 15.0
 FULL_SCAN_SECONDS = 600.0
 BACKOFF_BASE_SECONDS = 60.0
 BACKOFF_MAX_SECONDS = 1800.0
@@ -715,6 +717,7 @@ class OfficialStream:
         self._loaded = False
         self._generation_started_at = None
         self._last_codeset_m = None
+        self._last_codeset_add_m = None
         self._last_scan_m = None
         self._last_persist_m = None
         self._last_summary_m = None
@@ -882,13 +885,17 @@ class OfficialStream:
     def write_state(self) -> dict:
         """写权状态的无锁读数(只读属性,不取任何锁、不做 IO;供 /readyz 探活)。
 
-        `available`:写权已登记且没有因代次被取代、待办读不出等原因停写。`unavailable`:原因码(启动失败或运行中停写)。"""
+        `available`:写权已登记且没有因代次被取代、待办读不出等原因停写。`unavailable`:原因码(启动失败或运行中停写)。
+        `backlog`(写者在时):最近一拍的结算积压计数,只有数目和时刻,不带账户与基金代码。
+        `round_done_at`(写者在时):定时工作上一次完整做完的时刻(启动时从登记那刻算起);执行线程卡在锁上、抛异常或
+        根本没被调度时它都停着不动,由探活自己判断过了多久。"""
         writer = self._writer
         if writer is None:
             return {"available": False, "unavailable": self._writer_failure}
         reason = getattr(writer, "_unavailable", None)
         available = bool(getattr(writer, "_gen", None) is not None and reason is None)
-        return {"available": available, "unavailable": reason}
+        return {"available": available, "unavailable": reason, "backlog": dict(getattr(writer, "_backlog", None) or {}),
+                "round_done_at": getattr(writer, "_round_done_at", None)}
 
     def _make_writer(self):
         if self._writer_factory is not None:
@@ -1034,7 +1041,7 @@ class OfficialStream:
         return st.fetched_m + self._engine()._official_ttl(st.act)
 
     def _tick(self, gen: _Generation) -> float:
-        """一拍:旁路维护 → 派发到期抓取 → 返回睡多久(1~60 s)。全程无文件 / 网络 IO。"""
+        """一拍:旁路维护 → 派发到期抓取 → 返回睡多久(1~15 s)。全程无文件 / 网络 IO。"""
         now = self._mono()
         to_submit = []
         limited = False
@@ -1044,6 +1051,8 @@ class OfficialStream:
             side = []
             if self._last_codeset_m is None or now - self._last_codeset_m >= CODESET_REFRESH_SECONDS:
                 side.append("codeset")
+            elif self._last_codeset_add_m is None or now - self._last_codeset_add_m >= CODESET_ADD_SECONDS:
+                side.append("codeset_add")
             if self._writer is not None:
                 # 写权模式:没有影子对账与影子文件;旁路改做续做、到期结算与续期(`OfficialWriter.tick` 自带节流)。
                 side.append("write")
@@ -1088,21 +1097,27 @@ class OfficialStream:
             if limited:
                 return MIN_SLEEP_SECONDS
             pending = [self._due_m(st) for st in self._codes.values() if not st.inflight]
+        # 睡过头就赶不上下一次新增检查，也不能及时派发刚加进来的基金。
+        limit = min(MAX_SLEEP_SECONDS, CODESET_ADD_SECONDS)
         if not pending:
-            return MAX_SLEEP_SECONDS
-        return max(MIN_SLEEP_SECONDS, min(MAX_SLEEP_SECONDS, min(pending) - now))
+            return limit
+        return max(MIN_SLEEP_SECONDS, min(limit, min(pending) - now))
 
     def _submit_side(self, gen: _Generation, job: str) -> None:
         with self._lock:
             if not self._live(gen) or job in gen.side_inflight:
                 return
             gen.side_inflight.add(job)
-            if job == "codeset":
-                self._last_codeset_m = self._mono()
+            if job in ("codeset", "codeset_add"):
+                self._last_codeset_add_m = self._mono()
+                if job == "codeset":             # 轻量检查不推后全量核对，否则已删除的基金会一直抓
+                    self._last_codeset_m = self._last_codeset_add_m
             elif job == "scan":
                 self._last_scan_m = self._mono()
         try:
-            gen.pool("side", 1, "fc-official-side").submit(self._side_task, gen, job)
+            # 结算旁路会逐笔联网取精确净值，单独一条线程，不让新增基金检查排在它后面。
+            key = "write" if job == "write" else "side"
+            gen.pool(key, 1, f"fc-official-{key}").submit(self._side_task, gen, job)
         except RuntimeError:
             with self._lock:
                 gen.side_inflight.discard(job)
@@ -1111,6 +1126,8 @@ class OfficialStream:
         try:
             if job == "codeset":
                 self._refresh_codes(gen)
+            elif job == "codeset_add":
+                self._refresh_codes(gen, add_only=True)
             elif job == "scan":
                 self._full_scan(gen)
             elif job == "persist":
@@ -1231,8 +1248,11 @@ class OfficialStream:
         for code in [c for c in self._codes if c not in codes]:
             if not self._codes[code].inflight:
                 del self._codes[code]
-    def _refresh_codes(self, gen: _Generation) -> None:
-        """旁路:持 `_disk_lock` 读全部账户的持仓代码,随即进 `_lock` 合并 / 应用(读盘串行化,见 `_disk_lock` 注释)。"""
+    def _refresh_codes(self, gen: _Generation, *, add_only: bool = False) -> None:
+        """旁路:持 `_disk_lock` 读全部账户的持仓代码,随即进 `_lock` 合并 / 应用(读盘串行化,见 `_disk_lock` 注释)。
+
+        `add_only`(每 15 秒的轻量检查):新基金立即到期,走原来的抓取额度与限速;不移除任何基金,删掉又马上加回的
+        沿用原来的轮询与退避节奏。各账户持有哪些代码照常更新,写后通知随之包含新账户。"""
         with self._lock:
             if not self._live(gen):
                 return
@@ -1249,12 +1269,12 @@ class OfficialStream:
                 if by_owner is None:
                     self._count("codeset_errors")
                 else:
-                    if failed:
+                    if failed and not add_only:  # 计数口径仍是「每次全量核对」，不因检查变密而虚增
                         self._count("codeset_unreadable", len(failed))
                     codes, removable = self._merge_owner_codes(by_owner, failed)
-                    self._apply_codes(codes, allow_remove=removable)
+                    self._apply_codes(codes, allow_remove=removable and not add_only)
         if exc_seen is not None:
-            logger.warning("官净流影子刷新持仓代码失败,沿用旧集合: %s", exc_seen)
+            logger.log(logging.DEBUG if add_only else logging.WARNING, "官净流影子刷新持仓代码失败,沿用旧集合: %s", exc_seen)
 
     def _fetch_task(self, gen: _Generation, code: str) -> None:
         started_m = self._mono()

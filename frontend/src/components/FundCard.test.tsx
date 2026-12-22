@@ -82,3 +82,36 @@ describe('FundCard 净值日常驻，更新时间另标', () => {
     expect(keys).not.toContain('当日收益')
   })
 })
+
+it('清仓行取待披露的更早净值日收益时，卡片写明净值日', () => {
+  const { container } = render(<FundCard fund={fund} hasPosition position={cleared({
+    preview_source: 'pending', estimated_daily_pnl: 16.75, estimated_daily_pnl_status: 'cleared_today', estimated_daily_pnl_time: '2026-09-11',
+  })} onOpenDetail={() => {}} />)
+  expect(container.querySelector('.fc-cleared-preview')!.textContent).toBe('净值日 09-11 · 待披露')
+})
+
+describe('FundCard 持有收益的颜色', () => {
+  const held = (rate: number, total: number) => ({
+    code: 'C', name: '样例', shares: 100, cost: 1, nav: 1, market_val: total, total_cost: total, pnl_rate: rate,
+    official_daily_pnl: null, estimated_daily_pnl: null,
+  } as unknown as Position)
+  const cell = (rate: number, profitAmt: boolean, total = 1_000_000) => {
+    const { container, unmount } = render(<FundCard fund={fund} hasPosition position={held(rate, total)} profitAmt={profitAmt} onOpenDetail={() => {}} />)
+    const value = Array.from(container.querySelectorAll('.fc-hcell')).find((el) => el.textContent?.startsWith('持有收益'))!.querySelector('.fc-hv')!
+    const seen = [value.textContent, value.className.replace('fc-hv ', '')]
+    unmount()
+    return seen
+  }
+
+  it.each([
+    [-0.004, '0.00%', 'flat'], [0.004, '0.00%', 'flat'], [0, '0.00%', 'flat'],
+    [-0.005, '-0.01%', 'down'], [0.005, '+0.01%', 'up'], [-1.2, '-1.20%', 'down'],
+  ])('百分比模式按显示结果定方向：%s → %s %s', (rate, text, dir) => {
+    expect(cell(rate, false)).toEqual([text, dir])
+  })
+
+  it('金额模式按金额自己的方向', () => {
+    expect(cell(-0.004, true)).toEqual(['-40.00', 'down'])
+    expect(cell(0.004, true)).toEqual(['+40.00', 'up'])
+  })
+})

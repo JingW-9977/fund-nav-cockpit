@@ -136,7 +136,7 @@ export function displayDailyPnl(p: Position | undefined): DailyPnlDisplay {
       value: booking.amount,
       kind: booking.amount === null ? null : official ? 'official' : booking.kind === 'closed' ? 'closed' : 'estimated',
       label: !booking.complete ? (booking.policy.status === 'identified' ? '部分确认' : '识别中')
-        : official ? '入账确认' : booking.kind === 'closed' ? (booking.reason === 'already_booked' ? '无新入账' : booking.reason === 'no_target_shares' ? '目标日无持仓' : '无预计更新')
+        : official ? '入账确认' : booking.kind === 'closed' ? (booking.reason === 'already_booked' ? '无新入账' : booking.reason === 'no_target_shares' ? '目标日无持仓' : booking.reason === 'market_closed' ? '休市' : '无预计更新')
           : booking.kind === 'live' ? '实时' : booking.kind === 'locked' ? '锁定' : booking.kind === 'estimate' ? '估算' : '待披露',
       date: booking.nav_dates.length === 1 ? booking.nav_dates[0] : null,
       confidence: official ? 'high' : 'medium',
@@ -159,8 +159,9 @@ export function displayDailyPnl(p: Position | undefined): DailyPnlDisplay {
     // echo_official=最近官方确认；echo_estimate=等待官方披露；live/locked 直接说清是否仍会变化。
     // kind 维持 'estimated'(tag-pnl-estimated 视觉体系不动),聚合/榜单侧凭 echo 排除。
     const st = p.estimated_daily_pnl_status
+    // 清仓行取的是更早净值日的待公布收益时，同样不属于今日(后端状态固定为 cleared_today)。
     const echo = st === 'echo_official' ? 'official' as const
-      : st === 'echo_estimate' ? 'estimate' as const : null
+      : st === 'echo_estimate' || (p.cleared_today && p.preview_source === 'pending') ? 'estimate' as const : null
     return {
       value: p.estimated_daily_pnl,
       kind: 'estimated',
@@ -245,28 +246,34 @@ export function displayPreviewPnl(p: Position | undefined): {
   }
 }
 
-export interface ClearedPreviewNote { value: number; navDate: string }
+/** `inRow`:行内主值已经就是这笔金额(更早净值日的待公布收益)，补充行只写净值日。 */
+export interface ClearedPreviewNote { value: number; navDate: string; inRow?: true }
 
 /** v1.12.16 D02:今日已卖虚拟行的「计入今日预估」补充。行内当日收益(官方 / 估值)为空、组合预览
- *  已按目标净值日计入这笔卖出时返回金额与净值日；行内已有主值、预览缺失或净值日不明时返回 null。
+ *  已按目标净值日计入这笔卖出时返回金额与净值日；行内主值是今天的数、预览缺失或净值日不明时返回 null。
  *  有效的 0(如休市卖出调整为已知 0)照常返回，不与缺失混同。只补说明，行内「当日收益」仍显示「—」。 */
 export function clearedPreviewNote(p: Position | undefined): ClearedPreviewNote | null {
   // 有按入账日预览时，行内已使用它的金额。该金额缺失也不能拿行情预估冒充入账。
-  if (!p?.cleared_today || p.booking_preview || displayDailyPnl(p).value !== null) return null
+  if (!p?.cleared_today || p.booking_preview) return null
+  const shown = displayDailyPnl(p)
+  // 行内金额属于更早的待公布净值日时，只补一句是哪一天。
+  if (shown.value !== null && shown.echo !== 'estimate') return null
   const value = toNum(p.preview_daily_pnl)
   const navDate = p.preview_nav_date
   if (value === null || !navDate || !/^\d{4}-\d{2}-\d{2}$/.test(navDate)) return null
-  return { value, navDate }
+  return { value, navDate, ...(shown.value !== null ? { inRow: true as const } : {}) }
 }
 
-/** 表格 / 卡片 / 手机列表共用:「计入今日预估 ±金额 · 净值日 MM-DD」,金额经调用方脱敏。 */
+/** 表格 / 卡片 / 手机列表共用:「计入今日预估 ±金额 · 净值日 MM-DD」,金额经调用方脱敏；行内已有这笔金额时只写净值日。 */
 export function clearedPreviewText(note: ClearedPreviewNote, mm: (text: string) => string): string {
-  return `计入今日预估 ${mm(signed(note.value))} · 净值日 ${note.navDate.slice(5)}`
+  const day = `净值日 ${note.navDate.slice(5)}`
+  return note.inRow ? `${day} · 待披露` : `计入今日预估 ${mm(signed(note.value))} · ${day}`
 }
 
 /** 补充行的悬停说明。不带金额：开启金额隐藏时不会从 title 漏出。 */
 export function clearedPreviewTitle(note: ClearedPreviewNote): string {
-  return `首页「今日预估」已按净值日 ${note.navDate} 计入这笔卖出；行内当日收益待今日估值或官方净值公布`
+  return note.inRow ? `净值日 ${note.navDate} 的待披露收益，按那一天的适用份额计算，不是今天卖出的浮动`
+    : `首页「今日预估」已按净值日 ${note.navDate} 计入这笔卖出；行内当日收益待今日估值或官方净值公布`
 }
 
 /** 最近确认 / 待披露的金额不属于今日：返回它所属的净值日(MM-DD)；桌面表格与卡片标在状态旁，与手机列表一致。 */
@@ -323,8 +330,9 @@ export function estStatusText(status: Position['estimated_daily_pnl_status']): s
  *  官方净值也未出时当日收益为空(显示「—」),说明改讲「待公布」,不再声称在显示浮动收益。
  *  v1.12.16 D02:这笔卖出已按净值日计入今日预估时一并说明(不带金额，金额只在行内经脱敏显示)。 */
 export function clearedTodayTitle(p: Position | undefined): string {
-  if (displayDailyPnl(p).value !== null) return '今日已清仓 — 卖出当日的净值浮动收益，非持仓贡献'
   const note = clearedPreviewNote(p)
+  if (note?.inRow) return `今日已清仓 — ${clearedPreviewTitle(note)}`
+  if (displayDailyPnl(p).value !== null) return '今日已清仓 — 卖出当日的净值浮动收益，非持仓贡献'
   return note
     ? `今日已清仓 — 行内当日收益待今日估值或官方净值公布；这笔卖出已按净值日 ${note.navDate} 计入今日预估`
     : '今日已清仓 — 卖出当日收益待今日估值或官方净值公布'
@@ -439,6 +447,14 @@ export function explainDailyPnl(p: Position | undefined): DailyPnlExplain {
   const officialStatus = p.official_daily_pnl_status ?? null
   if (hasOff) {
     return { status: 'confirmed', statusLabel: '确认', reason: '今日官方净值已公布,直接用 NAV 算收益', officialNavDate, estTime }
+  }
+  // 清仓行的收益算在更早的净值日上:说明计入了哪一天，不落到「缺失 / 抓数失败」。
+  const cleared = clearedPreviewNote(p)
+  if (cleared) {
+    return {
+      status: 'estimated', statusLabel: p.preview_source === 'official' ? '最近确认' : cleared.inRow ? '待披露' : '预估',
+      reason: clearedPreviewTitle(cleared), officialNavDate, estTime: cleared.inRow ? estTime : null,
+    }
   }
   if (hasEst) {
     // v1.9.4 codex R1-P2:echo 态不再解释成「用盘中估值代替」—— 值是历史确认日官方收益 /

@@ -1,6 +1,6 @@
 import type { PortfolioSummary, Position } from '../../../api/types'
 import { bjtDateDaysAgo } from '../../../businessDate'
-import { isDailyExcluded, dirClass, fmtPct, toNum } from '../../../format'
+import { isDailyExcluded, dirClass, fmtPct, toNum, pctDir } from '../../../format'
 import { maskMoney } from '../../../components/MaskContext'
 import InfoTip from '../../../components/InfoTip'
 import { PREVIEW_FILTER_KEYS, previewCounts, previewStatusFor } from '../../../previewStatus'
@@ -83,7 +83,7 @@ export default function TodayFocus({ summary, rows, posMap, watchMeta, mask, onP
       </div>
       <div className="today-focus-value" title={view.mainValueTitle}>
         <strong className={dirClass(view.mainValue)}>{view.mainValue === null ? '—' : mm(signed(view.mainValue))}</strong>
-        {rate !== null ? <span className={dirClass(rate)} title={`占${costLabel}`}>{fmtPct(rate)}</span> : null}
+        {rate !== null ? <span className={pctDir(rate)} title={`占${costLabel}`}>{fmtPct(rate)}</span> : null}
       </div>
 
       {view.kind !== 'preview' && preview !== null ? (
@@ -119,7 +119,7 @@ export default function TodayFocus({ summary, rows, posMap, watchMeta, mask, onP
               <>
                 <span className="tf-mkt-name"><i className="mkt-dot" aria-hidden="true" />{market.name}<small>{market.count} 只{partial ? ' · 部分' : ''}</small></span>
                 <strong className={`tf-mkt-amt ${dirClass(market.todayAmt)}`}>{market.todayAmt === null ? '—' : mm(signed(market.todayAmt))}</strong>
-                <span className={`tf-mkt-pct ${dirClass(market.todayPct)}`}>{market.todayPct === null ? '' : fmtPct(market.todayPct)}</span>
+                <span className={`tf-mkt-pct ${pctDir(market.todayPct)}`}>{market.todayPct === null ? '' : fmtPct(market.todayPct)}</span>
                 <span className="today-market-date">{market.todayDate ? <><span className="tf-date-k">净值日 </span>{market.todayDate}</> : null}</span>
                 <span className="tf-mkt-go" aria-hidden="true">{onPick ? '›' : ''}</span>
               </>

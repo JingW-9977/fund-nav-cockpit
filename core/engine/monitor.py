@@ -377,7 +377,7 @@ _FIT_AMP_CODES = frozenset({"160422", "011608", "160119", "009860"})
 _HOLDING_CANDIDATE_FULL_CONFIDENCE_SAMPLES = 8
 _HOLDING_CANDIDATE_QUOTE_MAX_AGE = 20 * 60
 # v1.12.6:港股真外盘锚 A 股连休后首个净值日的可信度说明(判据见 hk_multi_session_gate)。
-# 判据有意不读 session_schedule 的港股全日休市表(_HK_FULL_CLOSE 只供审计 / 影子),
+# 判据有意不读 session_schedule 的港股全日休市表(该表用于市场状态、审计与影子，不参与估值),
 # 港股同休的日子也会命中,所以措辞只说「可能」。
 _HK_MULTI_SESSION_REASON = "A股休市期间港股可能另有交易日，官方净值可能含多场累计；本估值只含最新一场"
 # 前十持仓拉取失败冷却(秒):get_fund_holdings 失败返回空且**不缓存空值**,不冷却会在上游
@@ -721,6 +721,39 @@ _SETTLE_WAIT_LOGGED_LIMIT = 4096
 _SETTLE_WAIT_LOCK = Lock()
 
 
+_OPEN_QUOTE_GRACE_HHMM = "1000"     # 开盘后早段行情可能还没刷到今天，过了这个当地时刻才把旧日期当信号
+
+
+def _exchange_open_day(family, day):
+    """交易所当地日期 `day` 是否开市。None = 日历没有覆盖，调用方按钟点与行情日期降级，不当作休市。"""
+    if family == "cn":
+        try:
+            return trading_calendar.is_trading_day(day)
+        except NotImplementedError:
+            return None
+    return session_schedule.is_session_day(family, day.strftime("%Y%m%d"))
+
+
+def _market_session_status(family, local_now, quote_today):
+    """(状态, 行情是否陈旧)。`quote_today`:指数最新行情日是否为当地今天，没有行情为 None。
+
+    日历明确休市时优先于行情日期与开盘缓冲；日历明确开市时，行情仍停在以前只说明行情陈旧，不改判休市。
+    只有日历没覆盖的年份才沿用旧判据：过了开盘缓冲行情仍不是今天，按休市处理。"""
+    day, hhmm = local_now.date(), local_now.strftime("%H%M")
+    open_day = _exchange_open_day(family, day)
+    if day.weekday() >= 5 or open_day is False:
+        return "已休市", False
+    outdated = quote_today is False and hhmm >= _OPEN_QUOTE_GRACE_HHMM
+    if open_day is None and outdated:
+        return "已休市", False
+    sessions = session_schedule.day_sessions(family, day.strftime("%Y%m%d"))
+    if any(start <= hhmm < end for start, end in sessions):
+        return "交易中", outdated
+    if sessions[0][0] <= hhmm < sessions[-1][1]:
+        return "午休", False
+    return "已休市", False
+
+
 def settle_wait_reason(today: str, trade_day: str, nav_day: str) -> str | None:
     """按北京日期和已知官净日判断是否尚未到结算窗，日期均为 YYYYMMDD。"""
     if today <= trade_day:
@@ -785,6 +818,14 @@ def apply_official(entry: dict, current, act, *, source, today, now: float):
 SETTLE_OK = "ok"
 SETTLE_TABLE_UNAVAILABLE = "table_unavailable"
 SETTLE_SAVE_FAILED = "save_failed"
+
+# 结算时每笔在途走到了哪一步(`settle_codes(trace=)` 按 `id(条目)` 记录)。整行没处理的条目不在表里。
+ORDER_WAITING = "waiting"       # 还没到能成交的时候:日期、净值或条款
+ORDER_HELD = "held"             # 价格已到，要等同一只基金的另一笔在途先定下落点
+ORDER_BLOCKED = "blocked"       # 资料损坏，说不准该不该成交:原样保留，不计重试
+ORDER_FAILED = "failed"         # 试着成交时出错，已计一次重试
+ORDER_ARCHIVED = "archived"     # 转入失败归档，等人工处理
+ORDER_CLOSED = "closed"         # 已成交，或这笔定投预判不该记、已撤掉
 
 
 @dataclass(frozen=True)
@@ -1458,7 +1499,7 @@ class LiveMonitorEngine:
                 out[key] = (str(res[0]).replace("-", ""), res[1])
         return out
 
-    def _settle_pending_sells(self, fund_list, cache, exact_navs=None, *, skip_ids=()):
+    def _settle_pending_sells(self, fund_list, cache, exact_navs=None, *, skip_ids=(), trace=None):
         """处理 pending_sells 队列（兼容旧 pending_sell 单值），写回 history 并删除已结算条目。
 
         exact_navs: 锁外预取的 {(code, sell_date_digits): (净值日, Decimal(dwjz))},供"多日 gap"情形
@@ -1479,6 +1520,7 @@ class LiveMonitorEngine:
         """
         settled_msgs = []
         dirty = False
+        steps = {} if trace is None else trace
         today_settle = re.sub(r"\D", "", str(today_bjt()))[:8]
         for item in fund_list:
             if cost_order.review_invalid(item):
@@ -1549,6 +1591,7 @@ class LiveMonitorEngine:
             for ps in pending_list:
                 if id(ps) in skip_ids or not mutual_trades.can_settle(code, ps):
                     remaining.append(ps)
+                    steps[id(ps)] = ORDER_WAITING
                     continue
                 # v0.5.54:非 dict 条目(磁盘脏数据 / 跨版本写错)在原版 except 分支里
                 # ps["retry_count"] = ... 会再抛 TypeError,把整只基金的结算搞崩。
@@ -1560,6 +1603,7 @@ class LiveMonitorEngine:
                         "last_error": "pending_sells 条目非 dict,无法解析",
                     })
                     dirty = True
+                    steps[id(ps)] = ORDER_ARCHIVED
                     logger.critical("结算异常 %s: pending_sells 含非 dict 条目 type=%s raw=%r",
                                     disp, type(ps).__name__, ps)
                     continue
@@ -1577,6 +1621,7 @@ class LiveMonitorEngine:
                         if wait == "nav_day":
                             _log_settle_wait("sell", code, disp, nav_date, sell_date)
                         remaining.append(ps)
+                        steps[id(ps)] = ORDER_WAITING
                         continue
                     # v1.6.16(deep-audit):同日→act.nav;紧邻下一发布日(base_date==sell_date)→
                     # act.base_nav;多日 gap→锁外预取的精确 sell_date 净值;取不到→None 保留重试。
@@ -1587,8 +1632,10 @@ class LiveMonitorEngine:
                         if _archive_mutual_gap("sell", code, disp, act, sell_date_dash, ps, exact_navs):
                             failed.append(ps)
                             dirty = True
+                            steps[id(ps)] = ORDER_ARCHIVED
                         else:
                             remaining.append(ps)
+                            steps[id(ps)] = ORDER_WAITING
                         continue
                     sell_nav, nav_day = resolved
                     # v1.14.3:sell_date 当天没有净值 → 顺延到其后最早的净值日成交,净值与日期配套入账
@@ -1670,6 +1717,7 @@ class LiveMonitorEngine:
                                            else f"  (原定 {sell_date_dash} 无净值,顺延到 {trade_date_dash})"))
                     item.setdefault("history", []).append(history_entry)
                     dirty = True
+                    steps[id(ps)] = ORDER_CLOSED
                 except Exception as e:
                     # v0.5.53:加 retry_count 上限,>= PENDING_SELL_MAX_RETRY 时把条目
                     # 移到 failed_pending 并打 CRITICAL,避免每 5s 一次 ERROR 永不退出。
@@ -1687,6 +1735,7 @@ class LiveMonitorEngine:
                     ps["retry_count"] = prev_retry + 1
                     ps["last_error"] = f"{type(e).__name__}: {e}"
                     dirty = True
+                    steps[id(ps)] = ORDER_ARCHIVED if ps["retry_count"] >= PENDING_SELL_MAX_RETRY else ORDER_FAILED
                     if ps["retry_count"] >= PENDING_SELL_MAX_RETRY:
                         failed.append(ps)
                         logger.critical("结算重试 %d 次仍失败,归档 failed_pending: %s ps=%s err=%s", ps["retry_count"], disp, ps, e)
@@ -1794,10 +1843,11 @@ class LiveMonitorEngine:
             return True
         return None if undecided else False
 
-    def _settle_pending_buys(self, fund_list, cache, exact_navs=None, dropped=None, *, skip_ids=()):
+    def _settle_pending_buys(self, fund_list, cache, exact_navs=None, dropped=None, *, skip_ids=(), trace=None):
         'v1.8.5:处理 pending_buys 队列,官净公布后算份额、加权落账 cost、写 history,删除已结算条目。'
         settled_msgs = []
         dirty = False
+        steps = {} if trace is None else trace
         today_settle = re.sub(r"\D", "", str(today_bjt()))[:8]
         for item in fund_list:
             if cost_order.review_invalid(item):
@@ -1844,6 +1894,8 @@ class LiveMonitorEngine:
             for pb in pending_list:
                 if id(pb) in skip_ids or not mutual_trades.can_settle(code, pb):
                     remaining.append(pb)
+                    steps[id(pb)] = (ORDER_WAITING if exclusions_valid or not dca_records.is_dca_pending_row(pb)
+                                     else ORDER_BLOCKED)
                     continue
                 if not isinstance(pb, dict):
                     archived.append({
@@ -1852,6 +1904,7 @@ class LiveMonitorEngine:
                         "last_error": "pending_buys 条目非 dict,无法解析",
                     })
                     dirty = True
+                    steps[id(pb)] = ORDER_ARCHIVED
                     logger.critical("买入结算异常 %s: pending_buys 含非 dict 条目 type=%s raw=%r",
                                     disp, type(pb).__name__, pb)
                     continue
@@ -1867,9 +1920,11 @@ class LiveMonitorEngine:
                         if not exclusions_valid or scheduled_day is None:
                             # 撤销证据损坏不能猜测成功或失败，不消耗重试次数。
                             remaining.append(pb)
+                            steps[id(pb)] = ORDER_BLOCKED
                             continue
                         if scheduled_day in excluded:
                             dirty = True
+                            steps[id(pb)] = ORDER_CLOSED
                             if dropped is not None:
                                 dropped.append(pb)
                             continue
@@ -1878,14 +1933,17 @@ class LiveMonitorEngine:
                         if wait == "nav_day":
                             _log_settle_wait("buy", code, disp, nav_date, buy_date)
                         remaining.append(pb)
+                        steps[id(pb)] = ORDER_WAITING
                         continue
                     resolved = self._resolve_settle_nav(act, nav_date, buy_date, code, exact_navs)
                     if resolved is None:
                         if _archive_mutual_gap("buy", code, disp, act, buy_date_dash, pb, exact_navs):
                             archived.append(pb)
                             dirty = True
+                            steps[id(pb)] = ORDER_ARCHIVED
                         else:
                             remaining.append(pb)
+                            steps[id(pb)] = ORDER_WAITING
                         continue
                     settle_nav, nav_day = resolved
                     trade_date_dash = buy_date_dash
@@ -1899,10 +1957,12 @@ class LiveMonitorEngine:
                             logger.info("定投预判 %s 的扣款日 %s 没有净值,顺延日 %s 是否已有买入还说不准,保留待下轮",
                                         disp, buy_date_dash, trade_date_dash)
                             remaining.append(pb)
+                            steps[id(pb)] = ORDER_HELD
                             continue
                         if taken:
                             # 定投预判日休市:顺延到的净值日已有买入(日定投当天自己的那笔),这一笔不记
                             dirty = True
+                            steps[id(pb)] = ORDER_CLOSED
                             if dropped is not None:
                                 dropped.append(pb)
                             logger.info("定投预判 %s 的扣款日 %s 没有净值,顺延日 %s 已有买入或已人工处理,这一笔不记",
@@ -1995,6 +2055,7 @@ class LiveMonitorEngine:
                                            else f"  (原定 {buy_date_dash} 无净值,顺延到 {trade_date_dash})"))
                     item.setdefault("history", []).append(history_entry)
                     dirty = True
+                    steps[id(pb)] = ORDER_CLOSED
                 except Exception as e:
                     # 对齐 sell:retry_count 上限内重试,达 PENDING_BUY_MAX_RETRY 归档 failed_pending_buys。
                     # retry_count 容错读取(磁盘可能写 None/"bad"/float,int() 会再抛把整轮搞崩)。
@@ -2005,6 +2066,7 @@ class LiveMonitorEngine:
                     pb["retry_count"] = prev_retry + 1
                     pb["last_error"] = f"{type(e).__name__}: {e}"
                     dirty = True
+                    steps[id(pb)] = ORDER_ARCHIVED if pb["retry_count"] >= PENDING_BUY_MAX_RETRY else ORDER_FAILED
                     if pb["retry_count"] >= PENDING_BUY_MAX_RETRY:
                         archived.append(pb)
                         logger.critical("买入结算重试 %d 次仍失败,归档 failed_pending_buys: %s pb=%s err=%s", pb["retry_count"], disp, pb, e)
@@ -2023,11 +2085,9 @@ class LiveMonitorEngine:
     def _next_session_start_ts(now=None):
         """最早的「下一交易时段开始」时刻(epoch 秒)—— cn/hk/us/jp 任一市场。
 
-        v1.8.13:给前端盘后档做「开盘/午休恢复」精确对齐唤醒用。只按钟点 + 工作日推,
-        **不预测节假日**:假日边界前端醒来一次发现仍休市,拿到指向再下一时段的新 ts
-        重新入睡,自愈且零维护(与 _compute_market_times 的假日感知职责分离)。
-        cn 与 hk 的时段开始时刻同为北京时间 09:30 / 13:00,合并一条;gold 无开闭语义不参与
-        (与前端 anyMarketTrading 口径一致)。DST 由 ZoneInfo 自动处理。
+        v1.8.13:给前端盘后档做「开盘/午休恢复」精确对齐唤醒用。各市场跳过日历明确休市的日子，提前收盘日
+        不产生下午场；日历没覆盖的年份仍按工作日给出，前端醒来发现休市后拿新的 ts 重新入睡。
+        gold 无开闭语义不参与(与前端 anyMarketTrading 口径一致)。DST 由 ZoneInfo 自动处理。
 
         now:aware datetime(任意时区;None = 当前时刻)。调用方必须传入与市场状态判定
         **同一份时钟快照**(codex P2):状态与边界各自取 now 的话,两者之间的网络抓取
@@ -2037,21 +2097,18 @@ class LiveMonitorEngine:
         from zoneinfo import ZoneInfo
         if now is None:
             now = _bjt_now_aware().astimezone(timezone.utc)
-        zones = (
-            (timezone(timedelta(hours=8)), ((9, 30), (13, 0))),   # cn/hk 开盘 + 午休恢复
-            (ZoneInfo("America/New_York"), ((9, 30),)),           # us 单一时段
-            (ZoneInfo("Asia/Tokyo"), ((9, 0), (12, 30))),         # jp 开盘 + 午休恢复
-        )
+        bjt = timezone(timedelta(hours=8))
+        zones = (("cn", bjt), ("hk", bjt), ("us", ZoneInfo("America/New_York")), ("jp", ZoneInfo("Asia/Tokyo")))
         best = None
-        for tz, starts in zones:
+        for family, tz in zones:
             local = now.astimezone(tz)
             cand_ts = None
-            for off in range(8):  # 最多跨一个周末 + 余量,必能命中工作日
+            for off in range(14):  # 覆盖春节 / 国庆连休加前后周末
                 day = local + timedelta(days=off)
-                if day.weekday() >= 5:
+                if day.weekday() >= 5 or _exchange_open_day(family, day.date()) is False:
                     continue
-                for h, m in starts:
-                    cand = day.replace(hour=h, minute=m, second=0, microsecond=0)
+                for start, _end in session_schedule.day_sessions(family, day.strftime("%Y%m%d")):
+                    cand = day.replace(hour=int(start[:2]), minute=int(start[2:]), second=0, microsecond=0)
                     if cand > local:
                         cand_ts = cand.timestamp()
                         break
@@ -2092,60 +2149,31 @@ class LiveMonitorEngine:
             now_bjt = now.astimezone(bjt)
             now_us = now.astimezone(ZoneInfo('America/New_York'))
             now_jp = now.astimezone(ZoneInfo('Asia/Tokyo'))
-        now_hhmm = now_bjt.strftime("%H%M")
-        is_weekday = now_bjt.weekday() < 5
-        us_hhmm = now_us.strftime("%H%M")
-        us_weekday = now_us.weekday() < 5
-        # V5.32: JP 市场(东京证券交易所)状态 — 给前端 QDII 日本基金用
-        # JST = UTC+9,比 BJT 快 1h。TSE 0900-1130 / 1230-1530 JST
-        # (2024-11-05 起延长 30 分钟到 15:30,收盘 auction 15:25-15:30)
-        jp_hhmm = now_jp.strftime("%H%M")
-        jp_weekday = now_jp.weekday() < 5
-
-        # v1.6.21:us/hk 假日感知 —— 复用"指数最新行情日==今天=交易日"信号(与 cn is_trading_day 同法,
-        # 无静态节假日日历)。旧实现纯 weekday+钟点,把 Memorial Day / Good Friday 等周中假日标"交易中"。
-        # True/False/None:None(无行情/冷启动)保守回退钟点判定,不在启动时误标休市。JP 无对应指数,保留旧逻辑。
-        us_quote = LiveMonitorEngine._us_has_today_quote(prices, now_us=now_us)
-        hk_idx_date = ((prices or {}).get("hkHSI") or {}).get("date")
-        hk_quote = (hk_idx_date == now_bjt.strftime("%Y%m%d")) if hk_idx_date else None
-
+        # 各市场指数最新行情日是否为当地今天；没有行情为 None。日股没有对应指数，只按日历与钟点。
+        quotes = prices or {}
+        today_bjt_ymd = now_bjt.strftime("%Y%m%d")
+        cn_dates = [d for d in ((quotes.get(c) or {}).get("date")
+                                for c in ("sh000001", "sz399001", "sz399006", "sh000688")) if d]
+        hk_idx_date = (quotes.get("hkHSI") or {}).get("date")
+        quote_today = {
+            "cn": today_bjt_ymd in cn_dates if cn_dates else None,
+            "hk": hk_idx_date == today_bjt_ymd if hk_idx_date else None,
+            "us": LiveMonitorEngine._us_has_today_quote(prices, now_us=now_us),
+            "jp": None,
+        }
         market_times = {}
-        for mkt in ("cn", "hk", "us", "jp"):
-            status = "已休市"
-            local_time = now_hhmm
-            if mkt == "cn" and is_weekday:
-                if ("0930" <= now_hhmm < "1130") or ("1300" <= now_hhmm < "1500"):
-                    status = "交易中"
-                elif "1130" <= now_hhmm < "1300":
-                    status = "午休"
-            elif mkt == "hk" and is_weekday and (hk_quote is not False or now_hhmm < "1000"):
-                # hk_quote is False = 港股今天休市(hkHSI 行情日停在上一交易日)→ 跳过,status 留"已休市"。
-                # None(无 hkHSI)→ 落钟点判定(冷启动 graceful)。
-                # codex P3:开盘后早段(北京 < 10:00)行情可能还没抓到,hk_quote 暂 False —— 给开盘 grace
-                # 仍走钟点显"交易中",避免刚开盘误标休市;过 10:00 仍 stale 才确判休市。
-                if ("0930" <= now_hhmm < "1200") or ("1300" <= now_hhmm < "1600"):
-                    status = "交易中"
-                elif "1200" <= now_hhmm < "1300":
-                    status = "午休"
-            elif mkt == "us":
-                local_time = us_hhmm
-                # us_quote is not False:True/None 允许钟点判"交易中";False=美股休市强制"已休市"(即便周中盘中钟点)。
-                # codex P3:开盘后早段(美东 < 10:00)行情可能还没抓到,us_quote 暂 False —— 给开盘 grace
-                # 仍显"交易中"(同 _anchor_traded_today 的 10:00 口径);过 10:00 仍 stale 才确判休市。
-                if us_weekday and "0930" <= us_hhmm < "1600" and (us_quote is not False or us_hhmm < "1000"):
-                    status = "交易中"
-            elif mkt == "jp":
-                # v1.6.21:JP 无对应指数(prices 里无日经/TSE qt code),无 stale 信号可用 → 保留纯 weekday+钟点,
-                # 日股假日仍会误标"交易中"(已知残留盲点)。follow-up:给 MARKET_PROBES 加日经指数再套同样的日期门。
-                local_time = jp_hhmm
-                if jp_weekday:
-                    if ("0900" <= jp_hhmm < "1130") or ("1230" <= jp_hhmm < "1530"):
-                        status = "交易中"
-                    elif "1130" <= jp_hhmm < "1230":
-                        status = "午休"
-            fmt_now = f"{local_time[:2]}:{local_time[2:]}"
-            text = "已休市" if status == "已休市" else f"{status} {fmt_now}"
+        for mkt, local_now in (("cn", now_bjt), ("hk", now_bjt), ("us", now_us), ("jp", now_jp)):
+            status, quote_stale = _market_session_status(mkt, local_now, quote_today[mkt])
+            text = "已休市" if status == "已休市" else f"{status} {local_now.strftime('%H:%M')}"
             market_times[mkt] = {"status": status, "text": text}
+            if quote_stale:
+                # 只标在行上，不进首页时钟桶：行情恢复与否不该让覆盖层被拒。
+                market_times[mkt]["quote_stale"] = True
+        # 港股各指数这一轮的行情日，没取到的不列:引擎没给出估值的基金，展示侧据此分清「停在更早的日期」与「取不到」。
+        hk_dates = {code: quote["date"] for code, quote in quotes.items()
+                    if regions.is_real_hk_anchor(code) and isinstance(quote, dict) and quote.get("date")}
+        if hk_dates:
+            market_times["hk"]["quote_dates"] = hk_dates
 
         # 附加指数行情（有新数据则更新缓存，休市时回退到缓存）
         p = prices or {}
@@ -2192,17 +2220,13 @@ class LiveMonitorEngine:
         if gold_idxs:
             market_times["gold"] = {"status": "实时", "text": "黄金行情", "indices": gold_idxs}
 
-        # A 股交易日判断：任一 A 股指数的最新价格日等于当前北京日期 → 是交易日（排除周末 + 节假日）
-        # 兜底:启动早晨 prices 还没刷出时,任一指数都没 date → 按"工作日且早于 9:30"宽松视为可能的交易日,
-        # 避免下游消费方在交易日开盘前误判为非交易日。
-        today_bjt_ymd = now_bjt.strftime("%Y%m%d")
-        cn_probe_codes = ("sh000001", "sz399001", "sz399006", "sh000688")
-        cn_dates = [(p or {}).get(c, {}).get("date") for c in cn_probe_codes]
-        any_known = any(d for d in cn_dates if d)
-        if any_known:
-            market_times["is_trading_day"] = any(d == today_bjt_ymd for d in cn_dates if d)
-        else:
-            market_times["is_trading_day"] = is_weekday and now_hhmm < "0930"
+        # A 股交易日判断：以交易日历为准。日历没覆盖的年份退回行情判据：任一 A 股指数最新行情日等于北京今天；
+        # 连行情都没有时，工作日且早于 9:30 宽松视为可能的交易日，避免开盘前误判。
+        cn_open = _exchange_open_day("cn", now_bjt.date())
+        if cn_open is None:
+            cn_open = (quote_today["cn"] if quote_today["cn"] is not None
+                       else now_bjt.weekday() < 5 and now_bjt.strftime("%H%M") < "0930")
+        market_times["is_trading_day"] = cn_open
 
         # v1.8.13:下一交易时段开始时刻(epoch 秒)—— 前端盘后档用它一发对齐「开盘/午休恢复」,
         # 不再等最长 5 分钟的 idle tick 才发现开盘(标量键与 is_trading_day 同先例)。
@@ -3446,13 +3470,15 @@ class LiveMonitorEngine:
             ))
         return prices
 
-    def settle_codes(self, store, codes, cache, exact_navs, *, prior_orders=None, skip_orders=None) -> "SettleOutcome":
+    def settle_codes(self, store, codes, cache, exact_navs, *, prior_orders=None, skip_orders=None,
+                     trace=None) -> "SettleOutcome":
         """在缓存分片身份核对与持仓锁下,重读该账户资金表并结算 `codes` 的到期待结算卖出 + 买入(W2)。
 
         周期 `_try_settle_pending` 与写权官净流共用。锁序:缓存状态文件锁 → `store.lock`;锁内不出网
         (精确净值 `exact_navs` 由调用方在锁外按 `_settle_navs_needed` 取好)。只结算锁内刚读出的可写原件,
         撤掉或改过的订单不会因调用方手里的旧视图复活。`prior_orders`:互认份额在取价前读到的订单队列,
         锁内队列与之不同(期间被更正)的该只延后。保存失败不向调用方传播内存变更。
+        `trace`(可选 dict):逐笔记下这次走到哪一步(`ORDER_*`)，中途抛异常、保存失败时已走过的也留着。
 
         返回 `SettleOutcome`:`status` 为 `SETTLE_OK` / `SETTLE_TABLE_UNAVAILABLE` / `SETTLE_SAVE_FAILED`;
         `deferred` 是本次因分片身份变化或互认队列变化延后的代码;`saved` 表示本次确实写了 funds.json。
@@ -3485,6 +3511,8 @@ class LiveMonitorEngine:
                                  & {row.get("code") for row in writable})
             # 写权模式在锁内用刚重读的原件标出尚未到重试时间的订单。保留其队列位置与定投顺延依据。
             options = {"skip_ids": skip_orders(settleable_fresh)} if skip_orders else {}
+            if trace is not None:
+                options["trace"] = trace
             settled_msgs, dirty = self._settle_pending_sells(settleable_fresh, cache, exact_navs, **options)
             # v1.8.5:同一 fresh 列表上接着结算 pending_buys(选价共用 exact_navs);msgs/dirty 合并。
             buy_msgs, buy_dirty = self._settle_pending_buys(settleable_fresh, cache, exact_navs, **options)
@@ -3884,7 +3912,12 @@ class LiveMonitorEngine:
             # 行情 → 整日休市(节假日);盘前(缓冲前,北京白天)→ None 不归零(echo 是合法 T+1)。
             return False if now_us.strftime("%H%M") >= "1000" else None
         if anchor.startswith("hk"):
-            today_bjt_ymd = today_bjt().strftime("%Y%m%d")
+            today_bjt_ymd = (now_bjt.date() if now_bjt else today_bjt()).strftime("%Y%m%d")
+            # 开市日有本指数的当日报价，恒指断档不能把这只基金的估值一起归零。
+            # 真正休市、日历未覆盖或本指数没有当日报价时，保留原有休市及收盘样本保护。
+            if (anchor != "hkHSI" and ((prices or {}).get(anchor) or {}).get("date") == today_bjt_ymd
+                    and session_schedule.is_session_day("hk", today_bjt_ymd)):
+                return True
             hk_d = ((prices or {}).get("hkHSI") or {}).get("date")
             if hk_d is None:
                 return None
@@ -3967,12 +4000,7 @@ class LiveMonitorEngine:
     def _hk_final_quote(anchor, prices, session_date):
         # 只看刷新时钟不足以证明拿到了收盘行情，提前收市也用交易所日历。
         quote = prices.get(anchor) if isinstance(prices, dict) else None
-        if not isinstance(quote, dict) or not session_date or quote.get("date") != session_date:
-            return False
-        close = session_schedule.session_close_hhmm("hk", session_date)
-        hhmm = str(quote.get("time") or "")[:4]
-        return (len(hhmm) == 4 and hhmm.isdigit() and close <= hhmm <= "2359"
-                and hhmm[2:] < "60" and _now_bjt().strftime("%Y%m%d%H%M") >= session_date + close)
+        return mutual_sessions.close_stamp(quote, "hk", session_date, _now_bjt()) is not None
 
     @classmethod
     def _session_closed_with_final_quote(cls, anchor, prices, session_date):

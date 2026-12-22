@@ -22,7 +22,7 @@ def next_sequence(item):
     return max((sequence(row) for row in history_rows(item) + _sales(item)), default=0) + 1
 
 
-def _sale_day(row):
+def sale_day(row):
     """已结算赎回顺延后仍以最初扣减日定位；未结算记录使用申请的成交日。"""
     return parse_ymd(row.get("sell_date") or row.get("applied_date") or row.get("date"))
 
@@ -41,7 +41,7 @@ def can_backfill_dca(item):
             return False
     if item.get("pending_sell") is not None and not isinstance(item["pending_sell"], dict):
         return False
-    return all(_sale_day(row) is not None for row in _all_sales(item))
+    return all(sale_day(row) is not None for row in _all_sales(item))
 
 
 def crosses_cost(item, day, *, selling=False):
@@ -54,7 +54,7 @@ def crosses_cost(item, day, *, selling=False):
     if target is None:
         return True
     if not selling:
-        return any(day is None or day > target for day in map(_sale_day, _all_sales(item)))
+        return any(day is None or day > target for day in map(sale_day, _all_sales(item)))
     for row in history_rows(item):
         if row.get("type") == "buy":
             other = parse_ymd(row.get("date"))
@@ -76,7 +76,7 @@ def affected_sale_ids(item):
             if row.get("type") == "buy" and parse_ymd(row.get("date")) in late]
     affected = set()
     for sale in _all_sales(item):
-        sold = _sale_day(sale)
+        sold = sale_day(sale)
         if sold and any(bought < sold and sequence(sale) < seq for bought, seq in buys):
             affected.add(id(sale))
     return affected

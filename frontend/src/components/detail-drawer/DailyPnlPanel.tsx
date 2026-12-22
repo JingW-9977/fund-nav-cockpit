@@ -1,8 +1,8 @@
 import type { Position } from '../../api/types'
-import { isDailyExcluded, dirClass, estimateDateTime, fmtMD, fmtMoney, fmtNav, fmtPct } from '../../format'
+import { isDailyExcluded, dirClass, estimateDateTime, fmtMD, fmtMoney, fmtNav, fmtPct, pctDir } from '../../format'
 import { maskMoney, useMask } from '../MaskContext'
 import {
-  dailyPnlBigLabel, dailyPnlTagClass, dailyPnlTooltip, disclosureTimingText, displayDailyPnl, explainDailyPnl,
+  clearedPreviewNote, dailyPnlBigLabel, dailyPnlTagClass, dailyPnlTooltip, disclosureTimingText, displayDailyPnl, explainDailyPnl,
   holdingPnlMethodHint,
   holdingPnlRate, pnlAmount, signed,
 } from '../../pages/funds/utils'
@@ -69,7 +69,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
       <div className="myret-big">
         <div>
           <div className="myret-k">持有收益</div>
-          <div className={`myret-v ${dirClass(pnl)}`}>{mm(signed(pnl))} <span className="myret-pct">{fmtPct(holdingPnlRate(position))}</span></div>
+          <div className={`myret-v ${dirClass(pnl)}`}>{mm(signed(pnl))} <span className={`myret-pct ${pctDir(holdingPnlRate(position))}`}>{fmtPct(holdingPnlRate(position))}</span></div>
         </div>
         {mutual ? <div className="myret-k" title="只有单位净值，或参照指数尚未核实">暂未纳入今日收益</div> : <div>
           <div className="myret-k">
@@ -84,7 +84,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
                 隐藏百分比 —— 否则「今日休市」旁边露一个非零 stale %,误导。
                 v1.9.4 codex R2-P2:echo 态同隐 —— est_rate 是原始 monitor 行的**今日**拟合率,
                 与回显金额(历史确认日/待确认日)并排是跨日组合(「回显 +5.00 · 今日 9.99%」)。 */}
-            {!position.booking_preview && meta.kind !== 'closed' && !meta.echo ? <span className="myret-pct">{fmtPct(position.est_rate)}</span> : null}
+            {!position.booking_preview && meta.kind !== 'closed' && !meta.echo ? <span className={`myret-pct ${pctDir(position.est_rate)}`}>{fmtPct(position.est_rate)}</span> : null}
           </div>
         </div>}
       </div>
@@ -123,6 +123,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
           </div>
         }
         const ex = explainDailyPnl(position)
+        const clearedNote = clearedPreviewNote(position)
         const statusCls = ex.status === 'confirmed' ? 'tag-pnl-official'
           : ex.status === 'estimated' ? dailyPnlTagClass(meta)
           : ex.status === 'stale' ? 'tag-pnl-stale'
@@ -135,6 +136,7 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
               {briefStatus ? <span className="myret-hint" data-testid="daily-pnl-conclusion"> · {briefStatus}</span> : null}
             </Row>
 
+            {clearedNote && !clearedNote.inRow ? <Row label="计入今日预估">{mm(signed(clearedNote.value))}（净值日 {fmtMD(clearedNote.navDate)}）</Row> : null}
             {ex.estTime && ex.estTime === ex.officialNavDate ? null
               : <Row label="官方净值日期">{ex.officialNavDate ?? <span className="muted">—</span>}</Row>}
             {ex.estTime ? <Row label={meta.echo === 'official' ? '最近确认净值日' : meta.echo === 'estimate' ? '待披露净值日' : '盘中估值时间'}>
@@ -155,7 +157,11 @@ export default function DailyPnlPanel({ position, bookedDate }: { position: Posi
       <Row label="持仓金额">{mm(fmtMoney(position.market_val))}</Row>
       <Row label="持仓份额">{fmtMoney(position.shares)}</Row>
       <DetailGroup title="持仓明细">
-        <Row label="持有天数">{position.holding_days == null ? '—' : `${position.holding_days} 天`}</Row>
+        <Row label="持有天数">
+          {position.holding_days == null ? '—' : <span>{`${position.holding_days_approx ? '约 ' : ''}${position.holding_days} 天`}</span>}
+          {position.holding_days != null && position.holding_days_approx
+            ? <span className="myret-hint"> · 买卖流水不足以确定起算日，按现有记录估算</span> : null}
+        </Row>
         {hasDividend ? <Row label="原始投入">{mm(fmtMoney(position.total_cost))}</Row> : null}
         <Row label={hasDividend ? '每份原始成本' : '成本净值'}>{fmtNav(position.cost)}</Row>
       </DetailGroup>

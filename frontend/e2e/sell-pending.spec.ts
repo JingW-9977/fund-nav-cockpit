@@ -186,4 +186,32 @@ test.describe('SellModal 待结算路径(nav 留空 → 等净值公布自动结
     expect((sellBody as Record<string, unknown>).cutoff_mode).toMatch(/^(before15|after15)$/)
     expect((sellBody as Record<string, unknown>).nav).toBeUndefined()
   })
+
+  test('desktop:手改为下一交易日、净值留空 → 按待结算提交，不附带自动时段', async ({ page }, testInfo) => {
+    desktopOnly(testInfo, 'desktop-only:行菜单走 .rowpop popover')
+    await page.clock.setFixedTime(new Date('2026-06-08T06:00:00Z'))   // 北京 14:00
+    await page.route('**/api/calendar/find-workday*', (route) => route.fulfill({
+      json: { from: '2026-06-08', delta: 0, date: '2026-06-08', fallback: false },
+    }))
+    let sellBody: Record<string, unknown> | null = null
+    await page.route('**/api/funds/000001/sell', async (route) => {
+      sellBody = (route.request().postDataJSON() ?? {}) as Record<string, unknown>
+      await route.fulfill({ json: { ok: true, pending: true, pnl: null, message: '已记录待结算卖出' } })
+    })
+    await page.goto('/')
+    await page.getByLabel('列表视图').click()
+    await page.locator('.fund-row', { hasText: '华夏成长' }).locator('.row-more').click()
+    await page.getByRole('button', { name: /^卖出/ }).click()
+    const modal = page.locator('.modal')
+    const date = modal.locator('input[type="date"]')
+    await expect(date).toHaveValue('2026-06-08')
+    await date.fill('2026-06-09')
+    await expect(modal.getByText('未来成交日只能待结算')).toBeVisible()
+    await modal.getByRole('spinbutton', { name: '卖出份额' }).fill('50')
+    await modal.getByRole('button', { name: /确认卖出/ }).click()
+    await expect.poll(() => sellBody).toMatchObject({ date: '2026-06-09', shares: '50' })
+    expect(Object.keys(sellBody!)).not.toContain('cutoff_mode')
+    expect(Object.keys(sellBody!)).not.toContain('nav')
+    await expect(modal).toHaveCount(0)
+  })
 })

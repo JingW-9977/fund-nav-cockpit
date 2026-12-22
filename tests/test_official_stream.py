@@ -16,6 +16,7 @@ import time
 from collections import Counter
 from datetime import datetime
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -4702,3 +4703,207 @@ class TestModeBoundary:
         assert changed <= {osm.SHADOW_FILE_NAME, osm.SHADOW_FILE_NAME + ".lock"}, changed
         saved = json.loads(osm.shadow_file_path().read_text(encoding="utf-8"))
         assert saved["write_gen"] == gen and saved["mode_boundaries"][-1]["reason"] == "write_period"
+
+
+# ── 新增基金及时进入抓取 ───────────────────────────────────────────────────────
+class Scheduler(Harness):
+    """按 `_tick` 返回的睡眠时长推进时钟:旁路任务真执行(可延后若干秒生效)，抓取只记派发时刻并立即归还额度。"""
+
+    def __init__(self, delay=0.0, **kwargs):
+        super().__init__(codes=(), **kwargs)
+        self.delay, self.queue, self.dispatched, self.jobs = delay, [], [], []
+        self.stream._refresh_codes(self.gen)
+        with self.stream._lock:
+            self.stream._last_codeset_m = self.stream._last_scan_m = self.clock.m
+        self.settle()
+
+    def _pool(self, key, workers, name):
+        harness = self
+
+        class _Pool:
+            def submit(self, fn, *args):
+                if key == "fetch":
+                    harness.dispatched.append((args[1], harness.clock.m))
+                    harness.on_fetch(args[1])
+                    harness.gen.admission.release()
+                else:
+                    harness.jobs.append((args[1], harness.clock.m))
+                    harness.queue.append((harness.clock.m + harness.delay, fn, args))
+
+        return _Pool()
+
+    def on_fetch(self, code):
+        with self.stream._lock:
+            st = self.stream._codes[code]
+            st.inflight, st.act, st.fetched_m, st.retry_m = False, {"date": "2026-10-12"}, self.clock.m, self.clock.m + 86400
+
+    def run(self, seconds):
+        end = self.clock.m + seconds
+        while self.clock.m < end:
+            wait = self.stream._tick(self.gen)
+            while self.queue and self.queue[0][0] <= self.clock.m:
+                _at, fn, args = self.queue.pop(0)
+                fn(*args)
+            self.clock.advance(min(wait, end - self.clock.m))
+
+    def settle(self):
+        self.run(1)
+
+    def first(self, code, since):
+        return next((at - since for c, at in self.dispatched if c == code and at >= since), None)
+
+
+def _add_holding(root):
+    _store("alice", [_row(CODE), _row(CODE2)])
+
+
+def _add_watch(root):
+    _store("alice", [_row(CODE), {"code": CODE2, "name": "自选", "shares": Decimal("0"), "cost": Decimal("0"),
+                                      "total_cost": Decimal("0")}])
+
+
+def _restore_backup(root):
+    from web.services import ops_service
+    payload = {"_schema_version": "1.0", "funds": [{"code": CODE2, "name": "备份", "shares": "10", "cost": "1"}]}
+    ops_service.restore_from_uploaded_bytes("funds.json", json.dumps(payload).encode(), store=UserStore("alice"))
+
+
+def _new_account(root):
+    _store("bob", [_row(CODE2)])
+
+
+@pytest.mark.parametrize("delay", [0.0, 5.0])
+@pytest.mark.parametrize("offset", [0, 7, 14, 15, 29, 311, 599])
+@pytest.mark.parametrize("change", [_add_holding, _add_watch, _restore_backup, _new_account])
+def test_new_fund_is_dispatched_within_a_minute(data_root, change, offset, delay):
+    _store("alice", [_row(CODE)])
+    h = Scheduler(delay=delay)
+    h.run(offset)
+    since = h.clock.m
+    change(data_root)
+    h.run(60)
+    assert h.first(CODE2, since) is not None and h.first(CODE2, since) <= 60
+
+
+class SingleThreadScheduler(Scheduler):
+    """每个线程池只有一条线程:前一个旁路任务没做完，后面排在同一条线程上的就得等。"""
+
+    def _pool(self, key, workers, name):
+        if key == "fetch":
+            return super()._pool(key, workers, name)
+        harness, busy = self, self.__dict__.setdefault("busy", {})
+
+        class _Pool:
+            def submit(self, fn, *args):
+                cost = 90.0 if args[1] == "write" else 0.0
+                busy[key] = max(busy.get(key, 0.0), harness.clock.m) + cost
+                harness.queue.append((busy[key], fn, args))
+                harness.queue.sort(key=lambda entry: entry[0])
+
+        return _Pool()
+
+
+@pytest.mark.parametrize("offset", [0, 14, 100, 311])
+def test_slow_settlement_never_delays_a_new_fund(data_root, offset):
+    """上游慢时，结算旁路逐笔取精确净值能占一分半钟;新增基金检查不排在它后面。"""
+    _store("alice", [_row(CODE)])
+    h = SingleThreadScheduler()
+    h.stream._writer = SimpleNamespace(tick=lambda codes: None, stats=dict)
+    h.run(offset)
+    since = h.clock.m
+    _add_holding(data_root)
+    h.run(60)
+    assert h.first(CODE2, since) is not None and h.first(CODE2, since) <= 60
+
+
+@pytest.mark.parametrize("write_mode", [False, True])
+def test_first_ever_fund_is_found_without_any_scheduled_code(data_root, write_mode):
+    _store("alice", [])
+    h = Scheduler()
+    if write_mode:
+        h.stream._writer = SimpleNamespace(tick=lambda codes: None, stats=dict)
+    h.run(100)
+    since = h.clock.m
+    _add_holding(data_root)
+    h.run(60)
+    assert {code for code, _at in h.dispatched} == {CODE, CODE2} and h.first(CODE2, since) <= 60
+
+
+def test_unchanged_holdings_cost_no_reload_and_full_check_still_removes(data_root, monkeypatch):
+    _store("alice", [_row(CODE), _row(CODE2)])
+    h = Scheduler()
+    loads = []
+    real = UserStore.load_funds_table
+    monkeypatch.setattr(UserStore, "load_funds_table", lambda self: loads.append(self.username) or real(self))
+    h.run(300)
+    assert loads == [] and sum(job == "codeset_add" for job, _at in h.jobs) >= 15
+    _store("alice", [_row(CODE)])
+    loads.clear()
+    h.run(200)
+    assert set(h.stream._codes) == {CODE, CODE2} and len(loads) == 1       # 轻量检查只加不删
+    h.run(osm.CODESET_REFRESH_SECONDS)
+    assert set(h.stream._codes) == {CODE} and any(job == "codeset" for job, _at in h.jobs)
+
+
+def test_delete_then_readd_keeps_backoff_until_really_removed(data_root):
+    _store("alice", [_row(CODE), _row(CODE2)])
+    h = Scheduler()
+    st = h.st(CODE2)
+    st.retry_m, st.backoff_s = h.clock.m + 900, 900
+    _store("alice", [_row(CODE)])
+    h.run(30)
+    _store("alice", [_row(CODE), _row(CODE2)])
+    since = h.clock.m
+    h.run(30)
+    assert h.st(CODE2) is st and st.backoff_s == 900 and h.first(CODE2, since) is None
+    _store("alice", [_row(CODE)])
+    h.run(osm.CODESET_REFRESH_SECONDS + 30)
+    assert CODE2 not in h.stream._codes
+    since = h.clock.m
+    _store("alice", [_row(CODE), _row(CODE2)])
+    h.run(60)
+    assert h.first(CODE2, since) <= 60
+
+
+def test_same_code_in_two_accounts_shares_one_fetch_and_survives_one_removal(data_root):
+    _store("alice", [_row(CODE)])
+    h = Scheduler()
+    st, fetched = h.st(CODE), len(h.dispatched)
+    _store("bob", [_row(CODE)])
+    h.run(60)
+    assert h.st(CODE) is st and len(h.dispatched) == fetched               # 已有官净，不重复抓
+    assert h.stream._owner_codes["bob"] == {CODE}                          # 写后通知随即包含新账户
+    _store("alice", [])
+    h.run(2 * osm.CODESET_REFRESH_SECONDS)
+    assert h.st(CODE) is st and h.stream._owner_codes == {"alice": set(), "bob": {CODE}}
+
+
+def test_new_funds_obey_rate_limit_and_failure_backoff(data_root):
+    """新增检查不另开抓取通道:一次加很多只仍受令牌桶约束，上游失败的仍按 60 / 120 / 240 秒退避。"""
+    codes = [f"99{n:04d}" for n in range(12)]
+    _store("alice", [])
+    h = Scheduler(big_bucket=False)
+    h.stream._bucket = osm._TokenBucket(2.0, h.clock.m)
+    h.on_fetch = lambda code: h.stream._commit_failure(h.gen, code, 1.0) or setattr(h.stream._codes[code], "inflight", False)
+    since = h.clock.m
+    _store("alice", [_row(code) for code in codes])
+    h.run(60)
+    assert {code for code, _at in h.dispatched} == set(codes)
+    per_second = Counter(int(at) for _code, at in h.dispatched)
+    assert max(per_second.values()) <= 4
+    h.run(500)
+    times = [at - since for code, at in h.dispatched if code == codes[0]]
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    assert len(gaps) >= 3 and all(gap >= limit for gap, limit in zip(gaps, (60, 120, 240)))
+    assert h.calls == []                                                   # 检查过程本身不联网
+
+
+def test_unreadable_account_does_not_hide_other_accounts_new_funds(data_root):
+    _store("alice", [_row(CODE)])
+    h = Scheduler()
+    UserStore("alice").funds_file.write_text("{broken", encoding="utf-8")
+    since = h.clock.m
+    _store("bob", [_row(CODE2)])
+    h.run(60)
+    assert h.first(CODE2, since) <= 60 and CODE in h.stream._codes
+    assert h.counters().get("codeset_unreadable", 0) == 0                  # 计数只随全量核对，不因检查变密而虚增

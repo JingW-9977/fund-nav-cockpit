@@ -30,7 +30,8 @@ export default function PositionBasis({ code, position, onClose, children }: {
           ...placeholder, unpriced: false, refresh_pending: false, shares: fund.shares, total_cost: fund.total_cost,
           cash_dividend: fund.cash_dividend, cash_dividend_date: fund.cash_dividend_date,
           cash_dividend_counted: fund.cash_dividend_counted, cash_dividend_counted_date: fund.cash_dividend_counted_date,
-          holding_days: fund.holding_days,
+          holding_days: fund.holding_days, holding_days_approx: fund.holding_days_approx,
+          redeem_fee_approx: fund.redeem_fee_approx,
         })
       }).catch(() => { if (!controller.signal.aborted) setFailed(true) })
     return () => controller.abort()

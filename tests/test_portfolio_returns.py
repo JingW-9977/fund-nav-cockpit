@@ -579,6 +579,16 @@ def test_only_nav_unavailable_fund_without_fallback_reports_unavailable_precisio
     assert result["degraded_reasons"] == {"A": "nav_history_unavailable"}
 
 
+@pytest.mark.parametrize("fallback", [None, {"B": D("1")}])
+def test_unreadable_flow_reason_is_not_replaced_by_missing_nav(fallback):
+    """流水读不出又缺历史官净:整条曲线算不出来的真正原因是流水，不能只说净值没取到。"""
+    broken = {**_fund("B", 100), "history": [{"type": "buy", "date": "bad", "shares": D("100")}]}
+    result = _build([_fund("A", 100), broken], {"A": _nav((DAY_1, 1, {}), (DAY_2, D("1.10"), {}))},
+                    fallback_nav_by_code=fallback)
+    assert result["degraded_reasons"]["B"] == "history_entry_invalid"
+    assert result["summary"]["precision"] == PRECISION_UNAVAILABLE
+
+
 def test_closing_exposure_does_not_backfill_before_a_normal_nav_series_starts():
     result = _build(
         [_fund("A", 100)],

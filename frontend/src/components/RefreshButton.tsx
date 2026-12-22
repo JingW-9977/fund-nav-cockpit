@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PageRefreshLayer } from '../api/types'
+import { bjtClock } from '../businessDate'
 
 // v1.6.13:刷新按钮 = 动作入口 + 倒计时进度环 + 可见状态文字。
 // v1.6.45:移入顶栏(主题切换左侧),自动刷新间隔改「盘中 5s / 盘后 5m」自动定(不再可选)。
@@ -28,11 +29,6 @@ interface Props {
   onReload: () => void
   /** ≤640px 顶栏:结果只给结论(已更新 / 数据未变)、不带时间戳 —— 文字悬浮在按钮左侧,空间有限。 */
   compact?: boolean
-}
-
-function fmtHMS(d: Date | null): string {
-  if (!d) return ''
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
 }
 
 function fmtInterval(sec: number): string {
@@ -127,7 +123,7 @@ export default function RefreshButton(p: Props) {
   else if (spinning) { statusText = '刷新中'; statusClass = 'is-loading' }
   else if (justUpdated) {
     const verdict = unchanged ? '数据未变' : '已更新'
-    statusText = p.compact ? verdict : `${verdict} · 截至 ${fmtHMS(p.lastFetched)}`
+    statusText = p.compact ? verdict : `${verdict} · 截至 ${bjtClock(p.lastFetched)}`
     statusClass = 'is-ok'
   }
 
@@ -136,7 +132,7 @@ export default function RefreshButton(p: Props) {
     ? `刷新失败 · ${p.error}`
     : spinning
       ? '刷新中…'
-      : `刷新${p.refreshState === 'refreshing' ? ' · 后台更新中' : p.refreshState === 'error' ? ` · 完整重建失败，展示上次数据${p.rebuiltAt ? `(上次完整重建 ${fmtHMS(p.rebuiltAt)}，行情另行更新)` : ''}` : ''} · ${p.cached ? '缓存' : '实时'}数据${p.elapsed != null ? ` · ${p.elapsed}ms` : ''}${p.lastFetched ? ` · 页面数据截至 ${fmtHMS(p.lastFetched)}` : ''} · ${autoLabel}${showRing ? ` · 下次 ${secsLeft}s` : ''}`
+      : `刷新${p.refreshState === 'refreshing' ? ' · 后台更新中' : p.refreshState === 'error' ? ` · 完整重建失败，展示上次数据${p.rebuiltAt ? `(上次完整重建 ${bjtClock(p.rebuiltAt)}，行情另行更新)` : ''}` : ''} · ${p.cached ? '缓存' : '实时'}数据${p.elapsed != null ? ` · ${p.elapsed}ms` : ''}${p.lastFetched ? ` · 页面数据截至 ${bjtClock(p.lastFetched)}` : ''} · ${autoLabel}${showRing ? ` · 下次 ${secsLeft}s` : ''}`
 
   return (
     <div className="fc-refresh-wrap" data-refresh-layer={p.refreshLayer ?? undefined}>
@@ -152,7 +148,7 @@ export default function RefreshButton(p: Props) {
         }}
         disabled={spinning}
         title={title}
-        aria-label={spinning ? '刷新中' : p.error ? '刷新失败,点击重试' : `刷新${p.lastFetched ? ` · 页面数据截至 ${fmtHMS(p.lastFetched)}` : ''}`}
+        aria-label={spinning ? '刷新中' : p.error ? '刷新失败,点击重试' : `刷新${p.lastFetched ? ` · 页面数据截至 ${bjtClock(p.lastFetched)}` : ''}`}
         aria-busy={spinning}
       >
         {showRing ? (

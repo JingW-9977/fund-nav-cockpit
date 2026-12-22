@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { MarketTimes } from '../api/types'
-import { dirClass, fmtMD, fmtPct, fmtQuote, fmtSignedNum } from '../format'
+import { bjtClock, bjtDay, bjtDayClock } from '../businessDate'
+import { fmtMD, fmtPct, fmtQuote, fmtSignedNum, pctDir } from '../format'
 import { Icon } from './icons'
 import { isTickTrading, useMarketIndexPrefs, type MarketKey, type TickerIndex } from '../pages/funds/useMarketIndexPrefs'
 import MarketIndexSettingsDrawer from './MarketIndexSettingsDrawer'
@@ -40,10 +41,6 @@ function ymdDigits(raw: string | null | undefined): string | null {
   return m ? `${m[1]}${m[2]}${m[3]}` : null
 }
 
-function localTodayDigits(now: Date): string {
-  return `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`
-}
-
 export interface MarketGroupItem {
   ix: TickerIndex
   /** 组内各指数报价日不一致时，这只指数自己的报价日(不是今天才给)；一致时恒为 null。 */
@@ -80,7 +77,7 @@ export function groupIndices(items: TickerIndex[], marketTimes: MarketTimes, now
     }
     group.items.push(ix)
   })
-  const today = localTodayDigits(now)
+  const today = bjtDay(now).replaceAll('-', '')
   const ordered = [...groups.values()].sort((a, b) => Number(b.trading) - Number(a.trading) || a.first - b.first)
   return ordered.map(({ first: _first, items, ...group }) => {
     const dates = items.map((ix) => ymdDigits(ix.date))
@@ -99,16 +96,9 @@ export function groupIndices(items: TickerIndex[], marketTimes: MarketTimes, now
   })
 }
 
-function fmtHMS(d: Date): string {
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
-}
-function fmtMDHMS(d: Date): string {
-  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${fmtHMS(d)}`
-}
 // v1.12.22:当天只给时分秒，跨日才带月日 —— 「行情 10-13 · 截至 10-13 13:45:49」日期重复两遍。
 function fmtAsOf(d: Date, now: Date = new Date()): string {
-  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()
-  return sameDay ? fmtHMS(d) : fmtMDHMS(d)
+  return bjtDay(d) === bjtDay(now) ? bjtClock(d) : bjtDayClock(d)
 }
 
 /** 文字按实际排版超出可见宽度即算被截断，不足 1 像素的超出也算（这时已显示省略号）。 */
@@ -244,12 +234,12 @@ export default function MarketIndexBar({ marketTimes, relevantMarkets, lastFetch
                   aria-label={`${ix.name} ${fmtQuote(ix.price)}，${fmtPct(ix.change_pct)}${quoteDate}`}>
                   <span className="mkt-item-quote" aria-hidden="true">
                     <span className="mkt-item-name">{shortIndexName(ix.name)}</span>
-                    <span className={`mkt-item-price ${dirClass(ix.change_pct)}`}>{fmtQuote(ix.price)}</span>
+                    <span className={`mkt-item-price ${pctDir(ix.change_pct)}`}>{fmtQuote(ix.price)}</span>
                   </span>
                   {dateLabel && <span className="mkt-item-date" aria-hidden="true">{dateLabel}</span>}
-                  <span className={`mkt-item-chg ${dirClass(ix.change_pct)}`} aria-hidden="true">{fmtPct(ix.change_pct)}</span>
-                  {ix.change_pct !== 0 ? (
-                    <span className={`mkt-item-arrow ${dirClass(ix.change_pct)}`} aria-hidden="true">{ix.change_pct > 0 ? '▲' : '▼'}</span>
+                  <span className={`mkt-item-chg ${pctDir(ix.change_pct)}`} aria-hidden="true">{fmtPct(ix.change_pct)}</span>
+                  {pctDir(ix.change_pct) !== 'flat' ? (
+                    <span className={`mkt-item-arrow ${pctDir(ix.change_pct)}`} aria-hidden="true">{ix.change_pct > 0 ? '▲' : '▼'}</span>
                   ) : null}
                 </span>
               )
@@ -264,7 +254,7 @@ export default function MarketIndexBar({ marketTimes, relevantMarkets, lastFetch
             {/* 手机上整组缺日期的提示放在这一行，不加宽指数那一行；桌面仍标在组名旁。 */}
             {undatedNote ? <span className="mkt-date-missing" title={undatedNote}>{undatedNote}</span> : null}
             {lastFetched ? (
-              <span className="mkt-updated" title={`页面数据计算时间 ${fmtMDHMS(lastFetched)}；各市场报价日见分组`}>
+              <span className="mkt-updated" title={`页面数据计算时间 ${bjtDayClock(lastFetched)}；各市场报价日见分组`}>
                 截至 {updatedText}
               </span>
             ) : null}

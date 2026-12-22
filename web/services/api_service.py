@@ -16,7 +16,7 @@ from core.config import load_cache_readonly
 from core.user_store import require_store
 from core.safe_num import finite_mean, safe_finite
 from core.tags import merged_tags
-from core.timeutil import today_bjt
+from core.timeutil import BJT, today_bjt
 from core.valuation import nav_alignment, regions
 from core.valuation import champion_model, display_evidence, evidence_gate, official_window
 from core.valuation.constants import _DISPLAY_POLICY_VERSION
@@ -30,7 +30,7 @@ from web.fund_ops import (
 )
 from web.observability import record_stage, stage, stage_elapsed_ms
 from web.services import build_jobs
-from web.services.daily_pnl_service import echo_valuation_override
+from web.services.daily_pnl_service import echo_valuation_override, without_stale_quote
 from web.services.monitor_service import get_monitor_result, get_positions_result
 from web.services.snapshot_service import get_portfolio_history
 from web.services.valuation_semantics import derive_model_confidence
@@ -275,6 +275,7 @@ def project_valuation(data, cache, fund_rows):
     # v1.10.14:在途 session 同一只美东钟一起取 —— 两者严格互斥,分开各取一次 now() 会在
     # 恰跨收盘时刻的请求里出现「既不算已收盘、也不算在途」或两边都命中的混判。
     _now_et = nav_alignment.now_us_eastern()
+    now_hhmmss = _now_et.astimezone(BJT).strftime("%H%M%S")
     closed_us_session = nav_alignment.last_closed_us_session(_now_et)
     inflight_us_session = nav_alignment.us_session_in_progress(_now_et)
     # 两条来源都已经过 sanitizer,但这里仍用安全读取，既避免私有快照被误传脏行时
@@ -286,7 +287,9 @@ def project_valuation(data, cache, fund_rows):
     capture_inputs = []
     unusable_labels = set()
     for row in (data.get("results") or []):
-        projected = {k: row.get(k) for k in _VALUATION_FIELDS}
+        # 港股开市却断行情:引擎归零的估值不是今天的涨跌，按缺失展示；证据采集仍按引擎的休市标记跳过。
+        shown = without_stale_quote(row, today_ymd, now_hhmmss, cache.get(row.get("code")), data.get("market_times"))
+        projected = {k: shown.get(k) for k in _VALUATION_FIELDS}
         code = projected.get("code")
         # ★ v1.9.40 UI-SEMANTICS:模型质量必须取 **echo override 之前** 的真实模型判断。
         # echo_valuation_override 会把 est_source 改写成「官方」、confidence 拉到 high
@@ -304,7 +307,7 @@ def project_valuation(data, cache, fund_rows):
         # 去掉 shares>0 门槛,零份额自选行与持仓行估值列同规则。
         override = echo_valuation_override(cache.get(code), row, today_ymd, code=code,
                                            closed_session=closed_us_session,
-                                           inflight_session=inflight_us_session)
+                                           inflight_session=inflight_us_session, payload_now=_now_et)
         if override:
             projected.update(override)
         capture_inputs.append((row.get("display_identity"), bool(override), row.get("market_closed_today")))

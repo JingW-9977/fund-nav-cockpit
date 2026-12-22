@@ -12,6 +12,7 @@ from urllib.parse import quote, unquote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from core.user_store import UserStore, iter_user_stores
 from web.audit import audit
@@ -134,6 +135,25 @@ def backup_download(request: Request, user: str = Depends(verify_session),
     return _zip_response(fname, data)
 
 
+def _restore_and_audit(user: str, filename: str, raw: bytes, store: UserStore, request: Request) -> dict:
+    """在工作线程里完成恢复与审计。
+
+    恢复要等资金文件锁、写盘并回读，放在事件循环里会让整站跟着停。审计与恢复放在同一段同步代码里:
+    请求协程中途被取消时，已经开始的恢复照样做完并留下一条审计，不会只做一半，也不会有结果却没有记录。
+    """
+    details = {"filename": filename, "size": len(raw)}
+    try:
+        result = restore_from_uploaded_bytes(filename, raw, store=store)
+    except HTTPException as e:
+        audit(user, "backup_upload", {**details, "error": e.detail}, request=request, ok=False)
+        raise
+    except Exception as e:
+        audit(user, "backup_upload", {**details, "error": f"{type(e).__name__}: {e}"}, request=request, ok=False)
+        raise
+    audit(user, "backup_upload", {**details, "fund_count": result.get("fund_count")}, request=request)
+    return result
+
+
 @router.post("/api/backup/upload")
 async def backup_upload(
     request: Request,
@@ -205,17 +225,9 @@ async def backup_upload(
         chunks.append(chunk)
     raw = b"".join(chunks)
 
-    details = {"filename": filename, "size": len(raw)}
-    try:
-        result = restore_from_uploaded_bytes(filename, raw, store=store)
-    except HTTPException as e:
-        audit(user, "backup_upload", {**details, "error": e.detail}, request=request, ok=False)
-        raise
-    except Exception as e:
-        audit(user, "backup_upload", {**details, "error": f"{type(e).__name__}: {e}"}, request=request, ok=False)
-        raise
-    audit(user, "backup_upload", {**details, "fund_count": result.get("fund_count")}, request=request)
-    return result
+    # 3. 恢复是同步阻塞操作(等资金文件锁、写盘、回读)，交给工作线程，等锁期间其它请求照常响应。
+    #    同账户仍由原文件锁串行；取消请求协程不会丢下已开始的线程，也不会再恢复一次。
+    return await run_in_threadpool(_restore_and_audit, user, filename, raw, store, request)
 
 
 # ─── 内部定时刷新入口(v1.8.18 方案A)─────────────────────────────────────

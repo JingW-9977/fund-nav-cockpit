@@ -735,7 +735,10 @@ def _preview_payload(
     scope: str,
     official_result: Mapping,
     today: date,
+    *,
+    requested_start: date | None = None,
 ) -> dict | None:
+    """把持仓预览接到官方曲线末端。只计目标净值日在请求区间内、且官方曲线还没计入的贡献。"""
     codes = _scope_codes(funds, scope_by_code, scope)
     base_point = _preview_base(official_result)
     base_date = base_point.get("date") if base_point is not None else None
@@ -756,6 +759,7 @@ def _preview_payload(
     contribution_count = 0
     duplicate_count = 0
     missing_count = 0
+    known_zero = False
     real_position_codes = set()
 
     # 持仓预览先于历史取数。其后历史确认该只当日含息收益存疑时，不能再用旧预览补回。
@@ -769,6 +773,23 @@ def _preview_payload(
             and target_day <= covered_through
         )
 
+    baseline_day = parse_ymd(official_result.get("period_start"))
+    baseline_nav_codes = frozenset(official_result.get("baseline_nav_codes") or ())
+    starts_at_request = requested_start is not None and baseline_day is not None and baseline_day <= requested_start
+
+    def outside_window(code: str, target_day: date | None) -> bool:
+        """目标净值日早于请求起点，或不晚于曲线基线日(基线那份官净只作计算起点，当天收益不属于本区间)。
+
+        区间外的预估、锁定值与官方回显都不计入，也不算缺失、去重或参与只数。基线日不写进去重表，跨年或长假后
+        第一笔新官净出来之前，只靠去重会把上一年最后一天的收益加进今年。官净历史取不到时，曲线起点可能只是
+        某天的买卖日期，那天没有官净作起点，区间内的合法预估照常计入。"""
+        if target_day is None:
+            return False
+        if requested_start is not None and target_day < requested_start:
+            return True
+        return (baseline_day is not None and target_day <= baseline_day
+                and (starts_at_request or code in baseline_nav_codes))
+
     for position in positions_data.get("positions") or ():
         code = position.get("code")
         if code not in codes:
@@ -777,6 +798,8 @@ def _preview_payload(
             real_position_codes.add(position.get("code"))
         raw_value = position.get("preview_daily_pnl")
         target_day = parse_ymd(position.get("preview_nav_date"))
+        if outside_window(code, target_day):
+            continue
         if already_covered(code, target_day):
             # 该 code 的目标日已进入当前可见累计基点；partial 点未覆盖的 code 不会误删。
             duplicate_count += 1
@@ -793,17 +816,19 @@ def _preview_payload(
         if not value.is_finite():
             missing_count += 1
             continue
+        kind = position.get("preview_source") if position.get("cleared_today") else position.get("preview_kind")
+        if value == 0 and kind == "closed":
+            # 契约明确给出的休市 0：不是缺失，也不算参与只数。带目标日的是「那一天确定没有收益」，单独成范围时
+            # 预估就是 0；没有目标日的是当天本就没有净值日(周末、A 股休市)，不产生预估点。
+            known_zero = known_zero or target_day is not None
+            continue
         if target_day is None:
-            # 只有契约明确给出的休市 0 可以没有目标净值日。非零值或其他状态缺日期时
-            # 无法与官方曲线去重，也不能猜成 today，故按缺失排除。
-            if value == 0 and position.get("preview_kind") == "closed":
-                continue
+            # 其他状态缺日期时无法与官方曲线去重，也不能猜成 today，故按缺失排除。
             missing_count += 1
             continue
         total += value
         contribution_count += 1
-        if target_day is not None:
-            contribution_dates.append(target_day)
+        contribution_dates.append(target_day)
 
     held_codes = set()
     for fund in funds:
@@ -823,6 +848,8 @@ def _preview_payload(
             if code not in codes or not isinstance(contribution, Mapping):
                 continue
             target_day = parse_ymd(contribution.get("nav_date"))
+            if outside_window(code, target_day):
+                continue
             if already_covered(code, target_day):
                 duplicate_count += 1
                 continue
@@ -837,9 +864,10 @@ def _preview_payload(
             if not value.is_finite():
                 missing_count += 1
                 continue
+            if value == 0 and contribution.get("kind") == "closed":
+                known_zero = known_zero or target_day is not None
+                continue
             if target_day is None:
-                if value == 0 and contribution.get("kind") == "closed":
-                    continue
                 missing_count += 1
                 continue
             total += value
@@ -849,7 +877,7 @@ def _preview_payload(
     # 预估点至少落在本次请求日和累计基点之后，不能因某只从未覆盖的 QDII
     # 仍回显较旧 target NAV date 就把虚线向左折返。真实目标日更晚时仍如实保留。
     preview_day = max(today, base_day or today, *contribution_dates)
-    if contribution_count == 0:
+    if contribution_count == 0 and (missing_count > 0 or not known_zero):
         if missing_count == 0:
             return None
         return {
@@ -977,7 +1005,7 @@ def _project_returns_payloads(
     preview_by_scope = {
         candidate_scope: _preview_payload(
             positions_data, funds, scope_by_code, candidate_scope,
-            bundle["by_scope"][candidate_scope], today,
+            bundle["by_scope"][candidate_scope], today, requested_start=start,
         )
         for candidate_scope in (SCOPE_ALL, SCOPE_A_SHARE, SCOPE_OVERSEAS)
     }

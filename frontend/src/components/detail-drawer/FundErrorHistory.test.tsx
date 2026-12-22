@@ -163,6 +163,9 @@ describe('FundErrorHistory', () => {
             reason: 'multi_session_incomparable', block: 'fx_close_recovery' },
           { date: '2026-10-09', estimate: null, official: null, estimate_kind: 'display',
             reason: 'pending_capacity_evicted', block: '' },
+          { date: '2026-10-12', estimate: 0, official: 0.4, estimate_kind: 'display',
+            reason: 'market_closed_zero_capture', block: '' },
+          { date: '2026-10-13', estimate: 0.1, official: 0.4, estimate_kind: 'display', reason: 'brand_new_reason', block: 'raw_block' },
         ],
       }] },
       loading: false, error: null, isStale: false, retry: () => {},
@@ -171,6 +174,8 @@ describe('FundErrorHistory', () => {
     expect(screen.getByText(/未纳入展示评估的逐日记录/)).toBeTruthy()
     expect(screen.getAllByText('未取得/未保留')).toHaveLength(2)
     expect(screen.getByText(/汇率收盘回补/)).toBeTruthy()
+    expect(screen.getByText('未纳入评估 · 休市当天的占位 0，不是有效估值')).toBeTruthy()
+    expect(screen.getByText('未纳入评估 · 其他原因，暂不可比 · 其他原因，暂不可比')).toBeTruthy()
     expect(screen.queryByText(/不计入展示误差统计/)).toBeNull()
   })
 

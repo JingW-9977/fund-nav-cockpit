@@ -195,6 +195,10 @@ export interface MarketSlot {
   status: string
   text: string
   indices?: MarketIndex[]
+  /** 日历确认今天开市、但指数行情仍停在更早的日期:行情陈旧，不是休市。 */
+  quote_stale?: boolean
+  /** 仅港股:各指数这一轮的行情日(YYYYMMDD)，没取到的不列。页面不直接使用。 */
+  quote_dates?: Record<string, string>
 }
 
 /** /api/valuation 的 market_times:各市场状态 + 指数行情 + A股是否交易日。 */
@@ -334,6 +338,8 @@ export interface DailyPnlFields {
    *  海外 session 对应的待披露估值；closed 是已知 0，missing 才是应有数但缺失。 */
   preview_daily_pnl?: number | null
   preview_kind?: PreviewKind
+  /** 只有清仓行带:`preview_kind` 固定为 cleared，这里是金额实际取自哪一档(closed = 目标净值日确定休市)。 */
+  preview_source?: PreviewKind
   preview_nav_date?: string | null
   /** 海外分场累计明细(与 ValuationFund.est_accumulation 同结构,当日收益口径:晚间只到
    *  已收盘场、零点后含在途);非真外盘 us 锚为 null。 */
@@ -451,7 +457,12 @@ export interface Position extends Partial<DailyPnlFields> {
   /** 所收集买入流水份额(= 分红修正 70% 覆盖率的分母),配合当前 shares 给两个数,不算百分比。 */
   pnl_history_shares?: Num
   est_rate: Num
+  /** 本轮持仓的自然日天数(买入当天为 0)；当前没有份额时为 null。 */
   holding_days: number | null
+  /** 流水与份额没能完全对上，或分不清同一天的买卖先后，天数按现有记录估算；旧快照缺字段按 false。 */
+  holding_days_approx?: boolean
+  /** 批次资料不全，不填费率时赎回费只能近似估算；只用于卖出弹窗提示。 */
+  redeem_fee_approx?: boolean
   is_today_real: boolean | null
   /** v1.10.17(T52):待结算赎回 **或** 申购任一非空(此前只看赎回);两个计数与在途金额随行。 */
   pending: boolean

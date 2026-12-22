@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import MarketIndexBar from '../components/MarketIndexBar'
 import MobileBar from '../components/MobileBar'
 import RefreshButton from '../components/RefreshButton'
-import { isTickTrading, marketsFromRegions, type MarketKey } from './funds/useMarketIndexPrefs'
+import { isTickTrading, MARKETS, marketsFromRegions, type MarketKey } from './funds/useMarketIndexPrefs'
 import SearchAddBar from '../components/SearchAddBar'
 import SummaryView from '../components/SummaryView'
 import EmptyState from '../components/EmptyState'
@@ -33,6 +33,7 @@ import FundsEmptyState from './funds/FundsEmptyState'
 import { HOLDING_ONLY_COL_KEYS, PAGE_SIZE } from './funds/constants'
 import { applicableColumns, holdingColumnsApplicable } from './funds/columns'
 import { buildTrackedSearchRows, positionsForDisplay } from './funds/trackedSearch'
+import { bjtClock } from '../businessDate'
 import { toNum } from '../format'
 import { officialNavOf, pendingDeleteInfo } from './funds/utils'
 import { ApiError, api } from '../api/client'
@@ -64,14 +65,14 @@ export function formatMarketAlert(
   if (!snapshot) return null
   const at = snapshot.as_of ? new Date(snapshot.as_of) : null
   const atValid = at !== null && Number.isFinite(at.getTime())
-  const atSuffix = atValid ? `；行情快照 ${at.toLocaleTimeString('zh-CN', { hour12: false })}` : ''
+  const atSuffix = atValid ? `；行情快照 ${bjtClock(at)}` : ''
   if (snapshot.degraded) return { text: '行情覆盖不完整', title: `部分指数或基金行情本轮未取到${atSuffix}` }
   if (!quotesLiveAtStatus || !atValid || !statusAt || !Number.isFinite(statusAt.getTime())) return null
   const lag = statusAt.getTime() - at.getTime()
   if (!Number.isFinite(lag) || lag < QUOTE_DELAY_ALERT_MS) return null
   return {
     text: `行情延迟 ${Math.floor(lag / 60_000)} 分钟`,
-    title: `本轮估值计算时（${statusAt.toLocaleTimeString('zh-CN', { hour12: false })}）正值交易时段，行情已超过 1 分钟未更新${atSuffix}`,
+    title: `本轮估值计算时（${bjtClock(statusAt)}）正值交易时段，行情已超过 1 分钟未更新${atSuffix}`,
   }
 }
 
@@ -88,6 +89,18 @@ export function relevantQuotesLive(marketTimes: ValuationPayload['market_times']
   relevantMarkets: MarketKey[]): boolean {
   if (!marketTimes) return false
   return relevantMarkets.some((key) => isTickTrading(marketTimes, key))
+}
+
+/** 正常开市、但指数行情没跟上的相关市场(不是休市，后端按交易日历区分)。延迟提示已经给出时不再叠加。 */
+export function staleMarketAlert(marketTimes: ValuationPayload['market_times'] | null | undefined,
+  relevantMarkets: MarketKey[]): MarketAlert | null {
+  if (!marketTimes) return null
+  const labels = MARKETS.filter(({ key }) => key !== 'gold' && relevantMarkets.includes(key)
+    && isTickTrading(marketTimes, key) && marketTimes[key]?.quote_stale).map(({ label }) => label)
+  return labels.length ? {
+    text: `${labels.join('、')}行情未更新`,
+    title: `${labels.join('、')}今天正常开市，指数行情仍停在更早的交易日`,
+  } : null
 }
 
 // v1.6.3:Funds 主页面 = 5 个 hook 编排器 +  渲染。state 全部下沉到专门 hook:
@@ -301,6 +314,7 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
     <FundsTabs tab={tab} setTab={setTab} groups={groups} marketActive={isMarketTab(tab)} hideSystemTabs />
   ) : null
   const marketAlert = formatMarketAlert(valuation?.snapshot, marketStatusAt(valuation?.market_times), relevantQuotesLive(valuation?.market_times, relevantMarkets))
+    ?? staleMarketAlert(valuation?.market_times, relevantMarkets)
   return (
     // v1.9.4 #2 → codex R2-P2:MaskProvider 已提升到 App 壳层(useFundsPreferences.mask 同源),
     // 本页不再自挂 Provider;深层金额消费方 useMask() / 浅层 prop 链两条路照旧。

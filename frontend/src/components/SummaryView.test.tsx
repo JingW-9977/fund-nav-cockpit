@@ -31,6 +31,13 @@ function pnlCell(container: HTMLElement): HTMLElement {
 }
 
 describe('SummaryView 分组卡持有收益覆盖', () => {
+  it('合计收益率显示为 0.00% 时不跟着金额着色', () => {
+    const { container } = renderGroup({ A: held('A', { pnl_rate: -0.004, total_cost: 1_000_000, market_val: 1_000_000 }) })
+    const pct = pnlCell(container).querySelector('.sum-pct')!
+    expect([pct.textContent, pct.classList.contains('flat')]).toEqual(['0.00%', true])
+    expect(pct.parentElement!.classList.contains('down')).toBe(true)
+  })
+
   it('部分持仓缺可用持有收益：金额只含有值者，标「部分确认」并说明缺失只数', () => {
     const { container } = renderGroup({ A: held('A'), B: held('B', { pnl_rate: 0, pnl_method: 'unavailable' }) })
     const cell = pnlCell(container)

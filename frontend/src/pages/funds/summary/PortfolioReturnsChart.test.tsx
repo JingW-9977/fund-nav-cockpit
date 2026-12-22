@@ -686,6 +686,24 @@ describe('PortfolioReturnsChart', () => {
     expect(within(chart).getByText('所选基金的预估对应不同净值日。')).toBeTruthy()
   })
 
+  it('所选范围当天全部休市：增量是 0 并写明休市，不说成预估待更新', async () => {
+    mockPayloads((scope) => {
+      const next = payload(scope)
+      if (scope === 'overseas' && next.preview) {
+        Object.assign(next.preview, { daily_pnl: 0, daily_return: 0, contribution_count: 0, missing_count: 0 })
+      }
+      return next
+    })
+    render(<PortfolioReturnsChart />)
+    await screen.findByRole('button', { name: '收益明细' })
+    const chart = openDetails()
+    const increment = within(chart).getByText('曲线预估增量', { exact: false, selector: '.returns-kpi > span' }).parentElement!
+    fireEvent.click(within(chart).getByRole('button', { name: '海外' }))
+    await waitFor(() => expect(increment.querySelector('span')?.textContent?.trim()).toBe('曲线预估增量 休市'))
+    expect(increment.querySelector('strong')?.textContent).toBe('0.00')
+    expect(within(chart).queryByText('盘中预估待更新')).toBeNull()
+  })
+
   it('收益明细切换收益率/金额时，Tooltip始终保留完整指标', async () => {
     mockPayloads()
     render(<PortfolioReturnsChart />)
@@ -1068,6 +1086,8 @@ describe('PortfolioReturnsChart', () => {
     fireEvent.click(within(chart).getByRole('button', { name: /数据说明/ }))
     expect(within(chart).getByText(/2026-08-27 覆盖 81.00%，累计留空/)).toBeTruthy()
     expect(within(chart).getByText(/从该日起累计收益留空/)).toBeTruthy()
+    expect(within(chart).getAllByText('交易日净值缺失 1 只').length).toBeGreaterThanOrEqual(1)
+    expect(within(chart).queryByText(/流水不完整/)).toBeNull()
     expect(within(chart).getByText(/覆盖率低于 85% 的日期留空/)).toBeTruthy()
     expect(within(chart).queryByText(/交易流水或公司行动需要推断/)).toBeNull()
   })
@@ -1088,8 +1108,10 @@ describe('PortfolioReturnsChart', () => {
     await waitFor(() => expect(within(overview).getByText('+2.31%')).toBeTruthy())
     const chart = openDetails()
     fireEvent.click(within(chart).getByRole('button', { name: /数据说明/ }))
-    expect(within(chart).getAllByText('官净缺 1 只').length).toBeGreaterThanOrEqual(2)
-    expect(within(chart).getAllByText('近似').length).toBeGreaterThanOrEqual(2)
+    // 同一只基金同时在 nav_unavailable_codes 里，只说明一次，也不说成流水近似
+    expect(within(chart).getAllByText('官方历史不足 1 只').length).toBeGreaterThanOrEqual(2)
+    expect(within(chart).getByText(/本金使用已有官净/)).toBeTruthy()
+    expect(within(chart).queryByText(/流水或份额近似|官方净值资料不足|流水不完整/)).toBeNull()
     expect(within(chart).getAllByText('预估点间隔 3 日').length).toBeGreaterThanOrEqual(2)
   })
 

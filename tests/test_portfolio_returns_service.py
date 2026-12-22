@@ -1221,3 +1221,211 @@ def test_missing_mutual_history_degrades_only_affected_scopes_including_bootstra
         for scoped in boot["ranges"].values():
             assert scoped[scope]["nav_only_excluded_count"] == 0
             assert ("968998" in scoped[scope]["quality"]["degraded_codes"]) == (scope != SCOPE_A_SHARE)
+
+
+# ── 请求区间起点:上一年 / 起点前的收益不进预览 ─────────────────────────────────
+YEAR_END, NEW_YEAR, FIRST_SESSION = date(2026, 12, 31), date(2027, 1, 1), date(2027, 1, 4)
+
+
+def _year_end_book(monkeypatch, positions, *, today, overseas_published=True, a_first=False, sells=None,
+                   a_shares="100", o_shares="100"):
+    """一只 A 股、一只海外各 100 份;曲线基线是 2026-12-31 的官净。"""
+    funds = [_fund("990001", shares=a_shares), _fund("990002", name="示例海外(QDII)", market_group="海外", shares=o_shares)]
+    for fund in funds:
+        fund["created"] = "2026-12-01"
+        fund["history"][0]["date"] = "2026-12-01"
+    days = [(date(2026, 12, 1), 1, {}), (date(2026, 12, 30), 1, {})]
+    a_share = [*days, (YEAR_END, D("1.01"), {})] + ([(FIRST_SESSION, D("1.06"), {})] if a_first else [])
+    overseas = days + ([(YEAR_END, D("1.03"), {})] if overseas_published else [])
+    data = {"positions": positions, "total_rate": 1.0, "preview_as_of": f"{today}T10:00:00+08:00",
+            "preview_sell_by_code": sells or {}}
+    _patch_inputs(monkeypatch, funds, {"990001": _nav(*a_share), "990002": _nav(*overseas)}, data, today=today)
+
+
+def _line(code, value, day, kind="pending", **extra):
+    return {**_position(code, preview_pnl=value, preview_date=day), "preview_kind": kind, **extra}
+
+
+def _previews(**query):
+    payloads = service.get_portfolio_returns_payloads(store=STORE, **query)
+    return {scope: payloads[scope]["preview"] for scope in (SCOPE_ALL, SCOPE_A_SHARE, SCOPE_OVERSEAS)}
+
+
+@pytest.mark.parametrize("published", [True, False])
+@pytest.mark.parametrize("kind", ["pending", "locked", "live", "official"])
+@pytest.mark.parametrize("today", [NEW_YEAR, date(2027, 1, 3)])
+def test_last_years_return_never_enters_this_year(monkeypatch, today, kind, published):
+    """上一年最后一天的预估、锁定值、官方回显，不论官净是否已公布都不进今年;官净只作起点。"""
+    _year_end_book(monkeypatch, [_line("990001", "1", YEAR_END, "official"), _line("990002", "3", YEAR_END, kind)],
+                   today=today, overseas_published=published)
+    assert _previews(period="ytd") == {SCOPE_ALL: None, SCOPE_A_SHARE: None, SCOPE_OVERSEAS: None}
+    payload = service.get_portfolio_returns_payload(period="ytd", store=STORE)
+    assert payload["range"]["requested_start"] == "2027-01-01" and payload["summary"]["period_pnl"] in (None, 0.0)
+
+
+@pytest.mark.parametrize("carrier", ["held", "cleared", "legacy_sell"])
+def test_first_new_year_return_counts_and_year_end_does_not(monkeypatch, carrier):
+    positions, sells = [_line("990001", "5", FIRST_SESSION, "live")], {}
+    if carrier == "legacy_sell":
+        positions.append(_line("990002", None, YEAR_END, "missing"))
+        sells = {"990002": {"amount": D("3"), "kind": "pending", "nav_date": YEAR_END.isoformat()},
+                 "990001": {"amount": D("2"), "kind": "live", "nav_date": FIRST_SESSION.isoformat()}}
+    else:
+        positions.append(_line("990002", "3", YEAR_END, cleared_today=carrier == "cleared"))
+        if carrier == "cleared":
+            positions[-1]["preview_kind"] = "cleared"
+    _year_end_book(monkeypatch, positions, today=FIRST_SESSION, sells=sells)
+    preview = _previews(period="ytd")
+    extra = 2 if carrier == "legacy_sell" else 0
+    whole = preview[SCOPE_ALL]
+    assert (whole["daily_pnl"], whole["cumulative_pnl"]) == (5.0 + extra, 5.0 + extra)
+    assert whole["contribution_count"] == (2 if extra else 1) and not whole["mixed_nav_dates"]
+    assert whole["missing_count"] == (1 if carrier == "cleared" else 0)      # 份额仍在却没有持仓行 → 只此一处缺
+    assert whole["cumulative_return"] == pytest.approx((5 + extra) / 204 * 100, abs=1e-5)
+    assert preview[SCOPE_A_SHARE]["daily_pnl"] == 5.0 + extra
+    assert preview[SCOPE_A_SHARE]["cumulative_return"] == pytest.approx((5 + extra) / 101 * 100, abs=1e-5)
+    if carrier != "cleared":
+        assert preview[SCOPE_OVERSEAS] is None
+
+
+def test_missing_value_outside_the_window_is_not_a_gap_but_inside_is(monkeypatch):
+    for day, missing in ((YEAR_END, 0), (FIRST_SESSION, 1)):
+        _year_end_book(monkeypatch, [_line("990001", "5", FIRST_SESSION, "live"), _line("990002", None, day, "missing")],
+                       today=FIRST_SESSION)
+        service._returns_cache_clear()
+        preview = _previews(period="ytd")
+        assert (preview[SCOPE_ALL]["contribution_count"], preview[SCOPE_ALL]["missing_count"]) == (1, missing)
+        assert (preview[SCOPE_OVERSEAS] is None) is (missing == 0)
+
+
+def test_first_new_year_official_nav_deduplicates_as_before(monkeypatch):
+    # A 股占九成仓位，01-04 的官方点已可见;海外那只还没公布
+    _year_end_book(monkeypatch, [_line("990001", "50", FIRST_SESSION, "official"), _line("990002", "4", FIRST_SESSION)],
+                   today=FIRST_SESSION, a_first=True, a_shares="1000")
+    payloads = service.get_portfolio_returns_payloads(period="ytd", store=STORE)
+    assert payloads[SCOPE_A_SHARE]["summary"]["period_pnl"] == 50.0 and payloads[SCOPE_A_SHARE]["preview"] is None
+    whole = payloads[SCOPE_ALL]["preview"]
+    assert (whole["daily_pnl"], whole["contribution_count"], whole["deduplicated_count"]) == (4.0, 1, 1)
+
+
+@pytest.mark.parametrize("query", [{"days": 7}, {"days": 30}, {"days": 90}, {"period": "holding"}])
+def test_other_windows_still_include_the_year_end(monkeypatch, query):
+    """起点更早的窗口里，海外 12-31 尚未公布的预估照常计入。"""
+    _year_end_book(monkeypatch, [_line("990001", "5", FIRST_SESSION, "live"), _line("990002", "3", YEAR_END)],
+                   today=FIRST_SESSION, overseas_published=False)
+    preview = _previews(**query)
+    assert (preview[SCOPE_ALL]["daily_pnl"], preview[SCOPE_ALL]["contribution_count"]) == (8.0, 2)
+    assert preview[SCOPE_ALL]["mixed_nav_dates"] and preview[SCOPE_OVERSEAS]["daily_pnl"] == 3.0
+
+
+def test_short_window_after_a_long_holiday_is_not_a_new_year_special_case(monkeypatch):
+    """国庆后的 7 天窗口:目标日 09-30 早于起点 10-01，同样不计入;30 天窗口照常。"""
+    before = date(2026, 9, 30)
+    fund = _fund("990002", name="示例海外(QDII)", market_group="海外")
+    nav = _nav((DAY_1, 1, {}), (date(2026, 9, 29), 1, {}))
+    data = {"positions": [_line("990002", "3", before)], "total_rate": 1.0, "preview_as_of": None, "preview_sell_by_code": {}}
+    _patch_inputs(monkeypatch, [fund], {"990002": nav}, data, today=date(2026, 10, 8))
+    assert _previews(days=7)[SCOPE_ALL] is None
+    assert _previews(days=30)[SCOPE_ALL]["daily_pnl"] == 3.0
+
+
+def test_target_on_the_baseline_day_is_not_added_again(monkeypatch):
+    """起点前没有历史时，基线落在窗口内的首个净值日;那天的收益同样只作起点。"""
+    data = {"positions": [_line("990001", "5", DAY_1, "official")], "total_rate": 1.0, "preview_as_of": None,
+            "preview_sell_by_code": {}}
+    _patch_inputs(monkeypatch, [_fund("990001")], {"990001": _nav((DAY_1, 1, {}))}, data, today=DAY_2)
+    assert _previews(days=30)[SCOPE_ALL] is None
+
+
+def test_closed_zero_is_neither_missing_nor_a_participant(monkeypatch):
+    _year_end_book(monkeypatch, [_line("990001", "5", FIRST_SESSION, "live"), _line("990002", "0", FIRST_SESSION, "closed")],
+                   today=FIRST_SESSION)
+    preview = _previews(period="ytd")
+    assert (preview[SCOPE_ALL]["contribution_count"], preview[SCOPE_ALL]["missing_count"]) == (1, 0)
+    # 单独成范围时预估就是 0、累计等于官方基点，不能显示成「没有预估」
+    alone = preview[SCOPE_OVERSEAS]
+    assert (alone["daily_pnl"], alone["daily_return"], alone["cumulative_pnl"], alone["cumulative_return"]) == (0, 0, 0, 0)
+    assert (alone["contribution_count"], alone["missing_count"], alone["mixed_nav_dates"]) == (0, 0, False)
+    assert (alone["base_date"], alone["date"]) == ("2026-12-31", "2027-01-04")
+
+
+@pytest.mark.parametrize("line,legacy", [
+    ({"kind": "closed"}, False), ({"kind": "cleared", "cleared_today": True, "preview_source": "closed"}, False),
+    ({"kind": "closed"}, True),
+])
+def test_closed_zero_never_mixes_dates_and_needs_a_target_day(monkeypatch, line, legacy):
+    """海外目标日休市为 0、A 股是另一天的预估:不提示日期不一；没有目标日的休市行(周末)不产生预估点。
+    清仓行看它底层的来源，与持有时同一口径。"""
+    kind, extra = line["kind"], {k: v for k, v in line.items() if k != "kind"}
+    earlier = date(2027, 1, 1)
+
+    def book(day):
+        closed = _line("990002", "0", day or earlier, kind, **extra)
+        if day is None:
+            closed["preview_nav_date"] = None
+        rows = [_line("990001", "5", FIRST_SESSION, "live"), closed]
+        sells = None
+        if legacy:
+            rows[1] = _line("990002", "2", YEAR_END)          # 区间外，不计
+            sells = {"990002": {"amount": "0", "kind": kind, "nav_date": day and str(day)}}
+        _year_end_book(monkeypatch, rows, today=FIRST_SESSION, sells=sells, o_shares="0" if extra else "100")
+        return _previews(period="ytd")
+
+    preview = book(earlier)
+    whole, alone = preview[SCOPE_ALL], preview[SCOPE_OVERSEAS]
+    assert (whole["daily_pnl"], whole["mixed_nav_dates"], whole["contribution_count"]) == (5, False, 1)
+    assert (alone["daily_pnl"], alone["contribution_count"]) == (0, 0)
+    assert (book(None)[SCOPE_OVERSEAS] or {"daily_pnl": None})["daily_pnl"] is None
+
+
+@pytest.mark.parametrize("extra", [{"kind": "live"}, {"kind": "cleared", "cleared_today": True, "preview_source": "live"},
+                                   {"kind": "cleared", "cleared_today": True}])
+def test_flat_day_on_an_open_market_still_counts(monkeypatch, extra):
+    """正常开市、恰好没有涨跌的 0 是参与了的:照常计入只数和对应日期。最后一例是旧快照里没有来源的清仓行。"""
+    kind = extra["kind"]
+    flat = _line("990002", "0", date(2027, 1, 1), kind, **{k: v for k, v in extra.items() if k != "kind"})
+    _year_end_book(monkeypatch, [_line("990001", "5", FIRST_SESSION, "live"), flat], today=FIRST_SESSION)
+    preview = _previews(period="ytd")
+    assert (preview[SCOPE_ALL]["contribution_count"], preview[SCOPE_ALL]["mixed_nav_dates"]) == (2, True)
+    assert (preview[SCOPE_OVERSEAS]["daily_pnl"], preview[SCOPE_OVERSEAS]["contribution_count"]) == (0, 1)
+
+
+@pytest.mark.parametrize("query", [{"days": 30}, {"period": "ytd"}, {"period": "holding"}])
+def test_missing_nav_history_keeps_todays_preview(monkeypatch, query):
+    """历史官净全取不到、窗口里只剩今天的卖出日期:那天没有官净作起点，今天的预估照常计入。"""
+    today = date(2026, 12, 22)
+    fund = {**_fund("990001"), "created": "2026-12-01",
+            "history": [{"type": "sell", "date": str(today), "shares": D("40"), "nav": D("1.1"), "pnl": D("0")}]}
+    data = {"positions": [_line("990001", "5", today, "live")], "total_rate": 1.0, "preview_sell_by_code": {},
+            "preview_as_of": f"{today}T10:00:00+08:00"}
+    _patch_inputs(monkeypatch, [fund], {"990001": _nav()}, data, today=today)
+    preview = _previews(**query)[SCOPE_ALL]
+    assert (preview["daily_pnl"], preview["contribution_count"], preview["missing_count"]) == (5, 1, 0)
+
+
+def test_window_filter_leaves_official_curve_and_holding_return_untouched(monkeypatch):
+    def official(positions):
+        service._returns_cache_clear()
+        _year_end_book(monkeypatch, positions, today=FIRST_SESSION, a_first=True)
+        payloads = service.get_portfolio_returns_payloads(period="ytd", store=STORE)
+        return {scope: (p["points"], p["summary"], p["range"]) for scope, p in payloads.items()}
+
+    inside = official([_line("990001", "5", FIRST_SESSION), _line("990002", "3", FIRST_SESSION)])
+    assert inside == official([_line("990001", "5", YEAR_END), _line("990002", "3", YEAR_END)])
+
+
+def test_bootstrap_windows_match_single_requests_across_new_year(monkeypatch):
+    _year_end_book(monkeypatch, [_line("990001", "5", FIRST_SESSION, "live"), _line("990002", "3", YEAR_END)],
+                   today=FIRST_SESSION, overseas_published=False)
+    seen = {}
+
+    def record(*args, requested_start=None, **kwargs):
+        seen.setdefault(requested_start, 0)
+        seen[requested_start] += 1
+        return real(*args, requested_start=requested_start, **kwargs)
+
+    real = service._preview_payload
+    monkeypatch.setattr(service, "_preview_payload", record)
+    for query in ({"days": 7}, {"days": 30}, {"days": 90}, {"period": "ytd"}, {"period": "holding"}):
+        service.get_portfolio_returns_payloads(store=STORE, **query)
+    assert seen[date(2027, 1, 1)] == 3 and seen[date(2026, 12, 28)] == 3
