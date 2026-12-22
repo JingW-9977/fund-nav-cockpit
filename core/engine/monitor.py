@@ -377,7 +377,7 @@ _FIT_AMP_CODES = frozenset({"160422", "011608", "160119", "009860"})
 _HOLDING_CANDIDATE_FULL_CONFIDENCE_SAMPLES = 8
 _HOLDING_CANDIDATE_QUOTE_MAX_AGE = 20 * 60
 # v1.12.6:港股真外盘锚 A 股连休后首个净值日的可信度说明(判据见 hk_multi_session_gate)。
-# 判据有意不读 session_schedule 的港股全日休市表(_HK_FULL_CLOSE 只供审计 / 影子),
+# 判据有意不读 session_schedule 的港股全日休市表(该表用于市场状态、审计与影子，不参与估值),
 # 港股同休的日子也会命中,所以措辞只说「可能」。
 _HK_MULTI_SESSION_REASON = "A股休市期间港股可能另有交易日，官方净值可能含多场累计；本估值只含最新一场"
 # 前十持仓拉取失败冷却(秒):get_fund_holdings 失败返回空且**不缓存空值**,不冷却会在上游
@@ -719,6 +719,39 @@ class _NavPoll:
 _SETTLE_WAIT_LOGGED: set[tuple] = set()
 _SETTLE_WAIT_LOGGED_LIMIT = 4096
 _SETTLE_WAIT_LOCK = Lock()
+
+
+_OPEN_QUOTE_GRACE_HHMM = "1000"     # 开盘后早段行情可能还没刷到今天，过了这个当地时刻才把旧日期当信号
+
+
+def _exchange_open_day(family, day):
+    """交易所当地日期 `day` 是否开市。None = 日历没有覆盖，调用方按钟点与行情日期降级，不当作休市。"""
+    if family == "cn":
+        try:
+            return trading_calendar.is_trading_day(day)
+        except NotImplementedError:
+            return None
+    return session_schedule.is_session_day(family, day.strftime("%Y%m%d"))
+
+
+def _market_session_status(family, local_now, quote_today):
+    """(状态, 行情是否陈旧)。`quote_today`:指数最新行情日是否为当地今天，没有行情为 None。
+
+    日历明确休市时优先于行情日期与开盘缓冲；日历明确开市时，行情仍停在以前只说明行情陈旧，不改判休市。
+    只有日历没覆盖的年份才沿用旧判据：过了开盘缓冲行情仍不是今天，按休市处理。"""
+    day, hhmm = local_now.date(), local_now.strftime("%H%M")
+    open_day = _exchange_open_day(family, day)
+    if day.weekday() >= 5 or open_day is False:
+        return "已休市", False
+    outdated = quote_today is False and hhmm >= _OPEN_QUOTE_GRACE_HHMM
+    if open_day is None and outdated:
+        return "已休市", False
+    sessions = session_schedule.day_sessions(family, day.strftime("%Y%m%d"))
+    if any(start <= hhmm < end for start, end in sessions):
+        return "交易中", outdated
+    if sessions[0][0] <= hhmm < sessions[-1][1]:
+        return "午休", False
+    return "已休市", False
 
 
 def settle_wait_reason(today: str, trade_day: str, nav_day: str) -> str | None:
@@ -2023,11 +2056,9 @@ class LiveMonitorEngine:
     def _next_session_start_ts(now=None):
         """最早的「下一交易时段开始」时刻(epoch 秒)—— cn/hk/us/jp 任一市场。
 
-        v1.8.13:给前端盘后档做「开盘/午休恢复」精确对齐唤醒用。只按钟点 + 工作日推,
-        **不预测节假日**:假日边界前端醒来一次发现仍休市,拿到指向再下一时段的新 ts
-        重新入睡,自愈且零维护(与 _compute_market_times 的假日感知职责分离)。
-        cn 与 hk 的时段开始时刻同为北京时间 09:30 / 13:00,合并一条;gold 无开闭语义不参与
-        (与前端 anyMarketTrading 口径一致)。DST 由 ZoneInfo 自动处理。
+        v1.8.13:给前端盘后档做「开盘/午休恢复」精确对齐唤醒用。各市场跳过日历明确休市的日子，提前收盘日
+        不产生下午场；日历没覆盖的年份仍按工作日给出，前端醒来发现休市后拿新的 ts 重新入睡。
+        gold 无开闭语义不参与(与前端 anyMarketTrading 口径一致)。DST 由 ZoneInfo 自动处理。
 
         now:aware datetime(任意时区;None = 当前时刻)。调用方必须传入与市场状态判定
         **同一份时钟快照**(codex P2):状态与边界各自取 now 的话,两者之间的网络抓取
@@ -2037,21 +2068,18 @@ class LiveMonitorEngine:
         from zoneinfo import ZoneInfo
         if now is None:
             now = _bjt_now_aware().astimezone(timezone.utc)
-        zones = (
-            (timezone(timedelta(hours=8)), ((9, 30), (13, 0))),   # cn/hk 开盘 + 午休恢复
-            (ZoneInfo("America/New_York"), ((9, 30),)),           # us 单一时段
-            (ZoneInfo("Asia/Tokyo"), ((9, 0), (12, 30))),         # jp 开盘 + 午休恢复
-        )
+        bjt = timezone(timedelta(hours=8))
+        zones = (("cn", bjt), ("hk", bjt), ("us", ZoneInfo("America/New_York")), ("jp", ZoneInfo("Asia/Tokyo")))
         best = None
-        for tz, starts in zones:
+        for family, tz in zones:
             local = now.astimezone(tz)
             cand_ts = None
-            for off in range(8):  # 最多跨一个周末 + 余量,必能命中工作日
+            for off in range(14):  # 覆盖春节 / 国庆连休加前后周末
                 day = local + timedelta(days=off)
-                if day.weekday() >= 5:
+                if day.weekday() >= 5 or _exchange_open_day(family, day.date()) is False:
                     continue
-                for h, m in starts:
-                    cand = day.replace(hour=h, minute=m, second=0, microsecond=0)
+                for start, _end in session_schedule.day_sessions(family, day.strftime("%Y%m%d")):
+                    cand = day.replace(hour=int(start[:2]), minute=int(start[2:]), second=0, microsecond=0)
                     if cand > local:
                         cand_ts = cand.timestamp()
                         break
@@ -2092,60 +2120,26 @@ class LiveMonitorEngine:
             now_bjt = now.astimezone(bjt)
             now_us = now.astimezone(ZoneInfo('America/New_York'))
             now_jp = now.astimezone(ZoneInfo('Asia/Tokyo'))
-        now_hhmm = now_bjt.strftime("%H%M")
-        is_weekday = now_bjt.weekday() < 5
-        us_hhmm = now_us.strftime("%H%M")
-        us_weekday = now_us.weekday() < 5
-        # V5.32: JP 市场(东京证券交易所)状态 — 给前端 QDII 日本基金用
-        # JST = UTC+9,比 BJT 快 1h。TSE 0900-1130 / 1230-1530 JST
-        # (2024-11-05 起延长 30 分钟到 15:30,收盘 auction 15:25-15:30)
-        jp_hhmm = now_jp.strftime("%H%M")
-        jp_weekday = now_jp.weekday() < 5
-
-        # v1.6.21:us/hk 假日感知 —— 复用"指数最新行情日==今天=交易日"信号(与 cn is_trading_day 同法,
-        # 无静态节假日日历)。旧实现纯 weekday+钟点,把 Memorial Day / Good Friday 等周中假日标"交易中"。
-        # True/False/None:None(无行情/冷启动)保守回退钟点判定,不在启动时误标休市。JP 无对应指数,保留旧逻辑。
-        us_quote = LiveMonitorEngine._us_has_today_quote(prices, now_us=now_us)
-        hk_idx_date = ((prices or {}).get("hkHSI") or {}).get("date")
-        hk_quote = (hk_idx_date == now_bjt.strftime("%Y%m%d")) if hk_idx_date else None
-
+        # 各市场指数最新行情日是否为当地今天；没有行情为 None。日股没有对应指数，只按日历与钟点。
+        quotes = prices or {}
+        today_bjt_ymd = now_bjt.strftime("%Y%m%d")
+        cn_dates = [d for d in ((quotes.get(c) or {}).get("date")
+                                for c in ("sh000001", "sz399001", "sz399006", "sh000688")) if d]
+        hk_idx_date = (quotes.get("hkHSI") or {}).get("date")
+        quote_today = {
+            "cn": today_bjt_ymd in cn_dates if cn_dates else None,
+            "hk": hk_idx_date == today_bjt_ymd if hk_idx_date else None,
+            "us": LiveMonitorEngine._us_has_today_quote(prices, now_us=now_us),
+            "jp": None,
+        }
         market_times = {}
-        for mkt in ("cn", "hk", "us", "jp"):
-            status = "已休市"
-            local_time = now_hhmm
-            if mkt == "cn" and is_weekday:
-                if ("0930" <= now_hhmm < "1130") or ("1300" <= now_hhmm < "1500"):
-                    status = "交易中"
-                elif "1130" <= now_hhmm < "1300":
-                    status = "午休"
-            elif mkt == "hk" and is_weekday and (hk_quote is not False or now_hhmm < "1000"):
-                # hk_quote is False = 港股今天休市(hkHSI 行情日停在上一交易日)→ 跳过,status 留"已休市"。
-                # None(无 hkHSI)→ 落钟点判定(冷启动 graceful)。
-                # codex P3:开盘后早段(北京 < 10:00)行情可能还没抓到,hk_quote 暂 False —— 给开盘 grace
-                # 仍走钟点显"交易中",避免刚开盘误标休市;过 10:00 仍 stale 才确判休市。
-                if ("0930" <= now_hhmm < "1200") or ("1300" <= now_hhmm < "1600"):
-                    status = "交易中"
-                elif "1200" <= now_hhmm < "1300":
-                    status = "午休"
-            elif mkt == "us":
-                local_time = us_hhmm
-                # us_quote is not False:True/None 允许钟点判"交易中";False=美股休市强制"已休市"(即便周中盘中钟点)。
-                # codex P3:开盘后早段(美东 < 10:00)行情可能还没抓到,us_quote 暂 False —— 给开盘 grace
-                # 仍显"交易中"(同 _anchor_traded_today 的 10:00 口径);过 10:00 仍 stale 才确判休市。
-                if us_weekday and "0930" <= us_hhmm < "1600" and (us_quote is not False or us_hhmm < "1000"):
-                    status = "交易中"
-            elif mkt == "jp":
-                # v1.6.21:JP 无对应指数(prices 里无日经/TSE qt code),无 stale 信号可用 → 保留纯 weekday+钟点,
-                # 日股假日仍会误标"交易中"(已知残留盲点)。follow-up:给 MARKET_PROBES 加日经指数再套同样的日期门。
-                local_time = jp_hhmm
-                if jp_weekday:
-                    if ("0900" <= jp_hhmm < "1130") or ("1230" <= jp_hhmm < "1530"):
-                        status = "交易中"
-                    elif "1130" <= jp_hhmm < "1230":
-                        status = "午休"
-            fmt_now = f"{local_time[:2]}:{local_time[2:]}"
-            text = "已休市" if status == "已休市" else f"{status} {fmt_now}"
+        for mkt, local_now in (("cn", now_bjt), ("hk", now_bjt), ("us", now_us), ("jp", now_jp)):
+            status, quote_stale = _market_session_status(mkt, local_now, quote_today[mkt])
+            text = "已休市" if status == "已休市" else f"{status} {local_now.strftime('%H:%M')}"
             market_times[mkt] = {"status": status, "text": text}
+            if quote_stale:
+                # 只标在行上，不进首页时钟桶：行情恢复与否不该让覆盖层被拒。
+                market_times[mkt]["quote_stale"] = True
 
         # 附加指数行情（有新数据则更新缓存，休市时回退到缓存）
         p = prices or {}
@@ -2192,17 +2186,13 @@ class LiveMonitorEngine:
         if gold_idxs:
             market_times["gold"] = {"status": "实时", "text": "黄金行情", "indices": gold_idxs}
 
-        # A 股交易日判断：任一 A 股指数的最新价格日等于当前北京日期 → 是交易日（排除周末 + 节假日）
-        # 兜底:启动早晨 prices 还没刷出时,任一指数都没 date → 按"工作日且早于 9:30"宽松视为可能的交易日,
-        # 避免下游消费方在交易日开盘前误判为非交易日。
-        today_bjt_ymd = now_bjt.strftime("%Y%m%d")
-        cn_probe_codes = ("sh000001", "sz399001", "sz399006", "sh000688")
-        cn_dates = [(p or {}).get(c, {}).get("date") for c in cn_probe_codes]
-        any_known = any(d for d in cn_dates if d)
-        if any_known:
-            market_times["is_trading_day"] = any(d == today_bjt_ymd for d in cn_dates if d)
-        else:
-            market_times["is_trading_day"] = is_weekday and now_hhmm < "0930"
+        # A 股交易日判断：以交易日历为准。日历没覆盖的年份退回行情判据：任一 A 股指数最新行情日等于北京今天；
+        # 连行情都没有时，工作日且早于 9:30 宽松视为可能的交易日，避免开盘前误判。
+        cn_open = _exchange_open_day("cn", now_bjt.date())
+        if cn_open is None:
+            cn_open = (quote_today["cn"] if quote_today["cn"] is not None
+                       else now_bjt.weekday() < 5 and now_bjt.strftime("%H%M") < "0930")
+        market_times["is_trading_day"] = cn_open
 
         # v1.8.13:下一交易时段开始时刻(epoch 秒)—— 前端盘后档用它一发对齐「开盘/午休恢复」,
         # 不再等最长 5 分钟的 idle tick 才发现开盘(标量键与 is_trading_day 同先例)。

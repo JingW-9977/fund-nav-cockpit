@@ -106,7 +106,8 @@ _US_FULL_CLOSE = {
 
 # The three tables below list weekday full-day closures only (weekends are always closed and
 # are left out even when the source lists them).  A year is either complete or absent: an absent
-# year makes is_session_day() return None.  Audit / shadow inputs only (see module docstring).
+# year makes is_session_day() return None.  Used by the live market
+# status (``monitor.market_times_from``) and by audit / shadow code; never by valuation or learning.
 # For 2026, weekdays up to 2026-10-16 were also checked against the days HSI / Nikkei 225 / KOSPI
 # actually traded (Yahoo Finance daily bars, fetched 2026-10-18): no difference in any table.
 #
@@ -265,6 +266,26 @@ def _parse_session_date(session_date):
     except ValueError:
         return None
     return compact, day
+
+
+# 交易所常规连续交易时段(当地时间，左闭右开)。提前收盘日只截短收盘，不另设时段。
+_REGULAR_SESSIONS = {
+    "cn": (("0930", "1130"), ("1300", "1500")),
+    "hk": (("0930", "1200"), ("1300", "1600")),
+    "us": (("0930", "1600"),),
+    "jp": (("0900", "1130"), ("1230", "1530")),   # 2024-11-05 起收盘延长到 15:30
+}
+
+
+def day_sessions(family: str, session_date: str) -> tuple:
+    """当日交易时段 ``((开始, 结束), ...)``，按公布的提前收盘截短。不判断当日是否开市(见 `is_session_day`)。"""
+    family_key = str(family or "").strip().lower()
+    sessions = _REGULAR_SESSIONS.get(family_key, ())
+    parsed = _parse_session_date(session_date)
+    early = _EARLY_CLOSE_HHMM.get(family_key, {}).get(parsed[0]) if parsed else None
+    if not early:
+        return sessions
+    return tuple((start, min(end, early)) for start, end in sessions if start < early)
 
 
 def _session_day_from_table(full_close, session_date):

@@ -2067,7 +2067,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
         _build_cleared_today_virtual_position,
         _compute_position_daily_pnl,
         _with_partial_sell_adjustments,
-        compute_booked_daily_pnl, echo_valuation_override,
+        compute_booked_daily_pnl, echo_valuation_override, without_false_closure,
     )
     results = monitor_data.get("results", [])
     # v1.9.15:整个 portfolio payload 只取一次时钟。同一个 aware datetime 同时
@@ -2090,8 +2090,8 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
     # 数字对不上。默认 True 是为了老缓存兜底(results 里没有该基金),正常情况后端总会显式给出。
     real_map = {r["code"]: r.get("is_today_real", True) for r in results if r.get("code")}
     # v1.5.0:row_map per code 给 _compute_position_daily_pnl 用(同 results 列表,索引化省 O(n²))
-    row_map = {r.get("code"): r for r in results if r.get("code")}
     today_ymd = payload_now_bjt.strftime("%Y%m%d")
+    row_map = {r.get("code"): without_false_closure(r, today_ymd) for r in results if r.get("code")}
     # 顶层一次性预算加权 LJJZ/DWJZ,与 build_funds_payload 同口径
     nav_index = {item["code"]: _weighted_buy_navs_details(item, cache) for item in fund_list}
     positions = []

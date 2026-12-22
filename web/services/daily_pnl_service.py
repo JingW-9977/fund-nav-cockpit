@@ -28,7 +28,7 @@ from core.safe_num import safe_finite, strict_finite
 # Decimal 算术不溢出(1e310 份额是合法有限值),但 float(Decimal) 会静默成 inf,再到
 # DecimalJSONResponse(allow_nan=False)炸成 500。非有限 → None(缺值留空,不按 0)。
 from core.timeutil import parse_ymd
-from core.valuation import display_evidence, holding_basket, nav_alignment, official_sanity, overnight_identity, regions
+from core.valuation import display_evidence, holding_basket, nav_alignment, official_sanity, overnight_identity, regions, session_schedule
 from core.valuation import overseas_sessions as osx
 from core.valuation import shadow as valuation_shadow
 from web.decimal_utils import D
@@ -1332,6 +1332,33 @@ def _preview_target_nav_date(code, name, today_ymd, closed_session=None, infligh
     return _today_dash(target) if isinstance(target, str) and len(target) == 8 else today_dash
 
 
+def without_false_closure(row, today_ymd):
+    """港股行情断档时，引擎按「行情停在上一交易日」把整行记成休市。日历证实今天港股开市就不是休市：去掉休市标记，
+    按缺失展示，不冒充已知的 0。只改本次展示用的行，不回写引擎结果；日历没覆盖时沿用引擎判定。"""
+    if (isinstance(row, dict) and row.get("market_closed_today") and regions.is_real_hk_anchor(row.get("anchor_code"))
+            and session_schedule.is_session_day("hk", today_ymd)):
+        return {**row, "market_closed_today": None, "is_today_real": False}
+    return row
+
+
+def target_sessions_closed(cache_entry, code, target) -> bool:
+    """已核定的单一美股市场基金(真外盘美股锚)，目标净值日对应的全部场次是否由交易日历证实休市。
+
+    多市场基金、代理锚、未核定基金恒 False:它们不能只凭美股休市归零。只读日历与配置，结果只用于展示，
+    不写待配槽、快照、展示证据，也不改引擎行的休市标记。"""
+    mode = nav_alignment.single_us_market_mode(code)
+    return bool(mode is not None and target and osx.entry_is_session_aware(cache_entry)
+                and osx.all_sessions_confirmed_closed(_digits8(target), mode))
+
+
+def _preview_target_closed(cache_entry, code, name, target, market_closed_today) -> bool:
+    """本轮预览目标日是否休市。隔夜基金看目标净值日对应的场次，不看「美东今天」——后者在北京时间 13:00
+    (夏令时 12:00)翻日，同一个目标日会从休市变成缺失；白天市场的目标就是北京今天，沿用引擎判定。"""
+    if _is_overnight(name, None, cache_entry, code=code):
+        return target_sessions_closed(cache_entry, code, target)
+    return bool(market_closed_today)
+
+
 def _derive_position_preview_fields(*, code, name, today_ymd, closed_session,
                                     estimated_pnl, estimated_status, estimated_time,
                                     official_pnl, official_status, official_date,
@@ -1388,7 +1415,7 @@ def _derive_position_preview_fields(*, code, name, today_ymd, closed_session,
         value = estimated_pnl
         kind = "official"
         nav_date = target
-    elif market_closed_today:
+    elif _preview_target_closed(cache_entry, code, name, target, market_closed_today):
         value = _D_ZERO
         kind = "closed"
 
@@ -1462,6 +1489,11 @@ def _resolve_today_est_rate(cache_entry, row, today_ymd, code=None, closed_sessi
             return D(estimate.rate), True
         except (TypeError, decimal.InvalidOperation):
             pass
+    # 目标净值日整日休市：当日快照可能是美东翻日后用上一场旧行情写的，不能再乘一遍今日卖出份额。
+    target = _preview_target_nav_date(code, name or row.get("name"), today_ymd, closed_session,
+                                      inflight_session=inflight_session, cache_entry=cache_entry)
+    if target_sessions_closed(cache_entry, code, target):
+        return _D_ZERO, True
     snapshot = None if _no_estimate(row) else _usable_intraday_snapshot(cache_entry, code)
     if isinstance(snapshot, dict) and snapshot.get("date") == today_ymd and snapshot.get("est_rate") is not None:
         try:
@@ -1486,8 +1518,8 @@ def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_ses
 
     旧 ``_resolve_today_est_rate`` 服务「sell_date 今日」的历史 actual 口径，会在海外
     目标日已经确认后继续尝试今日 snapshot；这对组合预览不安全 —— 北京凌晨的新一盘
-    仍在途，不能从卖出支路混入。这里独立按 target 选源：同目标日官方 > 目标日 pending
-    > 非隔夜市场的当日 locked/live；休市为已知 0，其余 missing。
+    仍在途，不能从卖出支路混入。这里独立按 target 选源：同目标日官方 > 持仓行同一份 pending
+    (目标日，或更早且仍未公布的一天) > 非隔夜市场的当日 locked/live；休市为已知 0，其余 missing。
 
     返回 ``(amount, has_value, source_kind, nav_date)``。金额始终是 Decimal；kind 只在
     本模块内用于校验部分卖出与持仓行选源一致，cleared 虚拟行对外仍固定为 ``cleared``。
@@ -1511,13 +1543,12 @@ def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_ses
     actual_nav = _D_ZERO
     principal_estimate = None
 
-    # sell_date 是北京今日；整日休市时继续沿用 v1.8.17 的明确规则：卖出调整按 0，
-    # 不拿更早 session 的 echo 乘今日卖出份额。
+    # 目标净值日整日休市时卖出调整按 0(同目标日官净已出则以官净为准)；是否休市与持仓行同一判据，按目标净值日
+    # 判断。隔夜基金先看持仓行选中的那份估值：更早一天的收益还没公布时，两者都沿用那一天，不能一个有数、一个为 0。
+    overnight = _is_overnight(name, row, cache_entry, code=code)
     if target is None:
         source_kind = "closed"
         source_date = None
-    elif row.get("market_closed_today"):
-        source_kind = "closed"
     elif act.get("date") == target:
         source_kind = "official"
         source_date = target
@@ -1528,6 +1559,8 @@ def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_ses
                 rate = D(act.get("rate"))
         except (TypeError, ValueError, decimal.InvalidOperation, ArithmeticError):
             source_kind = "missing"
+    elif not overnight and _preview_target_closed(cache_entry, code, name, target, row.get("market_closed_today")):
+        source_kind = "closed"
     else:
         # 卖出支路与主行**同一选择**(同目标、同截止、同起点;Review P1-4):零点后主预览含在途
         # 时卖出补差也含在途;多场目标用同一份复利率;起点链本金同主行。
@@ -1535,7 +1568,8 @@ def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_ses
             cache_entry, row, today_ymd, code=code, closed_session=closed_session,
             name=name, inflight_session=inflight_session,
         )
-        if pending is not None and pending.amount_available and pending.target_dash == target:
+        if (pending is not None and pending.amount_available
+                and (pending.target_dash == target or (overnight and pending.target_dash < target))):
             try:
                 rate = D(pending.rate)
                 source_kind = "pending"
@@ -1543,7 +1577,10 @@ def _compute_item_preview_sell_pnl(item, cache_entry, row, today_ymd, closed_ses
                 principal_estimate = pending
             except (TypeError, ValueError, decimal.InvalidOperation, ArithmeticError):
                 rate = None
-        elif not _is_overnight(name, row, cache_entry, code=code):
+        elif overnight:
+            if _preview_target_closed(cache_entry, code, name, target, row.get("market_closed_today")):
+                source_kind = "closed"
+        else:
             snapshot = None if _no_estimate(row) else _usable_intraday_snapshot(cache_entry, code)
             if (
                 isinstance(snapshot, dict)

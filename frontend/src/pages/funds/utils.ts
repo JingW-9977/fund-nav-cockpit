@@ -136,7 +136,7 @@ export function displayDailyPnl(p: Position | undefined): DailyPnlDisplay {
       value: booking.amount,
       kind: booking.amount === null ? null : official ? 'official' : booking.kind === 'closed' ? 'closed' : 'estimated',
       label: !booking.complete ? (booking.policy.status === 'identified' ? '部分确认' : '识别中')
-        : official ? '入账确认' : booking.kind === 'closed' ? (booking.reason === 'already_booked' ? '无新入账' : booking.reason === 'no_target_shares' ? '目标日无持仓' : '无预计更新')
+        : official ? '入账确认' : booking.kind === 'closed' ? (booking.reason === 'already_booked' ? '无新入账' : booking.reason === 'no_target_shares' ? '目标日无持仓' : booking.reason === 'market_closed' ? '休市' : '无预计更新')
           : booking.kind === 'live' ? '实时' : booking.kind === 'locked' ? '锁定' : booking.kind === 'estimate' ? '估算' : '待披露',
       date: booking.nav_dates.length === 1 ? booking.nav_dates[0] : null,
       confidence: official ? 'high' : 'medium',

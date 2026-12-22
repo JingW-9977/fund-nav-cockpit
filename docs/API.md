@@ -82,7 +82,7 @@
 - `GET /api/portfolio/returns`
 - `GET /api/portfolio/returns/bootstrap`
 - `GET /api/portfolio/returns/cache-token`
-- `GET /api/valuation`
+- `GET /api/valuation` `market_times` 按交易日历给出各市场状态，含全日休市和提前收盘。`quote_stale=true` 表示当天正常开市、但指数行情仍停在更早的日期。
 - `GET /apple-touch-icon-precomposed.png`
 - `GET /apple-touch-icon.png`
 - `GET /favicon.ico`

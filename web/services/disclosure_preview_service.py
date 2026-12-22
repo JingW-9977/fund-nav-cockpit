@@ -19,6 +19,7 @@ from web.services.daily_pnl_service import (
     _no_estimate,
     _overseas_display_estimate,
     _shares_asof_nav_date,
+    target_sessions_closed,
 )
 
 logger = logging.getLogger(__name__)
@@ -141,6 +142,10 @@ def build_preview(fund_list, positions, cache, row_map, booked, nav_log, profile
                     elif shares == 0:
                         pending_amount, complete = ZERO, True
                         reason = "no_target_shares"
+                    elif target_sessions_closed(cache.get(code) or {}, code, target):
+                        # 按入账日自己的目标净值日判断，与净值日预览互不借用
+                        pending_amount, complete = ZERO, True
+                        reason = "market_closed"
                     else:
                         pending_amount = _estimate(item, position, cache.get(code) or {},
                                                    row_map.get(code) or {}, target, now, closed_session)
@@ -161,7 +166,7 @@ def build_preview(fund_list, positions, cache, row_map, booked, nav_log, profile
         if not relevant:
             continue
         value = official_amount + (pending_amount or ZERO) if fact or pending_amount is not None else None
-        if complete and target is not None and not known and reason != "no_target_shares":
+        if complete and target is not None and not known and reason not in {"no_target_shares", "market_closed"}:
             kind = "pending"
             if position and position.get("preview_nav_date") == target:
                 source_kind = position.get("preview_kind")

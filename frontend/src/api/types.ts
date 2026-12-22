@@ -195,6 +195,8 @@ export interface MarketSlot {
   status: string
   text: string
   indices?: MarketIndex[]
+  /** 日历确认今天开市、但指数行情仍停在更早的日期:行情陈旧，不是休市。 */
+  quote_stale?: boolean
 }
 
 /** /api/valuation 的 market_times:各市场状态 + 指数行情 + A股是否交易日。 */
