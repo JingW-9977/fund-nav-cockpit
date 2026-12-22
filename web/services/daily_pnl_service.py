@@ -95,10 +95,15 @@ def _quote_moment(value):
     return None
 
 
-def _after_hk_close(moment, today_ymd) -> bool:
-    """报价时刻是不是港股今天收盘之后的(半日市按提前收盘)。"""
-    close = session_schedule.session_close_hhmm("hk", today_ymd)
-    return moment >= datetime.strptime(today_ymd + close[:4], "%Y%m%d%H%M")
+def _valid_hk_quote(value, today_ymd, through, *, require_close) -> bool:
+    """快照与冻结回放共用同一报价校验。through 为投影的北京时间 HHMMSS，旧调用也可只给到分。"""
+    moment = _quote_moment(value)
+    if moment is None or moment.strftime("%Y%m%d") != today_ymd:
+        return False
+    clock = moment.strftime("%H%M%S")
+    if through is not None and clock > through.ljust(6, "0"):
+        return False
+    return not require_close or clock[:4] >= session_schedule.session_close_hhmm("hk", today_ymd)[:4]
 
 
 def _today_snapshot(cache_entry, row, code, today_ymd, now):
@@ -112,16 +117,11 @@ def _today_snapshot(cache_entry, row, code, today_ymd, now):
         return None
     snapshot = _usable_intraday_snapshot(cache_entry, code)
     row = row if isinstance(row, dict) else {}
-    if snapshot is None or row.get("is_today_real") or not hk_open_day(row, today_ymd, cache_entry):
+    stale = row.get(_QUOTE_STALE)
+    if snapshot is None or (row.get("is_today_real") and not stale) or not hk_open_day(row, today_ymd, cache_entry):
         return snapshot
-    quoted, today = _quote_moment(snapshot.get("est_time")), datetime.strptime(today_ymd, "%Y%m%d")
-    if quoted is None or quoted.date() != today.date():
-        return None
-    if now is not None and quoted > (now.astimezone(BJT).replace(tzinfo=None) if now.tzinfo else now):
-        return None
-    if row.get(_QUOTE_STALE) and not _after_hk_close(quoted, today_ymd):
-        return None
-    return snapshot
+    through = None if now is None else (now.astimezone(BJT) if now.tzinfo else now).strftime("%H%M%S")
+    return snapshot if _valid_hk_quote(snapshot.get("est_time"), today_ymd, through, require_close=stale) else None
 
 
 def _official_echo_rate(value):
@@ -1445,21 +1445,19 @@ def without_stale_quote(row, today_ymd, hhmm, cache_entry=None, market_times=Non
     停在更早的日期(恒指可能正常，互认份额则没有休市标记)。引擎已回显官方涨跌幅的行只打标，官方数值照旧。
     估值出错被隔离的行、引擎这轮没给出的基金(传空行)自己不带报价日期，按缓存登记的锚看同一轮的行情日;晚间引擎把当天
     冻结的估值原样放出来时，行上写着今天，指数若已停住，同样只认收盘后的报价。
-    `today_ymd` / `hhmm` 是本次投影的北京日期与时分。只改展示用的行，不回写引擎结果;日历没覆盖时沿用引擎判定。"""
+    `today_ymd` / `hhmm` 是本次投影的北京日期与时间(可带秒)。只改展示用的行，不回写引擎结果;日历没覆盖时沿用引擎判定。"""
     if not hk_open_day(row, today_ymd, cache_entry):
         return row
-    quoted, moment = _digits8(row.get("est_time")), _quote_moment(row.get("est_time"))
-    if quoted and quoted != today_ymd:
-        own_stale = quoted < today_ymd
-    elif row.get("is_today_real") and (moment is None or _after_hk_close(moment, today_ymd)):
-        own_stale = False
-    else:
-        own_stale = _round_quote_stale(row_anchor(row, cache_entry), today_ymd, market_times)
-    own_stale = own_stale and hhmm >= _HK_QUOTE_GRACE_HHMM
-    if not (row.get("market_closed_today") or own_stale):
-        return row
-    if not (row.get("market_closed_today") or row.get("is_today_real")):
-        return {**row, _QUOTE_STALE: True}
+    quoted = _digits8(row.get("est_time"))
+    stale = hhmm >= _HK_QUOTE_GRACE_HHMM and (
+        (quoted and quoted < today_ymd) or _round_quote_stale(row_anchor(row, cache_entry), today_ymd, market_times)
+    )
+    if not row.get("market_closed_today"):
+        if not stale:
+            return row
+        # 回放的「今日真实」标志本身不能证明是收盘价。即使这行能用，独立保存的收益快照也要单独核时刻。
+        if not row.get("is_today_real") or _valid_hk_quote(row.get("est_time"), today_ymd, hhmm, require_close=True):
+            return {**row, _QUOTE_STALE: True}
     return {**row, **_NO_MODEL_TODAY, "market_closed_today": None, _QUOTE_STALE: True,
             "est_rate": None, "est_rate_raw": None, "est_nav": None}
 

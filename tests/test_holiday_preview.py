@@ -13,7 +13,7 @@ import pytest
 
 from core.engine.monitor import LiveMonitorEngine
 from core.monthly_earnings import us_sessions_closed_for_nav_day
-from core.timeutil import BJT
+from core.timeutil import BJT, clock_override
 from core.valuation import display_evidence, nav_alignment, overseas_sessions as osx, session_schedule
 from core.valuation.constants import _DISPLAY_POLICY_VERSION
 from web import fund_ops
@@ -521,9 +521,90 @@ def test_missing_engine_row_still_knows_the_index_is_stale(monkeypatch, text, an
     assert cached == before and "_quote_stale" not in str(out)
 
 
+@pytest.mark.parametrize("anchor", ["hkHSTECH", "hkHSCEI", "hkHSF"])
+@pytest.mark.parametrize("hsi_day", ["20261221", "20261222", None])
+def test_hk_fresh_index_survives_stale_hsi_from_engine_to_preview(monkeypatch, anchor, hsi_day):
+    """只给本轮实际行情，由引擎生成估值和快照。恒指没跟上不能抹掉其它指数的当日报价。"""
+    from web.services import api_service
+    now = datetime(2026, 12, 22, 11, 0, tzinfo=BJT)
+    monkeypatch.setattr("time.time", now.timestamp)
+    code = "999302"
+    item = {**holding("held", "2026-12-22"), "code": code, "name": "示例恒生指数(QDII)A",
+            "shares": D("100"), "cost": D("1"), "total_cost": D("100")}
+    cache = {code: entry("2026-12-21", anchor=anchor)}
+    cache[code]["strategy"]["desc"] = "测试港股指数"
+    prices = {anchor: {"price": 12345.6, "date": "20261222", "time": "1058", "change_pct": 1.2, "volume": 1}}
+    if hsi_day:
+        prices["hkHSI"] = {**prices[anchor], "date": hsi_day, "change_pct": 0.52}
+    engine = LiveMonitorEngine()
+    with clock_override(now), engine.cycle_scope():
+        results = engine._estimate_cycle_results([item], cache, prices, {}, "20261222", {anchor, "hkHSI"},
+                                                 {"HKDCNH": {"ts": now.timestamp(), "change_pct": 0.0}})
+        (row,) = results
+        assert row.get("is_today_real") and not row.get("market_closed_today")
+        assert cache[code]["intraday_pnl_snapshot"]["est_time"] == "2026-12-22 10:58"
+        times = engine.market_times_from(prices, {}, now=now)
+        assert bool(times["hk"].get("quote_stale")) == (hsi_day == "20261221")
+        data = {"fund_list": [item], "results": results, "_nav_log_view": {"funds": {}}, "market_times": times}
+        (fund,), _, _ = api_service.project_valuation(data, cache, [item])
+        assert (fund["est_rate"], fund["is_today_real"]) == (1.2, True)
+        (position,) = fund_ops._build_positions_from_cache(cache, [item], data)["positions"]
+        assert position["preview_kind"] == "live" and D(str(position["preview_daily_pnl"])) == D("2.16")
+        booking = build_preview([item], [position], cache, {code: row}, {}, {"funds": {}},
+                                {code: {"lag": 0, "status": "identified"}}, now, "20261221", D("100"))
+        assert D(str(booking["amount"])) == D("2.16")
+
+
+@pytest.mark.parametrize("day,expected", [("20261222", True), ("20261224", True), ("20261225", False)])
+def test_own_hk_quote_only_overrides_stale_hsi_on_session_days(day, expected):
+    now = datetime.strptime(day + "1100", "%Y%m%d%H%M").replace(tzinfo=BJT)
+    prices = {"hkHSI": {"date": "20261221"}, "hkHSTECH": {"date": day}}
+    assert LiveMonitorEngine._anchor_traded_today({"anchor": "hkHSTECH"}, prices, now_bjt=now) is expected
+
+
+def test_verified_hk_replay_does_not_validate_a_different_intraday_snapshot():
+    """回放行有收盘时间，旧收益快照只有早盘时间。预览须用回放行，不能借它的时间采信旧金额。"""
+    now = datetime(2026, 12, 22, 22, 35, 30, tzinfo=BJT)
+    code = "999302"
+    item = {**holding("held", "2026-12-22"), "code": code, "name": "示例恒生指数(QDII)A"}
+    row = {"code": code, "name": item["name"], "anchor_code": "hkHSTECH", "region": "HK",
+           "is_today_real": True, "est_rate": 1.2, "est_nav": "1.8216", "est_time": "2026-12-22 22:35:20",
+           "est_source": "拟合(海外)"}
+    snapshot = {"date": "20261222", "est_rate": 2.0, "est_nav": "1.836", "est_source": "拟合(海外)",
+                "est_time": "2026-12-22 09:36", "daily_est_pnl": "3.60"}
+    cache = {code: entry("2026-12-21", anchor="hkHSTECH", snapshot=snapshot)}
+    times = {"hk": {"quote_dates": {"hkHSTECH": "20261221"}}}
+    with clock_override(now):
+        data = {"fund_list": [item], "results": [row], "market_times": times, "_nav_log_view": {"funds": {}}}
+        (position,) = fund_ops._build_positions_from_cache(cache, [item], data)["positions"]
+    assert D(str(position["preview_daily_pnl"])) == D("2.16")
+    assert "_quote_stale" not in str(position)
+
+
+@pytest.mark.parametrize("day,tm,expected", [
+    ("20261222", "1608", True), ("20261222", "2345", False), ("20261222", "2560", False),
+    ("20261224", "1208", True), ("20261224", "1158", False),
+])
+def test_hk_close_stamp_needs_an_observed_quote(day, tm, expected):
+    """尚未到的报价不能在待配槽留下收盘凭据，绕过持仓预览的时间校验。"""
+    now = datetime.strptime(day + "2235", "%Y%m%d%H%M").replace(tzinfo=BJT)
+    with clock_override(now):
+        prices = {"hkHSTECH": {"date": day, "time": tm}}
+        assert LiveMonitorEngine._hk_final_quote("hkHSTECH", prices, day) is expected
+
+
 @pytest.mark.parametrize("kind", ["held", "part", "cleared"])
 @pytest.mark.parametrize("text,anchor,quotes,quoted,shown", [
     ("2026-12-22 22:35", "hkHSI", {"hkHSI": "20261221"}, "2026-12-22 09:36", None),
+    ("2026-12-22 22:35", "hkHSI", {"hkHSI": "20261221"}, None, None),
+    ("2026-12-22 22:35", "hkHSI", {"hkHSI": "20261221"}, "", None),
+    ("2026-12-22 22:35", "hkHSI", {"hkHSI": "20261221"}, "2026-12-22 25:60", None),
+    ("2026-12-22 22:35", "hkHSI", {"hkHSI": "20261221"}, "2026-12-22", None),
+    ("2026-12-22 22:35", "hkHSI", {"hkHSI": "20261221"}, "2026-12-22 23:45", None),
+    ("2026-12-22 22:35", "hkHSI", {"hkHSI": "20261221"}, "2026-12-22 22:35:01", None),
+    ("2026-12-22 22:35", "hkHSI", {"hkHSI": "20261221"}, "2026-12-22 22:35:00", "locked"),
+    ("2026-12-22 22:35", "hkHSTECH", {"hkHSTECH": "20261221"}, "2026-12-23 16:08", None),
+    ("2026-12-24 22:35", "hkHSI", {"hkHSI": "20261223"}, "2026-12-24 12:00", "locked"),
     ("2026-12-22 23:50", "hkHSTECH", {"hkHSI": "20261222", "hkHSTECH": "20261221"}, "2026-12-22 09:36", None),
     ("2026-12-22 22:35", "hkHSI", {"hkHSI": "20261221"}, "2026-12-22 16:08", "locked"),     # 收盘后才停住:锁定值有收盘报价
     ("2026-12-24 22:35", "hkHSI", {"hkHSI": "20261223"}, "2026-12-24 12:08", "locked"),     # 半日市

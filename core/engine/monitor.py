@@ -3912,7 +3912,12 @@ class LiveMonitorEngine:
             # 行情 → 整日休市(节假日);盘前(缓冲前,北京白天)→ None 不归零(echo 是合法 T+1)。
             return False if now_us.strftime("%H%M") >= "1000" else None
         if anchor.startswith("hk"):
-            today_bjt_ymd = today_bjt().strftime("%Y%m%d")
+            today_bjt_ymd = (now_bjt.date() if now_bjt else today_bjt()).strftime("%Y%m%d")
+            # 开市日有本指数的当日报价，恒指断档不能把这只基金的估值一起归零。
+            # 真正休市、日历未覆盖或本指数没有当日报价时，保留原有休市及收盘样本保护。
+            if (anchor != "hkHSI" and ((prices or {}).get(anchor) or {}).get("date") == today_bjt_ymd
+                    and session_schedule.is_session_day("hk", today_bjt_ymd)):
+                return True
             hk_d = ((prices or {}).get("hkHSI") or {}).get("date")
             if hk_d is None:
                 return None
@@ -3995,12 +4000,7 @@ class LiveMonitorEngine:
     def _hk_final_quote(anchor, prices, session_date):
         # 只看刷新时钟不足以证明拿到了收盘行情，提前收市也用交易所日历。
         quote = prices.get(anchor) if isinstance(prices, dict) else None
-        if not isinstance(quote, dict) or not session_date or quote.get("date") != session_date:
-            return False
-        close = session_schedule.session_close_hhmm("hk", session_date)
-        hhmm = str(quote.get("time") or "")[:4]
-        return (len(hhmm) == 4 and hhmm.isdigit() and close <= hhmm <= "2359"
-                and hhmm[2:] < "60" and _now_bjt().strftime("%Y%m%d%H%M") >= session_date + close)
+        return mutual_sessions.close_stamp(quote, "hk", session_date, _now_bjt()) is not None
 
     @classmethod
     def _session_closed_with_final_quote(cls, anchor, prices, session_date):

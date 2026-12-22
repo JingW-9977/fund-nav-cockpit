@@ -275,7 +275,7 @@ def project_valuation(data, cache, fund_rows):
     # v1.10.14:在途 session 同一只美东钟一起取 —— 两者严格互斥,分开各取一次 now() 会在
     # 恰跨收盘时刻的请求里出现「既不算已收盘、也不算在途」或两边都命中的混判。
     _now_et = nav_alignment.now_us_eastern()
-    now_hhmm = _now_et.astimezone(BJT).strftime("%H%M")
+    now_hhmmss = _now_et.astimezone(BJT).strftime("%H%M%S")
     closed_us_session = nav_alignment.last_closed_us_session(_now_et)
     inflight_us_session = nav_alignment.us_session_in_progress(_now_et)
     # 两条来源都已经过 sanitizer,但这里仍用安全读取，既避免私有快照被误传脏行时
@@ -288,7 +288,7 @@ def project_valuation(data, cache, fund_rows):
     unusable_labels = set()
     for row in (data.get("results") or []):
         # 港股开市却断行情:引擎归零的估值不是今天的涨跌，按缺失展示；证据采集仍按引擎的休市标记跳过。
-        shown = without_stale_quote(row, today_ymd, now_hhmm, cache.get(row.get("code")), data.get("market_times"))
+        shown = without_stale_quote(row, today_ymd, now_hhmmss, cache.get(row.get("code")), data.get("market_times"))
         projected = {k: shown.get(k) for k in _VALUATION_FIELDS}
         code = projected.get("code")
         # ★ v1.9.40 UI-SEMANTICS:模型质量必须取 **echo override 之前** 的真实模型判断。
