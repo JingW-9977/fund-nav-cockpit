@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Unified, layered verification entry point for Fund Cockpit.
 
+Successful checks emit one status line each. Use --verbose to stream child output.
+
 Compatibility modes:
   ``verify_all.py``          keeps the historical full backend/frontend checks.
   ``verify_all.py --lint``   keeps those checks and adds Ruff/Bandit.
@@ -11,6 +13,7 @@ Layered modes:
   ``--release`` runs the complete release gate exactly once per unchanged tree.
 """
 import argparse
+import io
 import json
 import os
 import platform
@@ -18,7 +21,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -27,7 +32,6 @@ from typing import NoReturn
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FRONTEND_DIR = REPO_ROOT / "frontend"
-NODE_COPYFILE_POLYFILL = REPO_ROOT / "scripts" / "node-copyfile-polyfill.cjs"
 
 # Allow both ``python scripts/verify_all.py`` and ``import scripts.verify_all``.
 if str(REPO_ROOT) not in sys.path:
@@ -53,10 +57,18 @@ class VerificationStep:
     cwd: Path
 
 
-def release_preflight() -> bool:
-    """只读检查本地发版环境；通过时静默，两个入口共用同一套判断。"""
-    if os.environ.get("GITHUB_ACTIONS") == "true":
-        return True
+# 只匹配进程入口，不把编辑器、grep、pytest 或 shell 中提到的服务名称当成写者。
+_SERVER_PATTERN = (
+    r"^([^[:space:]]*/)?(python([0-9.]+)?[[:space:]]+"
+    r"((-[XW]|--check-hash-based-pycs)[[:space:]]+[^[:space:]]+[[:space:]]+|-[^[:space:]]+[[:space:]]+)*)?"
+    r"([^[:space:]]*/)?(run_server[.]py[[:space:]]+(start|restart)([[:space:]]|$)|"
+    r"(uvicorn|gunicorn)(:|[[:space:]]).*web[.]main:app([[:space:]]|]|$))"
+)
+_STOP_HINT = "请先核实并手动停止项目服务（.venv/bin/python run_server.py stop），前台或热更新进程须单独停止后重试。"
+
+
+def writer_preflight() -> bool:
+    """后端全测前只读检查端口和其它端口上的程序。只报告 PID，避免泄露进程参数。"""
     mac = sys.platform == "darwin"
     probe = (["lsof", "-nP", "-t", "-iTCP:8765", "-sTCP:LISTEN"] if mac else
              ["ss", "-H", "-ltn", "sport = :8765"])
@@ -69,11 +81,28 @@ def release_preflight() -> bool:
     if result.returncode and not (mac and result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip()):
         sys.stderr.write(f"无法检查 8765 端口，请核对 {probe[0]} 的运行结果后重试。\n")
         return False
-    ok = True
     if result.stdout.strip():
-        sys.stderr.write("本机 8765 端口有服务监听。请确认进程并手动停止；项目后台服务可用 "
-                         "‘.venv/bin/python run_server.py stop’ 停止，端口释放后重试。\n")
-        ok = False
+        sys.stderr.write("本机 8765 端口有服务监听。" + _STOP_HINT + "\n")
+        return False
+    try:
+        matches = subprocess.run(["pgrep", "-f", _SERVER_PATTERN], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        sys.stderr.write(f"无法检查后台写进程，请确认 pgrep 可用后重试（{type(exc).__name__}）。\n")
+        return False
+    if matches.returncode == 1 and not matches.stderr.strip() and not matches.stdout.strip():
+        return True
+    if matches.returncode == 0 and matches.stdout.split() and all(x.isdecimal() for x in matches.stdout.split()):
+        sys.stderr.write(f"发现项目后台写进程 PID {', '.join(matches.stdout.split())}。" + _STOP_HINT + "\n")
+    else:
+        sys.stderr.write("无法检查后台写进程，请核对 pgrep 的运行结果后重试。\n")
+    return False
+
+
+def release_preflight() -> bool:
+    """正式验证还需排除 WSL 误用 Windows Node。"""
+    if not writer_preflight():
+        return False
+    ok = True
     if sys.platform.startswith("linux") and ("microsoft" in platform.release().lower() or os.getenv("WSL_DISTRO_NAME")):
         windows_tools = []
         for name, fallback in (("node", "node.exe"), ("npm", "npm.cmd")):
@@ -127,18 +156,6 @@ def npm_invocation() -> list[str]:
     """返回可直接执行的 npm 命令；不经 shell，避免命令字符串注入面。"""
     executable = "npm"
     return [shutil.which(executable) or executable]
-
-
-def enable_node_copyfile_polyfill() -> None:
-    """Work around occasional Node copyFile failures on WSL/DrvFS."""
-    if not NODE_COPYFILE_POLYFILL.exists():
-        return
-    require_opt = f"--require={NODE_COPYFILE_POLYFILL}"
-    node_options = os.environ.get("NODE_OPTIONS", "")
-    if require_opt in node_options or f"--require {NODE_COPYFILE_POLYFILL}" in node_options:
-        return
-    os.environ["NODE_OPTIONS"] = f"{node_options} {require_opt}".strip()
-    print(f"  NODE_OPTIONS += {require_opt}")
 
 
 def _started_at() -> str:
@@ -235,7 +252,7 @@ def check_calendar_coverage(py: Path) -> float:
         print("  ✗ FAIL core/cn_calendar_overlay 覆盖层不合法(运行时对这些年份按未覆盖 fail-closed):")
         for reason in invalid:
             print(f"    - {reason}")
-        print("    修正 OVERLAY_YEARS 条目(见 docs/DEPLOY.md §9.1)后重跑。")
+        print("    修正 OVERLAY_YEARS 条目(见 core/cn_calendar_overlay.py 的录入说明)后重跑。")
         print(f"===== verify_all ✗ FAIL {_CAL_LABEL}(退出码 1,耗时 {elapsed:.1f}s) =====")
         raise SystemExit(1)
 
@@ -255,7 +272,7 @@ def check_calendar_coverage(py: Path) -> float:
         print(
             f"  ✗ FAIL 中国交易日历仅覆盖到 {effective_max} < 要求年 {required_year} —— "
             "12 月起要求覆盖次年;缺失时海外累计映射、金额和隔夜学习可能不可用。\n"
-            "    维护(docs/DEPLOY.md §9.1):上游发布次年数据 → 升级 requirements.prod-pins.txt 并重编 lock;"
+            "    维护(core/cn_calendar_overlay.py):上游发布次年数据 → 升级 requirements.prod-pins.txt 并重编 lock;"
             "上游未发版而 gov.cn 已发布国务院通知 → 录入 core/cn_calendar_overlay 覆盖层;"
             "均走 Review + Release Gate 发布,并核验本机及 prod 覆盖年限。",
         )
@@ -289,30 +306,53 @@ def check_calendar_coverage(py: Path) -> float:
     return elapsed
 
 
-def run_step(step: VerificationStep, *, index: int, total: int) -> float:
-    """Run one subprocess step, reporting command, start time, exit code and duration."""
+def _run_check(label, check, *args, verbose=False, **kwargs):
+    """小型进程内检查保留失败详情，重要警告不吞掉。"""
+    if verbose:
+        return check(*args, **kwargs)
+    output = io.StringIO()
+    try:
+        with redirect_stdout(output):
+            elapsed = check(*args, **kwargs)
+    except (SystemExit, Exception):
+        sys.stderr.write(output.getvalue())
+        sys.stderr.write(f"请修正 {label} 报错后重试，可加 --verbose 查看详细输出。\n")
+        raise
+    warnings = [line.strip() for line in output.getvalue().splitlines() if line.strip().startswith("⚠ WARN")]
+    suffix = " " + " ".join(warnings) if warnings else ""
+    print(f"{'WARN' if warnings else 'OK'} {label} {elapsed:.1f}s{suffix}")
+    return elapsed
+
+
+def run_step(step: VerificationStep, *, index: int, total: int, verbose: bool = False) -> float:
+    """默认只报一行结果。子进程合并输出写入临时文件，失败回放，详细模式实时透传。"""
     printable = " ".join(step.command)
-    print(f"\n===== verify_all ▶ {index}/{total} {step.name} =====")
-    print(f"  started={_started_at()}")
-    print(f"  cwd={step.cwd}")
-    print(f"  cmd={printable}")
+    if verbose:
+        print(f"\n===== verify_all ▶ {index}/{total} {step.name} =====")
+        print(f"  started={_started_at()}\n  cwd={step.cwd}\n  cmd={printable}")
     started = time.monotonic()
     _flush_stdio()
     try:
-        result = subprocess.run(
-            step.command,
-            cwd=str(step.cwd),
-            check=False,
-        )
+        with (nullcontext() if verbose else tempfile.TemporaryFile()) as log:
+            result = subprocess.run(step.command, cwd=str(step.cwd), check=False,
+                                    stdout=log, stderr=None if verbose else subprocess.STDOUT)
+            elapsed = time.monotonic() - started
+            if result.returncode:
+                if log is not None:
+                    log.seek(0)
+                    for line in log:
+                        sys.stderr.write(line.decode("utf-8", "replace"))
+                print(f"\nFAIL {step.name} (退出码 {result.returncode}, {elapsed:.1f}s)\n"
+                      f"请在 {step.cwd} 修复上述错误后重跑 {printable}，或加 --verbose 查看完整过程。", file=sys.stderr)
+                raise SystemExit(result.returncode)
     except OSError as exc:
-        elapsed = time.monotonic() - started
-        print(f"===== verify_all ✗ FAIL {step.name}(无法启动:{exc},耗时 {elapsed:.1f}s) =====")
+        print(f"FAIL {step.name} {time.monotonic() - started:.1f}s，检查运行环境和命令 {printable}：{exc}",
+              file=sys.stderr)
         raise SystemExit(2) from exc
-    elapsed = time.monotonic() - started
-    if result.returncode != 0:
-        print(f"===== verify_all ✗ FAIL {step.name}(退出码 {result.returncode},耗时 {elapsed:.1f}s) =====")
-        raise SystemExit(result.returncode)
-    print(f"===== verify_all ✓ {step.name}(退出码 0,耗时 {elapsed:.1f}s) =====")
+    if verbose:
+        print(f"===== verify_all ✓ {step.name}(退出码 0,耗时 {elapsed:.1f}s) =====")
+    else:
+        print(f"OK {step.name} {elapsed:.1f}s")
     return elapsed
 
 
@@ -472,6 +512,7 @@ def build_parser() -> argparse.ArgumentParser:
     modes.add_argument("--release", action="store_true", help="run the complete clean-tree release gate")
     modes.add_argument("--release-preflight", action="store_true", help="仅检查本地发版环境")
     parser.add_argument("--lint", action="store_true", help="legacy compatibility; add Ruff and Bandit")
+    parser.add_argument("--verbose", action="store_true", help="实时显示命令、工作目录和完整验证输出")
     parser.add_argument("--base", default="main", help="base ref for change detection and diff checks")
     return parser
 
@@ -479,6 +520,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     _enable_line_buffered_stdio()
     args = build_parser().parse_args(argv)
+    if args.release_preflight and os.environ.get("GITHUB_ACTIONS") == "true":
+        return 0  # CI 独立预检不涉及本机。实际启动全测时仍检查写者。
     if args.release or args.release_preflight:
         if not release_preflight():
             return 1
@@ -488,29 +531,36 @@ def main(argv: list[str] | None = None) -> int:
 
     py = venv_python()
     npm_prefix = npm_invocation()
-    enable_node_copyfile_polyfill()
 
     scope: ChangeScope | None = None
     if mode in {"changed", "quick"}:
         scope = detect_scope(REPO_ROOT, base=args.base)
-        print("\n===== verify_all change scope =====")
-        print(json.dumps(asdict(scope), ensure_ascii=False, indent=2))
+        if args.verbose:
+            print("\n===== verify_all change scope =====")
+            print(json.dumps(asdict(scope), ensure_ascii=False, indent=2))
         if scope.error:
             print(f"  ⚠ 范围判断失败，按当前模式运行全部验证桶:{scope.error}")
 
     timings: list[tuple[str, float]] = []
+
+    def check(label, func, *args_, **kwargs):
+        elapsed = _run_check(label, func, *args_, verbose=args.verbose, **kwargs)
+        timings.append((label, elapsed))
+
     if mode == "release":
-        timings.append(("clean tree (start)", require_clean_tree(phase="start")))
+        check("clean tree (start)", require_clean_tree, phase="start")
 
     run_backend, _ = _effective_buckets(scope)
     backend_planned = mode in {"legacy", "release"} or run_backend
     if backend_planned:
-        timings.append(("cn_calendar", check_calendar_coverage(py)))
+        if not args.release and not writer_preflight():
+            return 1
+        check("cn_calendar", check_calendar_coverage, py)
     # 只在计划含后端全量时探测 xdist,纯文档 / 纯前端计划不多起一次解释器。
     parallel_backend = backend_planned and has_xdist(py)
 
     if scope and scope.docs_only:
-        timings.append(("Markdown", check_changed_markdown(scope.paths)))
+        check("Markdown", check_changed_markdown, scope.paths)
 
     steps = build_steps(
         mode=mode,
@@ -521,23 +571,20 @@ def main(argv: list[str] | None = None) -> int:
         base=args.base,
         parallel_backend=parallel_backend,
     )
-    if any(step.name == "backend pytest" for step in steps):
+    if args.verbose and any(step.name == "backend pytest" for step in steps):
         print("  后端全量:" + ("pytest-xdist 按文件多进程并行" if parallel_backend else "未装 pytest-xdist,串行"))
     for index, step in enumerate(steps, start=1):
-        timings.append((step.name, run_step(step, index=index, total=len(steps))))
+        timings.append((step.name, run_step(step, index=index, total=len(steps), verbose=args.verbose)))
 
     if mode == "release":
-        timings.append(("clean tree (final)", require_clean_tree(phase="final")))
+        check("clean tree (final)", require_clean_tree, phase="final")
 
     total = sum(seconds for _, seconds in timings)
-    print(f"\n★ verify_all 全部通过(mode={mode})")
-    for name, seconds in timings:
-        print(f"  - {name}: {seconds:.1f}s")
-    print(f"  合计:{total:.1f}s")
+    print(f"★ verify_all 全部通过(mode={mode}) 合计:{total:.1f}s")
     if mode == "release":
         # P2 残余(提案 2026-09-18):本入口只验证、不写 data/.release-verified.json,
         # 发布复用戳必须走 release_verify.sh(含远端 release tag 同步守门)。
-        print("  ℹ 本入口不写发布验证戳;发布前请跑 bash scripts/release_verify.sh(远端 tag 同步 + 本门禁 + 72h 验证戳)")
+        print("  ℹ 本入口不写发布验证戳，正式验证由 scripts/release_verify.sh 在全部检查通过后写入。")
     return 0
 
 

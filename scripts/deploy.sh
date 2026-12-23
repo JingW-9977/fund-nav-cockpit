@@ -56,18 +56,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 VERIFY_STAMP="$REPO_ROOT/data/.release-verified.json"
 RELEASE_ARTIFACT="$REPO_ROOT/scripts/release_artifact.py"
-NODE_COPYFILE_POLYFILL="$REPO_ROOT/scripts/node-copyfile-polyfill.cjs"
-
-enable_node_copyfile_polyfill() {
-  [ -f "$NODE_COPYFILE_POLYFILL" ] || return 0
-  case " ${NODE_OPTIONS:-} " in
-    *"--require=$NODE_COPYFILE_POLYFILL"*|*"--require $NODE_COPYFILE_POLYFILL"*) return 0 ;;
-  esac
-  export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--require=$NODE_COPYFILE_POLYFILL"
-}
-
-enable_node_copyfile_polyfill
-
 # ── 参数解析 ────────────────────────────────────────────────
 DEPLOY_BACKEND=0   # --backend:连带后端代码 + 远端 restart
 SKIP_VERIFY=0      # --skip-verify:跳过 verify_all,但仍重新 build(应急用)
