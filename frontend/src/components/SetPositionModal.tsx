@@ -1,7 +1,7 @@
 import { useMask } from './MaskContext'
 import { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { ApiError, api } from '../api/client'
-import type { CostReview, NavHistoryPayload, Position } from '../api/types'
+import type { CostReview, NavHistoryPayload, Num, Position } from '../api/types'
 import { dirClass, fmtMoney, fmtNav, fmtPct, isMutualFund, pctDir, toNum } from '../format'
 import { bjtDateDaysAgo } from '../businessDate'
 import { holdingPnlRate, pnlAmount, signed } from '../pages/funds/utils'
@@ -213,7 +213,7 @@ interface Current {
   unitText: string
   valueText: string
   profitText: string
-  pnl: number | null
+  pnl: Num
   /** 每份对应的「官方净值 + 持有期分红」:份额不变时分红基线不变,保存后的收益按它估算。 */
   perShareValue: number | null
   /** 持有收益走分红修正:「金额 + 收益」的收益按成本口径回填,标签注明不含分红。 */
@@ -226,8 +226,9 @@ function currentHolding(position: Position | null | undefined, navText: string |
   const sharesDec = shares ? parseDecimal(shares) : null
   const totalDec = totalCost ? parseDecimal(totalCost) : null
   if (!position || !shares || !totalCost || !sharesDec || !totalDec || sharesDec.digits <= 0n || totalDec.digits <= 0n) return null
-  // 持有收益与详情 / 列表同一真源(官方净值 pnl_rate × 总成本);后端算不出时不冒充 0。
-  const pnl = position.pnl_method === 'unavailable' ? null : pnlAmount(position)
+  // 当前金额与列表同源，试算每份价值沿用未舍入的官方收益率。
+  const pnl = pnlAmount(position)
+  const rate = holdingPnlRate(position)
   const dividendAdjusted = position.pnl_method === 'dividend_adjusted' && pnl !== null
   const stored = decimalText(position.cash_dividend)
   const dividend = stored && parseDecimal(stored) ? stored : null
@@ -253,8 +254,8 @@ function currentHolding(position: Position | null | undefined, navText: string |
     // 与「成本 = 金额 − 收益」同口径回填(持有金额 − 摊薄成本),原样保存即原成本;分红修正基金与详情显示的收益不同。
     profitText: value ? formatDecimal(roundDecimal(subtractDecimal(value, baseDec), 2)) : '',
     pnl,
-    perShareValue: (dividendAdjusted || dividend !== null) && pnl !== null
-      ? (pnl + Number(totalCost)) / Number(shares) : navDec ? Number(navText) : null,
+    perShareValue: (dividendAdjusted || dividend !== null) && pnl !== null && rate !== null
+      ? (1 + rate / 100) * Number(totalCost) / Number(shares) : navDec ? Number(navText) : null,
     dividendAdjusted,
   }
 }
@@ -262,13 +263,13 @@ function currentHolding(position: Position | null | undefined, navText: string |
 /** 对照表的一列(展示用):份额 / 成本价(摊薄)/ 已收分红 / 持仓成本 / 持有金额 / 持有收益 / 收益率。
  *  profit 不传时按 份额 × 每份价值 − 总成本 估算保存后的持有收益。 */
 function holdingView(sharesText: string, totalText: string, dividendText: string | null, navText: string | null,
-  perShareValue: number | null, profit?: number | null, rate?: number | null) {
+  perShareValue: number | null, profit?: Num, rate?: number | null) {
   const shares = Number(sharesText)
   const total = Number(totalText)
   const dividend = dividendText !== null ? Number(dividendText) : null
   const nav = navText ? Number(navText) : null
   const pnl = profit !== undefined ? profit : perShareValue !== null ? shares * perShareValue - total : null
-  const pnlRate = rate !== undefined ? rate : pnl !== null && total > 0 ? (pnl / total) * 100 : null
+  const pnlRate = rate !== undefined ? rate : pnl !== null && total > 0 ? (Number(pnl) / total) * 100 : null
   return {
     shares: fmtMoney(shares),
     unit: fmtNav((total - (dividend ?? 0)) / shares),

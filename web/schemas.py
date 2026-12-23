@@ -1,12 +1,12 @@
 import re
 from datetime import date as _date
-from decimal import Decimal, InvalidOperation  # noqa: F401 (Decimal 供其余校验用)
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext  # noqa: F401 (Decimal 供其余校验用)
 from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from core.money import (
-    MAX_DECIMAL_INPUT_LEN, MAX_TOTAL_COST, contract_decimal, decimal_input_bounded, parse_dca_amount,
+    MAX_DECIMAL_INPUT_LEN, MAX_TOTAL_COST, PLACES_PNL, contract_decimal, decimal_input_bounded, parse_dca_amount,
     strict_decimal,
 )
 from core.timeutil import today_bjt
@@ -20,6 +20,14 @@ _MIN_DATE = _date(2000, 1, 1)
 # 含 HTML/控制字符的名称在前端虽已 escape，但写入时拒绝可降低后续渠道（导出 Excel、第三方集成等）
 # 误把字段当成已转义内容的风险。
 _NAME_FORBIDDEN = re.compile(r'[<>\x00-\x1f\x7f]')
+
+
+def holding_pnl_amount_text(value: Decimal) -> str:
+    """持有收益通过普通 JSON 路由时也固定两位，正负半分向远离零的方向舍入。"""
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, value.adjusted() + 4)  # 为整数进位及两位小数留足空间
+        amount = value.quantize(PLACES_PNL, rounding=ROUND_HALF_UP)
+    return format(amount, "f") if amount else "0.00"
 
 
 def _bounded_decimal(v: Decimal) -> Decimal:

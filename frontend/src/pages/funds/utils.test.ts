@@ -81,7 +81,23 @@ function pos(overrides: Partial<Position>): Position {
 }
 
 describe('持有收益官方净值单一真源', () => {
-  it('金额只用 pnl_rate × total_cost，完全忽略 market_val 与 preview/estimate', () => {
+  it.each([['0.01', '0.01'], ['-0.01', '-0.01'], ['0.00', '0.00'], [null, null], ['oops', null]] as const)(
+    '持仓和汇总优先显示官方定点值 %s，显式缺失不反推',
+    (amount, expected) => {
+      const p = pos({ total_cost: '51.50', pnl_rate: 100, holding_pnl_amount: amount, market_val: '999' })
+      expect(pnlAmount(p)).toBe(expected)
+      expect(pnlAmount({ ...p, pnl_method: 'unavailable' })).toBeNull()
+      expect(pnlAmount({ ...p, cleared_today: true })).toBeNull()
+      expect(summaryPnlAmount({ total_cost: '51.50', total_rate: 100, holding_pnl_amount: amount })).toBe(expected)
+    },
+  )
+
+  it('显示大额时不丢尾分，负的一分保留负号', () => {
+    expect(signed(pnlAmount(pos({ holding_pnl_amount: '9007199254740993.01' })))).toBe('+9,007,199,254,740,993.01')
+    expect(signed(pnlAmount(pos({ holding_pnl_amount: '-0.01' })))).toBe('-0.01')
+  })
+
+  it('旧响应缺金额时用 pnl_rate × total_cost，完全忽略 market_val 与 preview/estimate', () => {
     const p = pos({
       total_cost: '200', pnl_rate: 12.5, market_val: '9999',
       estimated_daily_pnl: 888, preview_daily_pnl: 777, preview_kind: 'live',

@@ -125,6 +125,7 @@ class TestHoldingPnl:
         assert got.dividend_counted == D("82.50") + D("0.5") * D("1600.75")
         out = fund_ops.normalize_fund(item, cache)
         assert out["cash_dividend_counted"] == D("882.875")
+        assert out["holding_pnl_amount"] == "1440.68"  # 含截至日后的分红，1440.675 元
         assert out["cash_dividend"] == D("82.50")
         # 合计的截止日应为当前官方净值日。
         assert out["cash_dividend_counted_date"] == "2026-08-11"

@@ -86,6 +86,8 @@ def test_official_profit_only_counts_matched_cost(mixed):
     assert summary["total_cost"] == len(rows) * 1000
     assert summary["holding_pnl_count"] == int(mixed)
     assert summary["holding_pnl_cost"] == (1000 if mixed else 0)
+    assert summary["holding_pnl_amount"] == ("100.00" if mixed else None)
+    assert next(p for p in data["positions"] if p["code"] == "990002")["holding_pnl_amount"] is None
     expected = 10 if mixed else None
     assert summary["total_rate"] == expected
     for scope in ("all", "a_share"):

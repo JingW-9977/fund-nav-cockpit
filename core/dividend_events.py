@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 
 from core.money import strict_decimal
 from core.timeutil import ymd_dash
@@ -136,22 +136,34 @@ def per_share_dividend(lots: Sequence, events: DividendEvents, *, end_date: str 
 
     ``lots`` 为 ``[(起算日, 份额 Decimal)]``;除息日晚于起算日且不晚于 ``end_date``(当前官净日,
     None 不设上限)才计入。份额 ≤ 0 的批次不参与加权;没有可加权份额时返回 (0, False)。"""
-    weighted = _ZERO
-    total = _ZERO
-    conversion = False
-    for start, shares in lots:
-        if shares <= 0:
-            continue
-        cash = _ZERO
-        for day, kind, value in events.events:
-            if day <= start or (end_date is not None and day > end_date):
+    per_share, _, conversion = position_dividend(lots, events, end_date=end_date, shares_held=_ZERO)
+    return per_share, conversion
+
+
+def position_dividend(
+    lots: Sequence, events: DividendEvents, *, end_date: str | None, shares_held: Decimal,
+) -> tuple[Decimal, Decimal, bool]:
+    """同一批事件给出每份分红和当前持仓对应的未舍入现金合计，保留原折算判据。"""
+    with localcontext() as ctx:
+        ctx.prec = 80
+        weighted = _ZERO
+        total = _ZERO
+        conversion = False
+        for start, shares in lots:
+            if shares <= 0:
                 continue
-            if kind == KIND_CONVERSION:
-                conversion = True
-            else:
-                cash += value
-        weighted += cash * shares
-        total += shares
-    if total <= 0:
-        return _ZERO, False
-    return weighted / total, conversion
+            cash = _ZERO
+            for day, kind, value in events.events:
+                if day <= start or (end_date is not None and day > end_date):
+                    continue
+                if kind == KIND_CONVERSION:
+                    conversion = True
+                else:
+                    cash += value
+            weighted += cash * shares
+            total += shares
+        if total <= 0:
+            return _ZERO, _ZERO, False
+        # 部分历史缺失时批次份额可能与持仓不同。先乘后除，避免循环小数乘回时越过半分。
+        cash_total = weighted * shares_held / total
+    return weighted / total, cash_total, conversion

@@ -564,6 +564,8 @@ def portfolio_from_positions(data):
     return {
         "positions": data.get("positions") or [],
         "summary": {**{k: data.get(k) for k in summary_keys},
+                    # 旧快照未提供定点金额时保留字段缺失，显式 null 表示没有可确认收益。
+                    **({"holding_pnl_amount": data["holding_pnl_amount"]} if "holding_pnl_amount" in data else {}),
                     **({"daily_cost": data["daily_cost"]} if "daily_cost" in data else {}),
                     **({"booking_preview": data["booking_preview"]} if data.get("booking_preview") is not None else {})},
     }

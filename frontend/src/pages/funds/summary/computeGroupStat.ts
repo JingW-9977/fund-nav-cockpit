@@ -1,7 +1,8 @@
-import type { Position, ValuationFund } from '../../../api/types'
-import { isDailyExcluded, isMutualFund, isNavOnly, toNum } from '../../../format'
+import { formatDecimal } from '../../../decimal'
+import type { Num, Position, ValuationFund } from '../../../api/types'
+import { isDailyExcluded, isMutualFund, isNavOnly, toFixedHalfUp, toNum } from '../../../format'
 import type { WatchMeta } from '../types'
-import { displayPreviewPnl, formatDateSpan, summableHoldingPnl } from '../utils'
+import { displayPreviewPnl, formatDateSpan, holdingPnlRate, summableHoldingPnl } from '../utils'
 
 // 一个分组(全部 / 手动分组 / 市场桶)的概览统计:涨跌家数 + 账户资产 + 持有收益 + 当日收益。
 // v1.8.3:从 SummaryView 抽出共用,供汇总页分组卡 + 市场卡 + 桌面市场汇总条(MarketSummaryBar)同口径复用。
@@ -21,7 +22,7 @@ export interface GroupStat {
   unpricedCount: number
   /** 持有收益:只含有可用官方持有收益的当前持仓(v1.12.16 #12);持仓全部缺失为 null(显示「—」),
    *  组内无持仓为 0。 */
-  pnlAmt: number | null
+  pnlAmt: Num
   /** 分母与金额同一批持仓(有可用持有收益者的成本);部分确认时只代表已确认部分，不冒充全组收益率。 */
   pnlPct: number | null
   /** 缺可用持有收益的当前持仓只数：持仓行算不出(缺值 / 后端标 unavailable)，或份额 > 0 却没有持仓行
@@ -142,7 +143,9 @@ export function computeStat(
   heldCodes?: readonly string[],
 ): GroupStat {
   let up = 0, down = 0, assets = 0, watchCount = 0, pricedCount = 0
-  let confirmedPnl = 0, pnlCost = 0, pnlCount = 0, pnlMissingCount = 0
+  let confirmedCents: bigint | null = null
+  let ratesKnown = true
+  let legacyPnl = 0, weightedRate = 0, pnlCost = 0, pnlCount = 0, pnlMissingCount = 0
   const heldWithoutRow = new Set((heldCodes ?? []).filter((code) => !posMap[code]))
   const officialDates: Array<string | null | undefined> = []
   const todayDates: Array<string | null | undefined> = []
@@ -183,14 +186,21 @@ export function computeStat(
       const positionCost = toNum(p.total_cost) ?? 0
       assets += mv
       pricedCount++
-      // 持有收益只认后端 official pnl_rate（actual NAV/LJJZ）；preview/est 字段不参与。
+      // 官方持有收益逐只按分求和。收益率仍用未舍入的官方收益率加权。
       // v1.12.16 #12:算不出的(缺值 / unavailable 兼容 0)不按 0 计入，其成本也不进收益率分母。
       const holdingPnl = summableHoldingPnl(p)
       if (holdingPnl === null) {
         pnlMissingCount++
         if (isMutualFund(f.code)) mutualPendingCount++
       } else {
-        confirmedPnl += holdingPnl
+        if (typeof holdingPnl === 'string') {
+          confirmedCents = (confirmedCents ?? 0n) + BigInt(holdingPnl.replace('.', ''))
+        } else {
+          legacyPnl += holdingPnl
+        }
+        const rate = holdingPnlRate(p)
+        if (rate === null) ratesKnown = false
+        else weightedRate += rate * positionCost
         pnlCost += positionCost
         pnlCount++
       }
@@ -216,7 +226,14 @@ export function computeStat(
   }
   pnlMissingCount += heldWithoutRow.size
   todayMissingCount += [...heldWithoutRow].filter((code) => !isDailyExcluded(posMap[code], code)).length
-  const pnlAmt = pnlCount > 0 || pnlMissingCount === 0 ? confirmedPnl : null
+  // 旧快照沿用原合计。混合响应只对旧值小计做一次到分的转换。
+  let pnlAmt: Num = pnlCount > 0 || pnlMissingCount === 0 ? legacyPnl : null
+  if (confirmedCents !== null) {
+    // 大额旧数值可能以科学计数法输出。整数直接转分，避免将指数文本传给 BigInt。
+    const legacyCents = Number.isInteger(legacyPnl)
+      ? BigInt(legacyPnl) * 100n : BigInt(toFixedHalfUp(legacyPnl, 2).replace('.', ''))
+    pnlAmt = formatDecimal({ digits: confirmedCents + legacyCents, scale: 2 })
+  }
   const todayKind = useBooked ? 'booked' : 'preview'
   const copy = useBooked
     ? { label: '当日收益(入账)', title: '按披露日入账口径(对齐招行)' }
@@ -231,7 +248,7 @@ export function computeStat(
     assets: heldWithoutRow.size > 0 && pricedCount === 0 ? null : assets,
     unpricedCount: heldWithoutRow.size,
     pnlAmt,
-    pnlPct: pnlAmt !== null && pnlCost > 0 ? (pnlAmt / pnlCost) * 100 : null,
+    pnlPct: ratesKnown && pnlAmt !== null && pnlCost > 0 ? weightedRate / pnlCost : null,
     pnlMissingCount, mutualPendingCount, navOnlyCount,
     todayAmt: todayValue,
     todayMissingCount,

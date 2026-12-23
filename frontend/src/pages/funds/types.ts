@@ -36,7 +36,7 @@ export type FundsRow = ValuationFund &
   Partial<MergedFields> & {
     today_amt: number | null
     /** 持有收益金额排序值；只在当前收益显示为金额时被 useSort 消费。 */
-    pnl_amount: number | null
+    pnl_amount: Num
     daily_pnl_error: number | null
     /** v1.10.17(T52):watchlist / position 任一给出的申购在途笔数,rowStatus 挂徽标。 */
     pending_buy_count: number
