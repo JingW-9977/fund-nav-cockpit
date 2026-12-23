@@ -586,16 +586,18 @@ export default function SetPositionModal({ code, name, position: livePosition, c
   const before = current
     ? holdingView(current.shares, current.totalCost, current.counted, navText, current.pnl, holdingPnlRate(position ?? undefined))
     : null
-  // 显式填写分红时按新值算。仅改成本才沿用当前分红依据，份额、起算日或分红依据变化交给后端。
-  const explicitCash = dividendChanged && target?.dividend != null
+  // 新填分红截至今天。自动续接旧合计也会触发 dividendChanged，此时只覆盖原截至日。
+  const navDay = official?.date ?? position?.official_nav_date
+  const cashCoversNav = dividendChanged && target?.dividend != null
+    && (target.dividendAsOf === null || target.dividendAsOf === navDay)
   const stableBasis = !!current && !!target && !mutual && !createdPreview.created && !dividendChanged
     && sameDecimalText(target.shares, current.shares) && position?.pnl_method !== 'unavailable'
     && (!position?.official_nav_date || !official?.date || position.official_nav_date === official.date)
   let cash: string | null = null
-  if (explicitCash) cash = target.dividend
+  if (cashCoversNav) cash = target.dividend
   else if (stableBasis) {
     const usesDividend = position?.pnl_method === 'dividend_adjusted' || position?.pnl_method === 'recorded_dividend'
-    const sameDayReceipt = position?.pnl_method === 'recorded_dividend' && official?.date === current.storedAsOf
+    const sameDayReceipt = position?.pnl_method === 'recorded_dividend' && !!navDay && navDay === current.storedAsOf
     cash = usesDividend ? position.holding_pnl_cash_adjustment ?? (sameDayReceipt ? target.dividend : null) : '0'
   }
   const trial = target && navText && cash !== null ? previewHoldingPnl(target, navText, cash) : null

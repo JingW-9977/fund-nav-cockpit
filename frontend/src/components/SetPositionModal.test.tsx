@@ -618,6 +618,19 @@ describe('SetPositionModal 已收现金分红(v1.12.59)', () => {
     }))
   })
 
+  it.each([30, 10])('续接至旧官净日的分红合计 %s 不能试算新日收益，原截至日不变', async (amount) => {
+    renderHeld({ ...AFTER, cash_dividend_counted: amount, official_nav_date: ONE_NAV.date },
+      {}, { nav: '1.20', date: '2026-10-28' })
+    fireEvent.change(screen.getByLabelText('成本价(元/份)'), { target: { value: amount === 30 ? '0.90' : '0.80' } })
+    expect(compareRow('原始投入')[1]).toBe(amount === 30 ? '120.00' : '90.00')
+    expect(compareRow('持有收益')[1]).toBe('待重算')
+    expect(compareRow('收益率')[1]).toBe('待重算')
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(apiPut).toHaveBeenCalledWith('/api/funds/000001', expect.objectContaining({
+      cash_dividend: { amount: String(amount), date: ONE_NAV.date },
+    })))
+  })
+
   it('用户改了分红金额才按北京今天截至', async () => {
     renderHeld(AFTER, {}, ONE_NAV)
     fireEvent.change(screen.getByLabelText('已收现金分红(元)'), { target: { value: '35' } })
