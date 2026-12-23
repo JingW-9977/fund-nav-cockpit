@@ -138,13 +138,13 @@ def test_main_runs_every_mode_end_to_end_with_stubbed_effects(monkeypatch, argv)
     monkeypatch.setattr(verify_all, "release_preflight", lambda: True)
     monkeypatch.setattr(verify_all, "venv_python", lambda: PYTHON)
     monkeypatch.setattr(verify_all, "npm_invocation", lambda: NPM)
-    monkeypatch.setattr(verify_all, "enable_node_copyfile_polyfill", lambda: None)
+    monkeypatch.setattr(verify_all, "writer_preflight", lambda: True)
     monkeypatch.setattr(verify_all, "detect_scope", lambda root, base: classify_paths(["core/money.py"]))
     monkeypatch.setattr(verify_all, "check_calendar_coverage", lambda py: 0.0)
     monkeypatch.setattr(verify_all, "require_clean_tree", lambda *, phase: 0.0)
     monkeypatch.setattr(verify_all, "check_changed_markdown", lambda paths: 0.0)
     monkeypatch.setattr(verify_all, "has_xdist", lambda py: False)
-    monkeypatch.setattr(verify_all, "run_step", lambda step, *, index, total: ran.append(step.name) or 0.0)
+    monkeypatch.setattr(verify_all, "run_step", lambda step, *, index, total, verbose: ran.append(step.name) or 0.0)
 
     assert verify_all.main(argv) == 0
     assert "backend pytest" in ran
@@ -155,13 +155,13 @@ def test_release_mode_prints_no_stamp_hint_only_in_release(monkeypatch, capsys):
     monkeypatch.setattr(verify_all, "release_preflight", lambda: True)
     monkeypatch.setattr(verify_all, "venv_python", lambda: PYTHON)
     monkeypatch.setattr(verify_all, "npm_invocation", lambda: NPM)
-    monkeypatch.setattr(verify_all, "enable_node_copyfile_polyfill", lambda: None)
+    monkeypatch.setattr(verify_all, "writer_preflight", lambda: True)
     monkeypatch.setattr(verify_all, "detect_scope", lambda root, base: classify_paths(["core/money.py"]))
     monkeypatch.setattr(verify_all, "check_calendar_coverage", lambda py: 0.0)
     monkeypatch.setattr(verify_all, "require_clean_tree", lambda *, phase: 0.0)
     monkeypatch.setattr(verify_all, "check_changed_markdown", lambda paths: 0.0)
     monkeypatch.setattr(verify_all, "has_xdist", lambda py: False)
-    monkeypatch.setattr(verify_all, "run_step", lambda step, *, index, total: 0.0)
+    monkeypatch.setattr(verify_all, "run_step", lambda step, *, index, total, verbose: 0.0)
     assert verify_all.main(["--release"]) == 0
     assert "不写发布验证戳" in capsys.readouterr().out
     assert verify_all.main(["--quick"]) == 0
@@ -174,12 +174,12 @@ def _stub_main_effects(monkeypatch, changed_paths):
     monkeypatch.setattr(verify_all, "release_preflight", lambda: True)
     monkeypatch.setattr(verify_all, "venv_python", lambda: PYTHON)
     monkeypatch.setattr(verify_all, "npm_invocation", lambda: NPM)
-    monkeypatch.setattr(verify_all, "enable_node_copyfile_polyfill", lambda: None)
+    monkeypatch.setattr(verify_all, "writer_preflight", lambda: True)
     monkeypatch.setattr(verify_all, "detect_scope", lambda root, base: classify_paths(changed_paths))
     monkeypatch.setattr(verify_all, "check_calendar_coverage", lambda py: 0.0)
     monkeypatch.setattr(verify_all, "require_clean_tree", lambda *, phase: 0.0)
     monkeypatch.setattr(verify_all, "check_changed_markdown", lambda paths: 0.0)
-    monkeypatch.setattr(verify_all, "run_step", lambda step, *, index, total: ran.append(step) or 0.0)
+    monkeypatch.setattr(verify_all, "run_step", lambda step, *, index, total, verbose: ran.append(step) or 0.0)
     return ran
 
 
@@ -196,7 +196,7 @@ def test_main_passes_xdist_probe_into_backend_command(monkeypatch, capsys, argv,
     probes = []
     monkeypatch.setattr(verify_all, "has_xdist", lambda py: probes.append(py) or available)
 
-    assert verify_all.main(argv) == 0
+    assert verify_all.main([*argv, "--verbose"]) == 0
     backend = next(step for step in ran if step.name == "backend pytest")
     assert backend.command[-len(tail):] == tail
     assert probes == [PYTHON]
@@ -206,6 +206,7 @@ def test_main_passes_xdist_probe_into_backend_command(monkeypatch, capsys, argv,
 @pytest.mark.parametrize("paths", [["frontend/src/App.tsx"], ["docs/LOGIC.md"]])
 def test_main_skips_xdist_probe_when_no_backend_step_is_planned(monkeypatch, capsys, paths):
     ran = _stub_main_effects(monkeypatch, paths)
+    monkeypatch.setattr(verify_all, "writer_preflight", lambda: pytest.fail("未计划后端时不应探测写进程"))
     monkeypatch.setattr(verify_all, "has_xdist", lambda py: pytest.fail("不跑后端全量时不应探测 xdist"))
 
     assert verify_all.main(["--quick"]) == 0
@@ -230,11 +231,13 @@ def test_release_preflight(system, kernel, rc, listeners, node, ok, message, mon
 
     def probe(command, **kwargs):
         calls.append(command)
+        if command[0] == "pgrep":
+            return subprocess.CompletedProcess(command, 1, "", "")
         return subprocess.CompletedProcess(command, rc, listeners, "")
 
     monkeypatch.setattr(verify_all.subprocess, "run", probe)
     assert verify_all.main(["--release-preflight"]) == (0 if ok else 1)
-    assert calls == ([["lsof", "-nP", "-t", "-iTCP:8765", "-sTCP:LISTEN"]] if system == "darwin" else
+    assert calls[:1] == ([["lsof", "-nP", "-t", "-iTCP:8765", "-sTCP:LISTEN"]] if system == "darwin" else
                      [["ss", "-H", "-ltn", "sport = :8765"]])
     out = capsys.readouterr()
     assert out.out == ""
@@ -254,7 +257,7 @@ def test_wsl_checks_node_and_npm_independently(monkeypatch, capsys, node, npm, b
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.setenv("WSL_DISTRO_NAME", "example")
     monkeypatch.setattr(verify_all.sys, "platform", "linux")
-    monkeypatch.setattr(verify_all.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr(verify_all.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, int(cmd[0] == "pgrep"), "", ""))
     monkeypatch.setattr(verify_all.shutil, "which", {"node": node, "npm": npm}.get)
     assert verify_all.release_preflight() is (not blocked)
     message = capsys.readouterr().err
@@ -268,7 +271,7 @@ def test_wsl_checks_windows_fallbacks_and_symlink_targets(tmp_path, monkeypatch,
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.setenv("WSL_DISTRO_NAME", "example")
     monkeypatch.setattr(verify_all.sys, "platform", "linux")
-    monkeypatch.setattr(verify_all.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr(verify_all.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, int(cmd[0] == "pgrep"), "", ""))
     alias = tmp_path / "npm.cmd"
     alias.symlink_to("/mnt/z/example/npm.cmd")
     monkeypatch.setattr(verify_all.shutil, "which", {"node.exe": "/mnt/d/example/node.exe", "npm.cmd": str(alias)}.get)
@@ -292,6 +295,18 @@ def test_release_probe_failure_stops_before_verification(problem, monkeypatch, c
     monkeypatch.setattr(verify_all, "venv_python", lambda: pytest.fail("预检失败后仍启动验证"))
     assert verify_all.main(["--release"]) == 1
     assert capsys.readouterr().err.count("无法检查 8765") == 1
+
+
+@pytest.mark.parametrize("rc,stdout,stderr", [(2, "", ""), (1, "", "error"), (0, "bad", "")])
+def test_process_probe_errors_do_not_mean_idle(monkeypatch, capsys, rc, stdout, stderr):
+    def probe(cmd, **kw):
+        if cmd[0] == "pgrep":
+            return subprocess.CompletedProcess(cmd, rc, stdout, stderr)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(verify_all.subprocess, "run", probe)
+    assert not verify_all.writer_preflight()
+    assert "pgrep" in capsys.readouterr().err
 
 
 def test_github_actions_skips_local_preflight(monkeypatch):
@@ -330,14 +345,14 @@ def test_stage_markers_reach_piped_stdout_before_child_output():
         import scripts.verify_all as v
 
         v.venv_python = lambda: Path(sys.executable)
-        v.enable_node_copyfile_polyfill = lambda: None
+        v.writer_preflight = lambda: True
         v.check_calendar_coverage = lambda py: 0.0
         v.build_steps = lambda **_kwargs: [v.VerificationStep(
             "child probe",
             [sys.executable, "-c", "print('CHILD-STDOUT-SENTINEL')"],
             v.REPO_ROOT,
         )]
-        raise SystemExit(v.main([]))
+        raise SystemExit(v.main(["--verbose"]))
         """
     )
     env = {key: value for key, value in os.environ.items() if key != "PYTHONUNBUFFERED"}
@@ -359,6 +374,66 @@ def test_stage_markers_reach_piped_stdout_before_child_output():
     child = out.index("CHILD-STDOUT-SENTINEL")
     assert marker < out.index("  cmd=", marker) < child
     assert child < out.index("===== verify_all ✓ child probe")
+
+
+@pytest.mark.parametrize("argv", [[], ["--lint"], ["--quick"], ["--changed"], ["--release"]])
+def test_all_backend_modes_reject_writers_before_suites(argv, monkeypatch, capsys):
+    monkeypatch.setattr(verify_all, "detect_scope", lambda *a, **kw: classify_paths(["core/test.py"]))
+    monkeypatch.setattr(verify_all, "check_calendar_coverage", lambda *_: pytest.fail("不应启动日历检查"))
+    monkeypatch.setattr(verify_all, "run_step", lambda *a, **kw: pytest.fail("不应启动验证"))
+    monkeypatch.setattr(verify_all.sys, "platform", "linux")
+
+    def probe(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 0, "12345\n" if cmd[0] == "pgrep" else "", "")
+
+    monkeypatch.setattr(verify_all.subprocess, "run", probe)
+    assert verify_all.main(argv) == 1
+    err = capsys.readouterr().err
+    assert "12345" in err and "run_server.py stop" in err
+
+
+@pytest.mark.parametrize("args,expected", [
+    ([".venv/bin/python", "run_server.py", "start", "--reload"], True),
+    (["python3.14", "-m", "uvicorn", "web.main:app", "--port", "9999"], True),
+    (["/tmp/bin/gunicorn", "-w", "2", "web.main:app"], True),
+    (["gunicorn: master [web.main:app]"], True),
+    (["python", "-m", "uvicorn", "other:app"], False),
+    (["python", "run_server.py", "stop"], False),
+    (["bash", "-c", "python run_server.py start"], False),
+])
+def test_writer_pattern_with_real_pgrep(args, expected):
+    # 用休眠进程模拟命令行，不导入项目也不启动服务。只核对自己的 PID。
+    import shutil
+    if not shutil.which("pgrep") or not shutil.which("sleep"):
+        pytest.skip("本机没有 pgrep 或 sleep")
+    proc = subprocess.Popen([" ".join(args), "15"], executable=shutil.which("sleep"))
+    try:
+        result = subprocess.run(["pgrep", "-f", verify_all._SERVER_PATTERN],
+                                capture_output=True, text=True, timeout=3)
+        assert result.returncode in (0, 1), result.stderr
+        assert (str(proc.pid) in result.stdout.split()) == expected
+    finally:
+        proc.terminate()
+        proc.wait(timeout=3)
+
+
+@pytest.mark.parametrize("status", [0, 7])
+def test_quiet_step_replays_both_streams_only_on_failure(tmp_path, capsys, status):
+    step = verify_all.VerificationStep(
+        "sample", [sys.executable, "-c", f"import sys;print('child-out');print('child-err',file=sys.stderr);sys.exit({status})"],
+        tmp_path,
+    )
+    if status:
+        with pytest.raises(SystemExit) as exc:
+            verify_all.run_step(step, index=1, total=1)
+        assert exc.value.code == status
+        err = capsys.readouterr().err
+        assert all(x in err for x in ("child-out", "child-err", "FAIL", "--verbose"))
+    else:
+        verify_all.run_step(step, index=1, total=1)
+        output = capsys.readouterr()
+        assert not output.err and output.out.startswith("OK sample ")
+        assert len(output.out.splitlines()) == 1 and "child-" not in output.out
 
 
 def test_line_buffering_setup_tolerates_streams_without_reconfigure(monkeypatch):
