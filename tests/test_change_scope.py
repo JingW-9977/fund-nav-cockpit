@@ -46,6 +46,13 @@ def test_backend_and_frontend_paths_are_independent():
     assert backend.docs_only is False and frontend.docs_only is False
 
 
+def test_frontend_advisor_config_alone_runs_the_backend_copy_contract():
+    for path in ("frontend/src/Advisor.json", "frontend/src/rebalance/copy.json", "frontend/src/顾问/settings.json"):
+        scope = classify_paths([path])
+        assert scope.backend and scope.frontend, path
+        assert scope.github_outputs()["backend"] == "true"
+
+
 def test_api_contract_paths_trigger_backend_and_frontend():
     for path in (
         "web/routes/api_routes.py", "web/schemas.py", "web/services/api_service.py",

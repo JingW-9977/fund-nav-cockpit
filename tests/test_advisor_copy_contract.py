@@ -68,6 +68,7 @@ def test_advisor_copy_is_non_blocking():
     ("web/services/rebalance.py", 'return_text = "禁卖"', "禁卖"),
     ("core/advisor.py", 'message = "暂停买入"', "暂停"),
     ("config/advisor.json", '{"rule": {"value": "block_until"}}', "block_until"),
+    ("frontend/src/rebalance/copy.json", '{"tips": [{"text": "禁止卖出"}]}', "禁止"),
 ])
 def test_planted_advisor_copy_is_reported(tmp_path, name, source, word):
     target = tmp_path / name
