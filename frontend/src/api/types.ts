@@ -368,8 +368,7 @@ export type PreviewKind = 'official' | 'live' | 'locked' | 'estimate' | 'pending
  * 金额(market_val/cost/nav)服务端为 Decimal，响应为 JSON number（v1.12.8 起 dashboard 冷启动快照恢复亦然；
  * 仍用 Num 以兼容 v1.12.7 及更早后端冷启动快照里的定点字符串）；
  * 比率(pnl_rate/est_rate/weight_pct)为 float 百分比数值。
- * pnl_rate 是只读 latest actual.nav/LJJZ 的官方持有收益率；持有收益金额统一由
- * pnl_rate × total_cost / 100 派生，禁止使用 est/preview。 */
+ * pnl_rate 与 holding_pnl_amount 只认已公布官净、分红修正与成本，不使用 est/preview。 */
 /** v1.10.16 E 批:持有收益计算方法。dividend_adjusted 只说明本次计算用了分红修正,
  *  不等于买入资料完整 / 已对账;cost_based 且 pnl_fallback_reason 为空 = 持有期无实质分红的
  *  正常成本法,不是故障;recorded_dividend(v1.12.59)= 持仓填写了已收现金分红:市值 + 已收现金分红 +
@@ -442,6 +441,10 @@ export interface Position extends Partial<DailyPnlFields> {
   market_val: Num
   total_cost: Num
   pnl_rate: Num
+  /** 已确认持有收益，单位元，固定两位。null 表示不可算，仅旧响应缺字段。 */
+  holding_pnl_amount?: string | null
+  /** 仅调整成本试算使用的分红修正原值，非用户填写的已收分红。 */
+  holding_pnl_cash_adjustment?: string
   /** v1.10.16:持有收益计算方法与回退原因;今日已卖虚拟行没有 → undefined,不显示方法提示。 */
   pnl_method?: HoldingPnlMethod
   pnl_fallback_reason?: HoldingPnlFallbackReason | null
@@ -498,6 +501,8 @@ export interface PortfolioSummary {
   total_market: Num
   total_cost: Num
   total_rate: Num
+  /** 已确认持仓逐只舍入到分后的金额合计。没有可确认持仓时为 null。 */
+  holding_pnl_amount?: string | null
   /** 能计算官方持有收益的持仓成本合计与只数。 */
   holding_pnl_cost?: Num
   holding_pnl_count?: number | null

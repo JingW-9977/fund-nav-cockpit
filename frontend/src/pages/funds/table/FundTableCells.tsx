@@ -5,7 +5,7 @@ import { confidenceLabel, dirClass, fmtMoney, fmtNav, fmtNum, fmtPct, isMutualFu
 import { maskMoney } from '../../../components/MaskContext'
 import { COL_META, HOLDING_ONLY_COL_KEYS, type ColKey } from '../constants'
 import { deriveRowStatus, type RiskKey } from '../rowStatus'
-import { clearedPreviewNote, clearedPreviewText, clearedPreviewTitle, clearedTodayTitle, dailyPnlTagClass, dailyPnlTooltip, displayDailyPnl, echoNavDate, holdingPnlRate, pendingDailyPnlLabel, pnlAmount, signed } from '../utils'
+import { clearedPreviewNote, clearedPreviewText, clearedPreviewTitle, clearedTodayTitle, dailyPnlTagClass, dailyPnlTooltip, displayDailyPnl, echoNavDate, holdingMoneyText, holdingPnlRate, pendingDailyPnlLabel, pnlAmount, signed } from '../utils'
 import type { FundsRow, WatchMeta } from '../types'
 
 export type { RiskKey }
@@ -31,7 +31,7 @@ export function pnlDisplay(pos: Position | undefined, profitAmt: boolean, mask: 
   if (!pos) return { cls: '', text: '—' }
   if (profitAmt) {
     const amt = pnlAmount(pos)
-    return { cls: dirClass(amt), text: mm(amt === null ? '—' : fmtMoney(amt)) }
+    return { cls: dirClass(amt), text: amt === null ? '—' : mm(holdingMoneyText(amt)) }
   }
   const rate = holdingPnlRate(pos)
   return { cls: pctDir(rate), text: fmtPct(rate) }

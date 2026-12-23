@@ -337,8 +337,44 @@ describe('SetPositionModal 调整已有持仓', () => {
     await waitFor(() => expect(apiPut).toHaveBeenCalledWith('/api/funds/000001', { shares: '1000.00', total_cost: '3190', created: undefined }))
   })
 
-  it('份额不变时按原每份价值估算保存后收益(分红修正同样),改份额则标待重算', () => {
+  it.each([
+    ['1.0001', 0.205, '0.21', '+0.01'], ['0.9999', 0.195, '0.20', '-0.01'], ['1.0000', 0.200, '0.20', '0.00'],
+  ] as const)(
+    '仅改成本时按官净 %s 和已收分红定点试算', (nav, raw, current, expected) => {
+      const date = '2026-10-26'
+      renderHeld({
+        shares: '50', total_cost: '50.30', nav, cash_dividend: '0.50', cash_dividend_date: date,
+        pnl_method: 'recorded_dividend', pnl_rate: raw / 50.30 * 100,
+        holding_pnl_amount: current, holding_pnl_cash_adjustment: '0.50',
+      }, {}, { nav, date })
+      fireEvent.change(screen.getByLabelText('成本价(元/份)'), { target: { value: '1.0000' } })
+      expect(compareRow('原始投入')[1]).toBe('50.50')
+      expect(compareRow('持有收益')).toEqual(['+' + current, expected])
+    },
+  )
+
+  it.each([['1.0001', '+0.01'], ['0.9999', '-0.01']])(
+    '新填现金分红时按官净 %s 对齐正负半分', (nav, expected) => {
+      renderHeld({ ...HELD, shares: '50', total_cost: '50.00', nav }, {}, { nav, date: '2026-10-26' })
+      fireEvent.change(screen.getByLabelText('已收现金分红(元)'), { target: { value: '0.50' } })
+      expect(compareRow('持有收益')[1]).toBe(expected)
+    },
+  )
+
+  it('官净日改变后不沿用旧日分红修正试算', () => {
+    renderHeld({ ...DIV_HELD, official_nav_date: '2026-10-23', holding_pnl_cash_adjustment: '10.00' }, {}, DIV_NAV)
+    fireEvent.change(screen.getByLabelText('成本价(元/份)'), { target: { value: '0.9' } })
+    expect(compareRow('持有收益')).toEqual(['+30.00', '待重算'])
+  })
+
+  it('旧响应缺少未舍入自动分红时只显示当前值，成本试算待重算', () => {
     renderHeld(DIV_HELD, {}, DIV_NAV)
+    fireEvent.change(screen.getByLabelText('成本价(元/份)'), { target: { value: '0.9' } })
+    expect(compareRow('持有收益')).toEqual(['+30.00', '待重算'])
+  })
+
+  it('只改成本时按未舍入分红估算保存后收益，改份额则标待重算', () => {
+    renderHeld({ ...DIV_HELD, holding_pnl_cash_adjustment: '10.00' }, {}, DIV_NAV)
     expect(compareRow('持有收益')).toEqual(['+30.00', '+30.00'])
     // 只改成本价:买入基线不随成本变,收益 = 100 × 1.3 − 90
     fireEvent.change(screen.getByLabelText('成本价(元/份)'), { target: { value: '0.9' } })
@@ -580,6 +616,19 @@ describe('SetPositionModal 已收现金分红(v1.12.59)', () => {
       shares: '100.00', total_cost: '90.00000000', created: undefined,
       cash_dividend: { amount: '30', date: '2026-10-27' },
     }))
+  })
+
+  it.each([30, 10])('续接至旧官净日的分红合计 %s 不能试算新日收益，原截至日不变', async (amount) => {
+    renderHeld({ ...AFTER, cash_dividend_counted: amount, official_nav_date: ONE_NAV.date },
+      {}, { nav: '1.20', date: '2026-10-28' })
+    fireEvent.change(screen.getByLabelText('成本价(元/份)'), { target: { value: amount === 30 ? '0.90' : '0.80' } })
+    expect(compareRow('原始投入')[1]).toBe(amount === 30 ? '120.00' : '90.00')
+    expect(compareRow('持有收益')[1]).toBe('待重算')
+    expect(compareRow('收益率')[1]).toBe('待重算')
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(apiPut).toHaveBeenCalledWith('/api/funds/000001', expect.objectContaining({
+      cash_dividend: { amount: String(amount), date: ONE_NAV.date },
+    })))
   })
 
   it('用户改了分红金额才按北京今天截至', async () => {

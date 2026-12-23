@@ -43,7 +43,7 @@ interface Props {
 export default function FundsSummaryBar(p: Props) {
   const mm = maskMoney(p.mask)
   const pendingSummaryId = useId()
-  // 持有收益金额只从官方口径 total_rate × 可算收益的持仓成本 派生；首页固定双显，明细按 profitAmt 切换。
+  // 持有收益金额使用后端合计，收益率仍显示未舍入的加权值。
   const totalPnl = summaryPnlAmount(p.summary)
   const heldPositions = Object.values(p.posMap).filter((pos) => !pos.cleared_today)
   const assetDates = formatDateSpan(heldPositions.map((pos) => pos.official_nav_date))

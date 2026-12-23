@@ -14,6 +14,40 @@ test.describe('Funds summary affordances', () => {
     await mockApi(page)
   })
 
+  test('持有收益半分边界在首页和市场合计逐分对齐', async ({ page }, info) => {
+    const payload = structuredClone(dashboardPayload)
+    const amounts = ['-0.01', '0.01', '0.01']
+    payload.portfolio.positions.forEach((position, i) => {
+      const sign = i === 0 ? -1 : 1
+      Object.assign(position, {
+        shares: '50', total_cost: '51.50', nav: i === 0 ? '1.0299' : '1.0301',
+        pnl_rate: sign * (0.5 / 51.5), holding_pnl_amount: amounts[i],
+      })
+    })
+    Object.assign(payload.portfolio.summary, {
+      total_cost: '154.50', total_rate: 0.5 / 154.5, holding_pnl_amount: '0.01',
+    })
+    await page.route('**/api/dashboard', (route) => route.fulfill({ json: payload }))
+    await page.addInitScript(() => localStorage.setItem('fc-profit', 'amt'))
+    await page.goto('/')
+    await useUnambiguousList(page, info)
+    const list = fundListScope(page, info)
+    await expect(list.getByText('-0.01', { exact: true })).toBeVisible()
+    await expect(list.getByText('+0.01', { exact: true })).toHaveCount(2)
+    if (!isMobileProject(info)) {
+      await page.getByLabel('列表视图').click()
+      const table = page.locator('.fund-table')
+      await expect(table.getByText('-0.01', { exact: true })).toBeVisible()
+      await expect(table.getByText('0.01', { exact: true })).toHaveCount(2)
+    }
+    await gotoSummary(page, info)
+    await expect(page.locator('.official-holding-value > strong')).toHaveText('+0.01')
+    const market = (name: string) => page.locator('.sum-card-market').filter({ hasText: name })
+      .locator('.sum-cell').filter({ hasText: '持有收益' })
+    await expect(market('A股')).toContainText('+0.02')
+    await expect(market('海外')).toContainText('-0.01')
+  })
+
   test('同日历史和预估都能点选，键盘移出图表后收起读数', async ({ page }, info) => {
     await page.addInitScript(() => localStorage.setItem('fc-mask', '1'))
     const sameDay = (p: typeof portfolioReturnsPayload) => {

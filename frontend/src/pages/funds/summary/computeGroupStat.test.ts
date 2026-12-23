@@ -24,6 +24,33 @@ const pos = (o: Partial<Position> = {}): Position => ({
 } as Position)
 
 describe('computeStat', () => {
+  it('分组按整数分相加，收益率仍按未舍入的官方收益率加权', () => {
+    const rows = ['0.10', '0.20', '-0.29', '0.00', null].map((amount, i) =>
+      pos({ code: String(i), holding_pnl_amount: amount, pnl_rate: i === 4 ? 0 : 0.001 }),
+    )
+    const result = computeStat('all', '全部', rows.map(({ code }) => fund({ code })),
+      Object.fromEntries(rows.map((row) => [row.code, row])))
+    expect(result.pnlAmt).toBe('0.01')
+    expect(result.pnlPct).toBeCloseTo(0.001, 8)
+    expect(result.pnlMissingCount).toBe(1)
+  })
+
+  it('新旧响应共存时保留定点行的尾分', () => {
+    const s = computeStat('all', '全部', [fund(), fund({ code: 'B' })], {
+      A: pos({ holding_pnl_amount: '-0.01' }),
+      B: pos({ code: 'B', total_cost: '1e21', pnl_rate: 100 }),
+    })
+    expect(s.pnlAmt).toBe('999999999999999999999.99')
+  })
+
+  it('分组大额相抵后剩一分，与定点组合金额一致', () => {
+    const s = computeStat('all', '全部', [fund(), fund({ code: 'B' })], {
+      A: pos({ holding_pnl_amount: '9007199254740993.01' }),
+      B: pos({ code: 'B', holding_pnl_amount: '-9007199254740993.00' }),
+    })
+    expect(s.pnlAmt).toBe('0.01')
+  })
+
   it('除息日未核实不计入收益或持有本金，其它持仓仍可汇总', () => {
     const code = '968998', day = '2026-07-22'
     const funds = [fund(), fund({ code, est_rate: null, official_pending: 'dividend', daily_ready: true })]

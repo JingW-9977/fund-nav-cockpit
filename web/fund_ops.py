@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from functools import cached_property
 from zoneinfo import ZoneInfo
 
@@ -62,7 +62,7 @@ from web import dashboard_identity
 from web.projection_facts import record_projection_read, reject_projection_proof
 from web.decimal_utils import D, PLACES_MONEY, PLACES_PNL, PLACES_SHARES
 # 共用 schemas 里的非法字符正则:外部 API 返回的名字也走一遍,防止控制字符/HTML 污染 funds.json 与审计日志
-from web.schemas import _NAME_FORBIDDEN
+from web.schemas import _NAME_FORBIDDEN, holding_pnl_amount_text
 from web.observability import record_stage, stage, stage_elapsed_ms
 
 logger = logging.getLogger(__name__)
@@ -162,6 +162,9 @@ def _cash_dividend_fields(item, holding) -> dict:
     的截至日);只在 recorded_dividend 时有值。"""
     recorded = recorded_cash_dividend(item)
     details = {"mutual_cash": holding.mutual_cash} if holding.mutual_cash is not None else {}
+    # 仅供调整成本试算。弹窗不能从已舍入金额或浮点收益率反推分红。
+    if holding.method in (PNL_METHOD_DIVIDEND_ADJUSTED, PNL_METHOD_RECORDED_DIVIDEND):
+        details["holding_pnl_cash_adjustment"] = format(holding.cash_adjustment, "f")
     if isinstance(recorded, RecordedCashDividend):
         return {**details, CASH_DIVIDEND_FIELD: recorded.amount, CASH_DIVIDEND_DATE_FIELD: recorded.as_of,
                 "cash_dividend_counted": holding.dividend_counted,
@@ -185,6 +188,16 @@ class HoldingPnl:
     # 时沿用它作新截至日 —— 用北京今天会把官净日之后才公布的分红排除在外(Review R2 P1)。
     dividend_counted_date: str | None = None
     mutual_cash: dict | None = None
+    # 本次收益率分支实际采用的分红。保留未舍入金额，和调整弹窗的回填值分开。
+    cash_adjustment: Decimal = _D_ZERO
+
+    def amount(self, nav: Decimal | None, shares: Decimal, total_cost: Decimal) -> str | None:
+        """按官方收益率 × 总成本 ÷ 100 约去共同分母，避免舍入单位成本和浮点收益率。"""
+        if self.method == PNL_METHOD_UNAVAILABLE or nav is None or shares <= 0 or total_cost <= 0:
+            return None
+        with localcontext() as ctx:
+            ctx.prec = 80
+            return holding_pnl_amount_text(nav * shares + self.cash_adjustment - total_cost)
 
 
 def _get_buy_ljjz(code, date_str, cache, fetched=None):
@@ -988,7 +1001,9 @@ def _calc_holding_pnl(nav, cost, act, item, cache, weighted_navs=None):
         # 记录只到 records.end:之后到当前官净日这段无从核对(份额折算基金的累计净值差不能证明有无事件),
         # 按缺记录处理；官净日前进时同一轮预取会先补最近两页，只在取数失败 / 退避期内出现。
         return HoldingPnl(cost_based_rate, PNL_METHOD_COST_BASED, PNL_REASON_DIVIDEND_RECORDS_MISSING)
-    div_since_buy, conversion = dividend_events.per_share_dividend(lots, records, end_date=act_date)
+    div_since_buy, cash_total, conversion = dividend_events.position_dividend(
+        lots, records, end_date=act_date, shares_held=D(item.get("shares")),
+    )
     if conversion:
         return HoldingPnl(cost_based_rate, PNL_METHOD_COST_BASED, PNL_REASON_SHARE_CONVERSION)
     if div_since_buy <= 0:
@@ -997,11 +1012,7 @@ def _calc_holding_pnl(nav, cost, act, item, cache, weighted_navs=None):
     div_adjusted_rate = safe_finite((nav_d + div_since_buy - cost_d) / cost_d * _D_HUNDRED)
     if div_adjusted_rate is None:
         return HoldingPnl(0.0, PNL_METHOD_UNAVAILABLE, PNL_REASON_COST_INVALID)
-    return HoldingPnl(
-        div_adjusted_rate,
-        PNL_METHOD_DIVIDEND_ADJUSTED,
-        None,
-    )
+    return HoldingPnl(div_adjusted_rate, PNL_METHOD_DIVIDEND_ADJUSTED, cash_adjustment=cash_total)
 
 
 def _mutual_holding_pnl(nav, cost, act, item, recorded):
@@ -1063,7 +1074,7 @@ def _mutual_holding_pnl(nav, cost, act, item, recorded):
     if recorded is None:
         return HoldingPnl(rate, PNL_METHOD_COST_BASED, mutual_cash=details)
     return HoldingPnl(rate, PNL_METHOD_RECORDED_DIVIDEND, dividend_counted=cash,
-                      dividend_counted_date=day, mutual_cash=details)
+                      dividend_counted_date=day, mutual_cash=details, cash_adjustment=cash)
 
 
 def _recorded_dividend_pnl(nav_d, cost_d, act, item, cache, recorded):
@@ -1077,6 +1088,7 @@ def _recorded_dividend_pnl(nav_d, cost_d, act, item, cache, recorded):
         return HoldingPnl(0.0, PNL_METHOD_UNAVAILABLE, PNL_REASON_COST_INVALID)
     reason = None
     after = _D_ZERO
+    after_total = _D_ZERO
     act_date = cache_schema.normalized_date(act.get("date"))
     if act_date is not None and act_date > recorded.as_of:
         lots = _dividend_lots(item, since=recorded.as_of)
@@ -1088,18 +1100,24 @@ def _recorded_dividend_pnl(nav_d, cost_d, act, item, cache, recorded):
               or records.end < act_date):
             reason = PNL_REASON_DIVIDEND_RECORDS_MISSING
         else:
-            per_share, conversion = dividend_events.per_share_dividend(lots, records, end_date=act_date)
+            per_share, additional, conversion = dividend_events.position_dividend(
+                lots, records, end_date=act_date, shares_held=shares,
+            )
             if conversion:
                 reason = PNL_REASON_SHARE_CONVERSION
             else:
                 after = per_share
+                after_total = additional
     rate = safe_finite((nav_d + recorded.amount / shares + after - cost_d) / cost_d * _D_HUNDRED)
     if rate is None:
         return HoldingPnl(0.0, PNL_METHOD_UNAVAILABLE, PNL_REASON_COST_INVALID)
     counted, _why = contract_decimal(recorded.amount + after * shares, "cash_dividend")
+    with localcontext() as ctx:
+        ctx.prec = 80
+        cash_total = recorded.amount + after_total
     through = act_date if act_date is not None and act_date > recorded.as_of and reason is None else recorded.as_of
     return HoldingPnl(rate, PNL_METHOD_RECORDED_DIVIDEND, reason, dividend_counted=counted,
-                      dividend_counted_date=through)
+                      dividend_counted_date=through, cash_adjustment=cash_total)
 
 
 def get_fund_index(fund_list, code):
@@ -1475,6 +1493,7 @@ def normalize_fund(item, cache=None, weighted_navs=None, store=None):
     # 前端 FundInfo 契约(name: string)当场破。展示域统一 display_name_or_code 兜底成 code;
     # 合法行返回的就是原 name,零行为变化。只修展示投影,不回写磁盘。
     out["name"] = display_name_or_code(item)
+    out["holding_pnl_amount"] = holding.amount(nav, shares, total_cost)
     out.update(_mutual_row_fields(code, cache))
     if hk_mutual.is_mutual(code):
         mutual_trades.project_orders(out)
@@ -2271,6 +2290,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
                 # final_consistency P3-4(v1.10.17):行级在途四字段与 §3.1 / 主路径同一 helper ——
                 # 虚拟行 builder 里的 `pending` 仍是旧「只看赎回」口径,且缺三个计数(builder 在
                 # daily_pnl_service,反向 import 本模块会成环,故在调用点摊入)。
+                virtual["holding_pnl_amount"] = None
                 virtual.update(_row_pending_fields(item))
                 virtual.update(_mutual_row_fields(item.get("code"), cache))
                 positions.append(virtual)
@@ -2317,6 +2337,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
         period = _holding_period(item, facts)
         pos = {"code": item["code"], "name": item["name"], "shares": shares, "cost": cost_price, "nav": nav, "market_val": market_val, "total_cost": total_cost, "pnl_rate": pnl_rate, "pnl_method": holding.method, "pnl_fallback_reason": holding.fallback_reason, **_cash_dividend_fields(item, holding), "est_rate": est_rate, "holding_days": period.days, "holding_days_approx": period.approx, "is_today_real": real_map.get(item["code"], not hk_open_day(None, today_ymd, cache.get(code) or {})), **_row_pending_fields(item), **_holding_data_fields(item, facts), "tags": tags}
         # v1.5.0:加 11 个 daily pnl 字段(estimated/official/error + meta + confidence/reason)
+        pos["holding_pnl_amount"] = holding.amount(nav, shares, total_cost)
         pos.update(_mutual_row_fields(code, cache))
         pos.update(_compute_position_daily_pnl(
             item["code"], cache, row_map.get(item["code"]), today_ymd,
@@ -2354,6 +2375,12 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
                  and p.get("pnl_method") != PNL_METHOD_UNAVAILABLE
                  and p.get("pnl_rate") is not None and p["total_cost"] > 0]
     holding_pnl_cost = sum((p["total_cost"] for p in confirmed), _D_ZERO)
+    # 显示金额逐只舍入后再合计。收益率继续按原来的未舍入收益率加权。
+    with localcontext() as ctx:
+        ctx.prec = 80
+        holding_pnl_amount = holding_pnl_amount_text(
+            sum((Decimal(p["holding_pnl_amount"]) for p in confirmed), _D_ZERO)
+        ) if confirmed else None
     weighted = sum((D(p["pnl_rate"]) * p["total_cost"] for p in confirmed), _D_ZERO)
     total_rate = safe_finite(weighted / holding_pnl_cost) if holding_pnl_cost > 0 else None
     # 在任何汇总前显式生成补齐部分卖出当日收益的持仓副本。两个聚合器随后只读同一批行，
@@ -2442,6 +2469,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
         "positions": positions, "total_market": total_market,
         "total_cost": total_cost_agg, "total_rate": total_rate, "daily_cost": daily_cost,
         "holding_pnl_cost": holding_pnl_cost, "holding_pnl_count": len(confirmed),
+        "holding_pnl_amount": holding_pnl_amount,
         # v1.6.39:pending 赎回中市值 + 笔数,前端 FundsSummaryBar 副标签用。
         "pending_market": pending_market, "pending_count": pending_count,
         # v1.8.5:申购在途总额 + 笔数(对称赎回中市值),前端 FundsSummaryBar 副标签用。

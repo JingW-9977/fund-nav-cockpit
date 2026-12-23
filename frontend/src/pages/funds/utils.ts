@@ -1,23 +1,23 @@
-import { isDailyExcluded, isMutualFund, fmtDate, fmtMoney, srcShort, toNum } from '../../format'
-import type { DisclosurePolicy, FundActual, PortfolioSummary, Position, ValuationFund } from '../../api/types'
+import { dirClass, isDailyExcluded, isMutualFund, fmtDate, fmtMoney, srcShort, toNum } from '../../format'
+import type { DisclosurePolicy, FundActual, Num, PortfolioSummary, Position, ValuationFund } from '../../api/types'
 import type { MergedFields } from './types'
 import { PREVIEW_STATUS } from '../../previewStatus'
 import { accumulationScopeLabel } from '../../accumulation'
 
-/**
- * 已确认持有收益金额的唯一前端派生。
- *
- * pnl_rate 由后端仅使用 latest actual NAV/LJJZ 与交易成本生成，含分红修正；
- * 因此金额必须由同一官方口径的 rate × cost 反推，不能拿 est/preview 字段，
- * 也不能再用 market_val - total_cost（分红基金会与 pnl_rate 打架）。
- *
- * v1.15.3:后端算不出时(pnl_method=unavailable,兼容值 pnl_rate=0)返回 null,各处显示「—」,
- * 不再把兼容值当成真实的 0 收益。
- */
-export function pnlAmount(p: Position | undefined): number | null {
-  const rate = holdingPnlRate(p)
-  const c = toNum(p?.total_cost)
-  return rate === null || c === null ? null : (rate * c) / 100
+/** 保留两位定点字符串直到显示，避免大额持有收益转换成 number 后丢分。 */
+function fixedAmount(amount: string | null): string | null {
+  return typeof amount === 'string' && /^-?\d+\.\d{2}$/.test(amount) ? amount : null
+}
+
+function legacyHoldingAmount(rate: number | null, cost: number | null): number | null {
+  return rate === null || cost === null ? null : toNum((rate / 100) * cost)
+}
+
+/** 老快照缺字段时才按原官净收益率兼容显示。 */
+export function pnlAmount(p: Position | undefined): Num {
+  if (!p || p.pnl_method === 'unavailable' || p.cleared_today) return null
+  if (p.holding_pnl_amount !== undefined) return fixedAmount(p.holding_pnl_amount)
+  return legacyHoldingAmount(holdingPnlRate(p), toNum(p.total_cost))
 }
 
 /** v1.15.3:可显示的持有收益率。后端标 pnl_method=unavailable 时给的是兼容值 0,这里返回 null。 */
@@ -26,9 +26,8 @@ export function holdingPnlRate(p: Position | undefined): number | null {
   return toNum(p.pnl_rate)
 }
 
-/** v1.12.16 #12:可计入分组 / 市场合计的持有收益金额。后端算不出时(缺官方净值 / 持仓成本不可用)
- *  标 pnl_method=unavailable 并给兼容值 pnl_rate=0,不能当真实的 0 求和;缺 pnl_rate / 成本同样为 null。 */
-export function summableHoldingPnl(p: Position | undefined): number | null {
+/** 缺失与不可算的持仓不进入分组金额或成本分母。 */
+export function summableHoldingPnl(p: Position | undefined): Num {
   return pnlAmount(p)
 }
 
@@ -76,11 +75,12 @@ export function holdingPnlMethodHint(p: Position | undefined, maskAmount: (text:
   return null
 }
 
-/** 组合级已确认持有收益；与后端 cost-weighted total_rate 严格同源。 */
-export function summaryPnlAmount(s: Pick<PortfolioSummary, 'total_cost' | 'total_rate' | 'holding_pnl_cost'>): number | null {
+/** 组合级金额直接显示服务端对可确认持仓的逐行合计。 */
+export function summaryPnlAmount(s: Pick<PortfolioSummary, 'total_cost' | 'total_rate' | 'holding_pnl_cost' | 'holding_pnl_amount'>): Num {
+  if (s.holding_pnl_amount !== undefined) return fixedAmount(s.holding_pnl_amount)
   const rate = toNum(s.total_rate)
   const c = toNum(s.holding_pnl_cost === undefined ? s.total_cost : s.holding_pnl_cost)
-  return rate === null || c === null ? null : (rate * c) / 100
+  return legacyHoldingAmount(rate, c)
 }
 
 /** 把 YYYY-MM-DD / YYYYMMDD / 带时分秒日期收敛为可见的净值日期范围。 */
@@ -589,7 +589,19 @@ export function fallbackRow(p: Pick<Position, 'code' | 'name' | 'market_val' | '
 // 金额带符号:>0 加 `+`,null → 占位符 `—`(吸收原 DailyPnlPanel 的 null 变体)。
 // v1.8.12 #8:0 不再加 `+`(旧 >=0 口径把归零收益显示成 `+0.00`,方向暗示误导;
 // dirClass(0) 本就返回 flat 中性色,符号与配色语义对齐)。
-export const signed = (v: number | null): string => (v === null ? '—' : (v > 0 ? '+' : '') + fmtMoney(v))
+/** 定点金额直接对整数部分分组，保留小数位和不足一元的负号。 */
+export function holdingMoneyText(v: Num): string {
+  if (typeof v !== 'string') return fmtMoney(v)
+  if (fixedAmount(v) === null) return '—'
+  const negative = v.startsWith('-')
+  const [whole, fraction] = (negative ? v.slice(1) : v).split('.')
+  return (negative ? '-' : '') + BigInt(whole).toLocaleString('zh-CN') + '.' + fraction
+}
+
+export const signed = (v: Num): string => {
+  if (typeof v !== 'string') return v === null ? '—' : (v > 0 ? '+' : '') + fmtMoney(v)
+  return (dirClass(v) === 'up' ? '+' : '') + holdingMoneyText(v)
+}
 
 /** v1.15.3(11-10 审查 P2):删除基金会一并移除的在途 / 待处理。持仓行优先，没有持仓行(零份额)取 watchlist。 */
 export interface PendingDeleteInfo { uncheckedCount?: number; buyCount: number; buyAmount: number | null; sellCount: number; failedCount: number }

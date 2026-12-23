@@ -1,7 +1,7 @@
 import { useMask } from './MaskContext'
 import { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { ApiError, api } from '../api/client'
-import type { CostReview, NavHistoryPayload, Position } from '../api/types'
+import type { CostReview, NavHistoryPayload, Num, Position } from '../api/types'
 import { dirClass, fmtMoney, fmtNav, fmtPct, isMutualFund, pctDir, toNum } from '../format'
 import { bjtDateDaysAgo } from '../businessDate'
 import { holdingPnlRate, pnlAmount, signed } from '../pages/funds/utils'
@@ -213,9 +213,8 @@ interface Current {
   unitText: string
   valueText: string
   profitText: string
-  pnl: number | null
+  pnl: Num
   /** 每份对应的「官方净值 + 持有期分红」:份额不变时分红基线不变,保存后的收益按它估算。 */
-  perShareValue: number | null
   /** 持有收益走分红修正:「金额 + 收益」的收益按成本口径回填,标签注明不含分红。 */
   dividendAdjusted: boolean
 }
@@ -226,8 +225,7 @@ function currentHolding(position: Position | null | undefined, navText: string |
   const sharesDec = shares ? parseDecimal(shares) : null
   const totalDec = totalCost ? parseDecimal(totalCost) : null
   if (!position || !shares || !totalCost || !sharesDec || !totalDec || sharesDec.digits <= 0n || totalDec.digits <= 0n) return null
-  // 持有收益与详情 / 列表同一真源(官方净值 pnl_rate × 总成本);后端算不出时不冒充 0。
-  const pnl = position.pnl_method === 'unavailable' ? null : pnlAmount(position)
+  const pnl = pnlAmount(position)
   const dividendAdjusted = position.pnl_method === 'dividend_adjusted' && pnl !== null
   const stored = decimalText(position.cash_dividend)
   const dividend = stored && parseDecimal(stored) ? stored : null
@@ -253,22 +251,31 @@ function currentHolding(position: Position | null | undefined, navText: string |
     // 与「成本 = 金额 − 收益」同口径回填(持有金额 − 摊薄成本),原样保存即原成本;分红修正基金与详情显示的收益不同。
     profitText: value ? formatDecimal(roundDecimal(subtractDecimal(value, baseDec), 2)) : '',
     pnl,
-    perShareValue: (dividendAdjusted || dividend !== null) && pnl !== null
-      ? (pnl + Number(totalCost)) / Number(shares) : navDec ? Number(navText) : null,
     dividendAdjusted,
   }
 }
 
-/** 对照表的一列(展示用):份额 / 成本价(摊薄)/ 已收分红 / 持仓成本 / 持有金额 / 持有收益 / 收益率。
- *  profit 不传时按 份额 × 每份价值 − 总成本 估算保存后的持有收益。 */
+/** 保存后用未舍入的官净市值、分红和目标总成本试算，金额与后端同样只在最后舍入一次。 */
+function previewHoldingPnl(target: Target, navText: string, cashText: string) {
+  const nav = parseDecimal(navText)
+  const shares = parseDecimal(target.shares)
+  const cash = parseDecimal(cashText)
+  const total = parseDecimal(target.totalCost)
+  if (!nav || !shares || !cash || !total || total.digits <= 0n) return null
+  const raw = subtractDecimal(addDecimal(multiplyDecimal(shares, nav), cash), total)
+  return {
+    amount: formatDecimal(roundDecimal(raw, 2, 'halfUp')),
+    rate: Number(formatDecimal(raw)) / Number(target.totalCost) * 100,
+  }
+}
+
+/** 对照表的一列。当前金额取后端定点值，调整后的金额取精确试算。 */
 function holdingView(sharesText: string, totalText: string, dividendText: string | null, navText: string | null,
-  perShareValue: number | null, profit?: number | null, rate?: number | null) {
+  pnl: Num, pnlRate: number | null) {
   const shares = Number(sharesText)
   const total = Number(totalText)
   const dividend = dividendText !== null ? Number(dividendText) : null
   const nav = navText ? Number(navText) : null
-  const pnl = profit !== undefined ? profit : perShareValue !== null ? shares * perShareValue - total : null
-  const pnlRate = rate !== undefined ? rate : pnl !== null && total > 0 ? (pnl / total) * 100 : null
   return {
     shares: fmtMoney(shares),
     unit: fmtNav((total - (dividend ?? 0)) / shares),
@@ -577,20 +584,28 @@ export default function SetPositionModal({ code, name, position: livePosition, c
 
   const title = create ? `加入持仓 · ${displayName}` : hasPosition ? `调整持仓 · ${name}` : `录入持仓 · ${name}`
   const before = current
-    ? holdingView(current.shares, current.totalCost, current.counted, navText, current.perShareValue, current.pnl, holdingPnlRate(position ?? undefined))
+    ? holdingView(current.shares, current.totalCost, current.counted, navText, current.pnl, holdingPnlRate(position ?? undefined))
     : null
-  // 新填 / 改了已收现金分红(截至今天):保存后持有收益 = 份额 × 官净 − 摊薄成本,不依赖买入基线，可直接算。
-  const exactProfit = target && target.dividend !== null && dividendChanged && navText
-    ? Number(target.shares) * Number(navText) - (Number(target.totalCost) - Number(target.dividend)) : undefined
-  // 没改动时保存后一栏与当前逐字相同,不让收益估算的浮点尾差显示成「变了 0.01」。
+  // 新填分红截至今天。自动续接旧合计也会触发 dividendChanged，此时只覆盖原截至日。
+  const navDay = official?.date ?? position?.official_nav_date
+  const cashCoversNav = dividendChanged && target?.dividend != null
+    && (target.dividendAsOf === null || target.dividendAsOf === navDay)
+  const stableBasis = !!current && !!target && !mutual && !createdPreview.created && !dividendChanged
+    && sameDecimalText(target.shares, current.shares) && position?.pnl_method !== 'unavailable'
+    && (!position?.official_nav_date || !official?.date || position.official_nav_date === official.date)
+  let cash: string | null = null
+  if (cashCoversNav) cash = target.dividend
+  else if (stableBasis) {
+    const usesDividend = position?.pnl_method === 'dividend_adjusted' || position?.pnl_method === 'recorded_dividend'
+    const sameDayReceipt = position?.pnl_method === 'recorded_dividend' && !!navDay && navDay === current.storedAsOf
+    cash = usesDividend ? position.holding_pnl_cash_adjustment ?? (sameDayReceipt ? target.dividend : null) : '0'
+  }
+  const trial = target && navText && cash !== null ? previewHoldingPnl(target, navText, cash) : null
   const afterBase = current && target
-    ? (unchanged ? before : holdingView(target.shares, target.totalCost, target.dividend, navText, current.perShareValue, exactProfit))
+    ? (unchanged ? before : holdingView(target.shares, target.totalCost, target.dividend, navText,
+      trial?.amount ?? null, trial?.rate ?? null))
     : null
-  // 保存后的持有收益由后端重算、这里不预估:改了首次买入日期(没有买入流水的份额以它为买入基线),
-  // 或改了份额(后端按新份额重建清仓点、覆盖率与加权买入净值,成本法 / 分红修正可能互相切换),
-  // 或清除了已收现金分红(改回按官方分红记录)。只改成本时这些基线都不变,按原每份价值估算是准的。
-  const recompute = exactProfit === undefined && (mutual || !!createdPreview.created
-    || (!!current && !!target && (!sameDecimalText(target.shares, current.shares) || dividendChanged)))
+  const recompute = !trial && (!unchanged || !!createdPreview.created || mutual)
   const after = afterBase && recompute ? { ...afterBase, profit: '待重算', rate: '待重算', dir: { profit: 'flat', rate: 'flat' } as const } : afterBase
   const showDividendRows = !!before && (before.hasDividend || !!after?.hasDividend)
   // 末位:这一行按哪个数定涨跌颜色(金额看金额，收益率看显示出来的百分比)。

@@ -196,6 +196,64 @@ class TestPayloadFieldsSameSource:
         assert fund_row["pnl_rate"] == pos["pnl_rate"]
         # 分红修正:ljjz_now 2.6 − nav 1.1 − (2.0 − 1.0) = 0.5 分红增量 → (1.1 + 0.5 − 1) / 1 = 60%
         assert pos["pnl_rate"] == pytest.approx(60.0 if with_navs else 10.0)
+        assert fund_row["holding_pnl_amount"] == pos["holding_pnl_amount"] == ("60.00" if with_navs else "10.00")
+
+
+class TestFixedHoldingAmount:
+    def _portfolio(self, monkeypatch, navs):
+        from fastapi.encoders import jsonable_encoder
+        from web.services.api_service import portfolio_from_positions
+
+        monkeypatch.setattr("core.nav_confirm_log.load_log", lambda: {})
+        items = [_item("50", "1.03", code=str(990001 + i)) for i in range(len(navs))]
+        cache = {item["code"]: {"actual": {"nav": nav, "date": "2026-07-20"}, "estimate": {"nav": "99"}}
+                 for item, nav in zip(items, navs, strict=True)}
+        data = fund_ops._build_positions_from_cache(cache, items, {"fund_list": items, "results": []})
+        payload = jsonable_encoder(portfolio_from_positions(data))
+        for row, item in zip(payload["positions"], items, strict=True):
+            assert row["holding_pnl_amount"] == normalize_fund(item, cache)["holding_pnl_amount"]
+        return payload
+
+    @pytest.mark.parametrize(("nav", "expected"), [
+        ("1.0301", "0.01"), ("1.0299", "-0.01"), ("1.0300", "0.00"),
+        ("1.030099", "0.00"), ("1.029901", "0.00"),
+    ])
+    def test_half_cent(self, monkeypatch, nav, expected):
+        out = self._portfolio(monkeypatch, [nav])
+        row = out["positions"][0]
+        assert row["holding_pnl_amount"] == out["summary"]["holding_pnl_amount"] == expected
+        assert row["pnl_rate"] == pytest.approx(float((D(nav) - D("1.03")) / D("1.03") * 100))
+        assert out["summary"]["total_rate"] == row["pnl_rate"]
+
+    def test_sum_rounded_rows(self, monkeypatch):
+        out = self._portfolio(monkeypatch, ["1.0301", "1.0301", "1.0301", "1.0299", "1.0300"])
+        assert [p["holding_pnl_amount"] for p in out["positions"]] == ["0.01", "0.01", "0.01", "-0.01", "0.00"]
+        assert out["summary"]["holding_pnl_amount"] == "0.02"
+
+    def test_unavailable_and_legacy(self, monkeypatch):
+        from web.services.api_service import portfolio_from_positions
+
+        assert normalize_fund(_item(), {})["holding_pnl_amount"] is None
+        assert normalize_fund(_item(cost="0"), {"100001": {"actual": {"nav": "1"}}})["holding_pnl_amount"] is None
+        assert self._portfolio(monkeypatch, [])["summary"]["holding_pnl_amount"] is None
+        assert "holding_pnl_amount" not in portfolio_from_positions({})["summary"]
+
+    def test_recorded_cash_at_half_cent(self):
+        item = dict(_item("50", "1.03"), cash_dividend="0.50", cash_dividend_date="2026-07-20")
+        actual = {"nav": "1.0201", "date": "2026-07-20"}
+        row = normalize_fund(item, {"100001": {"actual": actual}})
+        assert row["holding_pnl_amount"] == "0.01"
+
+    def test_dividend_weighted_by_lot_before_rounding(self):
+        # 仅首批一份参与分红，0.01 / 3 为循环小数。三份官净 2.985 + 分红 0.01 - 成本 2.99。
+        item = _item("3", "1", history=[_buy("2024-01-01", "1"), _buy("2025-12-01", "2")])
+        item["total_cost"] = D("2.99")
+        cache = _div_records("100001", "0.01")
+        cache["100001"]["actual"] = {"nav": "0.995", "ljjz": "1.005", "date": "2026-07-20"}
+        row = normalize_fund(item, cache, weighted_navs=(D("1"), D("1"), None))
+        assert row["pnl_method"] == PNL_METHOD_DIVIDEND_ADJUSTED
+        assert row["holding_pnl_cash_adjustment"] == "0.01"
+        assert row["holding_pnl_amount"] == "0.01"
 
 
 class TestMissingOpeningRecordShape:
