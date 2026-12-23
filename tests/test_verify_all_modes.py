@@ -378,6 +378,9 @@ def test_stage_markers_reach_piped_stdout_before_child_output():
 
 @pytest.mark.parametrize("argv", [[], ["--lint"], ["--quick"], ["--changed"], ["--release"]])
 def test_all_backend_modes_reject_writers_before_suites(argv, monkeypatch, capsys):
+    # CI 由 setup-python 提供解释器，预检用例不依赖仓库内的虚拟环境。
+    monkeypatch.setattr(verify_all, "venv_python", lambda: PYTHON)
+    monkeypatch.setattr(verify_all, "npm_invocation", lambda: NPM)
     monkeypatch.setattr(verify_all, "detect_scope", lambda *a, **kw: classify_paths(["core/test.py"]))
     monkeypatch.setattr(verify_all, "check_calendar_coverage", lambda *_: pytest.fail("不应启动日历检查"))
     monkeypatch.setattr(verify_all, "run_step", lambda *a, **kw: pytest.fail("不应启动验证"))
