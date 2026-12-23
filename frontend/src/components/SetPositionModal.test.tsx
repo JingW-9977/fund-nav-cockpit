@@ -323,6 +323,56 @@ describe('SetPositionModal 调整已有持仓', () => {
     await waitFor(() => expect(apiPut).toHaveBeenCalledWith('/api/funds/000001', { shares: '1250.75', total_cost: '4527.71500000', created: undefined }))
   })
 
+  it.each([
+    ['1.0301', '0.01', '+0.01'], ['1.0299', '-0.01', '-0.01'], ['1.0300', '0.00', '0.00'],
+  ])('金额 + 收益按官净 %s 只在扣除成本后舍入，重新输入相同收益不改成本', (nav, amount, shown) => {
+    const onClose = vi.fn()
+    renderHeld({
+      shares: '50', total_cost: '51.50000000', nav, pnl_method: 'cost_based', holding_pnl_amount: amount,
+    }, { onClose }, { nav, date: '2026-10-26' })
+    fireEvent.click(screen.getByRole('button', { name: '金额 + 收益' }))
+    const input = screen.getByLabelText('持有收益(元)') as HTMLInputElement
+    expect(input.value).toBe(amount)
+    expect(compareRow('持有收益')).toEqual([shown, shown])
+    fireEvent.change(input, { target: { value: amount + '0' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    expect(onClose).toHaveBeenCalledOnce()
+    expect(apiPut).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['cost_based', '51.50001', null, '0.00'],
+    ['cost_based', '51.51', null, '-0.01'],
+    ['recorded_dividend', '52.00', '0.50', '0.01'],
+    ['dividend_adjusted', '51.50', null, '0.01'],
+  ] as const)('金额 + 收益按原始成本回填 %s，不提前舍入市值或重复计入分红', (method, cost, dividend, profit) => {
+    const nav = '1.0301'
+    renderHeld({
+      shares: '50', total_cost: cost, nav, pnl_method: method, cash_dividend: dividend,
+      ...(method === 'dividend_adjusted' && { holding_pnl_amount: '1.01', holding_pnl_cash_adjustment: '1' }),
+    }, {}, { nav, date: '2026-10-26' })
+    fireEvent.click(screen.getByRole('button', { name: '金额 + 收益' }))
+    expect((screen.getByLabelText(/^持有收益/) as HTMLInputElement).value).toBe(profit)
+  })
+
+  it('官净不同不沿用上次的持有收益金额', () => {
+    renderHeld({
+      shares: '50', total_cost: '51.50', nav: '1.0301', pnl_method: 'cost_based', holding_pnl_amount: '0.01',
+    }, {}, { nav: '1.0299', date: '2026-10-26' })
+    fireEvent.click(screen.getByRole('button', { name: '金额 + 收益' }))
+    expect((screen.getByLabelText('持有收益(元)') as HTMLInputElement).value).toBe('-0.01')
+  })
+
+  it('后端明确不可算时不把价差当收益，原样保存保留原成本', () => {
+    const onClose = vi.fn()
+    renderHeld({ ...HELD, holding_pnl_amount: null }, { onClose })
+    fireEvent.click(screen.getByRole('button', { name: '金额 + 收益' }))
+    expect((screen.getByLabelText(/渠道持有收益/) as HTMLInputElement).value).toBe('')
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    expect(onClose).toHaveBeenCalledOnce()
+    expect(apiPut).not.toHaveBeenCalled()
+  })
+
   it('金额 + 收益:回填当前持有金额与收益,改动后按官净折算', async () => {
     renderHeld()
     fireEvent.click(screen.getByRole('button', { name: '金额 + 收益' }))

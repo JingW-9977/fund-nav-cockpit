@@ -7,6 +7,11 @@ export interface SortState { key: string | null; dir: 'asc' | 'desc' }
 
 export type SortValueGetter<T> = (row: T, key: string) => unknown
 
+/** 排序和可用性判断共用。整数分保留 bigint，避免转成浮点后相邻金额相等。 */
+export function numericSortValue(value: unknown): number | bigint | null {
+  return typeof value === 'bigint' ? value : toNum(value)
+}
+
 export function useSort<T>(
   rows: T[],
   numericKeys: Set<string>,
@@ -23,12 +28,12 @@ export function useSort<T>(
       const av = getValue ? getValue(a, key) : (a as Record<string, unknown>)[key]
       const bv = getValue ? getValue(b, key) : (b as Record<string, unknown>)[key]
       if (numeric) {
-        const an = toNum(av)
-        const bn = toNum(bv)
+        const an = numericSortValue(av)
+        const bn = numericSortValue(bv)
         if (an === null && bn === null) return 0
         if (an === null) return 1 // null 永远沉底
         if (bn === null) return -1
-        return (an - bn) * mul
+        return (an < bn ? -1 : an > bn ? 1 : 0) * mul
       }
       return String(av ?? '').localeCompare(String(bv ?? ''), 'zh') * mul
     })

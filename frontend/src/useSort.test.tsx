@@ -120,6 +120,30 @@ describe('估值台排序契约', () => {
     expect(result.current.sorted.map((r) => r.code)).toEqual(['A', 'B'])
   })
 
+  it.each(['', '-'])('持有收益 %s 大额相差一分仍可双向排序，不可算始终排末尾', (sign) => {
+    const { result } = renderFilters({
+      A: pos('A', { holding_pnl_amount: sign + '1000000000000000.01' }),
+      B: pos('B', { holding_pnl_amount: null }),
+      C: pos('C', { holding_pnl_amount: sign + '1000000000000000.02' }),
+    }, true)
+    expect(result.current.sortAvailability.pnl_rate.available).toBe(true)
+    act(() => result.current.sortBy('pnl_rate'))
+    expect(result.current.sorted.map(r => r.code)).toEqual(sign ? ['A', 'C', 'B'] : ['C', 'A', 'B'])
+    act(() => result.current.sortBy('pnl_rate'))
+    expect(result.current.sorted.map(r => r.code)).toEqual(sign ? ['C', 'A', 'B'] : ['A', 'C', 'B'])
+  })
+
+  it('混合新旧响应按显示金额比较，零与缺失分开', () => {
+    const { result } = renderFilters({
+      A: pos('A', { holding_pnl_amount: '0.00' }),
+      B: pos('B', { pnl_rate: 1, total_cost: 100 }),
+      C: pos('C', { holding_pnl_amount: '0.99' }),
+      D: pos('D', { holding_pnl_amount: null }),
+    }, true)
+    act(() => result.current.sortBy('pnl_rate'))
+    expect(result.current.sorted.map(r => r.code)).toEqual(['B', 'C', 'A', 'D'])
+  })
+
   it('收益金额模式按 pnl_rate × total_cost 排序，百分比模式仍按 pnl_rate', () => {
     const positions = {
       A: pos('A', { pnl_rate: 10, total_cost: 100 }), // 10 元

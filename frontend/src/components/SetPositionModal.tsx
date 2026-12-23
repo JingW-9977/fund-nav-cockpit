@@ -214,12 +214,16 @@ interface Current {
   valueText: string
   profitText: string
   pnl: Num
-  /** 每份对应的「官方净值 + 持有期分红」:份额不变时分红基线不变,保存后的收益按它估算。 */
   /** 持有收益走分红修正:「金额 + 收益」的收益按成本口径回填,标签注明不含分红。 */
   dividendAdjusted: boolean
 }
 
-function currentHolding(position: Position | null | undefined, navText: string | null): Current | null {
+/** 持有收益只在最终金额舍入到分，正负半分均远离零。 */
+function holdingProfitText(raw: Dec): string {
+  return formatDecimal(roundDecimal(raw, 2, 'halfUp'))
+}
+
+function currentHolding(position: Position | null | undefined, navText: string | null, navDate?: string): Current | null {
   const shares = decimalText(position?.shares)
   const totalCost = decimalText(position?.total_cost)
   const sharesDec = shares ? parseDecimal(shares) : null
@@ -235,7 +239,11 @@ function currentHolding(position: Position | null | undefined, navText: string |
   const baseDec = countedDec ? subtractDecimal(totalDec, countedDec) : totalDec
   const baseTotal = formatDecimal(baseDec)
   const navDec = navText ? parseDecimal(navText) : null
-  const value = navDec ? roundDecimal(multiplyDecimal(sharesDec, navDec), 2) : null
+  const value = navDec ? multiplyDecimal(sharesDec, navDec) : null
+  // 同一官净下优先用后端定点金额。自动分红不参与反算成本，仍按不含分红的价差回填。
+  const sameNav = navText && sameDecimalText(navText, decimalText(position.nav) ?? '')
+    && (!navDate || !position.official_nav_date || navDate === position.official_nav_date)
+  const reportedProfit = sameNav && !dividendAdjusted && typeof pnl === 'string' ? pnl : null
   return {
     shares,
     totalCost,
@@ -247,9 +255,8 @@ function currentHolding(position: Position | null | undefined, navText: string |
     baseTotal,
     sharesText: formatDecimal(roundDecimal(sharesDec, 2)),
     unitText: signedDivideToFixed(baseTotal, shares, 4) ?? '',
-    valueText: value ? formatDecimal(value) : '',
-    // 与「成本 = 金额 − 收益」同口径回填(持有金额 − 摊薄成本),原样保存即原成本;分红修正基金与详情显示的收益不同。
-    profitText: value ? formatDecimal(roundDecimal(subtractDecimal(value, baseDec), 2)) : '',
+    valueText: value ? formatDecimal(roundDecimal(value, 2)) : '',
+    profitText: value ? reportedProfit ?? holdingProfitText(subtractDecimal(value, baseDec)) : '',
     pnl,
     dividendAdjusted,
   }
@@ -264,7 +271,7 @@ function previewHoldingPnl(target: Target, navText: string, cashText: string) {
   if (!nav || !shares || !cash || !total || total.digits <= 0n) return null
   const raw = subtractDecimal(addDecimal(multiplyDecimal(shares, nav), cash), total)
   return {
-    amount: formatDecimal(roundDecimal(raw, 2, 'halfUp')),
+    amount: holdingProfitText(raw),
     rate: Number(formatDecimal(raw)) / Number(target.totalCost) * 100,
   }
 }
@@ -339,7 +346,7 @@ export default function SetPositionModal({ code, name, position: livePosition, c
 
   // 对照表的持有金额与「金额 + 收益」回填用官方净值;净值没取到时退回持仓行自带的官净。
   const navText = official?.nav ?? decimalText(position?.nav)
-  const current = useMemo(() => (hasPosition ? currentHolding(position, navText) : null), [hasPosition, position, navText])
+  const current = useMemo(() => (hasPosition ? currentHolding(position, navText, official?.date) : null), [hasPosition, position, navText, official?.date])
 
   // 调整已有持仓默认「份额 + 成本价」(招商银行 App 的填法);新录入默认「金额 + 收益」(用户手里最常见的两个数)。
   const [mode, setMode] = useState<Mode>(hasPosition ? 'unit' : 'value')
@@ -352,7 +359,8 @@ export default function SetPositionModal({ code, name, position: livePosition, c
   const sharesText = sharesInput ?? current?.sharesText ?? (hasPosition ? decimalText(position?.shares) ?? '' : '')
   const unitText = unitInput ?? current?.unitText ?? ''
   const valueText = valueInput ?? current?.valueText ?? ''
-  const pendingProfit = mutual && !!current && current.pnl === null
+  const pendingProfit = !!current && current.pnl === null
+    && (mutual || position?.holding_pnl_amount === null || position?.pnl_method === 'unavailable')
   const profitText = profitInput ?? (pendingProfit ? '' : current?.profitText ?? '')
   const dividendText = dividendInput ?? current?.dividendText ?? ''
   // 已收现金分红只在录入 / 调整的「份额 + 成本价」里填(新加入的基金走 POST,没有持有期分红)。
