@@ -34,6 +34,12 @@ test.describe('Funds summary affordances', () => {
     const list = fundListScope(page, info)
     await expect(list.getByText('-0.01', { exact: true })).toBeVisible()
     await expect(list.getByText('+0.01', { exact: true })).toHaveCount(2)
+    if (!isMobileProject(info)) {
+      await page.getByLabel('列表视图').click()
+      const table = page.locator('.fund-table')
+      await expect(table.getByText('-0.01', { exact: true })).toBeVisible()
+      await expect(table.getByText('0.01', { exact: true })).toHaveCount(2)
+    }
     await gotoSummary(page, info)
     await expect(page.locator('.official-holding-value > strong')).toHaveText('+0.01')
     const market = (name: string) => page.locator('.sum-card-market').filter({ hasText: name })

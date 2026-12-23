@@ -219,6 +219,10 @@ class TestSell:
         item = _sell_item(cash_dividend="300", cash_dividend_date="2023-09-30")
         sell_fund(item, self._payload(shares=D("250")))
         assert item["cash_dividend"] == D("225.00000000")
+        assert item["total_cost"] == D("1500")
+        row = fund_ops.normalize_fund(item, {"100001": {"actual": {"nav": "2.0001", "date": "2023-10-12"}}})
+        assert D(row["holding_pnl_cash_adjustment"]) == D("225")
+        assert row["holding_pnl_amount"] == "225.08"  # 仅剩余 750 份，含按比例缩减的分红
         assert item["cash_dividend_date"] == "2023-09-30"
 
     def test_pending_partial_sell_scales_too(self):

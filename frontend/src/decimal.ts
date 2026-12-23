@@ -23,14 +23,14 @@ export function multiplyDecimal(a: Dec, b: Dec): Dec {
 }
 
 
-/** 定点舍入到 places 位,与 Python Decimal.quantize 默认 ROUND_HALF_EVEN 对齐。 */
-export function roundDecimal(d: Dec, places: number): Dec {
+/** 默认与 Decimal.quantize 的 ROUND_HALF_EVEN 对齐，持有收益半分按 ROUND_HALF_UP。 */
+export function roundDecimal(d: Dec, places: number, mode: 'halfEven' | 'halfUp' = 'halfEven'): Dec {
   if (d.scale <= places) return { digits: d.digits * 10n ** BigInt(places - d.scale), scale: places }
   const factor = 10n ** BigInt(d.scale - places)
   const negative = d.digits < 0n
   const abs = negative ? -d.digits : d.digits
   let q = abs / factor
   const remainder = abs % factor
-  if (remainder * 2n > factor || (remainder * 2n === factor && q % 2n === 1n)) q += 1n
+  if (remainder * 2n > factor || (remainder * 2n === factor && (mode === 'halfUp' || q % 2n === 1n))) q += 1n
   return { digits: negative ? -q : q, scale: places }
 }

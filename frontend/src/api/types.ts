@@ -443,6 +443,8 @@ export interface Position extends Partial<DailyPnlFields> {
   pnl_rate: Num
   /** 已确认持有收益，单位元，固定两位。null 表示不可算，仅旧响应缺字段。 */
   holding_pnl_amount?: string | null
+  /** 仅调整成本试算使用的分红修正原值，非用户填写的已收分红。 */
+  holding_pnl_cash_adjustment?: string
   /** v1.10.16:持有收益计算方法与回退原因;今日已卖虚拟行没有 → undefined,不显示方法提示。 */
   pnl_method?: HoldingPnlMethod
   pnl_fallback_reason?: HoldingPnlFallbackReason | null

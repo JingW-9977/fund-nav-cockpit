@@ -252,6 +252,7 @@ class TestFixedHoldingAmount:
         cache["100001"]["actual"] = {"nav": "0.995", "ljjz": "1.005", "date": "2026-07-20"}
         row = normalize_fund(item, cache, weighted_navs=(D("1"), D("1"), None))
         assert row["pnl_method"] == PNL_METHOD_DIVIDEND_ADJUSTED
+        assert row["holding_pnl_cash_adjustment"] == "0.01"
         assert row["holding_pnl_amount"] == "0.01"
 
 

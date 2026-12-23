@@ -162,6 +162,9 @@ def _cash_dividend_fields(item, holding) -> dict:
     的截至日);只在 recorded_dividend 时有值。"""
     recorded = recorded_cash_dividend(item)
     details = {"mutual_cash": holding.mutual_cash} if holding.mutual_cash is not None else {}
+    # 仅供调整成本试算。弹窗不能从已舍入金额或浮点收益率反推分红。
+    if holding.method in (PNL_METHOD_DIVIDEND_ADJUSTED, PNL_METHOD_RECORDED_DIVIDEND):
+        details["holding_pnl_cash_adjustment"] = format(holding.cash_adjustment, "f")
     if isinstance(recorded, RecordedCashDividend):
         return {**details, CASH_DIVIDEND_FIELD: recorded.amount, CASH_DIVIDEND_DATE_FIELD: recorded.as_of,
                 "cash_dividend_counted": holding.dividend_counted,

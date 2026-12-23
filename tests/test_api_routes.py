@@ -1989,6 +1989,8 @@ class TestDailyPnlV15:
         virtual = [p for p in out["positions"] if p.get("cleared_today")]
         assert len(virtual) == 1
         v = virtual[0]
+        assert v["holding_pnl_amount"] is None
+        assert out["holding_pnl_amount"] is None
         assert v["pending"] is True
         assert (v["pending_sell_count"], v["pending_buy_count"]) == (0, 1)
         assert v["pending_buy_amount"] == fund_ops._row_pending_fields(item)["pending_buy_amount"]
