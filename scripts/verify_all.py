@@ -59,7 +59,8 @@ class VerificationStep:
 
 # 只匹配进程入口，不把编辑器、grep、pytest 或 shell 中提到的服务名称当成写者。
 _SERVER_PATTERN = (
-    r"^([^[:space:]]*/)?(python([0-9.]+)?[[:space:]]+(-[^[:space:]]+[[:space:]]+)*)?"
+    r"^([^[:space:]]*/)?(python([0-9.]+)?[[:space:]]+"
+    r"((-[XW]|--check-hash-based-pycs)[[:space:]]+[^[:space:]]+[[:space:]]+|-[^[:space:]]+[[:space:]]+)*)?"
     r"([^[:space:]]*/)?(run_server[.]py[[:space:]]+(start|restart)([[:space:]]|$)|"
     r"(uvicorn|gunicorn)(:|[[:space:]]).*web[.]main:app([[:space:]]|]|$))"
 )
@@ -583,7 +584,7 @@ def main(argv: list[str] | None = None) -> int:
     if mode == "release":
         # P2 残余(提案 2026-09-18):本入口只验证、不写 data/.release-verified.json,
         # 发布复用戳必须走 release_verify.sh(含远端 release tag 同步守门)。
-        print("  ℹ 本入口不写发布验证戳;发布前请跑 bash scripts/release_verify.sh(远端 tag 同步 + 本门禁 + 72h 验证戳)")
+        print("  ℹ 本入口不写发布验证戳，正式验证由 scripts/release_verify.sh 在全部检查通过后写入。")
     return 0
 
 

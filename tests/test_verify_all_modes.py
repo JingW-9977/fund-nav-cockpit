@@ -397,6 +397,7 @@ def test_all_backend_modes_reject_writers_before_suites(argv, monkeypatch, capsy
     (["python3.14", "-m", "uvicorn", "web.main:app", "--port", "9999"], True),
     (["/tmp/bin/gunicorn", "-w", "2", "web.main:app"], True),
     (["gunicorn: master [web.main:app]"], True),
+    (["python", "-X", "dev", "-m", "uvicorn", "web.main:app", "--port", "9999"], True),
     (["python", "-m", "uvicorn", "other:app"], False),
     (["python", "run_server.py", "stop"], False),
     (["bash", "-c", "python run_server.py start"], False),
