@@ -1,8 +1,8 @@
 import { formatDecimal } from '../../../decimal'
 import type { Num, Position, ValuationFund } from '../../../api/types'
-import { isDailyExcluded, isMutualFund, isNavOnly, toFixedHalfUp, toNum } from '../../../format'
+import { isDailyExcluded, isMutualFund, isNavOnly, toNum } from '../../../format'
 import type { WatchMeta } from '../types'
-import { displayPreviewPnl, formatDateSpan, holdingPnlRate, summableHoldingPnl } from '../utils'
+import { displayPreviewPnl, formatDateSpan, holdingPnlCents, holdingPnlRate, summableHoldingPnl } from '../utils'
 
 // 一个分组(全部 / 手动分组 / 市场桶)的概览统计:涨跌家数 + 账户资产 + 持有收益 + 当日收益。
 // v1.8.3:从 SummaryView 抽出共用,供汇总页分组卡 + 市场卡 + 桌面市场汇总条(MarketSummaryBar)同口径复用。
@@ -194,7 +194,7 @@ export function computeStat(
         if (isMutualFund(f.code)) mutualPendingCount++
       } else {
         if (typeof holdingPnl === 'string') {
-          confirmedCents = (confirmedCents ?? 0n) + BigInt(holdingPnl.replace('.', ''))
+          confirmedCents = (confirmedCents ?? 0n) + holdingPnlCents(holdingPnl)
         } else {
           legacyPnl += holdingPnl
         }
@@ -229,10 +229,7 @@ export function computeStat(
   // 旧快照沿用原合计。混合响应只对旧值小计做一次到分的转换。
   let pnlAmt: Num = pnlCount > 0 || pnlMissingCount === 0 ? legacyPnl : null
   if (confirmedCents !== null) {
-    // 大额旧数值可能以科学计数法输出。整数直接转分，避免将指数文本传给 BigInt。
-    const legacyCents = Number.isInteger(legacyPnl)
-      ? BigInt(legacyPnl) * 100n : BigInt(toFixedHalfUp(legacyPnl, 2).replace('.', ''))
-    pnlAmt = formatDecimal({ digits: confirmedCents + legacyCents, scale: 2 })
+    pnlAmt = formatDecimal({ digits: confirmedCents + holdingPnlCents(legacyPnl), scale: 2 })
   }
   const todayKind = useBooked ? 'booked' : 'preview'
   const copy = useBooked

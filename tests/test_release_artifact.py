@@ -189,6 +189,8 @@ def test_assume_verified_failure_stops_before_npm_build(tmp_path):
 
     assert result.returncode != 0
     assert "发布验证戳" in result.stderr
+    assert "正式发布入口" in result.stderr and "--verbose" in result.stderr
+    assert "release_verify" not in result.stderr
     assert not marker.exists()
 
 
@@ -215,7 +217,7 @@ def test_stamp_is_signed_and_tampering_is_rejected(tmp_path):
 
     tampered = dict(written, verify_args="--quick")
     stamp.write_text(json.dumps(tampered), encoding="utf-8")
-    with pytest.raises(ReleaseArtifactError, match="签名不符"):
+    with pytest.raises(ReleaseArtifactError, match="签名不符.*正式发布入口"):
         validate_stamp(repo, dist, stamp)
 
 
@@ -248,7 +250,7 @@ def test_expired_or_future_stamp_is_rejected(tmp_path):
     verified_at = datetime.fromisoformat(written["verified_at"])
 
     assert validate_stamp(repo, dist, stamp, now=verified_at + STAMP_MAX_AGE - timedelta(minutes=1))
-    with pytest.raises(ReleaseArtifactError, match="过期"):
+    with pytest.raises(ReleaseArtifactError, match="过期.*正式发布入口"):
         validate_stamp(repo, dist, stamp, now=verified_at + STAMP_MAX_AGE + timedelta(minutes=1))
     with pytest.raises(ReleaseArtifactError, match="未来"):
         validate_stamp(repo, dist, stamp, now=verified_at - timedelta(hours=1))
@@ -262,7 +264,7 @@ def test_stamp_key_errors_are_actionable(tmp_path):
     key = stamp.with_name(".release-stamp.key")
 
     key.write_text("not-a-hex-key\n", encoding="utf-8")
-    with pytest.raises(ReleaseArtifactError, match="删除该文件后重新运行"):
+    with pytest.raises(ReleaseArtifactError, match="经授权移除损坏密钥后，从正式发布入口重新验证"):
         validate_stamp(repo, dist, stamp)
 
     key.unlink()

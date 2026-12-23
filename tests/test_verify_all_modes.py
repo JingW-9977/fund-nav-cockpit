@@ -151,7 +151,7 @@ def test_main_runs_every_mode_end_to_end_with_stubbed_effects(monkeypatch, argv)
 
 
 def test_release_mode_prints_no_stamp_hint_only_in_release(monkeypatch, capsys):
-    """P2 残余:--release 末尾提示本入口不写验证戳、发布走 release_verify.sh;其他模式不提示。"""
+    """仅 --release 说明验证戳须走本仓正式发布入口。"""
     monkeypatch.setattr(verify_all, "release_preflight", lambda: True)
     monkeypatch.setattr(verify_all, "venv_python", lambda: PYTHON)
     monkeypatch.setattr(verify_all, "npm_invocation", lambda: NPM)
@@ -163,7 +163,9 @@ def test_release_mode_prints_no_stamp_hint_only_in_release(monkeypatch, capsys):
     monkeypatch.setattr(verify_all, "has_xdist", lambda py: False)
     monkeypatch.setattr(verify_all, "run_step", lambda step, *, index, total, verbose: 0.0)
     assert verify_all.main(["--release"]) == 0
-    assert "不写发布验证戳" in capsys.readouterr().out
+    hint = capsys.readouterr().out
+    assert "不写发布验证戳" in hint and "正式发布入口" in hint
+    assert "release_verify.sh" not in hint
     assert verify_all.main(["--quick"]) == 0
     assert "不写发布验证戳" not in capsys.readouterr().out
 

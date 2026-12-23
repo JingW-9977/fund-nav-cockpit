@@ -1,4 +1,4 @@
-import { dirClass, isDailyExcluded, isMutualFund, fmtDate, fmtMoney, srcShort, toNum } from '../../format'
+import { dirClass, isDailyExcluded, isMutualFund, fmtDate, fmtMoney, srcShort, toFixedHalfUp, toNum } from '../../format'
 import type { DisclosurePolicy, FundActual, Num, PortfolioSummary, Position, ValuationFund } from '../../api/types'
 import type { MergedFields } from './types'
 import { PREVIEW_STATUS } from '../../previewStatus'
@@ -11,6 +11,12 @@ function fixedAmount(amount: string | null): string | null {
 
 function legacyHoldingAmount(rate: number | null, cost: number | null): number | null {
   return rate === null || cost === null ? null : toNum((rate / 100) * cost)
+}
+
+/** 定点金额直接取分。兼容旧快照时按显示精度比较，大整数避免科学计数写法。 */
+export function holdingPnlCents(value: string | number): bigint {
+  if (typeof value === 'string') return BigInt(value.replace('.', ''))
+  return Number.isInteger(value) ? BigInt(value) * 100n : BigInt(toFixedHalfUp(value, 2).replace('.', ''))
 }
 
 /** 老快照缺字段时才按原官净收益率兼容显示。 */

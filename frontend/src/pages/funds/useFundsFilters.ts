@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import type { Position, ValuationPayload } from '../../api/types'
-import { toNum } from '../../format'
-import { useSort } from '../../useSort'
+import { numericSortValue, useSort } from '../../useSort'
 import { NUM_KEYS, SORT_FIELDS, SORT_KEYS } from './constants'
 import { filterFundsRows } from './filterFundsRows'
 import { MARKET_ORDER, groupFromMarketTab, groupFromSlug, isMarketTab, marketGroupOf, marketTabKey, sanitizeStoredTab, slugFromGroup } from './market'
-import { displayDailyPnl, fallbackRow, holdingPnlRate, pnlAmount } from './utils'
+import { displayDailyPnl, fallbackRow, holdingPnlCents, holdingPnlRate, pnlAmount } from './utils'
 import type { FundsRow, WatchMeta } from './types'
 import { storageGet, storageRemove, storageSet } from '../../storage'
 
@@ -243,7 +242,7 @@ export function useFundsFilters({ valuation, watchMeta, posMap, initialTab, load
 
   const getSortValue = useCallback((row: FundsRow, key: string) => {
     // pnl_rate 是既有语义键；金额模式只替换比较值，不改 API/列名契约。
-    if (profitAmt && key === 'pnl_rate') return row.pnl_amount
+    if (profitAmt && key === 'pnl_rate') return row.pnl_amount == null ? null : holdingPnlCents(row.pnl_amount)
     return (row as unknown as Record<string, unknown>)[key]
   }, [profitAmt])
   const { sorted, sort, setSort } = useSort(filtered, NUM_KEYS, undefined, getSortValue)
@@ -257,9 +256,9 @@ export function useFundsFilters({ valuation, watchMeta, posMap, initialTab, load
         continue
       }
       let comparable = 0
-      const values = new Set<number>()
+      const values = new Set<number | bigint>()
       for (const row of filtered) {
-        const n = toNum(getSortValue(row, field.key))
+        const n = numericSortValue(getSortValue(row, field.key))
         if (n === null) continue
         comparable += 1
         values.add(n)

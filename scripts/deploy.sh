@@ -129,7 +129,7 @@ check_release_verify_stamp() {
     --repo "$REPO_ROOT" \
     --dist "$REPO_ROOT/frontend/dist" \
     --stamp "$VERIFY_STAMP"; then
-    echo "  --assume-verified 已停止；请重新运行 bash scripts/release_verify.sh" >&2
+    echo "  --assume-verified 已停止。请按本仓部署文档从正式发布入口重新验证，可加 --verbose 查看详情。" >&2
     exit 1
   fi
 }

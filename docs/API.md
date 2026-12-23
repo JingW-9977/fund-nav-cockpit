@@ -16,7 +16,7 @@
 - `GET /api/backup/download`
 - `POST /api/backup/upload`
 - `GET /api/calendar/find-workday`
-- `GET /api/dashboard`
+- `GET /api/dashboard` 的 `portfolio` 与下文 `GET /api/portfolio` 采用同一持有收益契约。
 - `GET /api/error-history`
 - `GET /api/export/funds.csv` 与 `positions.csv` 单列「互认定投待核扣款笔数」，未核对的计划不计入申购在途。零份额的待核计划看 `funds.csv`。
 - `GET /api/export/portfolio-history.csv` 的「收益率对应成本」只含能计算持有收益的持仓。历史未记录时留空，不能用整笔持仓成本替代。
@@ -30,6 +30,8 @@
   - `GET /api/calendar/find-workday` 带 `mutual=true` 时，只使用内地与香港共同交易日。任一日历无法核实时返回 400，不降级到 `fallback=true`。买卖接口仍只记录事实。互认申购填写渠道成交日和 `fee_rate`，赎回填写 `redeem_fee_rate` 或 `mutual_fee_schedule`，两者互斥。费率使用小数，免费明确给 0。阶梯含 `confirm_days` 和按 `start_days` 递增、带 `rate` 的 `tiers`，按确认日与先进先出拆批，渠道阶梯费率的 `fee_basis` 为 `channel_schedule_fifo`。缺少对应净值不借相邻日结算。
   - 互认定投填写 `dca.fee_rate`，服务端绑定该份额的 `mutual_hk`。计划到期先待核扣款，单期核对仍用 `dca-records/check`，实际未扣可用 `dca-records/void`。待核笔数大于零时才返回 `mutual_unchecked_count`，不算已扣在途。旧计划或旧在途缺身份、费率等依据时保留待核，不自动重放，也不阻塞日历固化。已具备结算依据但缺成交日净值的申购仍等核对。
 - `GET /api/funds`
+  - `funds[]`、单只基金详情的 `fund` 和组合的 `positions[]` 使用相同的持有收益字段。`holding_pnl_amount` 单位为元，有值时是固定两位小数的字符串。零收益为 `"0.00"`，无法计算时为 `null`。不能用兼容字段 `pnl_rate` 的零值替代缺失金额。
+  - `pnl_method` 为 `dividend_adjusted` 或 `recorded_dividend` 时还返回 `holding_pnl_cash_adjustment`，即本次计入收益的未舍入分红修正额（元，十进制字符串）。调整持仓时可用于试算，展示收益时无需再加一次。
 - `POST /api/funds`
 - `POST /api/funds/batch-delete`
 - `POST /api/funds/batch-update`
@@ -77,6 +79,9 @@
 - `POST /api/login`
 - `POST /api/logout`
 - `GET /api/portfolio`
+  - `positions[].holding_pnl_amount` 按[持有收益规则](LOGIC.md#持有收益)逐只舍入到分。今日清仓的虚拟行返回 `null`。
+  - `summary.holding_pnl_amount` 为可确认持仓的逐行金额之和，格式与明细相同。没有可确认持仓时返回 `null`，盈亏相抵时返回 `"0.00"`。`holding_pnl_count` 与 `holding_pnl_cost` 分别为同一批持仓的只数和总成本。`total_rate` 按原收益率和成本加权，不能用它反推新接口的金额。
+  - 仅旧响应缺少金额字段时，前端才按收益率与对应成本估算。组合优先取 `holding_pnl_cost`，旧响应连该字段也缺少时才取 `total_cost`。
   - `holding_days` 是本轮持仓的自然日天数，买入当天为 0，全部卖出后重新买入从重买日算，当前没有份额时为 `null`。同一天先加仓再卖出一部分不算全部卖出。`holding_days_approx` 为真表示流水与份额没能完全对上，或旧流水分不清同一天的买卖先后，天数按现有记录估算。`redeem_fee_approx` 为真表示不填费率时赎回费只能近似估算。这几个字段只用于展示，不参与计费和收益。
   - 目标净值日对应的场次全部由交易日历证实休市时，已核实只跟踪单一美股市场的基金预估为 0，`preview_kind=closed`，入账日预览为 `reason=market_closed`。其余基金保持缺失或待确认。港股开市但指数行情停在更早的日期时按缺失处理，只保留带当天收盘报价的锁定值；某只基金这一轮没算出估值时，按它跟踪的指数同样判断。
   - 当天清仓的行 `preview_kind` 固定为 `cleared`，金额取自哪一档见 `preview_source`。选中的净值日早于今天时，金额按那一天的适用份额计算。

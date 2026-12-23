@@ -130,6 +130,9 @@ def _classify_one(path: str) -> tuple[bool, bool, bool, bool]:
 
     if path.startswith("frontend/"):
         frontend = True
+    # 前端源码目录里的配置也由后端顾问文案契约扫描，避免在这里重复维护顾问路径匹配规则。
+    if path.startswith("frontend/src/") and path.endswith((".json", ".py")):
+        backend = True
     if path.startswith("web/routes/") or path in _API_FRONTEND_CONTRACTS:
         frontend = True
 
