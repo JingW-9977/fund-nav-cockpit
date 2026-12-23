@@ -584,7 +584,7 @@ def main(argv: list[str] | None = None) -> int:
     if mode == "release":
         # P2 残余(提案 2026-09-18):本入口只验证、不写 data/.release-verified.json,
         # 发布复用戳必须走 release_verify.sh(含远端 release tag 同步守门)。
-        print("  ℹ 本入口不写发布验证戳，正式验证由 scripts/release_verify.sh 在全部检查通过后写入。")
+        print("  ℹ 本入口不写发布验证戳。请按本仓部署文档从正式发布入口执行完整验证，通过后自动写入。")
     return 0
 
 

@@ -4,7 +4,7 @@
 schema 2(2026-09 总分支 ①):验证戳带 HMAC-SHA256 签名与有效期。签名密钥是戳同目录下的
 `.release-stamp.key`(首次 write 时随机生成、0600,位于 gitignored 的 data/);`verify` 只接受
 由 `write` 签出、且在 STAMP_MAX_AGE 内的戳 —— 手写 JSON 或拿 `digest` 拼出来的戳会因缺签名 /
-签名不符被拒,过期戳须重跑 release_verify。它防的是误用与手工拼戳,不防本机 root。
+签名不符被拒,过期戳须从正式发布入口重新验证。它防的是误用与手工拼戳,不防本机 root。
 """
 from __future__ import annotations
 
@@ -187,12 +187,12 @@ def _read_stamp_key(stamp_path: Path) -> bytes:
     try:
         raw = key_path.read_text(encoding="utf-8").strip()
     except FileNotFoundError as exc:
-        raise ReleaseArtifactError(f"找不到发布验证戳签名密钥:{key_path}(请重新运行 release_verify)") from exc
+        raise ReleaseArtifactError(f"找不到发布验证戳签名密钥:{key_path}(请从正式发布入口重新验证)") from exc
     except (OSError, UnicodeError) as exc:
         raise ReleaseArtifactError(f"读取发布验证戳签名密钥失败:{key_path}:{exc}(检查文件属主与权限)") from exc
     if not re.fullmatch(r"[0-9a-f]{64}", raw):
         raise ReleaseArtifactError(
-            f"发布验证戳签名密钥格式非法:{key_path}(删除该文件后重新运行 release_verify,会自动重建)"
+            f"发布验证戳签名密钥格式非法:{key_path}(经授权移除损坏密钥后，从正式发布入口重新验证，密钥将自动重建)"
         )
     return bytes.fromhex(raw)
 
@@ -294,14 +294,14 @@ def validate_stamp(
     data = load_stamp(stamp_path)
     expected_mac = _stamp_mac(_read_stamp_key(stamp_path), data)
     if not hmac.compare_digest(expected_mac, data["mac"]):
-        raise ReleaseArtifactError("发布验证戳签名不符(被改动或非 release_verify 生成),请重新运行 release_verify")
+        raise ReleaseArtifactError("发布验证戳签名不符(被改动或非正式验证生成),请从正式发布入口重新验证")
     current_time = now or datetime.now(timezone.utc)
     verified_at = datetime.fromisoformat(data["verified_at"])
     if verified_at - current_time > _CLOCK_SKEW:
         raise ReleaseArtifactError(f"发布验证戳时间在未来:{data['verified_at']}")
     if current_time - verified_at > STAMP_MAX_AGE:
         raise ReleaseArtifactError(
-            f"发布验证戳已过期(验证于 {data['verified_at']},有效期 {STAMP_MAX_AGE}),请重新运行 release_verify",
+            f"发布验证戳已过期(验证于 {data['verified_at']},有效期 {STAMP_MAX_AGE}),请从正式发布入口重新验证",
         )
     require_clean_worktree(repo)
 
