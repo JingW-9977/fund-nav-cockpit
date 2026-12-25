@@ -37,6 +37,37 @@ def test_docs_only_covers_todo_changelog_and_root_markdown():
     assert not any((scope.backend, scope.frontend, scope.tooling, scope.full))
 
 
+def test_only_allowlisted_subdirectory_readmes_skip_code_checks():
+    for path in ("frontend/README.md", "scripts/nginx/README.md"):
+        scope = classify_paths([path, "CONTRIBUTING.md"])
+        assert scope.docs_only and scope.has_changes, path
+        assert not any((scope.backend, scope.frontend, scope.tooling, scope.full)), path
+        assert scope.github_outputs()["docs_only"] == "true"
+
+    for folder in ("core", "web", "tests", "frontend/src", "frontend/e2e", "frontend/scripts"):
+        for name in ("README.md", "notes.md", "nested/README.md"):
+            path = f"{folder}/{name}"
+            scope = classify_paths([path])
+            assert not scope.docs_only, path
+            assert (scope.backend if folder in {"core", "web", "tests"} else scope.frontend), path
+            if folder == "frontend/scripts":
+                assert scope.tooling, path
+
+    for path in ("frontend/guide.md", "frontend/other/README.md", "scripts/nginx/notes.md",
+                 "scripts/nginx/sub/README.md", "other/README.md", ".github/workflows/README.md"):
+        scope = classify_paths([path])
+        assert not scope.docs_only and (scope.frontend or scope.tooling or scope.full), path
+
+
+def test_readme_does_not_suppress_mixed_checks_or_add_spurious_frontend_checks():
+    scope = classify_paths(["frontend/README.md", "core/money.py"])
+    assert scope.backend and not scope.frontend and not scope.docs_only
+    advisor = classify_paths(["frontend/README.md", "frontend/src/advisor/copy.json"])
+    assert advisor.backend and advisor.frontend and not advisor.docs_only
+    plan = classify_paths(["scripts/nginx/README.md", "docs/plan.json"])
+    assert plan.tooling and not plan.docs_only
+
+
 def test_backend_and_frontend_paths_are_independent():
     backend = classify_paths(["core/money.py"])
     frontend = classify_paths(["frontend/src/App.tsx"])
@@ -178,7 +209,10 @@ def test_ci_checks_main_pull_requests_and_pushes_and_avoids_duplicate_typecheck(
     assert '--base "$BEFORE_SHA"' not in ci
 
     assert ci.count("pip install --require-hashes -r requirements.lock") == 1
-    assert "run: pytest tests/ -q" in ci and "pytest tests/ -x" not in ci
+    assert [line.strip() for line in ci.splitlines() if line.strip().startswith("run: pytest ")] == [
+        "run: pytest tests/ -n auto --dist loadfile -q",
+    ]
+    assert "pytest tests/ -x" not in ci
     assert ci.count("timeout-minutes:") == ci.count("runs-on: ubuntu-latest")
     assert "run: npm run typecheck" in ci
     assert "run: npm run build:bundle" in ci
