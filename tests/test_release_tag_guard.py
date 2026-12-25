@@ -33,6 +33,39 @@ def test_parse_remote_tags_deduplicates_annotated_dereference_and_filters_non_se
     assert sorted(refs, key=release_tag_guard._sort_key) == ["v1.9.29", "v1.10.0"]
 
 
+def test_diff_base_uses_highest_reachable_version_before_head(tmp_path):
+    repo = tmp_path
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "root")
+    assert release_tag_guard.resolve_diff_base(repo, "main") is None
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "second")
+    assert release_tag_guard.resolve_diff_base(repo, "main") == "HEAD~1"
+    _git(repo, "tag", "-a", "v1.10.0", "-m", "release")
+    assert release_tag_guard.resolve_diff_base(repo, "HEAD") == "HEAD~1"
+
+    _git(repo, "switch", "-q", "-c", "other")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "unmerged")
+    _git(repo, "tag", "v9.0.0")
+    _git(repo, "switch", "-q", "main")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "older patch")
+    _git(repo, "tag", "v1.9.9")
+    _git(repo, "tag", "v8.0.0-rc")
+    _git(repo, "tag", "v7.01.0")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "candidate")
+    expected = "refs/tags/v1.10.0"
+    assert release_tag_guard.resolve_diff_base(repo, "main") == expected
+    _git(repo, "tag", "-a", "v1.11.0", "-m", "current")
+    _git(repo, "tag", "v1.11.1")
+    head = _git(repo, "rev-parse", "HEAD").strip()
+    for base in ("v1.11.0", "main", head):
+        assert release_tag_guard.resolve_diff_base(repo, base) == expected
+    assert release_tag_guard.resolve_diff_base(repo, "HEAD~1") == "HEAD~1"
+    with pytest.raises(release_tag_guard.TagGuardError):
+        release_tag_guard.resolve_diff_base(repo, "missing")
+
+
 def test_exact_head_requires_one_annotated_semver_tag(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()

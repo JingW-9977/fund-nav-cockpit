@@ -34,15 +34,17 @@ def _names(mode, paths=None, *, lint=False):
 
 
 def test_release_runs_every_gate_with_one_typecheck_and_one_build():
-    names = _names("release")
+    steps = _steps("release")
+    names = [step.name for step in steps]
 
     assert "backend pytest" in names
     assert "ruff" in names
     assert "bandit" in names
     assert "frontend check-styles" in names
     assert "frontend vitest" in names
-    assert "frontend e2e desktop" in names
-    assert "frontend e2e mobile" in names
+    assert [step.command for step in steps if "e2e" in step.command] == [
+        ["npm", "run", "e2e", "--", "--project=desktop-chrome", "--project=mobile-chrome"],
+    ]
     assert "frontend dist-smoke" in names
     assert names.count("frontend typecheck") == 1
     assert names.count("frontend build bundle") == 1
@@ -86,8 +88,39 @@ def test_has_xdist_probes_the_venv_python_and_falls_back_to_serial(monkeypatch):
 def test_quick_frontend_skips_e2e_build_and_dist_checks():
     names = _names("quick", ["frontend/src/App.tsx"])
 
-    assert names[:3] == ["frontend check-styles", "frontend typecheck", "frontend vitest"]
+    assert names[3:] == ["frontend check-styles", "frontend typecheck", "frontend vitest"]
     assert not any("e2e" in name or "build" in name or "dist" in name for name in names)
+
+
+@pytest.mark.parametrize("mode", ["changed", "quick", "release"])
+def test_fast_checks_run_before_suites(mode):
+    names = _names(mode, ["scripts/verify_all.py"])
+    assert names[:5] == [
+        "committed diff check", "staged diff check", "working diff check", "ruff", "frontend check-styles",
+    ]
+    for suite in ("backend pytest", "frontend vitest"):
+        assert names.index(suite) >= 5
+    if mode != "quick":
+        assert names.index("bandit") < names.index("backend pytest")
+
+
+@pytest.mark.parametrize("path", ["core/money.py", "scripts/verify_all.py", "unmapped/file.cfg"])
+def test_changed_runs_bandit_once_for_every_backend_plan(path):
+    for lint in (False, True):
+        steps = _steps("changed", [path], lint=lint)
+        assert [step.command for step in steps if step.name == "bandit"] == [
+            [str(PYTHON), "-m", "bandit", "-r", "web", "core", "scripts", "-q", "--severity-level", "medium"],
+        ]
+    assert "bandit" not in _names("quick", [path])
+
+
+def test_changed_allowlisted_readme_only_runs_diff_and_markdown(monkeypatch):
+    ran = _stub_main_effects(monkeypatch, ["frontend/README.md"])
+    checked = []
+    monkeypatch.setattr(verify_all, "check_changed_markdown", lambda paths: checked.append(paths) or 0.0)
+    assert verify_all.main(["--changed"]) == 0
+    assert checked == [("frontend/README.md",)]
+    assert [step.name for step in ran] == ["committed diff check", "staged diff check", "working diff check"]
 
 
 def test_changed_backend_does_not_run_frontend():
@@ -98,10 +131,13 @@ def test_changed_backend_does_not_run_frontend():
 
 
 def test_changed_frontend_adds_desktop_and_single_build_but_not_mobile_or_smoke():
-    names = _names("changed", ["frontend/src/App.tsx"])
+    steps = _steps("changed", ["frontend/src/App.tsx"])
+    names = [step.name for step in steps]
 
-    assert "frontend e2e desktop" in names
-    assert "frontend e2e mobile" not in names
+    assert [step.command for step in steps if "e2e" in step.command] == [
+        ["npm", "run", "e2e", "--", "--project=desktop-chrome"],
+    ]
+    assert "bandit" not in names
     assert "frontend dist-smoke" not in names
     assert names.count("frontend typecheck") == 1
     assert names.count("frontend build bundle") == 1
@@ -134,34 +170,14 @@ def test_legacy_modes_remain_available_without_duplicate_typecheck():
 def test_main_runs_every_mode_end_to_end_with_stubbed_effects(monkeypatch, argv):
     # 2026-10 回归:删 policy 桶后 main() 仍按三元组解包 _effective_buckets,任何模式一启动就崩;
     # 上面的用例只覆盖 build_steps,没有走 main()。
-    ran = []
-    monkeypatch.setattr(verify_all, "release_preflight", lambda: True)
-    monkeypatch.setattr(verify_all, "venv_python", lambda: PYTHON)
-    monkeypatch.setattr(verify_all, "npm_invocation", lambda: NPM)
-    monkeypatch.setattr(verify_all, "writer_preflight", lambda: True)
-    monkeypatch.setattr(verify_all, "detect_scope", lambda root, base: classify_paths(["core/money.py"]))
-    monkeypatch.setattr(verify_all, "check_calendar_coverage", lambda py: 0.0)
-    monkeypatch.setattr(verify_all, "require_clean_tree", lambda *, phase: 0.0)
-    monkeypatch.setattr(verify_all, "check_changed_markdown", lambda paths: 0.0)
-    monkeypatch.setattr(verify_all, "has_xdist", lambda py: False)
-    monkeypatch.setattr(verify_all, "run_step", lambda step, *, index, total, verbose: ran.append(step.name) or 0.0)
-
+    ran = _stub_main_effects(monkeypatch, ["core/money.py"])
     assert verify_all.main(argv) == 0
-    assert "backend pytest" in ran
+    assert "backend pytest" in [step.name for step in ran]
 
 
 def test_release_mode_prints_no_stamp_hint_only_in_release(monkeypatch, capsys):
     """仅 --release 说明验证戳须走本仓正式发布入口。"""
-    monkeypatch.setattr(verify_all, "release_preflight", lambda: True)
-    monkeypatch.setattr(verify_all, "venv_python", lambda: PYTHON)
-    monkeypatch.setattr(verify_all, "npm_invocation", lambda: NPM)
-    monkeypatch.setattr(verify_all, "writer_preflight", lambda: True)
-    monkeypatch.setattr(verify_all, "detect_scope", lambda root, base: classify_paths(["core/money.py"]))
-    monkeypatch.setattr(verify_all, "check_calendar_coverage", lambda py: 0.0)
-    monkeypatch.setattr(verify_all, "require_clean_tree", lambda *, phase: 0.0)
-    monkeypatch.setattr(verify_all, "check_changed_markdown", lambda paths: 0.0)
-    monkeypatch.setattr(verify_all, "has_xdist", lambda py: False)
-    monkeypatch.setattr(verify_all, "run_step", lambda step, *, index, total, verbose: 0.0)
+    _stub_main_effects(monkeypatch, ["core/money.py"])
     assert verify_all.main(["--release"]) == 0
     hint = capsys.readouterr().out
     assert "不写发布验证戳" in hint and "正式发布入口" in hint
@@ -178,11 +194,42 @@ def _stub_main_effects(monkeypatch, changed_paths):
     monkeypatch.setattr(verify_all, "npm_invocation", lambda: NPM)
     monkeypatch.setattr(verify_all, "writer_preflight", lambda: True)
     monkeypatch.setattr(verify_all, "detect_scope", lambda root, base: classify_paths(changed_paths))
+    monkeypatch.setattr(verify_all, "resolve_diff_base", lambda root, base: base)
+    monkeypatch.setattr(verify_all, "has_xdist", lambda py: False)
     monkeypatch.setattr(verify_all, "check_calendar_coverage", lambda py: 0.0)
     monkeypatch.setattr(verify_all, "require_clean_tree", lambda *, phase: 0.0)
     monkeypatch.setattr(verify_all, "check_changed_markdown", lambda paths: 0.0)
     monkeypatch.setattr(verify_all, "run_step", lambda step, *, index, total, verbose: ran.append(step) or 0.0)
     return ran
+
+
+@pytest.mark.parametrize("mode", ["--changed", "--quick", "--release"])
+@pytest.mark.parametrize("resolved,command", [
+    ("refs/tags/v1.10.0", ["git", "diff", "--check", "refs/tags/v1.10.0...HEAD", "--"]),
+    ("HEAD~1", ["git", "diff", "--check", "HEAD~1...HEAD", "--"]),
+    (None, ["git", "show", "--check", "--format=", "HEAD"]),
+])
+def test_only_committed_diff_uses_resolved_base(monkeypatch, mode, resolved, command):
+    ran = _stub_main_effects(monkeypatch, [])
+    bases = []
+    monkeypatch.setattr(verify_all, "detect_scope", lambda root, base: bases.append(base) or classify_paths([]))
+    monkeypatch.setattr(verify_all, "resolve_diff_base", lambda root, base: resolved if base == "start" else pytest.fail(base))
+    assert verify_all.main([mode, "--base", "start"]) == 0
+    assert bases == ([] if mode == "--release" else ["start"])
+    assert [step.command for step in ran[:3]] == [
+        command, ["git", "diff", "--cached", "--check", "--"], ["git", "diff", "--check", "--"],
+    ]
+
+
+def test_broken_diff_base_stops_before_tests(monkeypatch, capsys):
+    ran = _stub_main_effects(monkeypatch, ["core/money.py"])
+
+    def broken_base(root, base):
+        raise verify_all.TagGuardError("tag query failed")
+
+    monkeypatch.setattr(verify_all, "resolve_diff_base", broken_base)
+    assert verify_all.main(["--release"]) == 1
+    assert not ran and "tag query failed" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("available", "tail", "label"), [

@@ -47,6 +47,25 @@ def _git(repo: Path, *args: str) -> str:
     return completed.stdout
 
 
+def resolve_diff_base(repo: Path, base: str) -> str | None:
+    """仅为空白检查选基线。比较起点已经是 HEAD 时回溯正式版本，根提交返回 None。"""
+    base_commit = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").strip()
+    head, *parents = _git(repo, "rev-list", "--parents", "-1", "HEAD").split()
+    if base_commit != head:
+        return base
+    if not parents:
+        return None
+
+    # 不用最近的任意标签或字典序。明确 refs/tags/ 并剥离附注标签，跳过 HEAD 上的所有别名。
+    merged = _git(repo, "tag", "--merged", "HEAD", "--list", "v*").splitlines()
+    versions = (tag for tag in merged if _SEMVER_TAG.fullmatch(tag))
+    for tag in sorted(versions, key=_sort_key, reverse=True):
+        ref = f"refs/tags/{tag}"
+        if _git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}").strip() != head:
+            return ref
+    return "HEAD~1"
+
+
 def check_remote_tags_complete(repo: Path, *, remote: str = "origin") -> list[str]:
     """Return remote SemVer tags, or fail when any is missing from local refs."""
     remote_refs = _parse_release_tag_refs(

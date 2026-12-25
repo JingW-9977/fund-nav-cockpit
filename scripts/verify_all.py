@@ -8,7 +8,7 @@ Compatibility modes:
   ``verify_all.py --lint``   keeps those checks and adds Ruff/Bandit.
 
 Layered modes:
-  ``--changed`` runs affected suites and includes desktop E2E/build for frontend.
+  ``--changed`` runs affected suites, including Bandit for backend and desktop E2E/build for frontend.
   ``--quick``   runs the fast stage gate (no E2E, build, or dist-smoke).
   ``--release`` runs the complete release gate exactly once per unchanged tree.
 """
@@ -38,6 +38,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.change_scope import ChangeScope, detect_scope  # noqa: E402
+from scripts.release_tag_guard import TagGuardError, resolve_diff_base  # noqa: E402
 
 
 # 中国交易日历覆盖探测(上游 chinese_calendar + core/cn_calendar_overlay 覆盖层):子进程显式 cwd=仓库根,
@@ -381,7 +382,7 @@ def build_steps(
     py: Path,
     npm_prefix: list[str],
     do_lint: bool,
-    base: str,
+    base: str | None,
     parallel_backend: bool = False,
 ) -> list[VerificationStep]:
     """Build an inspectable command plan for the selected verification mode."""
@@ -412,39 +413,37 @@ def build_steps(
     else:
         run_backend, run_frontend = _effective_buckets(scope)
 
-    if run_backend:
-        add("backend pytest", backend_pytest_command(py, parallel=parallel_backend))
+    if base is None:
+        add("committed diff check", ["git", "show", "--check", "--format=", "HEAD"])
+    else:
+        add("committed diff check", ["git", "diff", "--check", f"{base}...HEAD", "--"])
+    add("staged diff check", ["git", "diff", "--cached", "--check", "--"])
+    add("working diff check", ["git", "diff", "--check", "--"])
+    if run_backend or do_lint:
         add("ruff", [str(py), "-m", "ruff", "check", "."])
-    if mode == "release" or (do_lint and not run_backend):
-        if not any(step.name == "ruff" for step in steps):
-            add("ruff", [str(py), "-m", "ruff", "check", "."])
-        add(
-            "bandit",
-            [str(py), "-m", "bandit", "-r", "web", "core", "scripts", "-q", "--severity-level", "medium"],
-        )
-    elif do_lint:
+    if run_frontend:
+        npm("frontend check-styles", "check-styles")
+    if do_lint or mode == "release" or (mode == "changed" and run_backend):
         add(
             "bandit",
             [str(py), "-m", "bandit", "-r", "web", "core", "scripts", "-q", "--severity-level", "medium"],
         )
 
+    if run_backend:
+        add("backend pytest", backend_pytest_command(py, parallel=parallel_backend))
     if run_frontend:
-        npm("frontend check-styles", "check-styles")
         npm("frontend typecheck", "typecheck")
         npm("frontend vitest", "test")
-        if mode in {"changed", "release"}:
-            npm("frontend e2e desktop", "e2e", "--", "--project=desktop-chrome")
         if mode == "release":
-            npm("frontend e2e mobile", "e2e", "--", "--project=mobile-chrome")
+            npm("frontend e2e", "e2e", "--", "--project=desktop-chrome", "--project=mobile-chrome")
+        elif mode == "changed":
+            npm("frontend e2e desktop", "e2e", "--", "--project=desktop-chrome")
         if mode in {"changed", "release"}:
             npm("frontend build bundle", "build:bundle")
             npm("frontend check-dist", "check-dist")
         if mode == "release":
             npm("frontend dist-smoke", "dist-smoke")
 
-    add("committed diff check", ["git", "diff", "--check", f"{base}...HEAD", "--"])
-    add("staged diff check", ["git", "diff", "--cached", "--check", "--"])
-    add("working diff check", ["git", "diff", "--check", "--"])
     return steps
 
 
@@ -552,9 +551,17 @@ def main(argv: list[str] | None = None) -> int:
 
     run_backend, _ = _effective_buckets(scope)
     backend_planned = mode in {"legacy", "release"} or run_backend
+    if backend_planned and not args.release and not writer_preflight():
+        return 1
+
+    # 只调整已提交差异的空白检查，不扩大 --changed / --quick 的测试范围。
+    try:
+        diff_base = resolve_diff_base(REPO_ROOT, args.base) if mode != "legacy" else args.base
+    except (TagGuardError, OSError) as exc:
+        sys.stderr.write(f"无法确定提交差异检查基线：{exc}\n")
+        return 1
+
     if backend_planned:
-        if not args.release and not writer_preflight():
-            return 1
         check("cn_calendar", check_calendar_coverage, py)
     # 只在计划含后端全量时探测 xdist,纯文档 / 纯前端计划不多起一次解释器。
     parallel_backend = backend_planned and has_xdist(py)
@@ -568,7 +575,7 @@ def main(argv: list[str] | None = None) -> int:
         py=py,
         npm_prefix=npm_prefix,
         do_lint=args.lint,
-        base=args.base,
+        base=diff_base,
         parallel_backend=parallel_backend,
     )
     if args.verbose and any(step.name == "backend pytest" for step in steps):

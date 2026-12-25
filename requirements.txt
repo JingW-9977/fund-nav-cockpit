@@ -53,11 +53,11 @@ gunicorn>=22.0,<24.0
 # 测试
 httpx>=0.28,<1.0
 pytest>=8.0,<10.0
-# 后端全量测试多进程并行(verify_all / Release Gate 用 -n auto;单测调试照旧串行)
+# 后端全量测试多进程并行（CI 和本地验证用 -n auto --dist loadfile，单测调试照旧串行）
 pytest-xdist>=3.6,<4.0
 
 # Lint / 安全扫描(配置见 pyproject.toml):verify_all 任何跑后端的模式都跑 ruff;bandit 在
-# --release 与 --lint 跑;CI 后端 job 两者都跑。
+# --release、--lint 和命中后端的 --changed 中运行。CI 后端 job 两者都跑。
 # ruff   — Python lint(E/F/W,忽略 E501);bandit — web/core/scripts 安全扫描(Medium+ 门禁)
 ruff>=0.15,<1.0
 bandit>=1.9,<2.0
