@@ -129,7 +129,7 @@ jobs:
 
       - name: Pytest
         # 不加 -x:一条失败不能遮住其后全部用例(2026-09 曾因此约 8% 用例在 CI 从未执行)。
-        run: pytest tests/ -q
+        run: pytest tests/ -n auto --dist loadfile -q
 
   frontend:
     name: frontend (styles + typecheck + vitest + build)

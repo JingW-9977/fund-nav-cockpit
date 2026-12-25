@@ -107,18 +107,26 @@ def _normalise_path(raw_path: str) -> str | None:
     return path.as_posix()
 
 
+# 只放行明确不参与运行、构建或测试的说明文件，不按 README 文件名泛化。
+_DOC_READMES = {"frontend/README.md", "scripts/nginx/README.md"}
+
+
 def _is_docs_path(path: str) -> bool:
-    return (path.startswith("docs/") or "/" not in path) and path.lower().endswith(".md")
+    return path in _DOC_READMES or (
+        (path.startswith("docs/") or "/" not in path) and path.lower().endswith(".md")
+    )
 
 
 def _classify_one(path: str) -> tuple[bool, bool, bool, bool]:
     """Return backend, frontend, tooling, recognised for one path."""
+    if _is_docs_path(path):
+        return False, False, False, True
+
     backend = False
     frontend = False
     tooling = False
 
-    docs = _is_docs_path(path)
-    if path.startswith("docs/") and not docs:
+    if path.startswith("docs/"):
         # 计划数据、配置与脚本都可能改变行为，保守覆盖两端。
         tooling = True
 
@@ -145,7 +153,7 @@ def _classify_one(path: str) -> tuple[bool, bool, bool, bool]:
         if path not in _TOOLING_FILES:
             backend = True
 
-    recognised = docs or backend or frontend or tooling
+    recognised = backend or frontend or tooling
     return backend, frontend, tooling, recognised
 
 
