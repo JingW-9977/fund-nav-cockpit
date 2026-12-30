@@ -52,9 +52,9 @@ def holding_candidate_enabled() -> bool:
 def fx_fallback_enabled() -> bool:
     """假期 FX 保底分层总开关(`FC_FX_FALLBACK`,默认开,v1.10.23)。
 
-    关闭即整体回到 v1.10.22 行为:不写 `last_fresh_fx`、不走 L2 收盘回补 / L3 参考值、
-    场次记录不带 fx_mode 族字段、槽不写 learning_block / fx_recovery、累计不做
-    reference / 整段 FX 补算。回滚只需 `FC_FX_FALLBACK=0` 重启。每次读 env,支持运行时切换。
+    关闭时停止新增回补留价，主拟合、美元持仓和影子指数均不回补，也不生成参考值。
+    合格实时和冻结配对仍可用，缺证据留空。旧保底值不展示；是否可配对按已保存的
+    终值和汇率证据判断，盘中样本与参考值不参与学习。每次读环境变量。
     """
     return os.environ.get("FC_FX_FALLBACK", "1") != "0"
 

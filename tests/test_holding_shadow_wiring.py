@@ -1073,6 +1073,8 @@ class TestKillSwitchStalePending:
         assert "model_shadow" not in slot   # 对照 test_transient_failure:开着时同场景会保留
 
     def test_kill_switch_gates_pairing_of_existing_pending(self, monkeypatch):
+        # 主样本须有终值，才能单独验证关闭持仓影子不影响主配对。
+        monkeypatch.setitem(PRICES["usIXIC"], "time", "1600")
         _eng, cache = self._seed()
         entry = cache["018229"]
         monkeypatch.setenv("FC_MODEL_SHADOW", "0")
@@ -1263,3 +1265,71 @@ class TestHoldingSessionFx:
         assert LiveMonitorEngine._selectable_holding_rate(self.CODE, snap, SLOT_KEY, rollover) is None
         reasons = LiveMonitorEngine._holding_replay_gate_reasons(self.CODE, snap, SLOT_KEY, rollover)
         assert "usdcnh_session_mismatch" in reasons
+
+    @pytest.mark.parametrize("close_stamp", ["1600", "1559", None], ids=["confirmed", "pre-close", "no-time"])
+    def test_holding_close_fx_recovery_requires_final_component_quotes(self, monkeypatch, close_stamp):
+        """收盘后只给终值成分回补同场汇率，次日新昨收不能重算或让盘中影子混入训练。"""
+        import json
+        from datetime import datetime
+
+        from core.timeutil import BJT, clock_override
+        from core.valuation import nav_alignment
+
+        monkeypatch.setattr(nav_alignment, "us_nav_day_mode", lambda code: nav_alignment.NAV_DAY_MODE_US_SAME)
+        day = "20261103"
+        models = (holding_basket.MODEL_NAME, holding_basket.V2_MODEL_NAME)
+        cache = _cache(self.CODE)
+        cache[self.CODE]["actual"]["date"] = "2026-11-02"
+        _seed_selection_evidence(cache, self.CODE)
+        name = "合成全球基金(QDII)"
+
+        def run(hour, minute, *, change, stamp, fx):
+            now = datetime(2026, 11, 4, hour, minute, tzinfo=BJT)
+            self.clock = now.timestamp()
+            monkeypatch.setattr(monitor_module, "_now_bjt", lambda: now.replace(tzinfo=None))
+            rows = _rows(day, refresh_ts=self.clock)
+            for row in rows:
+                row["change_pct"] = change
+                if stamp is not None:
+                    row["quote_time"] = stamp
+            engine = LiveMonitorEngine()
+            engine._cycle_holding_map = {self.CODE: rows}
+            engine._cycle_holding_v2_map = {self.CODE: rows}
+            engine._cycle_replay_observations = []
+            prices = {"usIXIC": {"date": day, "time": "1405" if hour == 3 else "1600",
+                                 "change_pct": .5 if hour == 3 else 1.0}}
+            with clock_override(now), patch.object(time, "time", return_value=self.clock):
+                vr = engine.estimate_one(self.CODE, name, cache, prices=prices, bond_avg={}, max_price_date=day,
+                                         is_overseas_keys=set(), has_position=True, fx_rates=fx)
+            replay = {r["candidate"]: r for _, r in engine._cycle_replay_observations}
+            return vr, cache[self.CODE]["pending_estimates"][day], replay.get(holding_basket.MODEL_NAME)
+
+        source = datetime(2026, 11, 4, 3, tzinfo=BJT).timestamp()
+        live = {"USDCNH": {"ts": source, "price": 7.007, "prev_close": 7.0, "change_pct": .10}}
+        vr, slot, _ = run(3, 5, change=.8, stamp="1405", fx=live)
+        assert vr.est_source == "持仓穿透(海外)" and vr.est_rate_raw == .5765
+        assert all(slot["model_shadow"][model]["rate"] == .5765 for model in models)
+        rollover = {"USDCNH": {"ts": datetime(2026, 11, 4, 9, 35, tzinfo=BJT).timestamp(),
+                               "price": 7.0084, "prev_close": 7.007, "change_pct": .02}}
+        for hour, minute, fx in ((5, 2, {}), (9, 35, rollover)):
+            cache = json.loads(json.dumps(cache))
+            vr, slot, replay = run(hour, minute, change=1.5, stamp=close_stamp, fx=fx)
+            if close_stamp == "1600":
+                assert vr.est_source == slot["source"] == "持仓穿透(海外)"
+                assert vr.est_rate_raw == slot["rate"] == 1.025
+                assert all(slot["model_shadow"][model]["rate"] == 1.025 for model in models)
+                assert replay["eligible"] and replay["pipeline_health"]["fx_ok"] and replay["estimate"] == 1.025
+                assert replay["capture_phase"] == "session_closed" and replay["selected"]
+            else:
+                assert vr.est_source != "持仓穿透(海外)"
+                assert not replay or not replay["eligible"]
+
+        entry = json.loads(json.dumps(cache[self.CODE]))
+        act = {"date": "2026-11-03", "rate": 1.2, "nav": 1.518, "base_nav": 1.5}
+        paired = LiveMonitorEngine.pair_official(entry, code=self.CODE, name=name, act=act)
+        for model in models:
+            learned = [row["est"] for row in entry["model_shadow_errors"].get(model, [])
+                       if row["date"] == act["date"]]
+            assert learned == ([1.025] if close_stamp == "1600" else [])
+        if close_stamp == "1600":
+            assert paired == [day] and entry["error_history"][-1]["est_raw"] == 1.025

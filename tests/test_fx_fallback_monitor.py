@@ -4,9 +4,8 @@
 - L2 收盘回补(lag 3605)→ fx_mode=close_recovery、fit 仍含 FX、槽不带 learning_block(v1.12.9 起进学习);
 - lag 7501(v1.12.9 上限 7500)/ 无 last_fresh_fx → L3 参考值(仅指数变动,FX 因子 1.0);
 - 在途场缺 FX → 仍与 v1.10.22 逐位相同(主估值留空、不写场次);
-- 开关关(FC_FX_FALLBACK=0)→ 与 v1.10.22 逐位相同;
-- 影子候选与 holding 篮子在 L2/L3 轮次输出不变(不吃回补 / 参考 FX);
-- 配对入口四表零写入;replay 旁路 eligible=False 且 gate_reasons 带 fx_mode。
+- 关闭保底时不回补，盘中记录不能作为收盘值学习；
+- 影子与持仓的美元腿逐项确认终值后才可回补，参考值不作回放证据。
 """
 import json
 import time
@@ -570,8 +569,8 @@ class TestLearningBlocked:
 
 
 class TestSideChannelsUnaffected:
-    def test_shadow_and_holding_do_not_eat_fallback_fx(self):
-        """影子候选与 holding 篮子在 L3 轮次输出不变(§3 非目标)。"""
+    def test_shadow_and_holding_never_inherit_reference_fx(self):
+        """L3 轮次无合格留价，不能复制主拟合的中性假设。"""
         cache = _cache()
         eng = LiveMonitorEngine()
         with patch.object(LiveMonitorEngine, "_shadow_snapshot", return_value={}) as shadow, \
@@ -580,7 +579,7 @@ class TestSideChannelsUnaffected:
         # 两条旁路拿到的仍是原始 fx_rates({}),不是回补 / 参考 FX
         for spy in (shadow, hold):
             assert spy.called
-        assert shadow.call_args.args[-1] == {} or shadow.call_args.args[-1] == {}
+            assert spy.call_args.args[-1] == {}
 
     def test_shadow_snapshot_still_drops_overseas_candidate_without_fx(self):
         """影子的 `qt in _ANCHOR_CURRENCY and _fx_pair is None → None` 分支未被放宽。"""
@@ -1135,3 +1134,106 @@ def test_single_value_cache_still_funds_l2_when_the_first_refresh_is_after_close
     assert slot["rate"] == rec["raw_rate"] == 1.15
     assert rec["fx_mode"] == osx.FX_MODE_CLOSE_RECOVERY and rec["fx_ts"] == _et_ts(day, "1500")
     assert not osx.slot_fx_learning_block(slot)
+
+
+class TestUSCloseEvidence:
+    code, name, day = "990863", "合成纳斯达克指数(QDII)", "20261103"
+
+    @pytest.fixture(autouse=True)
+    def setup(self, monkeypatch):
+        monkeypatch.setenv("FC_FX_FALLBACK", "1")
+        self.item = {"code": self.code, "name": self.name, "cost": "150", "shares": "100"}
+        self.cache = {self.code: _cache()[CODE]}
+        self.cache[self.code]["actual"]["date"] = "2026-11-02"
+
+    def visit(self, hm, *, fx=None, stamp="1600", shadow_day=None):
+        from core.timeutil import BJT, clock_override
+        from web.services.api_service import project_valuation
+
+        self.cache = json.loads(json.dumps(self.cache))
+        engine = LiveMonitorEngine()
+        engine._cycle_shadow_map = {self.code: ["usNDX"]}
+        engine._cycle_replay_observations = []
+        now = datetime.fromisoformat("2026-11-04 " + hm).replace(tzinfo=BJT)
+        first = hm == "03:05"
+        prices = {
+            "usIXIC": {"date": self.day, "time": "1405" if first else "1600", "change_pct": .8 if first else 1.0},
+            "usNDX": {"date": shadow_day or self.day, "time": "1405" if first else stamp,
+                      "change_pct": .9 if first else 1.2},
+        }
+        with clock_override(now), patch("core.valuation.fx_quality.time", SimpleNamespace(time=now.timestamp)):
+            row = engine._estimate_fund(self.item, self.cache, prices, {}, self.day, set(), fx_rates=fx or {})
+            shown = project_valuation({"results": [row]}, self.cache, [self.item])[0][0]
+        self.entry = self.cache[self.code]
+        self.slot = self.entry["pending_estimates"][self.day]
+        self.replay = {r["candidate"]: r for _, r in engine._cycle_replay_observations}
+        return shown
+
+    def seed(self):
+        self.visit("03:05", fx=_fresh_fx(session=self.day, bjt="2026-11-04 03:05", pct=.1))
+        assert self.slot["rate"] == .9 and self.slot["shadow"] == {"usNDX": 1.0}
+
+    def pair(self):
+        self.entry = json.loads(json.dumps(self.entry))
+        return LiveMonitorEngine.pair_official(
+            self.entry, code=self.code, name=self.name,
+            act={"date": "2026-11-03", "rate": 1.3, "base_nav": 1.5, "nav": 1.5195},
+        )
+
+    @pytest.mark.parametrize("stamp,shadow_day,eligible", [
+        ("1600", None, True), ("1559", None, False), ("", None, False),
+        ("1660", None, False), ("1600", "20261102", False),
+    ])
+    def test_each_index_needs_its_own_final_quote(self, stamp, shadow_day, eligible):
+        self.seed()
+        for hm, fx in (("05:02", {}), ("09:35", _fresh_fx(session=self.day, bjt="2026-11-04 09:35", pct=.02))):
+            shown = self.visit(hm, fx=fx, stamp=stamp, shadow_day=shadow_day)
+            assert shown["est_rate"] == 1.1
+            assert self.replay["fit"]["eligible"] and self.replay["fit"]["pipeline_health"]["fx_ok"]
+            if eligible:
+                assert self.slot["shadow"]["usNDX"] == 1.3
+                obs = self.replay["shadow:usNDX"]
+                assert obs["eligible"] and obs["estimate"] == 1.3 and obs["pipeline_health"]["fx_ok"]
+            else:
+                assert "shadow:usNDX" not in self.replay
+        assert self.pair() == [self.day]
+        assert self.entry["candidate_errors"]["fit"][-1]["est"] == 1.1
+        learned = self.entry.get("shadow_errors", {}).get("usNDX", [])
+        assert [row["est"] for row in learned] == ([1.3] if eligible else [])
+
+    @pytest.mark.parametrize("reopen", [False, True])
+    def test_disabled_never_pairs_intraday_even_after_restart(self, monkeypatch, reopen):
+        monkeypatch.setenv("FC_FX_FALLBACK", "0")
+        self.seed()
+        for hm, fx in (("05:02", {}), ("09:35", _fresh_fx(session=self.day, bjt="2026-11-04 09:35", pct=.02))):
+            shown = self.visit(hm, fx=fx)
+            assert shown["est_rate"] is None and shown["est_nav"] is None
+            assert shown["est_accumulation"].get("partial_rate") is None
+            assert self.slot["sessions"][self.day]["phase"] == "inflight"
+            assert not self.entry.get("session_fresh_fx")
+        if reopen:
+            monkeypatch.setenv("FC_FX_FALLBACK", "1")
+        assert self.pair() == []
+        assert self.entry["multi_session_diag"][-1]["block"] == "final_quote_missing"
+        assert not self.entry.get("pending_estimates")
+        for table in ("error_history", "candidate_errors", "shadow_errors", "model_shadow_errors"):
+            assert not self.entry.get(table)
+
+    def test_disable_after_capture_rejects_history_but_accepts_live_terminal(self, monkeypatch):
+        self.seed()
+        monkeypatch.setenv("FC_FX_FALLBACK", "0")
+        assert self.visit("05:02")["est_rate"] is None
+        fresh = _fresh_fx(session=self.day, bjt="2026-11-04 05:02", pct=.1)
+        assert self.visit("05:03", fx=fresh)["est_rate"] == 1.1
+        assert self.pair() == [self.day]
+        assert self.entry["shadow_errors"]["usNDX"][-1]["est"] == 1.3
+
+    def test_reference_never_makes_shadow_or_replay_eligible(self):
+        self.seed()
+        for key in ("last_fresh_fx", "session_fresh_fx"):
+            self.entry.pop(key, None)
+        shown = self.visit("05:02")
+        assert shown["est_accumulation"]["reference"]
+        assert not self.replay["fit"]["eligible"] and not self.replay["fit"]["pipeline_health"]["fx_ok"]
+        assert "shadow:usNDX" not in self.replay
+        assert self.pair() == []

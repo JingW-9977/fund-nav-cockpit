@@ -238,7 +238,7 @@ def _saved_fx_is_valid(item, day, now):
             and fx_quote_is_current(item, now=captured))
 
 
-def bind_last_fresh_fx(entry, fx_rates, anchors=None):
+def bind_last_fresh_fx(entry, fx_rates, anchors=None, *, holding_usd=False):
     """v1.10.23(设计稿 §5.2):把本轮**新鲜**的 FX 报价留痕到 entry["last_fresh_fx"]。
 
     与 `session_fx_quotes` 并列、语义独立:后者是「指数涨幅逐位相等才可延用」的冻结配对,
@@ -257,6 +257,9 @@ def bind_last_fresh_fx(entry, fx_rates, anchors=None):
         pairs = set(_ANCHOR_CURRENCY.values())
     else:
         pairs = {_ANCHOR_CURRENCY[a] for a in anchors if a in _ANCHOR_CURRENCY}
+    if holding_usd:
+        # 代理锚本身可能不需要外汇，美元成分仍须独立留价。
+        pairs.add("USDCNH")
     if not pairs:
         return
     saved = entry.get(LAST_FRESH_FX_KEY)
@@ -339,10 +342,16 @@ def close_recovery_fx(entry, anchor, session_date, *, now=None,
 
     收盘时刻按交易所日历取，调用方传入的时刻也必须一致。
     """
-    if not isinstance(entry, dict) or not regions.is_real_us_anchor(anchor):
+    if not regions.is_real_us_anchor(anchor):
         return None
-    pair = _ANCHOR_CURRENCY[anchor]
-    day = session_date
+    return us_close_recovery_fx(entry, session_date, now=now, max_lag=max_lag, close_hhmm=close_hhmm)
+
+
+def us_close_recovery_fx(entry, day, *, now=None, max_lag=CLOSE_RECOVERY_MAX_LAG_SECONDS, close_hhmm=None):
+    """原始美东场次的美元留价。调用方分别核对本证券收盘终值及保底开关。"""
+    if not isinstance(entry, dict):
+        return None
+    pair = "USDCNH"
     close = fx_quality.us_session_close(day)
     if close is None or (close_hhmm is not None and close_hhmm != close.strftime("%H%M")):
         return None
@@ -364,7 +373,7 @@ def close_recovery_fx(entry, anchor, session_date, *, now=None,
         ts = safe_finite(item.get("ts"))
         pct = fx_quality.fx_change(item)
         if (ts is None or not 0 <= close_ts - ts <= max_lag
-                or not fx_quote_matches_session(item, anchor, day)):
+                or not fx_quote_matches_session(item, "us", day)):
             continue
         eligible.append((ts, pct, item))
     if not eligible:
@@ -379,6 +388,14 @@ def close_recovery_fx(entry, anchor, session_date, *, now=None,
         "source": str(rec.get("source") or ""),
         "price": safe_finite(rec.get("price")),
     }
+
+
+def confirmed_us_recovery(fx_rates, day, quote_time):
+    """仅在本轮开放留价且该腿已确认终值时回补，绝不改写实时报价或使用中性参考。"""
+    history = fx_rates.get("_us_close_history") if isinstance(fx_rates, dict) else None
+    if not history or not fx_quality.us_final_quote(day, quote_time, now=fx_rates.get("_fx_now")):
+        return None
+    return us_close_recovery_fx(history, day, now=fx_rates.get("_fx_now"))
 
 
 def fx_pct_for_anchor(idx_code, fx_rates, *, session_date=None, anchor_change_pct=None):

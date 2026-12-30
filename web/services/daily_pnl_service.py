@@ -700,7 +700,9 @@ def _overseas_display_estimate(cache_entry, row, today_ymd, *, name=None, code=N
             # R4 P1:`fallback_rejected` 时这个 rate 正是被闸拒掉的 L2/L3 值
             # (candidate 来自 `_legacy_closed_estimate` 读槽顶层 rate/display),
             # 不能降级成「已记录部分」继续展示 —— 两个都置 None。
-            partial_rate, rate = (None if fallback_rejected else rate), None
+            # 保底关闭时，收盘后仍停在盘中的槽不能作为收盘日的已记录值展示。
+            intraday_only = not fallback_enabled and any(why == "final_quote_missing" for _, why in acc.issues)
+            partial_rate, rate = (None if fallback_rejected or intraday_only else rate), None
     if complete:
         confidence = "low" if (sel.include_inflight and acc.includes_inflight) or kind == osx.VALUE_SINGLE and updated_hhmm else "medium"
         if is_reference:

@@ -187,3 +187,52 @@ def test_us_component_dates_are_checked_individually():
     assert snap["sleeves"]["US"]["quote_count"] == 1
     assert snap["missing_quotes"][0]["code"] == "B"
     assert hb.us_fx_issue(snap, rates) == "missing_fx"
+
+
+def test_us_recovery_half_day_validates_every_leg_and_original_capture():
+    from core.valuation import candidates
+
+    day = "20261224"
+    close = session_timestamp(day) + 3 * 3600  # 当日美东 13:00
+    for lag, capture_delay, stamp, delta, ok in (
+        (7500, 60, "1300", 0, True),
+        (7501, 60, "1300", 2, False),
+        (7200, 901, "1300", 2, False),
+        (7200, 60, "1259", 2, False),
+        (7200, 60, "1300", -1, False),
+        (7200, 60, "1315", 2, False),
+        (-1, 0, "1300", 2, False),
+    ):
+        ts = close - lag
+        history = {candidates.LAST_FRESH_FX_KEY: {"USDCNH": {
+            "ts": ts, "captured_at": ts + capture_delay, "change_pct": .1, "et_date": day, "price": 7.1,
+        }}}
+        rates = {"_us_close_history": history, "_fx_now": close + delta}
+        leg = {"code": "A", "position_pct": 8, "market": "US", "quote_date": day, "change_pct": 1.5,
+               "quote_time": "1300", "_quote_refreshed": True, "_quote_refresh_ts": close + delta}
+        rows = [leg, dict(leg, code="B", position_pct=2, quote_time=stamp)]
+        for snap in (
+            hb.build_holding_top10_candidate(rows, fx_rates=rates),
+            hb.build_holding_top10_v2_candidate(rows, fx_rates=rates, target_nav_date=day),
+        ):
+            if ok:
+                assert snap["rate"] == .1601 and snap["us_final"]
+                assert snap["us_fx"]["lag_seconds"] == 7500
+                assert hb.us_fx_issue(snap, rates) is None
+                assert hb.us_fx_issue(snap, {}) == "usdcnh_session_mismatch"
+            else:
+                assert hb.us_fx_issue(snap, rates) == "missing_fx"
+
+
+def test_proxy_anchor_can_save_usd_prices_only_for_its_own_basket():
+    from core.valuation import candidates
+
+    day = "20261103"
+    ts = session_timestamp(day) + 4 * 3600
+    live = {"USDCNH": {"ts": ts, "price": 7.1, "change_pct": .1}, "_fx_now": ts}
+    other, basket = {}, {}
+    candidates.bind_last_fresh_fx(other, live, {"sh513100"})
+    candidates.bind_last_fresh_fx(basket, live, {"sh513100"}, holding_usd=True)
+    assert not other and "_us_close_history" not in live
+    assert candidates.us_close_recovery_fx(basket, day, now=ts + 7200)["ts"] == ts
+    assert candidates.close_recovery_fx(basket, "sh513100", day, now=ts + 7200) is None

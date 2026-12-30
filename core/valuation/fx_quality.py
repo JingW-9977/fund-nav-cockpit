@@ -35,6 +35,19 @@ def us_session_close(session_date):
     return datetime(day.year, day.month, day.day, int(hhmm[:2]), int(hhmm[2:]), tzinfo=_ET)
 
 
+def us_final_quote(session_date, quote_time, *, now=None):
+    """美股终值须由该证券本场的报价时刻证明，不能只凭采集时钟或其他证券收盘。"""
+    close = us_session_close(session_date)
+    stamp = str(quote_time or "")
+    if close is None or len(stamp) not in (4, 6) or not stamp.isascii() or not stamp.isdigit():
+        return False
+    try:
+        printed = close.replace(hour=int(stamp[:2]), minute=int(stamp[2:4]), second=int(stamp[4:] or 0))
+        return close <= printed and printed.timestamp() <= (time.time() if now is None else now)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return False
+
+
 def fx_change(info):
     """日涨跌的业务上限同时适用于实时、冻结和收盘回补。"""
     if not isinstance(info, dict) or isinstance(info.get("change_pct"), bool):

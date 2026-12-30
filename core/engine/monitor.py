@@ -391,7 +391,7 @@ _HOLDING_SUBMIT_INTERVAL = 60
 _HOLDING_PENDING_FIELDS = (
     "rate", "formula_version", "basket_nav_date", "basket_fingerprint",
     "quote_coverage_ratio", "fresh_quote_coverage_ratio", "quote_refresh_oldest_ts",
-    "nav_covered_pct", "disclosed_nav_pct",
+    "nav_covered_pct", "disclosed_nav_pct", "us_final",
 )
 # 2026-10 holding_top10_v2 影子:raw 的配对字段 + 评估分桶字段(休市零收益 / FX 中性市场)。
 _HOLDING_V2_PENDING_FIELDS = _HOLDING_PENDING_FIELDS + (
@@ -474,6 +474,24 @@ def _merge_model_shadow_out(prev_model_shadow, fresh, *, carry_models, sticky_mo
             continue
         out[model] = snap
     return out or None
+
+
+def _us_inflight_shadows(prev, shadows, prices, fx_rates):
+    """逐个记录美股影子指数的盘中状态。沿用旧值保留状态，同一候选取得终值才清除。"""
+    prior = prev.get("us_inflight_shadows") if isinstance(prev, dict) else None
+    pending = {key for key in prior if isinstance(key, str)} if isinstance(prior, list) else set()
+    if prior is None and isinstance(prev, dict) and isinstance(prev.get("shadow"), dict):
+        # 升级前无逐项标记。主场仍在盘中时，同一槽内留下的美股指数也未收盘。
+        if any(rec.get("phase") == overseas_sessions.PHASE_INFLIGHT
+               for rec in overseas_sessions.session_records(prev).values()):
+            pending.update(qt for qt in prev["shadow"] if regions.is_real_us_anchor(qt))
+    for qt in shadows:
+        if regions.is_real_us_anchor(qt):
+            quote = prices.get(qt) or {}
+            pending.discard(qt)
+            if not fx_quality.us_final_quote(quote.get("date"), quote.get("time"), now=fx_rates.get("_fx_now")):
+                pending.add(qt)
+    return sorted(pending)
 
 
 def _holding_runtime_state_allowed(entry, state, code=None):
@@ -4260,7 +4278,11 @@ class LiveMonitorEngine:
                     # 外盘候选叠 FX(与主路径同口径);域内候选 calc_fx_adjustment 返 0.0,rate 不变。
                     fx_adj, _fx_pair = candidates.calc_fx_adjustment(cand_strat, nav_date, prices, fx_rates)
                     if qt in _ANCHOR_CURRENCY and _fx_pair is None:
-                        rate = None
+                        # 影子指数用自己的报价日和收盘时间，不能借主锚终值或 L3 参考。
+                        quote = prices[qt]
+                        saved = (candidates.confirmed_us_recovery(fx_rates, quote.get("date"), quote.get("time"))
+                                 if regions.is_real_us_anchor(qt) else None)
+                        rate = rate + saved["change_pct"] if saved else None
                     elif fx_adj:
                         rate = rate + fx_adj
             except Exception:  # noqa: BLE001 — 单候选锚算错不拖累其它候选 / 主估值
@@ -4520,13 +4542,10 @@ class LiveMonitorEngine:
             return None
         if holding_basket.us_fx_issue(snap, fx_rates):
             return None
-        # holding rate 已烤入 FX；主候选入口复用基础候选的 ±1.5pp 业务异常闸，
-        # 防上游汇率毛刺直接成为 headline。观测旁路仍保留原 v2 快照，不改公式版本。
-        for market, pair in (("US", "USDCNH"), ("HK", "HKDCNH")):
-            sleeve = (snap.get("sleeves") or {}).get(market)
-            if not isinstance(sleeve, dict) or not sleeve.get("quote_count"):
-                continue
-            info = fx_rates.get(pair) if isinstance(fx_rates, dict) else None
+        # 美元已按实际采用的一笔校验幅度和场次，回补时实时币对可以缺席。
+        hk = (snap.get("sleeves") or {}).get("HK")
+        if isinstance(hk, dict) and hk.get("quote_count"):
+            info = fx_rates.get("HKDCNH") if isinstance(fx_rates, dict) else None
             fx_change = safe_finite(info.get("change_pct")) if isinstance(info, dict) else None
             if fx_change is None or abs(fx_change) > _FX_CHANGE_PCT_CLAMP:
                 return None
@@ -4750,6 +4769,8 @@ class LiveMonitorEngine:
             reasons.append(us_issue)
         sleeves = snap.get("sleeves") if isinstance(snap.get("sleeves"), dict) else {}
         for market, pair in (("US", "USDCNH"), ("HK", "HKDCNH")):
+            if market == "US" and not us_issue:
+                continue  # 已核对实际折算证据，不能再用当前实时价否决回补。
             sleeve = sleeves.get(market)
             if not isinstance(sleeve, dict) or not sleeve.get("quote_count"):
                 continue
@@ -4934,17 +4955,30 @@ class LiveMonitorEngine:
             self._multi_session_gate_reasons(code, name, compact_target, anchor=anchor),
         )
 
-        def replay_fx_ok(qt):
-            # 美股拟合与影子只认证据对应的源日期和指数涨幅，不能仅看当前币对有数。
+        def replay_fx_ok(qt, estimate, *, mode=None):
+            # 美股单场回补仅在候选值、终值、所属净值日和实际留价一致时可作回放证据。
             if regions.is_real_us_anchor(qt):
                 quote = prices.get(qt) or {}
-                return bool(quote.get("date") and candidates.fx_pct_for_anchor(
-                    qt, fx_rates, session_date=quote["date"], anchor_change_pct=quote.get("change_pct"),
-                )[1])
+                session = quote.get("date")
+                if not session or mode == self.FX_MODE_NEUTRAL_REFERENCE:
+                    return False
+                if mode != self.FX_MODE_CLOSE_RECOVERY and candidates.fx_pct_for_anchor(
+                    qt, fx_rates, session_date=session, anchor_change_pct=quote.get("change_pct"),
+                )[1]:
+                    return True
+                if mode not in (None, self.FX_MODE_CLOSE_RECOVERY) or not shadow_helper.fx_fallback_enabled():
+                    return False
+                saved = candidates.confirmed_us_recovery(fx_rates, session, quote.get("time"))
+                index = safe_finite(quote.get("change_pct"))
+                value = safe_finite(estimate)
+                return bool(saved and index is not None and value is not None
+                            and candidates.quote_is_live(quote)
+                            and nav_alignment.us_session_nav_date(session, nav_alignment.us_nav_day_mode(code)) == compact_target
+                            and round(index + saved["change_pct"], 4) == round(value, 4))
             info = fx_rates.get(_ANCHOR_CURRENCY[qt]) if isinstance(fx_rates, dict) else None
             return fx_quality.fx_change(info) is not None
 
-        # L2/L3 沿用旁路的诊断资格，普通误差表另由槽级学习闸决定。
+        # 合格 L2 与普通误差表一致，L3 只留诊断。
         fx_fallback_mode = fx_mode if fx_mode in (
             self.FX_MODE_CLOSE_RECOVERY, self.FX_MODE_NEUTRAL_REFERENCE) else ""
         for method in registry.base_methods():
@@ -4954,8 +4988,8 @@ class LiveMonitorEngine:
             fx_ok = True
             fx_mode_reasons = ()
             if anchor_needs_fx:
-                fx_ok = not fx_fallback_mode and replay_fx_ok(anchor)
-                if fx_fallback_mode:
+                fx_ok = replay_fx_ok(anchor, estimate, mode=fx_mode)
+                if fx_fallback_mode and not fx_ok:
                     fx_mode_reasons = (f"fx_mode:{fx_fallback_mode}",)
             self._append_replay_observation(
                 sink,
@@ -4990,7 +5024,7 @@ class LiveMonitorEngine:
                         session_date, nav_alignment.us_nav_day_mode(code),
                     ) == compact_target
                 )
-            fx_ok = qt not in _ANCHOR_CURRENCY or replay_fx_ok(qt)
+            fx_ok = qt not in _ANCHOR_CURRENCY or replay_fx_ok(qt, estimate)
             shadow_reasons = []
             if not aligned:
                 shadow_reasons.append("session_or_nav_date_mismatch")
@@ -5208,7 +5242,9 @@ class LiveMonitorEngine:
             mode_value = fx_mode if fx_mode in (cls.FX_MODE_CLOSE_RECOVERY,
                                                 cls.FX_MODE_NEUTRAL_REFERENCE) else cls.FX_MODE_FRESH
             rec_meta = (fx_recovery_meta or {}).get("record") if isinstance(fx_recovery_meta, dict) else None
-            if mode_value == cls.FX_MODE_FRESH and fx_pair and method == "fit":
+            if mode_value == cls.FX_MODE_CLOSE_RECOVERY and method == holding_basket.MODEL_NAME:
+                rec_meta = (fx_recovery_meta or {}).get("holding_fx")
+            elif mode_value == cls.FX_MODE_FRESH and fx_pair and method == "fit":
                 # 只记实际配对的证据。老缓存没有来源时留空，不拿实时源代填。
                 pairs = (entry or {}).get("session_fx_quotes")
                 bound = pairs.get(anchor) if isinstance(pairs, dict) else None
@@ -5409,7 +5445,16 @@ class LiveMonitorEngine:
             return False  # 旧快照可能把同日第二行当成前日，等干净的记录再配对。
         _pending = entry.get("pending_estimates")
         _matched = _pending.get(nav_date) if isinstance(_pending, dict) else None
+        holding_inflight = False
         if isinstance(_matched, dict):
+            models = _matched.get("model_shadow")
+            if isinstance(models, dict):
+                raw = models.get(holding_basket.MODEL_NAME)
+                holding_inflight = (isinstance(raw, dict) and raw.get("us_final") is False
+                                    and str(_matched.get("source") or "").startswith("持仓穿透"))
+                _matched["model_shadow"] = {
+                    k: v for k, v in models.items() if not isinstance(v, dict) or v.get("us_final") is not False
+                }
             if not shadow_helper.model_shadow_enabled():
                 _matched.pop("model_shadow", None)
             elif not shadow_helper.iopv_shadow_enabled():
@@ -5421,6 +5466,10 @@ class LiveMonitorEngine:
                         _matched.pop("model_shadow", None)
             if not shadow_helper.shadow_enabled():
                 _matched.pop("shadow", None)
+            # 主估值收盘并不证明每个影子也拿到了终值。沿用的盘中影子只供诊断。
+            inflight = _matched.get("us_inflight_shadows")
+            if isinstance(inflight, list) and isinstance(_matched.get("shadow"), dict):
+                _matched["shadow"] = {k: v for k, v in _matched["shadow"].items() if k not in inflight}
         # 海外分场累计(方案 §6):目标净值日按映射应有多场 / 场次未知 → 整槽不进任何学习表
         # (error_history / candidate_errors / shadow_errors / model_shadow_errors 同一入口),
         # 只留诊断并按现有机制清槽。判据是真实应有场次,不是「缓存恰好只剩一条」。
@@ -5446,6 +5495,14 @@ class LiveMonitorEngine:
                 for rec in overseas_sessions.session_records(_matched).values()
             ):
                 learning_block = overseas_sessions.REASON_FX_SESSION_MISMATCH
+        if learning_block is None and isinstance(_matched, dict):
+            # 缺少同场汇率时收盘轮可能不会重写盘中槽。迟到官净和重启后也按场次证据判定。
+            if any(rec.get("phase") != overseas_sessions.PHASE_CLOSED or rec.get("final_quote") is not True
+                   for rec in overseas_sessions.session_records(_matched).values()
+                   if regions.is_real_us_anchor(rec.get("anchor"))):
+                learning_block = "final_quote_missing"
+            elif holding_inflight:
+                learning_block = "final_quote_missing"
         if learning_block is None and code is not None:
             # 跨披露标签只能按目标基金已证实的美股 session 模式判断。真 US 锚和显式
             # per-fund mode 有此证据；港股、普通 A 股代理及仅名称命中的海外基金不套用。
@@ -5769,12 +5826,21 @@ class LiveMonitorEngine:
         )
         # v1.10.23(设计稿 §5.2):每轮把本轮**新鲜**的 FX 留痕进 entry["last_fresh_fx"],
         # 供假期 L2 收盘回补与节后整段 FX 补算取用。与 session_fx_quotes 语义独立,
-        # 只写不判;开关关闭时一字不写(回滚即与 v1.10.22 逐位相同)。
+        # 只有逐基金的本轮副本能读取留价，不向全局行情或其他基金注入回补汇率。
+        fx_rates.pop("_us_close_history", None)
         if shadow_helper.fx_fallback_enabled():
             candidates.bind_last_fresh_fx(
                 entry, fx_rates,
                 {strat.get("anchor"), *(self._cycle_shadow_map.get(code) or [])},
+                holding_usd=bool(self._cycle_holding_map.get(code) or self._cycle_holding_v2_map.get(code)),
             )
+            history = {key: entry[key] for key in (candidates.SESSION_FRESH_FX_KEY, candidates.LAST_FRESH_FX_KEY)
+                       if isinstance(entry.get(key), dict)}
+            if history:
+                fx_rates["_us_close_history"] = history
+                if "_fx_now" not in fx_rates:
+                    clock = self._cycle_champion_now
+                    fx_rates["_fx_now"] = clock.timestamp() if clock is not None else fx_quality.time.time()
         nav_date = re.sub(r"\D", "", act.get("date") or "")[:8]
         # effective_date = 本次估值"代表的交易日"。默认取最近官方 NAV 日(act.date),
         # 之后按三条路径分别重置(act.date 在多数路径下都是 stale 的昨日,不能直接透出):
@@ -6058,12 +6124,11 @@ class LiveMonitorEngine:
         # 槽位、不写 history」同一条宁缺勿错的纪律。
         # 模型分支的原料在 _model_inputs 已剔除非有限值;这里是最后一道防线(持仓穿透 / 均值等其它来源)。
         est_rate_raw_fallback = _est_rate_f is None
-        # v1.10.23:holding 挑战可能在 _resolve_estimated_rate 之后把中选来源换掉
-        # (持仓穿透 / 持仓穿透·校准)。保底分层的 fx_mode 只描述 **fit** 那条候选,
-        # 所以在所有来源覆写尘埃落定后按最终 est_source 再收一次口:非拟合即清空。
-        # 不这样做会把「L3 参考」标签与学习闸误加到一个根本没吃参考 FX 的估值上。
+        # 只标本轮真正中选的算法。持仓折算已含汇率，绝不再把拟合的汇率贡献加一遍。
+        holding_fx = (model_shadow_snap or {}).get("us_fx") or {}
         if est_source.removesuffix("(海外)") != "拟合":
-            est_fx_mode = None
+            est_fx_mode = (self.FX_MODE_CLOSE_RECOVERY if est_source.startswith("持仓穿透")
+                           and holding_fx.get("mode") == self.FX_MODE_CLOSE_RECOVERY else None)
         error_offset = 0.0
         # v1.9.27:训练口径与展示口径分离。est_source 恒为 **raw 训练口径**(写 pending 槽的
         # source、推导 effective_pair 日期);display_source 才是用户看到的标签,fit β 生效时
@@ -6530,6 +6595,7 @@ class LiveMonitorEngine:
                                     if nav_alignment.us_session_nav_date(_sess, _shadow_mode) != est_trading_date:
                                         continue
                                 shadow_out[_qt] = _cand_rate
+                        us_inflight = _us_inflight_shadows(prev_slot, shadow_out, prices, fx_rates)
                         # v1.10.20 T77:同 key 旧槽里已入过的影子快照,本轮算不出**不再整键洗掉**。
                         # 上面三道门(_shadow_snapshot 的 FX 新鲜度闸 / 报价缺失 / v1.8.16 写入闸)都是
                         # 「本轮拿不到可信新值」,不是「旧值错了」—— 旧值写入时已过同一套门,且槽 key 相同
@@ -6538,7 +6604,7 @@ class LiveMonitorEngine:
                         # whole-or-prev 兜不到)。2026-09-04 起 017730(sh513100 代理锚,主 fit 不需 FX、槽
                         # 照常重写)的 usNDX 影子被 04:02 / 05:02 / 07:4x 等 FX 不新鲜轮次洗掉、白天切 carry
                         # 后旧槽不再重写补不回,配对时无 shadow → 样本停更。保留的是最后一次成功值,可能早于
-                        # 收盘(入表须认账,见 docs/LOGIC.md 十.2「v1.10.20(T77)影子快照沿用」)。
+                        # 收盘，故美股还须携带盘中标记，配对时逐项排除。
                         # 与 model_shadow 同款关停语义(Review R1 P3-1):FC_SHADOW_ANCHORS=0 时不沿用 ——
                         # 「瞬时失败保留」让位「关停即熄火」,槽重写自然洗键;存量槽由配对侧剥键兜底。
                         _prev_shadow = (
@@ -6598,6 +6664,7 @@ class LiveMonitorEngine:
                             # M2:候选 raw 涨幅快照,盘后随主配对(record_error_history)逐候选入
                             # candidate_errors。只存非 None 候选,缩小 cache;老槽无此键向后兼容。
                             "candidates": learning_candidates,
+                            **({"us_inflight_shadows": us_inflight} if us_inflight and shadow_out else {}),
                             # v1.8.0:影子锚候选 would-be fit 快照,同槽随主配对入 shadow_errors。
                             # 空(无候选 / 关闭 / 全不可用 / v1.8.16 写入闸全拦,**且**同 key 旧槽无可沿用值,
                             # v1.10.20 T77)则省略键,老槽无此键向后兼容。
@@ -6614,11 +6681,7 @@ class LiveMonitorEngine:
                             # 后续同 target 的 fit-only 轮次保留整槽，避免最终误差样本被降级来源
                             # 覆盖；UI carry / effective_date 仍走既有链路，汇总归属不变。
                             **({_HOLDING_TERMINAL_KEY: _current_terminal} if _current_terminal else {}),
-                            # v1.10.23(设计稿 §5.4):中选估值来自假期 FX 保底 L2/L3 时,
-                            # 槽带 learning_block —— 唯一消费点是 _record_error_history,
-                            # 它在配对时采纳并随既有参数传进 evaluation.record_error_history,
-                            # 四张误差表(error_history / candidate_errors / shadow_errors /
-                            # model_shadow_errors)同一入口一条不写。`fx_mode` 只作诊断。
+                            # 回补记录来源但正常学习。中性参考另带 learning_block，四张误差表均不写。
                             **({"fx_mode": est_fx_mode,
                                 **({"learning_block": self._FX_LEARNING_BLOCK[est_fx_mode]}
                                    if est_fx_mode in self._FX_LEARNING_BLOCK else {})}
@@ -6641,6 +6704,7 @@ class LiveMonitorEngine:
                             "fit_fx_pp": _fit_fx_pp,
                             "fit_fx_pair": _fit_fx_pair,
                             "fit_fx_mode": candidate_fx.get("_fit_fx_mode"),
+                            "holding_fx": holding_fx,
                         }
                         session_written = self._record_overseas_session(
                             code=code, name=name, strat=strat, is_overseas=is_overseas,
@@ -7479,7 +7543,7 @@ class LiveMonitorEngine:
                 holding_candidate_rate=holding_candidate_rate,
                 prices=prices,
                 fx_rates=fx_rates,
-                # v1.10.23:fit 候选自身走的保底层(与中选来源无关),只用于写 gate_reasons。
+                # 按拟合自身的汇率证据核对回放资格，与最终中选来源无关。
                 fx_mode=candidate_fx.get("_fit_fx_mode"),
             )
 
