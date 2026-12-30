@@ -26,6 +26,8 @@ import json
 import re
 from datetime import date, timedelta
 
+from core.mutual_identity import is_mutual
+
 UNKNOWN = "unknown"
 DECISION_NONE = "none"
 DECISION_PENDING = "pending"
@@ -366,9 +368,9 @@ def is_overseas_tracking(result: dict) -> bool:
             and result["dims"].get("region") in ("hk", "us", "qdii"))
 
 
-def tracking_extension(lab: str, candidate: str, family: str, allowed: str) -> bool:
-    """海外跟踪型在原类别以外仅接受这一项注册的组合候选。"""
-    return (lab in ("hk", "us") and candidate == "lab_ov_combo_ext"
+def tracking_extension(code: str, lab: str, candidate: str, family: str, allowed: str) -> bool:
+    """海外跟踪型可增评扩展组合。互认份额只按人工登记的候选类别晋升和展示。"""
+    return (lab in ("hk", "us") and candidate == "lab_ov_combo_ext" and not is_mutual(code)
             and family == DECISION_COMBINATION and allowed == DECISION_TRACKING)
 
 

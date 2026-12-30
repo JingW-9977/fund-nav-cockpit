@@ -1245,3 +1245,26 @@ def test_overseas_extension_only_changes_followers_and_separates_display_errors(
                                                    ("2027-02-02", models[follower], after[1], .5))]
     assert cd.display_residuals(history, policy_version=after[1], model=models[follower]) == [
         {"date": "2027-02-02", "diff": .5}]
+
+
+def test_mutual_overseas_frozen_extension_requires_registered_combination(lab):
+    code, ext, unit = "968997", "lab_ov_combo_ext", "lab_ov_track_unit"
+    registration = {"anchor": "usINX", "hedged": True, "started": "t"}
+    strategy = {"anchor_source": "manual", "anchor": "usINX", "algo_id": "INDEX", "fx_hedged": True,
+                "started": "t", "mutual_family": "tracking"}
+    _ov_batch(lab, "us", "2026-11-18", {code: _ov_pred(
+        preds={ext: .8, unit: .3}, facts={"mutual_registration": registration, "fx_hedged": True})})
+
+    def show(candidate):
+        display_switch.change(code, mode="pin", lab="us", candidate=candidate,
+                              since="2026-11-18", updated_at="t", execute=True)
+        return cd.display_value(code, cd.choice_for(code), anchor="usINX", prices={}, target_compact=TARGET,
+                                now=NOW, quote_is_live=quote_gate.quote_is_live, overseas_source=True,
+                                mutual_strategy=strategy)
+
+    assert show(ext) == (None, "mutual_policy_mismatch", None)
+    assert show(unit)[:2] == (.3, "")
+    strategy["mutual_family"] = "combination"
+    assert show(ext)[:2] == (.8, "")
+    strategy["started"] = "later"
+    assert show(ext) == (None, "frozen_registration_mismatch", None)

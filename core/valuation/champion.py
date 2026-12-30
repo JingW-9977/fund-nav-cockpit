@@ -192,7 +192,7 @@ def _fund_tests(code: str, lab: str, state: dict, samples, *, as_of: date, proto
     floor_after = (date.fromisoformat(floor) - timedelta(days=1)).isoformat() if floor else ""
     for name, kind, after in _challengers(state, samples, order):
         extension = (kind == ACTION_PROMOTE and overseas_tracking
-                     and profile.tracking_extension(lab, name, family.get(name), allowed_family))
+                     and profile.tracking_extension(code, lab, name, family.get(name), allowed_family))
         eligibility = {"tracking_extension_from": _TRACKING_EXTENSION_FROM.isoformat()} if extension else {}
 
         def skip(reason, **extra):

@@ -489,6 +489,7 @@ def test_weekly_only_exempts_the_current_overseas_tracking_extension(tmp_path):
         ("990922", "us", profile.RULES_VERSION, "lab_ov_combo_core"),
         ("990923", "cn", profile.RULES_VERSION, "lab_ov_combo_ext"),
         ("990924", "us", "old", "lab_ov_combo_ext"),
+        ("968997", "us", profile.RULES_VERSION, "lab_ov_combo_ext"),
     ):
         payload["funds"][code] = {
             "name": code, "facts": {}, "fetched_at": "t", "allocation_fetched_at": "t", "classified_on": "t",
@@ -503,7 +504,10 @@ def test_weekly_only_exempts_the_current_overseas_tracking_extension(tmp_path):
         suggestions = vw._suggestions(tmp_path, state, decisions, facts, {}, {}, {}, {}, overseas_tracking=tracking)
         return {item["code"] for item in suggestions if item["kind"] == "champion_family_differs_from_profile"}
 
-    assert warnings() == {"990922", "990923", "990924"}
+    assert warnings() == {"990922", "990923", "990924", "968997"}
     payload["funds"]["990921"]["result"]["decision"] = "fixed_income"
     profile_store.write_payload(payload, path)
     assert warnings() == set(state)
+    payload["funds"]["968997"]["result"]["decision"] = "combination"
+    profile_store.write_payload(payload, path)
+    assert warnings() == set(state) - {"968997"}

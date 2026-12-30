@@ -485,3 +485,44 @@ def test_overseas_extension_cutoffs_and_replay_across_interrupted_publish(tmp_pa
     assert state == vc._projection([old, new])
     assert state["funds"][previous_code] == old["funds_after"][previous_code]
     assert state["funds"][code]["champion"] == ext and state["funds"][code]["tries"] == {ext: ["2027-01-25"]}
+
+
+def test_mutual_overseas_promotion_respects_the_registered_family(tmp_path, monkeypatch, capsys):
+    from core import mutual_identity
+    from core.candidate_lab import universe
+
+    monkeypatch.setenv(vc.SWITCH_ENV, "auto")
+    monkeypatch.setattr(vc.trading_calendar, "is_trading_day", lambda day: day.weekday() < 5)
+    clock = datetime(2027, 2, 1, 0, 20, tzinfo=timezone.utc)
+    monkeypatch.setattr(mutual_identity, "today_bjt", lambda: clock.date())
+    unit, ext = "lab_ov_track_unit", "lab_ov_combo_ext"
+    families = {"968997": "tracking", "968998": "combination"}
+    user = tmp_path / "users" / "example"
+    user.mkdir(parents=True)
+    (user / "funds.json").write_text(json.dumps({"funds": [
+        {"code": code, "name": "示例互认", "shares": "1", "cost": "1"} for code in families]}))
+    _seed_profile(tmp_path, families)
+    path = tmp_path / "valuation_profile.json"
+    payload = profile_store.read_payload(path)
+    cache = {}
+    for code, family in families.items():
+        cache[code] = {
+            "strategy": {"anchor": "usNDX", "algo_id": "INDEX", "anchor_source": "manual",
+                         "fx_hedged": True, "mutual_family": family},
+            "actual": {"date": "2027-01-28", "official_source": "hk_mutual", "nav": "1.01"},
+        }
+        row = payload["funds"][code]
+        row["facts"]["mutual_family"] = family
+        row["result"].update(dims={"region": "us"}, reasons=["mutual_registration"])
+    profile_store.write_payload(payload, path)
+    (tmp_path / "quant_engine_cache.json").write_text(json.dumps(cache))
+    ledger = vc._lab_store(tmp_path, "us").ledger()
+    ledger.append([("fund_pair", {
+        "code": code, "date": day.isoformat(), "status": "eligible", "errors": {unit: .2, ext: .01},
+        "baseline": {"diff_display": .5, **universe.registration(code, cache[code])},
+    }) for code in families for day in _weekdays_before(clock.date(), 20)], now=clock - timedelta(days=1))
+    assert _run(tmp_path, capsys, "run", "--execute", clock=clock)[0] == 0
+    (batch,) = vc._batches(vc._track_log(tmp_path, "live"))
+    assert [(t["code"], t["challenger"]) for t in batch["tests"]] == [("968997", unit), ("968998", ext)]
+    assert ["968997", ext, "family_not_allowed"] in batch["skipped"]
+    assert {d["code"]: d["to"] for d in batch["decisions"]} == {"968997": unit, "968998": ext}

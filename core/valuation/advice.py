@@ -31,7 +31,8 @@ def champion_family(funds_state: dict, decisions: dict, family_of, candidate_fam
             continue
         family = family_of(state.get("lab"), state["champion"])
         allowed = decisions.get(code, "")
-        if code in overseas_tracking and profile.tracking_extension(state.get("lab"), state["champion"], family, allowed):
+        if code in overseas_tracking and profile.tracking_extension(
+                code, state.get("lab"), state["champion"], family, allowed):
             continue
         if allowed not in candidate_families or family != allowed:
             out.append({"code": code, "kind": "champion_family_differs_from_profile", "champion": state["champion"],
