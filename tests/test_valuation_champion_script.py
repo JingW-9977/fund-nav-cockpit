@@ -406,3 +406,123 @@ def test_share_classes_of_one_portfolio_are_counted_once_in_the_summary(tmp_path
     assert (code, out["tests"], out["funds_tested"], out["portfolios_tested"]) == (0, 3, 3, 2)
     body = next(vc._track_log(tmp_path, "live").iter_records(kinds=("batch",)))["body"]
     assert body["share_groups"] == {"8|同一只基金": [CODE, "100002"]}
+
+
+def test_overseas_tracking_qualification_uses_one_current_snapshot(tmp_path, monkeypatch):
+    path = tmp_path / "valuation_profile.json"
+    assert vc._allowed_families(tmp_path) == ({}, {}, set(), "missing")
+    cases = {
+        "990901": ("hk", "tracking"), "990902": ("us", "tracking"), "990903": ("qdii", "tracking"),
+        "990904": ("cn", "tracking"), "990905": ("unknown", "tracking"), "990906": ("us", "pending"),
+        "990907": ("us", "combination"), "990908": ("hk", "tracking"),
+    }
+    _seed_profile(tmp_path, {code: decision for code, (_, decision) in cases.items()})
+    payload = profile_store.read_payload(path)
+    for code, (region, _) in cases.items():
+        payload["funds"][code]["result"]["dims"]["region"] = region
+    payload["funds"]["990908"]["result"]["rules"] = "older"
+    profile_store.write_payload(payload, path)
+    reads = []
+    read = profile_store.read_payload
+
+    def counted(*args, **kwargs):
+        reads.append(args)
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(profile_store, "read_payload", counted)
+    allowed, floors, tracking, status = vc._allowed_families(tmp_path)
+    assert reads == [(path,)] and status == "ok" and not floors
+    assert tracking == {"990901", "990902", "990903"}
+    assert allowed["990904"] == "tracking" and allowed["990907"] == "combination"
+    assert allowed["990908"] == allowed["990906"] == ""
+    path.write_text("{", encoding="utf-8")
+    assert vc._allowed_families(tmp_path) == ({}, {}, set(), "unreadable")
+
+
+def test_overseas_extension_cutoffs_and_replay_across_interrupted_publish(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(vc.SWITCH_ENV, "auto")
+    monkeypatch.setattr(vc.trading_calendar, "is_trading_day", lambda day: day.weekday() < 5)
+    code, ext = "990911", "lab_ov_combo_ext"
+    clock = datetime(2027, 1, 25, 0, 20, tzinfo=timezone.utc)
+    # 先留下不含扩展资格字段的旧格式批次，后续从这批的投影开始。
+    previous_code = "990912"
+    _seed_lab(tmp_path, extra={previous_code: 20}, decisions={previous_code: "combination"})
+    assert _run(tmp_path, capsys, "run", "--execute")[0] == 0
+    _seed_profile(tmp_path, {code: "tracking"})
+    path = tmp_path / "valuation_profile.json"
+    payload = profile_store.read_payload(path)
+    payload["funds"][code]["result"]["dims"]["region"] = "qdii"
+    profile_store.write_payload(payload, path)
+    ledger = vc._lab_store(tmp_path, "hk").ledger()
+    midnight = clock.replace(hour=16, minute=0) - timedelta(days=1)
+    days = _weekdays_before(clock.date(), 24)
+    assert days[0].isoformat() == "2026-12-22"
+    # 较早的净值也在评价前才配对。另有一个缺对照、一个排除、一个恰在零点。
+    pairs = [("fund_pair", {"code": code, "date": day.isoformat(), "status": "eligible",
+                            "baseline": {} if i == 20 else {"diff_display": .5},
+                            "errors": {ext: .1}, "excluded": {ext: "excluded"} if i == 21 else {}})
+             for i, day in enumerate(days)]
+    ledger.append(pairs[:-1], now=midnight - timedelta(seconds=1))
+    ledger.append(pairs[-1:], now=midnight)
+    publish = vc._publish
+
+    def interrupted(*args):
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(vc, "_publish", interrupted)
+    with pytest.raises(OSError, match="interrupted"):
+        _run(tmp_path, capsys, "run", "--execute", clock=clock)
+    monkeypatch.setattr(vc, "_publish", publish)
+    champion_state.reset_cache()
+    _, out, _ = _run(tmp_path, capsys, "run", "--execute", clock=clock)
+    assert out["result"] == "already_evaluated" and out["state_republished"]
+    old, new = vc._batches(vc._track_log(tmp_path, "live"))
+    assert old["tests"][0]["code"] == previous_code and "tracking_extension_from" not in old["tests"][0]
+    (test,) = new["tests"]
+    assert test["tracking_extension_from"] == "2026-12-23"
+    assert test["window"] == ["2026-12-23", days[-2].isoformat()] and test["champion"] == ""
+    state = champion_state.read_payload(vc._state_path(tmp_path, "live"))
+    assert state == vc._projection([old, new])
+    assert state["funds"][previous_code] == old["funds_after"][previous_code]
+    assert state["funds"][code]["champion"] == ext and state["funds"][code]["tries"] == {ext: ["2027-01-25"]}
+
+
+def test_mutual_overseas_promotion_respects_the_registered_family(tmp_path, monkeypatch, capsys):
+    from core import mutual_identity
+    from core.candidate_lab import universe
+
+    monkeypatch.setenv(vc.SWITCH_ENV, "auto")
+    monkeypatch.setattr(vc.trading_calendar, "is_trading_day", lambda day: day.weekday() < 5)
+    clock = datetime(2027, 2, 1, 0, 20, tzinfo=timezone.utc)
+    monkeypatch.setattr(mutual_identity, "today_bjt", lambda: clock.date())
+    unit, ext = "lab_ov_track_unit", "lab_ov_combo_ext"
+    families = {"968997": "tracking", "968998": "combination"}
+    user = tmp_path / "users" / "example"
+    user.mkdir(parents=True)
+    (user / "funds.json").write_text(json.dumps({"funds": [
+        {"code": code, "name": "示例互认", "shares": "1", "cost": "1"} for code in families]}))
+    _seed_profile(tmp_path, families)
+    path = tmp_path / "valuation_profile.json"
+    payload = profile_store.read_payload(path)
+    cache = {}
+    for code, family in families.items():
+        cache[code] = {
+            "strategy": {"anchor": "usNDX", "algo_id": "INDEX", "anchor_source": "manual",
+                         "fx_hedged": True, "mutual_family": family},
+            "actual": {"date": "2027-01-28", "official_source": "hk_mutual", "nav": "1.01"},
+        }
+        row = payload["funds"][code]
+        row["facts"]["mutual_family"] = family
+        row["result"].update(dims={"region": "us"}, reasons=["mutual_registration"])
+    profile_store.write_payload(payload, path)
+    (tmp_path / "quant_engine_cache.json").write_text(json.dumps(cache))
+    ledger = vc._lab_store(tmp_path, "us").ledger()
+    ledger.append([("fund_pair", {
+        "code": code, "date": day.isoformat(), "status": "eligible", "errors": {unit: .2, ext: .01},
+        "baseline": {"diff_display": .5, **universe.registration(code, cache[code])},
+    }) for code in families for day in _weekdays_before(clock.date(), 20)], now=clock - timedelta(days=1))
+    assert _run(tmp_path, capsys, "run", "--execute", clock=clock)[0] == 0
+    (batch,) = vc._batches(vc._track_log(tmp_path, "live"))
+    assert [(t["code"], t["challenger"]) for t in batch["tests"]] == [("968997", unit), ("968998", ext)]
+    assert ["968997", ext, "family_not_allowed"] in batch["skipped"]
+    assert {d["code"]: d["to"] for d in batch["decisions"]} == {"968997": unit, "968998": ext}

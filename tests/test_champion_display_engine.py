@@ -678,7 +678,7 @@ class TestFrozenOverseasCandidate:
     US_MODEL = {"candidate": "lab_ov_combo_core", "lab": "us", "formula_version": "lab_ov_combo_core_w120_l30_v1",
                 "generation": 4, "segment": 1}
 
-    def _batch(self, lab, rate=0.85, target=None):
+    def _batch(self, lab, rate=0.85, target=None, anchor="sh000300"):
         from core.candidate_lab import overseas
         spec = overseas.LABS["us"]
         target = target or f"{SESSION[:4]}-{SESSION[4:6]}-{SESSION[6:]}"
@@ -686,7 +686,7 @@ class TestFrozenOverseasCandidate:
             ("batch", {"target_date": target, "captured_at": "t", "contract_digest": overseas.contract_digest(spec),
                        "params": {}}),
             ("fund_prediction", {"code": CODE, "date": target, "status": "eligible", "generation": 4,
-                                 "anchor": "sh000300", "preds": {"lab_ov_combo_core": rate}, "skipped": {}}),
+                                 "anchor": anchor, "preds": {"lab_ov_combo_core": rate}, "skipped": {}}),
         ], now=CREATED)
         cd.reset_cache()
 
@@ -696,6 +696,133 @@ class TestFrozenOverseasCandidate:
                 return _run(eng, cache)
             with patch.multiple(eng, **patches):
                 return _run(eng, cache)
+
+    @pytest.mark.parametrize("frozen", [0.70, 0.0])
+    def test_us_champion_is_independent_of_raw_reference(self, lab, monkeypatch, frozen):
+        """真实跟随开关 + 冻结账本。收盘后同一笔人民币预测贯穿估值、金额、展示证据。"""
+        from decimal import Decimal
+
+        from core.timeutil import clock_override
+        from core.valuation import champion, display_evidence
+        from web.services import api_service, daily_pnl_service
+
+        now = datetime(2026, 10, 22, 0, 30, tzinfo=timezone.utc)
+        monkeypatch.setattr(monitor_module, "_bjt_now_aware", lambda: now)
+        monkeypatch.setenv("FC_FX_FALLBACK", "1")
+        state = champion_state.empty_payload()
+        state["funds"][CODE] = dict(champion.empty_fund("us"), champion="lab_ov_combo_core", since="2026-10-19")
+        champion_state.STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        champion_state.STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+        champion_state.reset_cache()
+        display_switch.change(CODE, mode="champion", since="2026-10-20", updated_at="t", execute=True)
+        self._batch(lab, rate=frozen, anchor="usIXIC")
+        cache = _cache()
+        entry = cache[CODE]
+        entry["strategy"]["anchor"] = "usIXIC"
+        name = "合成纳斯达克指数(QDII)"
+        with clock_override(now):
+            vr = _run(LiveMonitorEngine(), cache, prices={"usIXIC": _quote(1.0, time="1600")}, name=name)
+            slot = _slot(cache)
+            assert slot["rate"] == 1.0 and slot["learning_block"] == "fx_neutral_reference"
+            assert slot["display_rate"] == vr.est_rate == frozen
+            row = dict(code=CODE, name=name, region="US", anchor_code="usIXIC", actual=entry["actual"],
+                       is_today_real=vr.is_today_real, est_rate=vr.est_rate, est_source=vr.est_source,
+                       display_identity=vr.display_identity)
+            item = dict(code=CODE, name=name, shares="100")
+            funds, captures, _ = api_service.project_valuation({"results": [row]}, cache, [item])
+            shown = funds[0]
+            assert shown["est_rate"] == frozen
+            assert shown["est_source"] == "记账台·组合(海外)"
+            assert shown["est_nav"] == Decimal("1.5") * (1 + Decimal(str(frozen)) / 100)
+            assert captures[0]["_display_identity"] == self.US_IDENTITY
+            detail = shown["est_accumulation"]
+            assert not detail["reference"] and not detail["fx_unknown_sessions"] and not detail["fx_modes"]
+            assert "缺汇率" not in shown["confidence_reason"]
+            pnl = daily_pnl_service._compute_position_daily_pnl(
+                CODE, cache, row, "20261022", Decimal("100"), Decimal("1.5"), Decimal("150"),
+                Decimal("150"), name=name, closed_session=SESSION, inflight_session=None,
+            )
+            assert pnl["preview_daily_pnl"] == Decimal("1.5") * Decimal(str(frozen))
+            assert slot["learning_block"] == "fx_neutral_reference"
+            # 官净到达后，原算法仍只进诊断，展示账本按实际看到的候选单独配对。
+            monkeypatch.setattr(display_evidence, "DISPLAY_EVIDENCE_FILE", lab / "display_evidence.json")
+            policy = _DISPLAY_POLICY_VERSION
+            assert display_evidence.record_display_batch(captures, display_policy_version=policy)
+            unverified = copy.deepcopy(cache)
+            unverified[CODE]["pending_estimates"][SESSION]["display_model"]["segment"] += 1
+            funds, captures, _ = api_service.project_valuation({"results": [row]}, unverified, [item])
+            assert funds[0]["est_rate"] == 1.0 and funds[0]["est_accumulation"]["reference"]
+            assert "_display_identity" not in captures[0]
+            assert display_evidence.record_display_batch(captures, display_policy_version=policy)
+            before = copy.deepcopy(entry["error_history"])
+            act = {"date": "2026-10-21", "rate": 1.2, "nav": 1.518, "base_nav": 1.5}
+            assert LiveMonitorEngine.pair_official(entry, code=CODE, name=name, act=act) == []
+            assert entry["error_history"] == before
+            assert entry["multi_session_diag"][-1]["block"] == "fx_neutral_reference"
+            entry["actual"] = act
+            official = dict(row, actual=act, est_source="官方", est_rate=1.2, is_today_real=True)
+            _, settled, blocked = api_service.project_valuation({"results": [official]}, cache, [item])
+            assert display_evidence.record_display_batch(
+                settled, display_policy_version=policy, incomparable_dates=blocked)
+            ledger = display_evidence.load_display_evidence()
+            assert [(r["display_policy_version"], r["estimate"], r["diff"])
+                    for r in ledger["history"].get(CODE, [])] == [(self.US_IDENTITY, frozen, round(frozen - 1.2, 4))]
+            assert ledger["diagnostics"][CODE][-1]["display_policy_version"] == policy
+            assert ledger["diagnostics"][CODE][-1]["block"] == "fx_neutral_reference"
+
+    @pytest.mark.parametrize("previous", ["20261030", "20261102"], ids=["disclosure-gap", "adjacent"])
+    def test_us_champion_display_pairing_checks_private_disclosure_window(self, lab, monkeypatch, previous):
+        """监控行对外剥离官净窗口，展示账本仍须区分单场预测和跨披露涨幅。"""
+        from core.timeutil import clock_override
+        from core.valuation import display_evidence
+        from web.services import api_service
+
+        now = datetime(2026, 11, 4, 0, 30, tzinfo=timezone.utc)
+        monkeypatch.setattr(monitor_module, "_bjt_now_aware", lambda: now)
+        monkeypatch.setenv("FC_FX_FALLBACK", "1")
+        monkeypatch.setattr(display_evidence, "DISPLAY_EVIDENCE_FILE", lab / "display_evidence.json")
+        monkeypatch.setattr(display_evidence, "_LAST_SEEN", {})
+        _pin(CODE, "lab_ov_combo_core", lab_name="us")
+        self._batch(lab, rate=.70, target="2026-11-03", anchor="usIXIC")
+        item = dict(code=CODE, name="合成纳斯达克指数(QDII)", shares="100", cost="150")
+        cache = _cache()
+        entry = cache[CODE]
+        entry["strategy"]["anchor"] = "usIXIC"
+        prior_day = datetime.strptime(previous, "%Y%m%d").date().isoformat()
+        entry["actual"] = {"date": prior_day, "nav": 1.5, "base_nav": 1.5, "rate": 0.0}
+        prices = {"usIXIC": _quote(1.0, date="20261103", time="1600")}
+        eng = LiveMonitorEngine()
+
+        def visit():
+            row = eng._estimate_fund(item, cache, prices, {}, "20261103", set(), fx_rates={})
+            assert "official_window" not in row["actual"]
+            funds, captures, blocked = api_service.project_valuation({"results": [row]}, cache, [item])
+            assert "official_window" not in funds[0]["actual"]
+            assert "_us_display_label" not in funds[0] and "official_window" not in captures[0]["actual"]
+            if entry["actual"]["date"] == "2026-11-03":
+                expected = "official_nav_gap" if previous == "20261030" else "ok"
+                assert captures[0]["_us_display_label"] == {"day": "20261103", "verdict": expected}
+            assert api_service.record_valuation_evidence(captures, blocked, scope="test")["persisted"]
+            return funds[0]
+
+        with clock_override(now):
+            assert visit()["est_rate"] == .70
+            pending = display_evidence.load_display_evidence()["pending"][CODE]["20261103"]
+            assert self.US_IDENTITY in pending
+            entry["actual"] = {"date": "2026-11-03", "nav": 1.518, "base_nav": 1.5, "rate": 1.2,
+                               "official_window": {previous: 0.0, "20261103": 1.2}}
+            assert visit()["actual"]["rate"] == 1.2
+            assert entry["actual"]["official_window"] == {previous: 0.0, "20261103": 1.2}
+
+        ledger = display_evidence.load_display_evidence()
+        history = ledger["history"].get(CODE, [])
+        if previous == "20261030":
+            assert not history
+            assert any(row["date"] == "20261103" and row["display_policy_version"] == self.US_IDENTITY
+                       and row["block"] == "official_nav_gap" for row in ledger["diagnostics"][CODE])
+        else:
+            assert [(r["date"], r["display_policy_version"], r["estimate"], r["official"], r["diff"])
+                    for r in history] == [("2026-11-03", self.US_IDENTITY, .70, 1.2, -.5)]
 
     def test_frozen_prediction_takes_over_after_the_capture(self, lab):
         _pin(CODE, "lab_ov_combo_core", lab_name="us")

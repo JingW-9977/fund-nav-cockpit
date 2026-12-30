@@ -12,6 +12,7 @@ import time
 
 from core import cache_schema, config, cost_order, funds_schema, hk_mutual, mutual_identity
 from core.funds_schema import FundViews
+from core.money import same_persisted
 from core.config import load_cache_readonly
 from core.user_store import require_store
 from core.safe_num import finite_mean, safe_finite
@@ -290,6 +291,7 @@ def project_valuation(data, cache, fund_rows):
         # 港股开市却断行情:引擎归零的估值不是今天的涨跌，按缺失展示；证据采集仍按引擎的休市标记跳过。
         shown = without_stale_quote(row, today_ymd, now_hhmmss, cache.get(row.get("code")), data.get("market_times"))
         projected = {k: shown.get(k) for k in _VALUATION_FIELDS}
+        projected["actual"] = official_window.public_actual(projected["actual"])
         code = projected.get("code")
         # ★ v1.9.40 UI-SEMANTICS:模型质量必须取 **echo override 之前** 的真实模型判断。
         # echo_valuation_override 会把 est_source 改写成「官方」、confidence 拉到 high
@@ -405,6 +407,16 @@ def project_valuation(data, cache, fund_rows):
             "_display_pending": bool(target and target in pending_days),
             "_display_revision": display_revision,
         }
+        # 只有原拟合因缺汇率被拦的单场冠军才可能独立结算。公开 actual 已剥离官净窗口，
+        # 在同一份缓存的内部官净上核验披露间隔，结论仅随采集行交给证据闸。
+        actual = row.get("actual")
+        if isinstance(actual, dict):
+            day = official_window.compact_ymd(actual.get("date"))
+            block = incomparable_dates.get(code, {}).get(day)
+            if isinstance(block, dict) and block.get("block") == "fx_neutral_reference":
+                internal = mutual_identity.actual_of(entry, code)
+                if internal and same_persisted(official_window.public_actual(internal), actual):
+                    capture["_us_display_label"] = display_evidence.us_display_label(code, internal)
         # 只给证据行传递休市标记。回显接管时展示的是独立的历史值，零涨幅也可能有效。
         if closed and not overridden:
             capture["market_closed_today"] = closed

@@ -133,7 +133,18 @@ class TestM3PendingContract:
         assert diag["eligible"] is True and diag["basket_nav_date"] == SLOT_KEY
 
     def test_mismatched_basket_nav_date_only_diag(self):
-        # ① 契约:篮子会计日(20260507 报价 → 20260508)≠ 槽 key(20260511)→ 不写 model_shadow
+        # 人民币腿不需汇率，单独核对篮子会计日与槽不符时只写诊断。
+        code = "990871"
+        eng = LiveMonitorEngine()
+        eng._cycle_holding_map = {code: [dict(row, market="CN", currency="CNY") for row in _rows()]}
+        cache = _cache(code)
+        _seed_selection_evidence(cache, code)
+        assert _run(eng, cache, code).est_source == "拟合(海外)"
+        assert "model_shadow" not in cache[code]["pending_estimates"][SLOT_KEY]
+        diag = cache[code]["model_shadow_diag"][holding_basket.MODEL_NAME]
+        assert diag["eligible"] is True and diag["basket_nav_date"] == "20260508"
+
+    def test_mismatched_us_quote_date_only_diag(self):
         eng = LiveMonitorEngine()
         eng._cycle_holding_map = {"018229": _rows(quote_date="20260507")}
         cache = _cache()
@@ -143,7 +154,9 @@ class TestM3PendingContract:
         slot = cache["018229"]["pending_estimates"][SLOT_KEY]
         assert "model_shadow" not in slot
         diag = cache["018229"]["model_shadow_diag"][holding_basket.MODEL_NAME]
-        assert diag["eligible"] is True and diag["basket_nav_date"] == "20260508"
+        # 成分报价与本轮汇率并非同一美东日，无法得到合格的人民币篮子。
+        assert diag["eligible"] is False and not diag["basket_nav_date"]
+        assert "no_valid_quotes" in diag["diagnostics"]
 
     def test_mixed_dates_expose_nowcast_only_and_never_enter_pending(self):
         # US 05-08(next 模式→05-11) + CN 05-12 没有唯一官净日。允许诊断观察
@@ -790,9 +803,8 @@ class TestFreshQuoteRemerge:
              patch.object(DataFetcher, "get_holding_stock_quotes", return_value=fresh_info):
             rows = f.get_fund_holdings_fresh("018229")["stocks"]
 
-        snap = _build_holding_candidate(
-            rows, fx_rates={"USDCNH": {"change_pct": 0.0}},
-        )
+        with fx_at_session({"USDCNH": {"change_pct": 0.0}}, "20260702") as fresh_fx:
+            snap = _build_holding_candidate(rows, fx_rates=fresh_fx)
         assert snap["rate"] == pytest.approx(0.06)  # 仅 6% 已刷新腿贡献，旧 4% 腿按 0
         assert snap["quote_coverage_ratio"] == pytest.approx(0.6)
         assert snap["fresh_quote_coverage_ratio"] == pytest.approx(0.6)
@@ -1061,6 +1073,8 @@ class TestKillSwitchStalePending:
         assert "model_shadow" not in slot   # 对照 test_transient_failure:开着时同场景会保留
 
     def test_kill_switch_gates_pairing_of_existing_pending(self, monkeypatch):
+        # 主样本须有终值，才能单独验证关闭持仓影子不影响主配对。
+        monkeypatch.setitem(PRICES["usIXIC"], "time", "1600")
         _eng, cache = self._seed()
         entry = cache["018229"]
         monkeypatch.setenv("FC_MODEL_SHADOW", "0")
@@ -1173,3 +1187,149 @@ class TestModelShadowMergeGolden:
         assert _overseas_next_confirm_estimate(
             entry, row, "20260512", code="018229", closed_session="20260508",
         ) == baseline
+
+
+class TestHoldingSessionFx:
+    CODE = "990871"
+
+    @pytest.fixture(autouse=True)
+    def _runtime(self, monkeypatch):
+        from datetime import datetime
+        from types import SimpleNamespace
+
+        from core.valuation import fx_quality
+
+        monkeypatch.setattr(holding_basket, "RUNTIME_CANDIDATE_CODES", {self.CODE})
+        monkeypatch.setitem(monitor_module._HOLDING_CANDIDATE_MIN_SAMPLES, self.CODE, 6)
+        monkeypatch.setenv("FC_FX_FALLBACK", "1")
+        monkeypatch.setattr(monitor_module, "_now_bjt", lambda: datetime(2026, 5, 9, 9, 35))
+        self.clock = session_timestamp("20260508") + 11 * 3600 + 35 * 60
+        monkeypatch.setattr(fx_quality, "time", SimpleNamespace(time=lambda: self.clock))
+        monkeypatch.setitem(PRICES["usIXIC"], "time", "1600")
+        monkeypatch.setitem(PRICES["usIXIC"], "change_pct", 1.0)
+
+    def _estimate(self, rows):
+        engine = LiveMonitorEngine()
+        engine._cycle_holding_map = {self.CODE: rows}
+        engine._cycle_holding_v2_map = {self.CODE: rows}
+        engine._cycle_replay_observations = []
+        cache = _cache(self.CODE)
+        _seed_selection_evidence(cache, self.CODE)
+        quote = {"USDCNH": {"ts": self.clock, "change_pct": -.1, "price": 7.0}}
+        vr = _run(engine, cache, self.CODE, anchor_traded=True, fx_rates=quote)
+        return vr, cache[self.CODE], {r["candidate"]: r for _, r in engine._cycle_replay_observations}
+
+    @pytest.mark.parametrize("next_et_day", [False, True])
+    def test_rollover_cannot_win_or_train_either_holding_shadow(self, next_et_day, monkeypatch):
+        if next_et_day:
+            from datetime import datetime
+
+            self.clock = session_timestamp("20260509")
+            monkeypatch.setattr(monitor_module, "_now_bjt", lambda: datetime(2026, 5, 9, 22, 0))
+        for rows in (_rows(), _rows(n=2) + self._cny_rows()):
+            vr, entry, evidence = self._estimate(rows)
+            slot = entry["pending_estimates"][SLOT_KEY]
+            assert vr.est_source == "拟合(海外)" and vr.est_rate_raw == 1.0
+            assert slot["learning_block"] == "fx_neutral_reference"
+            assert holding_basket.MODEL_NAME not in slot.get("model_shadow", {})
+            assert holding_basket.V2_MODEL_NAME not in slot.get("model_shadow", {})
+            if rows[-1]["market"] == "CN":
+                obs = evidence[holding_basket.MODEL_NAME]
+                assert not obs["eligible"] and not obs["pipeline_health"]["fx_ok"]
+                assert "missing_fx" in obs["gate_reasons"]
+
+    @staticmethod
+    def _cny_rows():
+        return [dict(r, market="CN", currency="CNY", quote_date=SLOT_KEY, code=f"CN{i}")
+                for i, r in enumerate(_rows())]
+
+    def test_independent_rmb_winner_pairs_without_learning_reference_fit(self):
+        import json
+
+        vr, entry, evidence = self._estimate(self._cny_rows())
+        assert vr.est_source == "持仓穿透(海外)" and vr.est_rate_raw == .64
+        assert not evidence["fit"]["eligible"] and evidence[holding_basket.MODEL_NAME]["eligible"]
+        entry = json.loads(json.dumps(entry))
+        before = list(entry["candidate_errors"]["fit"])
+        act = {"date": "2026-05-11", "rate": 1.23, "nav": 1.52}
+        assert LiveMonitorEngine.pair_official(entry, code=self.CODE, name="合成全球基金", act=act) == [SLOT_KEY]
+        assert entry["error_history"][-1]["est_raw"] == .64
+        assert entry["model_shadow_errors"][holding_basket.MODEL_NAME][-1]["est"] == .64
+        assert entry["candidate_errors"]["fit"] == before
+
+    def test_selection_and_replay_reject_reusing_snapshot_with_new_day_fx(self):
+        with fx_at_session(FX, "20260508") as valid:
+            snap = _build_holding_candidate(_rows(), fx_rates=valid)
+            assert LiveMonitorEngine._selectable_holding_rate(self.CODE, snap, SLOT_KEY, valid) == .7693
+        rollover = {"USDCNH": {"ts": self.clock, "change_pct": -.1}}
+        assert LiveMonitorEngine._selectable_holding_rate(self.CODE, snap, SLOT_KEY, rollover) is None
+        reasons = LiveMonitorEngine._holding_replay_gate_reasons(self.CODE, snap, SLOT_KEY, rollover)
+        assert "usdcnh_session_mismatch" in reasons
+
+    @pytest.mark.parametrize("close_stamp", ["1600", "1559", None], ids=["confirmed", "pre-close", "no-time"])
+    def test_holding_close_fx_recovery_requires_final_component_quotes(self, monkeypatch, close_stamp):
+        """收盘后只给终值成分回补同场汇率，次日新昨收不能重算或让盘中影子混入训练。"""
+        import json
+        from datetime import datetime
+
+        from core.timeutil import BJT, clock_override
+        from core.valuation import nav_alignment
+
+        monkeypatch.setattr(nav_alignment, "us_nav_day_mode", lambda code: nav_alignment.NAV_DAY_MODE_US_SAME)
+        day = "20261103"
+        models = (holding_basket.MODEL_NAME, holding_basket.V2_MODEL_NAME)
+        cache = _cache(self.CODE)
+        cache[self.CODE]["actual"]["date"] = "2026-11-02"
+        _seed_selection_evidence(cache, self.CODE)
+        name = "合成全球基金(QDII)"
+
+        def run(hour, minute, *, change, stamp, fx):
+            now = datetime(2026, 11, 4, hour, minute, tzinfo=BJT)
+            self.clock = now.timestamp()
+            monkeypatch.setattr(monitor_module, "_now_bjt", lambda: now.replace(tzinfo=None))
+            rows = _rows(day, refresh_ts=self.clock)
+            for row in rows:
+                row["change_pct"] = change
+                if stamp is not None:
+                    row["quote_time"] = stamp
+            engine = LiveMonitorEngine()
+            engine._cycle_holding_map = {self.CODE: rows}
+            engine._cycle_holding_v2_map = {self.CODE: rows}
+            engine._cycle_replay_observations = []
+            prices = {"usIXIC": {"date": day, "time": "1405" if hour == 3 else "1600",
+                                 "change_pct": .5 if hour == 3 else 1.0}}
+            with clock_override(now), patch.object(time, "time", return_value=self.clock):
+                vr = engine.estimate_one(self.CODE, name, cache, prices=prices, bond_avg={}, max_price_date=day,
+                                         is_overseas_keys=set(), has_position=True, fx_rates=fx)
+            replay = {r["candidate"]: r for _, r in engine._cycle_replay_observations}
+            return vr, cache[self.CODE]["pending_estimates"][day], replay.get(holding_basket.MODEL_NAME)
+
+        source = datetime(2026, 11, 4, 3, tzinfo=BJT).timestamp()
+        live = {"USDCNH": {"ts": source, "price": 7.007, "prev_close": 7.0, "change_pct": .10}}
+        vr, slot, _ = run(3, 5, change=.8, stamp="1405", fx=live)
+        assert vr.est_source == "持仓穿透(海外)" and vr.est_rate_raw == .5765
+        assert all(slot["model_shadow"][model]["rate"] == .5765 for model in models)
+        rollover = {"USDCNH": {"ts": datetime(2026, 11, 4, 9, 35, tzinfo=BJT).timestamp(),
+                               "price": 7.0084, "prev_close": 7.007, "change_pct": .02}}
+        for hour, minute, fx in ((5, 2, {}), (9, 35, rollover)):
+            cache = json.loads(json.dumps(cache))
+            vr, slot, replay = run(hour, minute, change=1.5, stamp=close_stamp, fx=fx)
+            if close_stamp == "1600":
+                assert vr.est_source == slot["source"] == "持仓穿透(海外)"
+                assert vr.est_rate_raw == slot["rate"] == 1.025
+                assert all(slot["model_shadow"][model]["rate"] == 1.025 for model in models)
+                assert replay["eligible"] and replay["pipeline_health"]["fx_ok"] and replay["estimate"] == 1.025
+                assert replay["capture_phase"] == "session_closed" and replay["selected"]
+            else:
+                assert vr.est_source != "持仓穿透(海外)"
+                assert not replay or not replay["eligible"]
+
+        entry = json.loads(json.dumps(cache[self.CODE]))
+        act = {"date": "2026-11-03", "rate": 1.2, "nav": 1.518, "base_nav": 1.5}
+        paired = LiveMonitorEngine.pair_official(entry, code=self.CODE, name=name, act=act)
+        for model in models:
+            learned = [row["est"] for row in entry["model_shadow_errors"].get(model, [])
+                       if row["date"] == act["date"]]
+            assert learned == ([1.025] if close_stamp == "1600" else [])
+        if close_stamp == "1600":
+            assert paired == [day] and entry["error_history"][-1]["est_raw"] == 1.025

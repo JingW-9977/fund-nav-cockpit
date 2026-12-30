@@ -8,7 +8,7 @@ import pytest
 
 from core import config
 from core.user_store import UserStore
-from core.valuation import display_evidence
+from core.valuation import display_evidence, official_window
 from core.timeutil import BJT
 from core.valuation.constants import _DISPLAY_POLICY_VERSION
 from web.services.api_service import get_valuation_payload
@@ -1055,3 +1055,72 @@ def test_corrupt_early_official_marker_is_not_overwritten(tmp_path, monkeypatch)
             [_hk_row(0.2)], display_policy_version=_DISPLAY_POLICY_VERSION, scope="admin",
         )
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("damage", [
+    "multi_session_target", "fx_session_mismatch", "official_gap", "bad_label", "legacy", "inflight", "conflict",
+    "missing_verdict", "wrong_day", "unknown_window", "conflicting_window", "mismatched_rate",
+])
+def test_us_champion_fx_exception_preserves_other_display_guards(tmp_path, monkeypatch, damage):
+    """人民币单场展示只可解除原拟合的 L3 限制，旧样本和其他不可比原因仍须拦住。"""
+    path = tmp_path / "display_evidence.json"
+    monkeypatch.setattr(display_evidence, "DISPLAY_EVIDENCE_FILE", path)
+    code, day = "990928", "20261021"
+    identity = f"{_DISPLAY_POLICY_VERSION}+lab.us.lab_ov_combo_core@lab_ov_combo_core_w120_l30_v1#s1"
+    row = {
+        "code": code, "anchor_code": "usIXIC", "est_source": "记账台·组合(海外)",
+        "effective_date": "2026-10-21", "est_rate": .7, "_display_identity": identity,
+        "_display_revision": "quote:11:20", "actual": {"date": "2026-10-20"},
+        "est_accumulation": {"target_nav_date": "2026-10-21", "complete": True, "session_count": 1,
+                             "includes_inflight": damage == "inflight", "reference": False},
+    }
+    if damage == "legacy":
+        row.pop("est_accumulation")
+    record = display_evidence.record_display_batch
+    assert record([row], display_policy_version=_DISPLAY_POLICY_VERSION, scope="a")
+    if damage == "conflict":
+        assert record([dict(row, est_rate=.6)], display_policy_version=_DISPLAY_POLICY_VERSION, scope="b")
+    block = damage if damage in ("multi_session_target", "fx_session_mismatch") else "fx_neutral_reference"
+    actual = {"date": "2026-10-21", "rate": 1.2, "nav": 1.518, "base_nav": 1.5}
+    if damage == "official_gap":
+        actual["official_window"] = {"20261019": .1, day: 1.2}
+    if damage == "bad_label":
+        actual["rate"] = 99
+    if damage == "unknown_window":
+        actual["official_window"] = {"20261020": .1}
+    if damage in ("conflicting_window", "mismatched_rate"):
+        actual["official_window"] = {"20261020": .1, day: None if damage == "conflicting_window" else .2}
+    label = display_evidence.us_display_label(code, actual)
+    if damage == "wrong_day":
+        label["day"] = "20261020"
+    official = {"code": code, "est_source": "官方", "actual": official_window.public_actual(actual)}
+    if damage != "missing_verdict":
+        official["_us_display_label"] = label
+    blocked = {code: {day: {"reason": display_evidence.MULTI_SESSION_INCOMPARABLE, "block": block}}}
+    assert record([official], display_policy_version=_DISPLAY_POLICY_VERSION, incomparable_dates=blocked)
+    ledger = display_evidence.load_display_evidence()
+    assert not ledger["history"].get(code)
+    diag = ledger["diagnostics"][code][-1]
+    if damage == "conflict":
+        assert diag["reason"] == "account_projection_conflict"
+    elif damage in ("official_gap", "unknown_window"):
+        assert diag["block"] == ("official_nav_gap" if damage == "official_gap" else "official_nav_gap_unknown")
+    else:
+        assert diag["block"] == block
+
+
+def test_us_label_requires_the_same_public_actual_and_stays_private():
+    code = "990928"
+    actual = {"date": "2026-11-03", "rate": 1.2, "nav": 1.518, "base_nav": 1.5,
+              "official_window": {"20261030": .1, "20261103": 1.2}}
+    entry = {"actual": actual, "multi_session_diag": [{"date": "2026-11-03", "block": "fx_neutral_reference"}]}
+    row = {"code": code, "name": "合成纳斯达克指数(QDII)", "anchor_code": "usIXIC",
+           "est_rate": 1.2, "est_source": "官方", "actual": actual, "is_today_real": True}
+    funds, captures, _ = api_service.project_valuation({"results": [row]}, {code: entry}, [])
+    assert "official_window" not in funds[0]["actual"] and "_us_display_label" not in funds[0]
+    assert captures[0]["_us_display_label"] == {"day": "20261103", "verdict": "official_nav_gap"}
+    assert "official_window" not in captures[0]["actual"]
+    assert "official_window" in actual
+    stale = dict(row, actual=dict(official_window.public_actual(actual), rate=.8))
+    _, mismatched, _ = api_service.project_valuation({"results": [stale]}, {code: entry}, [])
+    assert "_us_display_label" not in mismatched[0]

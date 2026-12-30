@@ -98,19 +98,22 @@ def _champion_section(data_dir: Path) -> dict:
     return out
 
 
-def _profile_section(data_dir: Path, names: dict, previous) -> tuple[dict, dict, dict]:
-    """→ ``(报告里的一段, {代码: 判定结果}, {代码: 事实})``。分类文件读不懂时照实写明,后两项按空处理。"""
+def _profile_section(data_dir: Path, names: dict, previous) -> tuple[dict, dict, dict, set[str]]:
+    """→ ``(报告里的一段, {代码: 判定结果}, {代码: 事实}, 海外跟踪型名单)``。分类文件读不懂时照实写明,后三项按空处理。"""
     path = data_dir / "valuation_profile.json"
     try:
         payload = profile_store.read_payload(path)
     except profile_store.ProfileFormatError as exc:
-        return {"status": "unreadable", "detail": str(exc)[:120]}, {}, {}
+        return {"status": "unreadable", "detail": str(exc)[:120]}, {}, {}, set()
+    overseas_tracking = set()
     decisions, counts, reasons, outdated, facts = {}, {}, {}, 0, {}
     dims = {"currency": {}, "disclosure_lag": {}, "fx_hedged": 0, "build_up": 0}
     for code, row in payload["funds"].items():
         if code not in names:
             continue
         result = row["result"]
+        if profile.is_overseas_tracking(result):
+            overseas_tracking.add(code)
         decision = result["decision"]
         decisions[code] = decision
         facts[code] = row["facts"]
@@ -133,7 +136,7 @@ def _profile_section(data_dir: Path, names: dict, previous) -> tuple[dict, dict,
                "outdated_rules": outdated, "pending_reasons": dict(sorted(reasons.items())), "changed": changed,
                "dimensions": {key: dict(sorted(value.items())) if isinstance(value, dict) else value
                               for key, value in dims.items()}}
-    return section, decisions, facts
+    return section, decisions, facts, overseas_tracking
 
 
 def _family_of(lab: str, name: str) -> str:
@@ -231,12 +234,13 @@ def _nav_day_suggestions(data_dir: Path, samples_by_lab: dict) -> list[dict]:
 
 
 def _suggestions(data_dir: Path, funds_state: dict, decisions: dict, facts: dict, cache: dict, switches: dict,
-                 groups: dict, samples_by_lab: dict) -> list[dict]:
+                 groups: dict, samples_by_lab: dict, *, overseas_tracking=frozenset()) -> list[dict]:
     """全部建议(方案 8.5:结构级的调整只出建议)。各条的判据见 ``core/valuation/advice.py``。"""
     # 未核实登记的互认份额没有参与分类，不能据此推断开关与分类不符。实际开关仍在单独一栏列全。
     switches = {code: row for code, row in switches.items() if universe.mutual_ready(code, cache.get(code))}
     return [
-        *advice.champion_family(funds_state, decisions, _family_of, profile.CANDIDATE_FAMILIES),
+        *advice.champion_family(funds_state, decisions, _family_of, profile.CANDIDATE_FAMILIES,
+                                overseas_tracking=overseas_tracking),
         *advice.anchor_review(decisions, facts, cache, (profile.DECISION_TRACKING, profile.DECISION_COMBINATION)),
         *advice.switch_review(decisions, switches, none_decision=profile.DECISION_NONE,
                               constant_decision=profile.DECISION_CONSTANT, none_mode=display_switch.MODE_NONE,
@@ -327,7 +331,7 @@ def build_report(data_dir: Path, now: datetime) -> dict:
     names = {code: name for code, name in universe.fund_names(data_dir).items()
              if universe.mutual_ready(code, cache.get(code))}
     previous = _previous_report(data_dir)
-    profile_section, decisions, facts = _profile_section(data_dir, names, previous)
+    profile_section, decisions, facts, overseas_tracking = _profile_section(data_dir, names, previous)
     champions = _champion_section(data_dir)
     live_log = vc._track_log(data_dir, "live")
     try:
@@ -356,7 +360,7 @@ def build_report(data_dir: Path, now: datetime) -> dict:
         **({"input_notes": notes} if notes else {}),
         "profile_decisions": decisions,
         "suggestions": _suggestions(data_dir, funds_state, decisions, facts, cache, switches, groups,
-                                    samples_by_lab),
+                                    samples_by_lab, overseas_tracking=overseas_tracking),
         # 同一组合的各份额(正式产品关系):统计时一个组合只算一次
         "share_classes": {"groups": len(groups), "funds": sum(len(codes) for codes in groups.values()),
                           "portfolios": len(names) - sum(len(codes) - 1 for codes in groups.values())},

@@ -58,6 +58,21 @@ describe('describeAccumulation', () => {
     }))!
     expect(t.completeness).toBe('数据不完整：缺少 1 场（10-02）；已记录部分 +1.20%（仅供参考，不进主估值）')
   })
+  it.each(['unknown', 'partial'] as const)('汇率场次冲突 %s 说明原因且不展示错价', (completeness) => {
+    const detail = describeAccumulation(base({
+      completeness, completeness_reason: 'fx_session_mismatch', complete: false,
+      partial_rate: 1.2, amount_available: false, estimated_nav: null,
+    }))!
+    expect(detail.completeness).toBe('汇率报价与交易场次不符，暂不展示估值')
+    expect(detail.completenessLevel).toBe('warn')
+  })
+  it('缺少一场且只有盘中行情时说明缺失原因', () => {
+    const detail = describeAccumulation(base({
+      completeness: 'partial', completeness_reason: 'missing_sessions', missing_sessions: ['2026-10-02'],
+      issues: [['2026-10-02', 'final_quote_missing']], complete: false,
+    }))!
+    expect(detail.completeness).toContain('上一场只有盘中样本')
+  })
   it('上一场只剩盘中样本 → 收盘最终行情未到', () => {
     const t = describeAccumulation(base({
       completeness: 'partial', completeness_reason: 'final_quote_missing', missing_sessions: [],

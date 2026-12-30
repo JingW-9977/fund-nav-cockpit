@@ -820,9 +820,12 @@ class TestReferenceDisplay:
 
     def test_single_reference_recovery_changes_displayed_rate(self):
         """单场补算 FX 后，估值列与今日预估使用派生的整段涨幅。"""
+        from core.valuation.fx_quality import us_session_close
+
         s = slot(_ref_rec("20260911", "20260911", 1.0))
+        close = us_session_close("20260911").timestamp()
         s["fx_recovery"] = {"pair": "USDCNH", "level_before": 7.00,
-                            "ts_before": 1.0, "level_after": 7.07, "ts_after": 2.0}
+                            "ts_before": close - 86400, "level_after": 7.07, "ts_after": close}
         e = entry({"20260911": s}, act_date="2026-09-10")
         o = valuation(e, today="20260912", closed="20260911", inflight=None)
         assert o["est_rate"] == pytest.approx(2.01)
@@ -831,6 +834,13 @@ class TestReferenceDisplay:
         p = pnl(e, today="20260912", closed="20260911", inflight=None)
         assert p["preview_daily_pnl"] == Decimal("2.01")
         assert p["preview_accumulation"]["fx_recovered"] is True
+        # 老缓存中已记下的次日价差同样不能进入单场累计、估算净值和今日预估金额。
+        s["fx_recovery"]["ts_after"] = close + 1
+        o = valuation(e, today="20260912", closed="20260911", inflight=None)
+        assert o["est_rate"] == 1.0 and o["est_nav"] == Decimal("1.01")
+        assert not o["est_accumulation"]["fx_recovered"]
+        p = pnl(e, today="20260912", closed="20260911", inflight=None)
+        assert p["preview_daily_pnl"] == Decimal("1.00")
 
     def test_l2_keeps_medium_and_adds_lag_note(self):
         """L2 单场:来源与 confidence 不变(medium),reason 追加「汇率取收盘前 N 分钟报价」。"""
@@ -1445,3 +1455,22 @@ class TestIllegalFxModeEndToEnd:
         p = pnl(e, today="20260912", closed="20260911", inflight=None)
         assert p["preview_accumulation"]["reference"] is True
         assert p["preview_daily_pnl"] == Decimal("1.0")
+
+
+def test_legacy_post_close_fx_does_not_leak_into_value_or_base_chain():
+    from core.valuation.fx_quality import us_session_close
+
+    day = "20260911"
+    record = dict(rec(day, day, 1.2), anchor="usIXIC", fx_pair="USDCNH", fx_pp=.2)
+    e = entry({day: slot(record)}, act_date="2026-09-10")
+    close = us_session_close(day).timestamp()
+    e["session_fx_quotes"] = {"usIXIC": {
+        "session_date": day, "anchor_change_pct": 1.0, "captured_at": close + 60,
+        "quote": {"ts": close + 1, "change_pct": .2},
+    }}
+    view = valuation(e, today="20260912", closed=day, inflight=None)
+    assert view["est_rate"] is None and view["est_accumulation"]["partial_rate"] is None
+    assert not osx.derive_base_chain(e, target="20260914", mode="us_same_day",
+                                     act_ymd="20260910", act_nav="1").available
+    e["session_fx_quotes"]["usIXIC"]["quote"]["ts"] = close
+    assert valuation(e, today="20260912", closed=day, inflight=None)["est_rate"] == 1.2

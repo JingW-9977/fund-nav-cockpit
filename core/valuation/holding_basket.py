@@ -13,7 +13,7 @@ from datetime import date, timedelta
 
 from core import trading_calendar
 from core.safe_num import safe_finite
-from core.valuation import nav_alignment, session_schedule
+from core.valuation import candidates, fx_quality, nav_alignment, session_schedule
 
 
 MODEL_NAME = "holding_top10"
@@ -145,12 +145,47 @@ def accounting_nav_date(
     return ""
 
 
-def rmb_change_pct(local_change_pct, *, currency: str | None, fx_rates: dict | None) -> tuple[float | None, str | None]:
-    """Return RMB-denominated stock return in percentage points.
+def _us_fx_evidence(fx_rates, quote_date, quote_time=None):
+    """优先用成分原场次实时汇率。独立确认收盘后才可从该场留价中回补。"""
+    if not isinstance(fx_rates, dict):
+        return None
+    info = fx_rates.get("USDCNH")
+    day = _compact_ymd(quote_date)
+    pct = fx_quality.fx_change(info)
+    if (pct is not None and fx_quality.fx_quote_is_current(info, now=fx_rates.get("_fx_now"))
+            and fx_quality.fx_quote_matches_session(info, "us", day)):
+        return {"day": day, "ts": safe_finite(info["ts"]), "change_pct": pct}
+    saved = candidates.confirmed_us_recovery(fx_rates, day, quote_time)
+    if saved is None:
+        return None
+    return {**saved, "day": day, "quote_time": quote_time, "mode": "close_recovery"}
 
-    For CNY quotes the local return is already RMB. For USD/HKD quotes, compose
-    stock and FX returns multiplicatively: (1+r_stock)*(1+r_fx)-1.
-    """
+
+def us_fx_issue(snap, fx_rates):
+    """主选、影子和回放共用。部分覆盖率过关也不能把无效美元腿当成普通缺行情。"""
+    if "mixed_us_sessions" in (snap.get("diagnostics") or ()):
+        return "usdcnh_session_mismatch"
+    missing = snap.get("missing_quotes")
+    if isinstance(missing, list) and any(
+        isinstance(item, dict) and item.get("reason") == "missing_fx" and item.get("fx_pair") == "USDCNH"
+        for item in missing
+    ):
+        return "missing_fx"
+    sleeves = snap.get("sleeves")
+    sleeve = sleeves.get("US") if isinstance(sleeves, dict) else None
+    if not isinstance(sleeve, dict) or not sleeve.get("quote_count"):
+        return None
+    if "US" in (snap.get("holiday_zero_markets") or ()):
+        return None
+    evidence = snap.get("us_fx")
+    if (not isinstance(evidence, dict)
+            or _us_fx_evidence(fx_rates, evidence.get("day"), evidence.get("quote_time")) != evidence):
+        return "usdcnh_session_mismatch"
+    return None
+
+
+def rmb_change_pct(local_change_pct, *, currency: str | None, fx_rates: dict | None) -> tuple[float | None, str | None]:
+    """按调用方已核验的同区间涨跌幅做人民币复合折算，历史中间价无需实时报价时间。"""
     local = _finite_float(local_change_pct)
     if local is None:
         return None, None
@@ -166,6 +201,19 @@ def rmb_change_pct(local_change_pct, *, currency: str | None, fx_rates: dict | N
         return None, pair
     composed = ((1.0 + local / 100.0) * (1.0 + fx / 100.0) - 1.0) * 100.0
     return composed, pair
+
+
+def _rmb_leg(local_change_pct, currency, fx_rates, quote_date, row):
+    """实时篮子逐腿核对原始报价日，只把本次核验过的美元汇率交给折算公式。"""
+    evidence = None
+    if (currency or "").strip().upper() == "USD":
+        stamp = row.get("quote_time") if row.get("_quote_refreshed") is True else None
+        evidence = _us_fx_evidence(fx_rates, quote_date, stamp)
+        if evidence is None:
+            return None, "USDCNH", None
+        fx_rates = {"USDCNH": evidence}
+    rate, pair = rmb_change_pct(local_change_pct, currency=currency, fx_rates=fx_rates)
+    return rate, pair, evidence
 
 
 def build_holding_top10_candidate(
@@ -197,6 +245,8 @@ def build_holding_top10_candidate(
     fresh_quote_timestamps: list[float] = []
     weighted_sum = 0.0
     covered_nav_dates: set[str] = set()
+    us_fx = None
+    us_final = None
 
     rows = holdings if isinstance(holdings, (list, tuple)) else []
     fingerprint = basket_fingerprint(rows)
@@ -231,7 +281,7 @@ def build_holding_top10_candidate(
             continue
 
         currency = (row.get("currency") or _MARKET_CURRENCY.get(market) or "").upper()
-        rmb_change, fx_pair = rmb_change_pct(local, currency=currency, fx_rates=fx_rates)
+        rmb_change, fx_pair, evidence = _rmb_leg(local, currency, fx_rates, quote_date, row)
         if rmb_change is None:
             missing.append({
                 "code": code,
@@ -242,6 +292,13 @@ def build_holding_top10_candidate(
             })
             continue
 
+        if evidence is not None:
+            us_final = us_final is not False and fx_quality.us_final_quote(
+                evidence["day"], row.get("quote_time"), now=fx_rates.get("_fx_now"),
+            )
+            if us_fx and us_fx["day"] != evidence["day"]:
+                diagnostics.append("mixed_us_sessions")
+            us_fx = evidence
         nav_covered_pct += pos
         refresh_ts = _finite_float(row.get("_quote_refresh_ts"))
         if row.get("_quote_refreshed") is True and refresh_ts is not None:
@@ -310,6 +367,7 @@ def build_holding_top10_candidate(
         "nav_covered_pct": round(nav_covered_pct, 4),
         "disclosed_nav_pct": round(disclosed_nav_pct, 4),
         "min_quote_coverage_ratio": min_quote_coverage_ratio,
+        **({"us_fx": us_fx, "us_final": us_final} if us_fx is not None else {}),
         "sleeves": sleeve_out,
         "missing_quotes": missing,
         "diagnostics": diagnostics,
@@ -447,6 +505,8 @@ def build_holding_top10_v2_candidate(
     fresh_quote_timestamps: list[float] = []
     weighted_sum = 0.0
     covered_nav_dates: set[str] = set()
+    us_fx = None
+    us_final = None
     holiday_zero_markets: set[str] = set()
     fx_neutral_markets: set[str] = set()
     session_status_cache: dict[str, str] = {}
@@ -503,6 +563,7 @@ def build_holding_top10_v2_candidate(
                                 "quote_nav_date": nav_date})
                 continue
 
+        evidence = None
         if holiday_zero:
             rmb_change = 0.0
             nav_date = target
@@ -518,7 +579,7 @@ def build_holding_top10_v2_candidate(
                 fx_neutral_markets.add(market)
             else:
                 currency = (row.get("currency") or _V2_MARKET_CURRENCY.get(market) or "").upper()
-                rmb_change, fx_pair = rmb_change_pct(local, currency=currency, fx_rates=fx_rates)
+                rmb_change, fx_pair, evidence = _rmb_leg(local, currency, fx_rates, quote_date, row)
                 if rmb_change is None:
                     missing.append({
                         **leg,
@@ -528,6 +589,13 @@ def build_holding_top10_v2_candidate(
                     })
                     continue
 
+        if evidence is not None:
+            us_final = us_final is not False and fx_quality.us_final_quote(
+                evidence["day"], row.get("quote_time"), now=fx_rates.get("_fx_now"),
+            )
+            if us_fx and us_fx["day"] != evidence["day"]:
+                diagnostics.append("mixed_us_sessions")
+            us_fx = evidence
         nav_covered_pct += pos
         refresh_ts = _finite_float(row.get("_quote_refresh_ts"))
         if row.get("_quote_refreshed") is True and refresh_ts is not None:
@@ -605,6 +673,7 @@ def build_holding_top10_v2_candidate(
         "min_quote_coverage_ratio": min_quote_coverage_ratio,
         "holiday_zero_markets": sorted(holiday_zero_markets),
         "fx_neutral_markets": sorted(fx_neutral_markets),
+        **({"us_fx": us_fx, "us_final": us_final} if us_fx is not None else {}),
         "sleeves": sleeve_out,
         "missing_quotes": missing,
         "diagnostics": diagnostics,

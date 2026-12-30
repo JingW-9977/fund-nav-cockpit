@@ -236,8 +236,10 @@ class TestDisplayPairing:
         cache = _cache(act_date="2026-09-03")
         _run(LiveMonitorEngine(), cache, session="20260904", change_pct=1.0, bjt="2026-09-05 05:02")
         slot = cache[CODE]["pending_estimates"]["20260904"]
-        osx.session_records(slot)["20260904"].update(fx_known=False, fx_level_before=7.0, fx_level_before_ts=10)
-        cache[CODE][candidates.LAST_FRESH_FX_KEY] = {"USDCNH": {"price": 7.1, "ts": 20}}
+        close = candidates.fx_quality.us_session_close("20260904").timestamp()
+        osx.session_records(slot)["20260904"].update(
+            fx_known=False, fx_level_before=7.0, fx_level_before_ts=close - 86400)
+        cache[CODE][candidates.LAST_FRESH_FX_KEY] = {"USDCNH": {"price": 7.1, "ts": close}}
         with patch("core.engine.monitor.shadow_helper.fx_fallback_enabled", return_value=True):
             _run(LiveMonitorEngine(), cache, session="20260904", change_pct=2.0,
                  bjt="2026-09-05 16:09", traded_today=False)

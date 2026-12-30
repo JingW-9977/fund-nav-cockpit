@@ -191,20 +191,20 @@ class TestBindLastFreshFx:
         assert recovered is not None and recovered["ts"] == ts
 
 
-def _entry_with(ts, *, pct=0.12, et_date="20260919", source="tencent"):
+def _entry_with(ts, *, pct=0.12, et_date="20260918", source="tencent"):
     return {"last_fresh_fx": {"USDCNH": {
         "ts": ts, "price": 7.1, "prev_close": 7.09, "change_pct": pct,
         "source": source, "et_date": et_date, "captured_at": ts}}}
 
 
 class TestCloseRecoveryFx:
-    NOW = _et_ts("20260919", "2300")      # 该场收盘后,远晚于任何被测报价
+    NOW = _et_ts("20260918", "2300")      # 该场收盘后,远晚于任何被测报价
 
     def test_lag_3605_accepted(self):
 
-        ts = _et_ts("20260919", "1459", 55)
+        ts = _et_ts("20260918", "1459", 55)
         out = candidates.close_recovery_fx(
-            _entry_with(ts), "usIXIC", "20260919", now=self.NOW)
+            _entry_with(ts), "usIXIC", "20260918", now=self.NOW)
         assert out is not None
         assert out["pair"] == "USDCNH"
         assert out["lag_seconds"] == 3605
@@ -214,67 +214,158 @@ class TestCloseRecoveryFx:
     def test_lag_7200_accepted_winter_onshore_shape(self):
         """16:00 − 14:00 = 7200 s ≤ 7500 → 命中:冬令时在岸 03:00 末笔(14:00 ET)距 05:00 CST 收盘的
         实测形态;v1.12.9 放宽前(上限 3900)这一笔被拒、整季收盘轮落 L3。"""
-        ts = _et_ts("20260919", "1400")
+        ts = _et_ts("20260918", "1400")
         out = candidates.close_recovery_fx(
-            _entry_with(ts), "usIXIC", "20260919", now=self.NOW)
+            _entry_with(ts), "usIXIC", "20260918", now=self.NOW)
         assert out is not None
         assert out["lag_seconds"] == 7200
         assert out["change_pct"] == 0.12
 
     def test_lag_7500_boundary_accepted(self):
-        ts = _et_ts("20260919", "1600") - 7500
+        ts = _et_ts("20260918", "1600") - 7500
         out = candidates.close_recovery_fx(
-            _entry_with(ts), "usIXIC", "20260919", now=self.NOW)
+            _entry_with(ts), "usIXIC", "20260918", now=self.NOW)
         assert out is not None and out["lag_seconds"] == 7500
 
     def test_lag_7501_rejected(self):
-        ts = _et_ts("20260919", "1600") - 7501
+        ts = _et_ts("20260918", "1600") - 7501
         assert candidates.close_recovery_fx(
-            _entry_with(ts), "usIXIC", "20260919", now=self.NOW) is None
+            _entry_with(ts), "usIXIC", "20260918", now=self.NOW) is None
 
     def test_cross_et_day_rejected(self):
         """报价落在前一美东日 → 拒(不跨 session)。"""
-        ts = _et_ts("20260918", "1530")
+        ts = _et_ts("20260917", "1530")
         assert candidates.close_recovery_fx(
-            _entry_with(ts, et_date="20260918"), "usIXIC", "20260919", now=self.NOW) is None
+            _entry_with(ts, et_date="20260917"), "usIXIC", "20260918", now=self.NOW) is None
 
     def test_future_quote_rejected(self):
-        ts = _et_ts("20260919", "1530")
+        ts = _et_ts("20260918", "1530")
         assert candidates.close_recovery_fx(
-            _entry_with(ts), "usIXIC", "20260919", now=ts - 60) is None
+            _entry_with(ts), "usIXIC", "20260918", now=ts - 60) is None
 
     def test_pair_mismatch_rejected(self):
         """hk 锚查 HKDCNH,entry 只有 USDCNH → None。"""
-        ts = _et_ts("20260919", "1530")
+        ts = _et_ts("20260918", "1530")
         assert candidates.close_recovery_fx(
-            _entry_with(ts), "hkHSI", "20260919", now=self.NOW) is None
+            _entry_with(ts), "hkHSI", "20260918", now=self.NOW) is None
 
     def test_legacy_entry_without_key_returns_none(self):
-        assert candidates.close_recovery_fx({}, "usIXIC", "20260919", now=self.NOW) is None
+        assert candidates.close_recovery_fx({}, "usIXIC", "20260918", now=self.NOW) is None
 
     def test_clamped_pct_rejected(self):
-        ts = _et_ts("20260919", "1530")
+        ts = _et_ts("20260918", "1530")
         assert candidates.close_recovery_fx(
-            _entry_with(ts, pct=2.0), "usIXIC", "20260919", now=self.NOW) is None
+            _entry_with(ts, pct=2.0), "usIXIC", "20260918", now=self.NOW) is None
 
     def test_negative_lag_rejected(self):
         """报价晚于收盘时刻(盘后 17:05 打印)→ lag < 0 → 拒。"""
-        ts = _et_ts("20260919", "1705")
+        ts = _et_ts("20260918", "1705")
         assert candidates.close_recovery_fx(
-            _entry_with(ts), "usIXIC", "20260919", now=self.NOW) is None
+            _entry_with(ts), "usIXIC", "20260918", now=self.NOW) is None
 
     def test_half_day_close_hhmm_shifts_window(self):
         """半日盘 13:00 收盘:12:00 那笔对 1600 超窗,对 1300 命中。"""
         ts = _et_ts("20261127", "1200")
         entry = _entry_with(ts, et_date="20261127")
         now = _et_ts("20261127", "2300")
-        assert candidates.close_recovery_fx(entry, "usIXIC", "20261127", now=now) is None
+        assert candidates.close_recovery_fx(entry, "usIXIC", "20261127", now=now, close_hhmm="1600") is None
+        assert candidates.close_recovery_fx(entry, "usIXIC", "20261127", now=now)["lag_seconds"] == 3600
         out = candidates.close_recovery_fx(entry, "usIXIC", "20261127", now=now,
                                            close_hhmm="1300")
         assert out is not None and out["lag_seconds"] == 3600
 
     def test_et_date_contradicting_ts_rejected(self):
         """脏 cache:et_date 与 ts 自相矛盾 → 不采信。"""
-        ts = _et_ts("20260918", "1530")
+        ts = _et_ts("20260917", "1530")
         assert candidates.close_recovery_fx(
-            _entry_with(ts, et_date="20260919"), "usIXIC", "20260919", now=self.NOW) is None
+            _entry_with(ts, et_date="20260918"), "usIXIC", "20260918", now=self.NOW) is None
+
+
+def test_us_close_cutoff_applies_to_source_time_and_legacy_pairs(monkeypatch):
+    """同一美东日期内，常规盘、半日盘都按当地收盘秒截断，旧记录也重验。"""
+    import json
+
+    for day, hhmm in (("20261001", "1600"), ("20261103", "1600"),
+                      ("20261127", "1300"), ("20280703", "1300")):
+        close = _et_ts(day, hhmm)
+        prices = {"usINX": {"date": day, "change_pct": 1.1}}
+        entry = {}
+        # 收盘后才拿到的收盘价有效；未来容差不允许跨过收盘线。
+        monkeypatch.setattr(candidates.fx_quality.time, "time", lambda: close + 30)
+        for delta, pct in ((-1, .1), (0, .2), (1, .3)):
+            fx = {"USDCNH": _quote(close + delta, pct=pct)}
+            expected = (pct, "USDCNH") if delta <= 0 else (None, None)
+            assert candidates.fx_pct_for_anchor("usINX", fx, session_date=day) == expected
+            bound = candidates.bind_session_fx(entry, prices, fx)
+            assert candidates.fx_pct_for_anchor(
+                "usINX", bound, session_date=day, anchor_change_pct=1.1,
+            ) == (min(pct, .2), "USDCNH")
+        saved = json.loads(json.dumps(entry))["session_fx_quotes"]["usINX"]
+        assert saved["quote"]["ts"] == close
+        usable = candidates.fx_quality.frozen_fx_quote_is_usable
+        assert usable(saved, "usINX", day, 1.1, now=close + 3600)
+        assert not usable(saved, "usINX", day, 1.1, now=close - 1)
+        saved["quote"]["ts"] = close + 1
+        assert not usable(saved, "usINX", day, 1.1, now=close + 3600)
+
+
+def test_us_pair_refresh_does_not_roll_back_or_extend_capture(monkeypatch):
+    day, anchor = "20261103", "usIXIC"
+    close = _et_ts(day, "1600")
+    prices = {anchor: {"date": day, "change_pct": 1.1}}
+    entry = {}
+    for delta, pct in ((0, .2), (-60, .1), (0, .2), (1, .3), (2, 2.0)):
+        clock = close + 60 + abs(delta)
+        monkeypatch.setattr(candidates.fx_quality.time, "time", lambda: clock)
+        quote = _quote(close + delta, pct=pct, source="push2" if delta else "tencent")
+        if delta > 0:
+            quote.pop("prev_close")
+        rates = candidates.bind_session_fx(entry, prices, {"USDCNH": quote})
+        candidates.bind_last_fresh_fx(entry, rates)
+        saved = entry["session_fx_quotes"][anchor]
+        assert (saved["captured_at"], saved["quote"]["ts"]) == (close + 60, close)
+        assert candidates.fx_pct_for_anchor(
+            anchor, rates, session_date=day, anchor_change_pct=1.1,
+        ) == (.2, "USDCNH")
+        assert entry["last_fresh_fx"]["USDCNH"]["ts"] == close + (delta > 0)
+    assert candidates.close_recovery_fx(entry, anchor, day, now=close + 600)["change_pct"] == .2
+
+
+def test_us_session_holiday_freshness_and_pinned_clock(monkeypatch):
+    from core.valuation import fx_quality
+
+    for day in ("20260919", "20261225"):
+        ts = _et_ts(day, "1230")
+        assert not fx_quality.fx_quote_matches_session(_quote(ts), "usIXIC", day)
+        assert candidates.close_recovery_fx(
+            _entry_with(ts, et_date=day), "usIXIC", day, now=ts + 18000) is None
+    day = "20261103"
+    ts = _et_ts(day, "1500")
+    prices = {"usIXIC": {"date": day, "change_pct": 1.0}}
+    for age in (-61, -60, 900, 901):
+        now = ts + age
+        entry = {}
+        rates = candidates.bind_session_fx(entry, prices, {"USDCNH": _quote(ts)}, now=now)
+        monkeypatch.setattr(fx_quality.time, "time", lambda: ts + 3600)
+        candidates.bind_last_fresh_fx(entry, rates)
+        expected = -60 <= age <= 900
+        assert ("session_fx_quotes" in entry) is expected
+        assert ("last_fresh_fx" in entry) is expected
+        assert (candidates.fx_pct_for_anchor("usIXIC", rates, session_date=day)[1] is not None) is expected
+
+
+def test_last_fresh_only_upgrade_keeps_the_close_sample_after_restart():
+    import json
+
+    day = "20261103"
+    for next_day, hhmm in ((day, "2030"), ("20261104", "1100")):
+        before = _et_ts(day, "1500")
+        entry = _entry_with(before, et_date=day, pct=.15)
+        stamp = _et_ts(next_day, hhmm)
+        fx = {"USDCNH": _quote(stamp, pct=-.2), "_fx_now": stamp}
+        candidates.bind_last_fresh_fx(entry, fx)
+        entry = json.loads(json.dumps(entry))
+        assert entry["last_fresh_fx"]["USDCNH"]["ts"] == stamp
+        prior = candidates.close_recovery_fx(entry, "usIXIC", day, now=stamp)
+        assert prior and prior["ts"] == before and prior["change_pct"] == .15
+        assert prior["lag_seconds"] == 3600

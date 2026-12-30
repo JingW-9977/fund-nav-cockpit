@@ -11,6 +11,7 @@
    (`same_persisted`,剥离内部窗口键)比对整个 `actual` —— 日期前进、同日净值 / 涨幅修订、`base_nav` 修订
    都算变化。香港互认份额另核行里带来的逐日结论(`_official_window`:更早净值日的涨跌幅、前值、是否已核实):
    它决定展示账本给哪一天留样、补配、收尾,最新净值与公开字段相同而更早某天不同的旧基底同样拒绝。
+   对可能独立配对的美股冠军，再核实内部官净的披露间隔和标签结论。
    没给 `identities` 时直接比正文。盘上没有该 code 条目(维护删除 / 测试环境)时无从比对,不作拒绝理由;
    盘上**读不出来**(布局异常等)按不可验证拒绝(fail-closed)。
 ② **目标日已观测**:候选行会在账本里走 `_capture_action == "create"`(重新建槽)、而 `history[code]` 已有该
@@ -110,13 +111,15 @@ def _same_daily_conclusions(code, carried, disk_actual) -> bool:
 
 
 def _check_actual_identity(rows, identities, reasons):
-    consumed, carried = {}, {}
+    consumed, carried, us_labels = {}, {}, {}
     for row in rows:
         code = row.get("code")
         actual = row.get("actual")
         if isinstance(code, str) and code and isinstance(actual, Mapping) and code not in consumed:
             consumed[code] = actual
             carried[code] = row.get("_official_window")
+            if "_us_display_label" in row:
+                us_labels[code] = row["_us_display_label"]
     if not consumed:
         return
     suspects = list(consumed)
@@ -146,10 +149,13 @@ def _check_actual_identity(rows, identities, reasons):
     for code in suspects:
         disk = on_disk.get(code)
         if disk is None:
-            if code in on_disk and mutual_identity.is_mutual(code) and carried[code] is not None:
+            if code in on_disk and (code in us_labels or (mutual_identity.is_mutual(code) and carried[code] is not None)):
                 reasons[code] = REASON_ACTUAL_CHANGED
             continue
         if not same_persisted(official_window.public_actual(consumed[code]), official_window.public_actual(disk)):
+            reasons[code] = REASON_ACTUAL_CHANGED
+        elif code in us_labels and us_labels[code] != display_evidence.us_display_label(code, disk):
+            # 同日同涨幅仍可能修订前一披露日，旧结论不能给新一批官净放行。
             reasons[code] = REASON_ACTUAL_CHANGED
         elif not _same_daily_conclusions(code, carried[code], disk):
             reasons[code] = REASON_ACTUAL_CHANGED

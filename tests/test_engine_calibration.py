@@ -18,7 +18,7 @@ from core.valuation import nav_alignment
 from tests.valuation_fixtures import session_timestamp
 from core.valuation.constants import _CANDIDATE_FORMULA_VERSIONS
 
-_FX_TEST_TS = session_timestamp("20260509")
+_FX_TEST_TS = session_timestamp("20260511")
 
 
 @pytest.fixture(autouse=True)
@@ -729,7 +729,7 @@ class TestCalcFxAdjustment:
 
     def test_single_us_anchor_returns_pair_pct(self):
         strat = {"algo_id": "INDEX", "anchor": "usIXIC"}
-        prices = {"usIXIC": {"change_pct": 1.0, "date": "20260509"}}
+        prices = {"usIXIC": {"change_pct": 1.0, "date": "20260511"}}
         fx_rates = {"USDCNH": {"ts": _FX_TEST_TS, "change_pct": 0.2}}
         adj, pair = self._eng()._calc_fx_adjustment(strat, "20260508", prices, fx_rates)
         assert pair == "USDCNH"
@@ -771,7 +771,7 @@ class TestCalcFxAdjustment:
 
     def test_fx_rates_empty_returns_zero(self):
         strat = {"algo_id": "INDEX", "anchor": "usIXIC"}
-        prices = {"usIXIC": {"change_pct": 1.0, "date": "20260509"}}
+        prices = {"usIXIC": {"change_pct": 1.0, "date": "20260511"}}
         adj, pair = self._eng()._calc_fx_adjustment(strat, "20260508", prices, {})
         assert adj == 0.0
         assert pair is None
@@ -791,7 +791,7 @@ class TestResolveEstimatedRateFxIntegration:
     def test_pure_fit_path_adds_full_fx(self):
         # 纯拟合路径,fx_adjustment_pp == fx_adj_raw
         eng, cache, strat = self._setup()
-        prices = {"usIXIC": {"change_pct": 1.0, "date": "20260509"}}
+        prices = {"usIXIC": {"change_pct": 1.0, "date": "20260511"}}
         fx_rates = {"USDCNH": {"ts": _FX_TEST_TS, "change_pct": 0.3}}
         rate, src, fx_adj, fx_pair, _fx_mode = eng._resolve_estimated_rate(
             "600000", strat, cache, prices=prices, bond_avg={}, is_overseas=True, nav_date="20260508",
@@ -820,7 +820,7 @@ class TestResolveEstimatedRateFxIntegration:
     def test_no_fx_rates_uses_official_fallback(self):
         # 缺汇率时外币拟合不冒充人民币候选；只回显既有官方值。
         eng, cache, strat = self._setup()
-        prices = {"usIXIC": {"change_pct": 1.0, "date": "20260509"}}
+        prices = {"usIXIC": {"change_pct": 1.0, "date": "20260511"}}
         rate_none, _src_none, fx_adj_none, _, _fx_mode = eng._resolve_estimated_rate(
             "600000", strat, cache, prices=prices, bond_avg={}, is_overseas=True, nav_date="20260508",
             act={"rate": 0.0}, fx_rates=None,
@@ -853,14 +853,14 @@ class TestEstimateFundFxRow:
     def test_us_fund_pure_fit_row_has_fx_fields(self):
         eng = LiveMonitorEngine()
         item, cache = self._make_item_cache(anchor="usIXIC")
-        prices = {"usIXIC": {"change_pct": 1.0, "date": "20260509"}}
+        prices = {"usIXIC": {"change_pct": 1.0, "date": "20260511"}}
         fx_rates = {"USDCNH": {"ts": _FX_TEST_TS, "change_pct": 0.3}}
-        # v1.6.21:本测试验"开市 US 拟合行有 fx 字段"。_anchor_traded_today 用真实时间 + stale prices(20260509)
+        # v1.6.21:本测试验"开市 US 拟合行有 fx 字段"。_anchor_traded_today 用真实时间 + stale prices(20260511)
         #   在周末/假日会判休市 → est_rate/fx 归零,令测试 env-dependent(flaky)。patch 成 None(市场未知,不
         #   归零)固定为开市场景;休市归零由 TestMarketClosedDailyEstPnlZeroV1621 专测。
         with patch.object(LiveMonitorEngine, "_anchor_traded_today", return_value=None):
             row = eng._estimate_fund(
-                item, cache, prices=prices, bond_avg={}, max_price_date="20260509",
+                item, cache, prices=prices, bond_avg={}, max_price_date="20260511",
                 is_overseas_keys={"NASDAQ"}, fx_rates=fx_rates,
             )
         assert row is not None
@@ -887,9 +887,9 @@ class TestEstimateFundFxRow:
         # 不传 fx_rates,保留 v0.5.64 之前行为
         eng = LiveMonitorEngine()
         item, cache = self._make_item_cache(anchor="usIXIC")
-        prices = {"usIXIC": {"change_pct": 1.0, "date": "20260509"}}
+        prices = {"usIXIC": {"change_pct": 1.0, "date": "20260511"}}
         row = eng._estimate_fund(
-            item, cache, prices=prices, bond_avg={}, max_price_date="20260509",
+            item, cache, prices=prices, bond_avg={}, max_price_date="20260511",
             is_overseas_keys={"NASDAQ"},
         )
         assert row["fx_adjustment_pp"] == 0.0

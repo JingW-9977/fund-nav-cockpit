@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 from threading import RLock
@@ -16,7 +17,7 @@ from core.config import DATA_DIR, save_json_file, state_file_lock
 from core.safe_num import safe_finite
 from core.money import strict_decimal
 from core.timeutil import BJT, now_bjt
-from core.valuation import champion_model, session_schedule
+from core.valuation import champion_model, nav_alignment, official_sanity, official_window, session_schedule
 
 DISPLAY_EVIDENCE_FILE = Path(DATA_DIR) / "display_evidence.json"
 _MAX_HISTORY_PER_FUND = 30
@@ -255,6 +256,15 @@ def _capture_intent(row, *, scope, now, official_day):
     if row.get("_display_pending") is False and not on_official_day:
         return None
     market = _display_market(row)
+    detail = row.get("est_accumulation")
+    # 官净到达时待配槽可能已弹出，须在看到合格单场预测时留证。旧样本缺证据不推断。
+    independent = (
+        market == "us" and champion_model.is_champion_source(source)
+        and champion_model.is_champion_identity(row.get("_display_identity"))
+        and isinstance(detail, dict) and _day(detail.get("target_nav_date")) == target
+        and detail.get("complete") is True and detail.get("session_count") == 1
+        and detail.get("includes_inflight") is False and detail.get("reference") is False
+    )
     return {
         "target": target,
         "on_official_day": on_official_day,
@@ -267,6 +277,7 @@ def _capture_intent(row, *, scope, now, official_day):
             "scope": scope,
             "market": market,
             "after_close": _display_after_close(row, market, target, now),
+            **({"independent_us_display": True} if independent else {}),
         },
     }
 
@@ -358,6 +369,22 @@ def _remember_seen(plans, display_policy_version):
             _LAST_SEEN.pop(code, None)
 
 
+def us_display_label(code, actual):
+    """用内部官净核验美股单场展示的标签。向证据写者只传日期和结论，不传官净窗口。"""
+    day = official_window.compact_ymd(actual.get("date"))
+    rate = actual.get("rate")
+    mode = nav_alignment.us_nav_day_mode(code)
+    verdict = official_window.learning_block_for_date(actual, day, us_nav_day_mode=mode)
+    if not day or official_sanity.check_label(actual, day, rate):
+        verdict = "official_label_rejected"
+    elif official_window.OFFICIAL_WINDOW_KEY in actual:
+        # 有窗口时，目标日缺失、冲突或涨幅不符都不能退回使用顶层涨幅。
+        window = actual[official_window.OFFICIAL_WINDOW_KEY]
+        if not isinstance(window, Mapping) or official_window.window_from_actual(actual).get(day) != safe_finite(rate):
+            verdict = verdict or "official_label_rejected"
+    return {"day": day, "verdict": verdict or "ok"}
+
+
 def _plan_batch(rows, *, display_policy_version, scope, now, incomparable_dates):
     plans = []
     for row in rows:
@@ -381,6 +408,11 @@ def _plan_batch(rows, *, display_policy_version, scope, now, incomparable_dates)
                 block_detail = None
         else:
             block_reason = MULTI_SESSION_INCOMPARABLE if official_day in blocked else None
+        label = row.get("_us_display_label")
+        if (block_reason == MULTI_SESSION_INCOMPARABLE and block_detail == "fx_neutral_reference"
+                and isinstance(label, dict) and label.get("day") == official_day
+                and label.get("verdict") in ("official_nav_gap", "official_nav_gap_unknown")):
+            block_detail = label["verdict"]
         intent = _capture_intent(row, scope=scope, now=now, official_day=official_day)
         policy = _row_policy(row, display_policy_version)
         if intent is not None:
@@ -389,6 +421,7 @@ def _plan_batch(rows, *, display_policy_version, scope, now, incomparable_dates)
             "code": code, "policy": policy, "actual": actual, "official_day": official_day,
             "official_rate": safe_finite(actual.get("rate")), "block_reason": block_reason,
             "block_detail": block_detail, "intent": intent,
+            "us_label_ok": label == {"day": official_day, "verdict": "ok"},
             "window": _official_window(row), "blocked": blocked,
         })
     return plans
@@ -463,6 +496,8 @@ def _capture_action(sample, intent):
     new = intent["sample"]
     if intent["conflict"] is not None:
         return None if intent["conflict"] in conflicts else "conflict"
+    if latest.get("independent_us_display") != new.get("independent_us_display"):
+        return "replace"
     if (latest.get("estimate"), latest.get("source")) != (new["estimate"], new["source"]):
         return "replace"
     # 收盘后首次看到同一展示值：标记为收盘后版本，配对才会采信它。
@@ -616,6 +651,21 @@ def _settle_official(ledger, code, code_pending, plan, display_policy_version, n
     return changed
 
 
+def _display_block(sample, plan, policy):
+    """仅对已核实的人民币候选展示解除原拟合缺汇率限制，保留收盘、冲突和官净校验。"""
+    block = plan["block_reason"]
+    if (block != MULTI_SESSION_INCOMPARABLE or plan.get("block_detail") != "fx_neutral_reference"
+            or not champion_model.is_champion_identity(policy) or "+lab.us." not in policy):
+        return block
+    latest = sample.get("latest")
+    if (not isinstance(latest, dict) or latest.get("independent_us_display") is not True
+            or latest.get("after_close") is not True or not champion_model.is_champion_source(latest.get("source"))):
+        return block
+    # 这里的 actual 已供页面展示，不能用它推断内部窗口有无披露缺口。
+    # 缺少同日核验结论（含旧批次）时保留原拦截。
+    return None if plan.get("us_label_ok") is True else block
+
+
 def _settle_version(ledger, code, code_pending, plan, display_policy_version, now) -> bool:
     """官净日里某一个展示身份的待配对样本:配对、记诊断或继续等收盘后展示。"""
     history = ledger.setdefault("history", {})
@@ -631,7 +681,7 @@ def _settle_version(ledger, code, code_pending, plan, display_policy_version, no
             changed = True
         sample = None
     if sample is not None:
-        reason = _pairing_block(sample, plan["block_reason"])
+        reason = _pairing_block(sample, _display_block(sample, plan, display_policy_version))
         if reason:
             diag_row = {
                 "date": official_day,
