@@ -31,6 +31,7 @@ const PARTIAL_REASON: Record<string, string> = {
   mode_mismatch: '有场次记录的净值日口径与当前设置不同',
   final_quote_missing: '上一场只有盘中样本，收盘最终行情未到',
   fx_fallback_disabled: '缺少可用汇率，保底估值已关闭',
+  fx_session_mismatch: '汇率报价与交易场次不符，暂不展示估值',
 }
 const partialReason = (reason: string | null | undefined): string =>
   (reason && Object.prototype.hasOwnProperty.call(PARTIAL_REASON, reason) ? PARTIAL_REASON[reason] : '场次记录异常，暂不展示完整估值')
@@ -91,10 +92,15 @@ export function describeAccumulation(acc: EstAccumulation | null | undefined): A
 
   let completeness: string
   let completenessLevel: AccumulationText['completenessLevel'] = 'ok'
-  if (acc.completeness === 'partial') {
+  if (acc.completeness_reason === 'fx_session_mismatch') {
+    completenessLevel = 'warn'
+    completeness = PARTIAL_REASON.fx_session_mismatch
+  } else if (acc.completeness === 'partial') {
     completenessLevel = 'warn'
     const missing = acc.missing_sessions ?? []
-    if (missing.length > 0) {
+    if (missing.length === 1 && acc.issues?.some(([day, why]) => day === missing[0] && why === 'final_quote_missing')) {
+      completeness = PARTIAL_REASON.final_quote_missing
+    } else if (missing.length > 0) {
       completeness = `数据不完整：缺少 ${missing.length} 场（${missing.map(md).join('、')}）`
     } else if (acc.issues?.some(([, why]) => why === 'final_quote_missing')) {
       completeness = `数据不完整：${PARTIAL_REASON.final_quote_missing}`
@@ -120,7 +126,7 @@ export function describeAccumulation(acc: EstAccumulation | null | undefined): A
     completeness = `${completeness}；来源不可复利，未累计`
   }
   // 不完整 / 待确认时主估值留空,「已记录部分」只在这里给出,绝不冒充完整值
-  if (acc.partial_rate !== null && acc.partial_rate !== undefined && acc.complete === false) {
+  if (acc.completeness_reason !== 'fx_session_mismatch' && acc.partial_rate !== null && acc.partial_rate !== undefined && acc.complete === false) {
     completeness = `${completeness}；已记录部分 ${fmtPct(acc.partial_rate)}（仅供参考，不进主估值）`
   }
 

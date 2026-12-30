@@ -8,6 +8,8 @@ const REASON_LABELS: Record<string, string> = {
   multi_session_target: '多场目标不可比',
   fx_close_recovery: '汇率收盘回补',
   fx_neutral_reference: '假期汇率参考态',
+  fx_session_mismatch: '汇率报价与交易场次不符',
+  final_quote_missing: '只有盘中估值，缺少收盘终值',
   overnight_identity_unverified: '隔夜身份未证实',
   session_calendar_unknown: '交易日历未覆盖',
   fx_fallback_provenance: '汇率保底来源',
