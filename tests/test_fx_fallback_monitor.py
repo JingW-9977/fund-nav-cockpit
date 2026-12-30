@@ -1084,3 +1084,54 @@ class TestModelPairFollowsTheAnchorSession:
         eng = LiveMonitorEngine()
         strat = {"algo_id": "INDEX", "anchor": "usIXIC"}
         assert eng._model_effective_pair(CODE, strat, "20260929", {}, SESSION, True) == (SESSION, "")
+
+
+@pytest.mark.parametrize("hidden_pair", [False, True])
+def test_old_conflict_survives_next_session_restart_and_late_official(hidden_pair):
+    day, following = "20261103", "20261104"
+    cache = _cache()
+    cache[CODE]["actual"]["date"] = "2026-11-02"
+    _run(LiveMonitorEngine(), cache, session=day, bjt="2026-11-04 05:02",
+         fx_rates=_fresh_fx(session=day, bjt="2026-11-04 05:02"))
+    entry = cache[CODE]
+    prior = entry["pending_estimates"][day]
+    rec = osx.session_records(prior)[day]
+    rec.update(fx_ts=None, fx_source="")
+    if hidden_pair:
+        rec.update(fx_pp=0.0, fx_pair=None, index_rate=rec["raw_rate"])
+    late = _et_ts(day, "2030")
+    entry["session_fx_quotes"]["usIXIC"] = {
+        "session_date": day, "anchor_change_pct": 1.0, "captured_at": late,
+        "quote": {"ts": late, "change_pct": .2},
+    }
+    assert osx.session_fx_conflicts(rec, entry)
+    _run(LiveMonitorEngine(), cache, session=following, bjt="2026-11-05 05:02",
+         fx_rates=_fresh_fx(session=following, bjt="2026-11-05 05:02", pct=-.1))
+    entry = json.loads(json.dumps(entry))
+    assert entry["session_fx_quotes"]["usIXIC"]["session_date"] == following
+    acc = osx.derive_target_accumulation(
+        entry["pending_estimates"][day], target=day, mode="us_same_day",
+        cutoff_session=day, include_inflight=False, entry=entry)
+    assert not acc.available and acc.completeness_reason == osx.REASON_FX_SESSION_MISMATCH
+    assert not osx.derive_base_chain(entry, target=following, mode="us_same_day",
+                                     act_ymd="20261102", act_nav="1.5").available
+    act = {"rate": 1.23, "date": "2026-11-03", "nav": 1.52}
+    assert LiveMonitorEngine.pair_official(entry, code=CODE, name=NAME, act=act) == []
+    assert not entry.get("error_history") and not entry.get("candidate_errors")
+    assert entry["multi_session_diag"][-1]["block"] == osx.REASON_FX_SESSION_MISMATCH
+    assert following in entry["pending_estimates"] and day not in entry["pending_estimates"]
+
+
+def test_single_value_cache_still_funds_l2_when_the_first_refresh_is_after_close(monkeypatch):
+    monkeypatch.setenv("FC_FX_FALLBACK", "1")
+    day, bjt = "20261103", "2026-11-04 09:35"
+    cache = _cache(last_fresh=_last_fresh(_et_ts(day, "1500"), et_date=day))
+    cache[CODE]["actual"]["date"] = "2026-11-02"
+    cache[CODE]["last_fresh_fx"]["USDCNH"].pop("captured_at")
+    _run(LiveMonitorEngine(), cache, session=day, bjt=bjt, fx_rates=_fresh_fx(session=day, bjt=bjt, pct=-.1))
+    entry = json.loads(json.dumps(cache[CODE]))
+    slot = entry["pending_estimates"][day]
+    rec = osx.session_records(slot)[day]
+    assert slot["rate"] == rec["raw_rate"] == 1.15
+    assert rec["fx_mode"] == osx.FX_MODE_CLOSE_RECOVERY and rec["fx_ts"] == _et_ts(day, "1500")
+    assert not osx.slot_fx_learning_block(slot)

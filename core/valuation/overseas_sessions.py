@@ -210,6 +210,8 @@ def session_fx_conflicts(rec, entry) -> bool:
     anchor, day = rec.get("anchor"), rec.get("session_date")
     if not is_real_us_anchor(anchor) or record_fx_mode(rec) != FX_MODE_FRESH:
         return False
+    if rec.get(REASON_FX_SESSION_MISMATCH) is True:
+        return True
     if rec.get("fx_ts") is not None:
         return not fx_quality.fx_quote_matches_session({"ts": rec["fx_ts"]}, anchor, day)
     pairs = entry.get("session_fx_quotes") if isinstance(entry, dict) else None
@@ -228,6 +230,22 @@ def session_fx_conflicts(rec, entry) -> bool:
     index = safe_finite(bound.get("anchor_change_pct"))
     return (isinstance(strategy, dict) and strategy.get("fx_hedged") is not True
             and index is not None and pct != 0 and round(index + pct, 4) == safe_finite(rec.get("raw_rate")))
+
+
+def preserve_fx_conflict(entry, anchor, bound):
+    """旧配对即将被替换，先在原待配场次记下已核实的冲突，随同一缓存版本落盘。"""
+    if not is_real_us_anchor(anchor) or not isinstance(bound, dict):
+        return
+    day = bound.get("session_date")
+    if not _ymd8(day) or fx_quality.fx_quote_matches_session(bound.get("quote"), anchor, day):
+        return
+    pending = entry.get("pending_estimates")
+    if not isinstance(pending, dict):
+        return
+    for slot in pending.values():
+        rec = session_records(slot).get(day)
+        if rec and rec.get("anchor") == anchor and session_fx_conflicts(rec, entry):
+            rec[REASON_FX_SESSION_MISMATCH] = True
 
 
 def record_is_frozen_reference(rec) -> bool:

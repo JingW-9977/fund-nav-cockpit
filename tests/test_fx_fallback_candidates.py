@@ -352,3 +352,20 @@ def test_us_session_holiday_freshness_and_pinned_clock(monkeypatch):
         assert ("session_fx_quotes" in entry) is expected
         assert ("last_fresh_fx" in entry) is expected
         assert (candidates.fx_pct_for_anchor("usIXIC", rates, session_date=day)[1] is not None) is expected
+
+
+def test_last_fresh_only_upgrade_keeps_the_close_sample_after_restart():
+    import json
+
+    day = "20261103"
+    for next_day, hhmm in ((day, "2030"), ("20261104", "1100")):
+        before = _et_ts(day, "1500")
+        entry = _entry_with(before, et_date=day, pct=.15)
+        stamp = _et_ts(next_day, hhmm)
+        fx = {"USDCNH": _quote(stamp, pct=-.2), "_fx_now": stamp}
+        candidates.bind_last_fresh_fx(entry, fx)
+        entry = json.loads(json.dumps(entry))
+        assert entry["last_fresh_fx"]["USDCNH"]["ts"] == stamp
+        prior = candidates.close_recovery_fx(entry, "usIXIC", day, now=stamp)
+        assert prior and prior["ts"] == before and prior["change_pct"] == .15
+        assert prior["lag_seconds"] == 3600

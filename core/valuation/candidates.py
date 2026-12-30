@@ -15,7 +15,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from core.safe_num import safe_finite
-from core.valuation import nav_alignment, regions
+from core.valuation import nav_alignment, overseas_sessions, regions
 from core.valuation.constants import _ANCHOR_CURRENCY
 from core.valuation import fx_quality
 from core.valuation.fx_quality import fx_quote_is_current, fx_quote_matches_session
@@ -160,6 +160,7 @@ def bind_session_fx(entry, prices, fx_rates, *, anchors=None, now=None):
                 and safe_finite(saved_pair["quote"]["ts"]) >= safe_finite(quote["ts"])):
             # 相同终值的重复或乱序刷新不能延长冻结期，也不按另一个源重算。
             continue
+        overseas_sessions.preserve_fx_conflict(entry, anchor, saved_pair)
         bound = {"ts": quote["ts"], "change_pct": pct}
         if regions.is_real_us_anchor(anchor):
             bound["source"] = str(quote.get("source") or "")
@@ -224,6 +225,19 @@ def _same_fx_quote(saved, record):
             == {k: v for k, v in record.items() if k != "captured_at"})
 
 
+def _saved_fx_is_valid(item, day, now):
+    """旧单值与场次历史用同一套校验，不补造旧记录缺少的采集时间。"""
+    if not isinstance(item, dict) or not day or item.get("et_date") != day:
+        return False
+    if fx_quality.fx_change(item) is None or _et_date_of(item.get("ts")) != day:
+        return False
+    if "captured_at" not in item:
+        return True
+    captured = safe_finite(item["captured_at"])
+    return (captured is not None and captured <= now + fx_quality.FX_FUTURE_TOLERANCE_SECONDS
+            and fx_quote_is_current(item, now=captured))
+
+
 def bind_last_fresh_fx(entry, fx_rates, anchors=None):
     """v1.10.23(设计稿 §5.2):把本轮**新鲜**的 FX 报价留痕到 entry["last_fresh_fx"]。
 
@@ -286,6 +300,14 @@ def bind_last_fresh_fx(entry, fx_rates, anchors=None):
             records[pair] = record
         pair_sessions = session_records.get(pair)
         pair_sessions = dict(pair_sessions) if isinstance(pair_sessions, dict) else {}
+        # 老缓存可能只有最近单值。换日、盘后更新价位时先把旧价并入有界历史，
+        # 否则新价不属于上一场，原本有效的收盘前回补也会一起丢失。
+        if pair == "USDCNH" and previous_ts is not None and previous_ts < ts:
+            old_day = _et_date_of(previous_ts)
+            if _saved_fx_is_valid(latest, old_day, now):
+                pair_sessions[old_day] = _bounded_session_fx_samples(
+                    pair_sessions.get(old_day), latest, old_day,
+                )
         pair_sessions[et_date] = _bounded_session_fx_samples(
             pair_sessions.get(et_date), record, et_date,
         )
@@ -337,18 +359,13 @@ def close_recovery_fx(entry, anchor, session_date, *, now=None,
     samples = history if isinstance(history, list) else [history]
     eligible = []
     for item in [*samples, latest]:
-        if not isinstance(item, dict) or item.get("et_date") != day:
+        if not _saved_fx_is_valid(item, day, clock):
             continue
         ts = safe_finite(item.get("ts"))
         pct = fx_quality.fx_change(item)
-        if (ts is None or pct is None or not 0 <= close_ts - ts <= max_lag
+        if (ts is None or not 0 <= close_ts - ts <= max_lag
                 or not fx_quote_matches_session(item, anchor, day)):
             continue
-        if "captured_at" in item:
-            captured = safe_finite(item["captured_at"])
-            if (captured is None or captured > clock + fx_quality.FX_FUTURE_TOLERANCE_SECONDS
-                    or not fx_quote_is_current(item, now=captured)):
-                continue
         eligible.append((ts, pct, item))
     if not eligible:
         return None
