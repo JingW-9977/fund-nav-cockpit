@@ -313,3 +313,97 @@ class TestBuildUpSamples:
     def test_malformed_floors_are_ignored(self):
         for floor in ("20261101", "", None, 5, "2026-13-40"):
             assert len(self._batch({CODE: floor})["tests"]) == 1
+
+
+OV_EXT, OV_CORE = "lab_ov_combo_ext", "lab_ov_combo_core"
+OV_UNIT, OV_BETA = "lab_ov_track_unit", "lab_ov_track_beta"
+OV_DAY = date(2027, 1, 25)
+OV_CODE = "990901"
+
+
+def _overseas_batch(samples, *, state=None, lab="us", allowed="tracking", **kwargs):
+    return ch.evaluate_batch(
+        as_of=OV_DAY, samples_by_lab={lab: {OV_CODE: samples}}, funds={OV_CODE: state} if state else {},
+        is_trading_day=weekday_calendar, overseas_tracking={OV_CODE},
+        allowed_families={OV_CODE: allowed} if allowed is not None else None, **kwargs)
+
+
+@pytest.mark.parametrize("lab", ["hk", "us"])
+def test_overseas_tracking_adds_only_the_registered_extension(lab):
+    rows = series(30, end=OV_DAY, **{OV_UNIT: .3, OV_BETA: .2, OV_CORE: .01, OV_EXT: .1})
+    result = _overseas_batch(rows, lab=lab)
+    assert [t["challenger"] for t in result["tests"]] == [OV_UNIT, OV_BETA, OV_EXT]
+    assert [(s["challenger"], s["reason"]) for s in result["skipped"]] == [(OV_CORE, "family_not_allowed")]
+    assert result["decisions"][0]["to"] == OV_EXT
+    off = _overseas_batch(rows, lab=lab, families={"tracking"})
+    assert [t["challenger"] for t in off["tests"]] == [OV_UNIT, OV_BETA]
+    assert (off["skipped"][-1]["challenger"], off["skipped"][-1]["reason"]) == (OV_EXT, "family_switched_off")
+    assert not _overseas_batch(rows, lab=lab, allowed="")["tests"]
+    domestic = _overseas_batch(series(30, end=OV_DAY, **{EXT: .1}), lab="cn")
+    assert not domestic["tests"] and domestic["skipped"][0]["reason"] == "family_not_allowed"
+
+
+def test_extension_counts_common_nav_days_before_scoring_only_the_latest_twenty():
+    rows = series(23, end=OV_DAY, **{OV_EXT: .1})
+    assert rows[0].day == "2026-12-23"
+    early = ch.Sample("2026-12-22", {OV_EXT: .1}, .4)
+    thin = _overseas_batch([early, *rows[:19]])
+    assert not thin["funds_after"] and thin["skipped"][0]["n"] == 19
+    assert thin["skipped"][0]["reason"] == "not_enough_samples"
+    (test,) = _overseas_batch([early, *rows[:20]])["tests"]
+    assert test["window"] == ["2026-12-23", rows[19].day]
+    rows[0].errors[OV_EXT] = 8
+    (test,) = _overseas_batch(rows[:21])["tests"]
+    assert test["window"] == [rows[1].day, rows[20].day] and test["stats"]["candidate_mae"] == pytest.approx(.1)
+    later = _overseas_batch(rows[:21], sample_floors={OV_CODE: rows[2].day})
+    assert later["skipped"][0]["n"] == 19 and not later["tests"]
+    for allowed in ("combination", None):
+        (test,) = _overseas_batch([early, *rows[:19]], allowed=allowed)["tests"]
+        assert test["window"][0] == early.day and "tracking_extension_from" not in test
+
+
+def test_extension_uses_frozen_champion_and_preserves_retry_cooldown_and_rollback():
+    rows = series(20, end=OV_DAY, baseline=.01, **{OV_EXT: .1, OV_UNIT: .4})
+    state = dict(ch.empty_fund("us"), champion=OV_UNIT, since="2026-11-01")
+    rows[0].errors.pop(OV_UNIT)
+    thin = _overseas_batch(rows, state=state)
+    assert not thin["tests"] and all(s["n"] == 19 for s in thin["skipped"])
+    rows[0].errors[OV_UNIT] = .4
+    state["tries"] = {OV_EXT: [rows[-4].day]}
+    retry = _overseas_batch(rows, state=state)
+    assert retry["skipped"][0]["new_samples"] == 4 and OV_EXT not in [
+        t["challenger"] for t in retry["tests"]]
+    state["tries"] = {OV_EXT: [rows[-5].day]}
+    result = _overseas_batch(rows, state=state)
+    (test,) = [t for t in result["tests"] if t["challenger"] == OV_EXT]
+    assert test["champion"] == OV_UNIT and test["stats"]["baseline_mae"] == pytest.approx(.4)
+    assert test["attempt"] == 2 and test["adjusted_p"] == scoring.adjusted_p_value(test["p_value"], 2)
+    assert _overseas_batch(rows, state=result["funds_after"][OV_CODE])["skipped"][0]["reason"] == "cooldown"
+    state["tries"] = {OV_EXT: [rows[i].day for i in (0, 5, 10)]}
+    assert _overseas_batch(rows, state=state)["skipped"][0]["reason"] == "retry_budget_used"
+    state.update(previous=OV_EXT, tries={})
+    prior = series(30, end=OV_DAY, **{OV_EXT: .1, OV_UNIT: .4})
+    (rollback,) = _overseas_batch(prior[:11] + prior[-9:], state=state, families=set())["tests"]
+    assert rollback["kind"] == ch.ACTION_ROLLBACK and rollback["window"][0] < "2026-12-23"
+    assert "tracking_extension_from" not in rollback
+    state.update(champion=OV_EXT, previous=OV_UNIT)
+    assert all(t["challenger"] != OV_EXT for t in _overseas_batch(rows, state=state)["tests"])
+
+
+def test_same_batch_new_test_can_change_another_funds_bh_result():
+    other = "990902"
+    domestic = [ch.Sample(day, {TRACK: 1.1 if i == 0 else .3}, .4)
+                for i, day in enumerate(weekdays_before(OV_DAY, 20))]
+    inputs = dict(as_of=OV_DAY, funds={}, is_trading_day=weekday_calendar,
+                  allowed_families={other: "tracking", OV_CODE: "tracking"},
+                  samples_by_lab={"cn": {other: domestic}, "hk": {OV_CODE: series(20, end=OV_DAY, **{OV_EXT: .6})}})
+    old = ch.evaluate_batch(**inputs)
+    new = ch.evaluate_batch(**inputs, overseas_tracking={OV_CODE})
+    (before,) = old["tests"]
+    after, added = new["tests"]
+    assert before["gates"]["passed"] and .05 < before["adjusted_p"] < .1 and before["batch_passed"]
+    assert after == {**before, "batch_passed": False}
+    assert added["challenger"] == OV_EXT and not added["batch_passed"]
+    assert old["decisions"][0]["code"] == other and not new["decisions"]
+    assert old["funds_after"][other]["tries"] == new["funds_after"][other]["tries"]
+    assert new["funds_after"][OV_CODE]["tries"] == {OV_EXT: [OV_DAY.isoformat()]}

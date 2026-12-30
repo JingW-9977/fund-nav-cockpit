@@ -98,7 +98,10 @@ def allowed_families(path: Path | None = None) -> dict:
 
     只认按当前判定规则版本分出来的结果:规则升了版本而文件还没重分的,当作待核。读不懂抛 ``ProfileFormatError``。
     """
-    payload = read_payload(path)
+    return _allowed_families(read_payload(path))
+
+
+def _allowed_families(payload: dict) -> dict:
     out = {}
     for code, row in payload["funds"].items():
         result = row["result"]
@@ -109,7 +112,17 @@ def allowed_families(path: Path | None = None) -> dict:
 
 def build_up_floors(path: Path | None = None) -> dict:
     """``{代码: 建仓期结束后的第一天}``;募集结束日不可用的基金不在里面。读不懂、读不出抛 ``ProfileFormatError``。"""
-    payload = read_payload(path)
+    return _build_up_floors(read_payload(path))
+
+
+def promotion_inputs(path: Path) -> tuple[dict, dict, set[str]]:
+    """从同一份正式分类提取类别、建仓期下限和海外跟踪型名单。"""
+    payload = read_payload(path, missing_ok=False)
+    tracking = {code for code, row in payload["funds"].items() if profile.is_overseas_tracking(row["result"])}
+    return _allowed_families(payload), _build_up_floors(payload), tracking
+
+
+def _build_up_floors(payload: dict) -> dict:
     out = {}
     for code, row in payload["funds"].items():
         floor = profile.build_up_floor(row["facts"])

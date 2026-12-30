@@ -479,3 +479,31 @@ class TestReviewRound2Weekly:
         assert section["cn"] == {"status": "not_enabled"}
         assert section["hk"]["status"] == "ok" and section["hk"]["excluded"] == {"hkHSI": ["2026-11-11"]}
         assert section["us"]["status"] == "unreadable"
+
+
+def test_weekly_only_exempts_the_current_overseas_tracking_extension(tmp_path):
+    payload = profile_store.empty_payload()
+    state = {}
+    for code, region, rules, candidate in (
+        ("990921", "qdii", profile.RULES_VERSION, "lab_ov_combo_ext"),
+        ("990922", "us", profile.RULES_VERSION, "lab_ov_combo_core"),
+        ("990923", "cn", profile.RULES_VERSION, "lab_ov_combo_ext"),
+        ("990924", "us", "old", "lab_ov_combo_ext"),
+    ):
+        payload["funds"][code] = {
+            "name": code, "facts": {}, "fetched_at": "t", "allocation_fetched_at": "t", "classified_on": "t",
+            "result": {"decision": "tracking", "dims": {"region": region}, "rules": rules},
+        }
+        state[code] = {"lab": "us", "champion": candidate}
+    path = tmp_path / "valuation_profile.json"
+    profile_store.write_payload(payload, path)
+
+    def warnings():
+        _, decisions, facts, tracking = vw._profile_section(tmp_path, state, None)
+        suggestions = vw._suggestions(tmp_path, state, decisions, facts, {}, {}, {}, {}, overseas_tracking=tracking)
+        return {item["code"] for item in suggestions if item["kind"] == "champion_family_differs_from_profile"}
+
+    assert warnings() == {"990922", "990923", "990924"}
+    payload["funds"]["990921"]["result"]["decision"] = "fixed_income"
+    profile_store.write_payload(payload, path)
+    assert warnings() == set(state)

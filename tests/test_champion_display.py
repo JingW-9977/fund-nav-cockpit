@@ -1204,3 +1204,44 @@ def test_ledger_without_any_batch_is_read_once_and_means_not_captured(lab, monke
     monkeypatch.setattr(cd, "_FROZEN_TAIL_STEPS", (4000, 1 << 20))
     cd.reset_cache()
     assert cd.latest_batch("cn") == (None, "no_batch"), "一直读到了第一条记录:确实没有"
+
+
+def test_overseas_extension_only_changes_followers_and_separates_display_errors(lab):
+    pinned, follower, unset = "990931", "990932", "990933"
+    unit, ext = "lab_ov_track_unit", "lab_ov_combo_ext"
+    display_switch.change(pinned, mode="pin", lab="us", candidate=unit, since="2027-01-04", updated_at="t",
+                          execute=True)
+    display_switch.change(follower, mode="champion", since="2027-01-04", updated_at="t", execute=True)
+    switches = display_switch.SWITCH_FILE.read_bytes()
+    state = champion_state.empty_payload()
+    champion_state.STATE_FILE.parent.mkdir(parents=True)
+    codes = (pinned, follower, unset)
+
+    def publish(candidate, since):
+        for code in codes:
+            state["funds"][code] = {"lab": "us", "champion": candidate, "previous": unit if candidate == ext else "",
+                                    "since": since, "cooldown_until": "", "retired": {}, "tries": {}}
+        champion_state.STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+        champion_state.reset_cache()
+        return [cd.effective_identity(code, _DISPLAY_POLICY_VERSION) for code in codes]
+
+    before = publish(unit, "2027-01-04")
+    previous = cd.display_model(cd.choice_for(follower), 4)
+    after = publish(ext, "2027-02-01")
+    assert [a != b for a, b in zip(before, after)] == [False, True, False]
+    assert cd.choice_for(unset) is None and after[2] == _DISPLAY_POLICY_VERSION
+    assert display_switch.SWITCH_FILE.read_bytes() == switches
+    _ov_batch(lab, "us", "2027-02-02", {code: _ov_pred(preds={unit: .3, ext: .7}) for code in codes},
+              moment=datetime(2027, 2, 2, 22, tzinfo=timezone.utc))
+    models = {}
+    for code, expected, rate in ((pinned, unit, .3), (follower, ext, .7)):
+        value, why, model = cd.frozen_rate(code, cd.choice_for(code), target_compact="20270202", anchor="usINX")
+        assert (value, why, model["candidate"]) == (rate, "", expected)
+        assert cd.display_identity(_DISPLAY_POLICY_VERSION, model) == cd.effective_identity(code, _DISPLAY_POLICY_VERSION)
+        models[code] = model
+    history = [{"date": day, "display_model": identity, "display_policy_version": policy, "diff_display": diff,
+                "display_source": cd.source_for_model(identity, "拟合(海外)")}
+               for day, identity, policy, diff in (("2027-01-29", previous, before[1], .1),
+                                                   ("2027-02-02", models[follower], after[1], .5))]
+    assert cd.display_residuals(history, policy_version=after[1], model=models[follower]) == [
+        {"date": "2027-02-02", "diff": .5}]

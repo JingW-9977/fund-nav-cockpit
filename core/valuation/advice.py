@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+from core.valuation import profile
+
 # 净值日模式复核:把同一条预测挪到相邻净值日去比,误差明显变小才提
 NAV_SHIFT_MIN_SAMPLES = 15
 NAV_SHIFT_MAX_RATIO = 0.6            # 挪一天之后的平均误差不超过原来的六成
@@ -20,7 +22,8 @@ _INDEX_PREFIXES = ("sh000", "sz399", "bj899")
 _ETF_PREFIXES = ("sh51", "sh56", "sh58", "sz15", "sz16")
 
 
-def champion_family(funds_state: dict, decisions: dict, family_of, candidate_families) -> list[dict]:
+def champion_family(funds_state: dict, decisions: dict, family_of, candidate_families, *,
+                    overseas_tracking=frozenset()) -> list[dict]:
     """冠军的算法类别与最新分类不一致(分类变了、或冠军是分类出来之前定的)。"""
     out = []
     for code, state in sorted(funds_state.items()):
@@ -28,6 +31,8 @@ def champion_family(funds_state: dict, decisions: dict, family_of, candidate_fam
             continue
         family = family_of(state.get("lab"), state["champion"])
         allowed = decisions.get(code, "")
+        if code in overseas_tracking and profile.tracking_extension(state.get("lab"), state["champion"], family, allowed):
+            continue
         if allowed not in candidate_families or family != allowed:
             out.append({"code": code, "kind": "champion_family_differs_from_profile", "champion": state["champion"],
                         "champion_family": family, "profile": allowed or "unclassified"})

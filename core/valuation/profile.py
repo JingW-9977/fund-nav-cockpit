@@ -360,6 +360,18 @@ def classify(facts: dict, as_of: date) -> dict:
     return done(decision, step)
 
 
+def is_overseas_tracking(result: dict) -> bool:
+    """只认当前版本的正式分类，不从记账台或基金名推断地区。"""
+    return (result.get("rules") == RULES_VERSION and result.get("decision") == DECISION_TRACKING
+            and result["dims"].get("region") in ("hk", "us", "qdii"))
+
+
+def tracking_extension(lab: str, candidate: str, family: str, allowed: str) -> bool:
+    """海外跟踪型在原类别以外仅接受这一项注册的组合候选。"""
+    return (lab in ("hk", "us") and candidate == "lab_ov_combo_ext"
+            and family == DECISION_COMBINATION and allowed == DECISION_TRACKING)
+
+
 def allowed_family(result) -> str:
     """判定结果 → 冠军管理里允许晋升的候选类别;不估、待核、净值恒定型都返回空串(不晋升任何候选)。"""
     decision = result.get("decision") if isinstance(result, dict) else None

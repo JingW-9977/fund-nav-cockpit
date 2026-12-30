@@ -19,7 +19,7 @@
   展示开关设为「跟随冠军」的基金,页面估值随之切换。
 
 只给正式分类(``data/valuation_profile.json``,见 ``scripts/valuation_profile.py``)分出「跟踪型 / 组合型 / 固收型」的基金
-晋升对应类别的候选;分类文件不存在或读不懂、基金还没分出类,一律不晋升(回退检验不受影响)。
+晋升对应类别的候选(海外跟踪型另可晋升扩展组合);分类文件不存在或读不懂、基金还没分出类,一律不晋升(回退检验不受影响)。
 
 两条记录各算各的:从「只记录」改成「自动」,正式那一条从空白开始,不沿用影子那一条的状态。
 ``FC_VALUATION_CHAMPION_FAMILIES``(可选,逗号分隔的 tracking / combination / fixed_income)限定允许晋升的算法类别,
@@ -237,18 +237,18 @@ def _load_samples(data_dir: Path, before_ts: str, stack: ExitStack | None, *, ca
 
 
 def _allowed_families(data_dir: Path):
-    """正式分类的结果 → ``(允许晋升的候选类别, 建仓期结束日, 分类文件的情况)``。
+    """正式分类的结果 → ``(允许晋升的候选类别, 建仓期结束日, 海外跟踪型名单, 分类文件的情况)``。
 
     文件不存在、读不懂或读不出:所有基金都当作待核(不晋升任何候选),回退检验照做。
     """
     path = data_dir / "valuation_profile.json"
-    if not path.exists():
-        return {}, {}, "missing"
     try:
-        return profile_store.allowed_families(path), profile_store.build_up_floors(path), "ok"
+        return (*profile_store.promotion_inputs(path), "ok")
+    except FileNotFoundError:
+        return {}, {}, set(), "missing"
     except profile_store.ProfileFormatError as exc:
         print(f"valuation_champion: 分类文件读不懂,本批不晋升任何候选: {exc}", file=sys.stderr)
-        return {}, {}, "unreadable"
+        return {}, {}, set(), "unreadable"
 
 
 def _share_groups(data_dir: Path) -> dict:
@@ -326,11 +326,11 @@ def cmd_run(args, *, clock=_utc_now) -> int:
         samples_by_lab, labs = _load_samples(data_dir, format_ts(midnight), stack if args.execute else None, notes=notes)
         if notes:
             summary["input_notes"] = notes
-        allowed, floors, profile_status = _allowed_families(data_dir)
+        allowed, floors, overseas_tracking, profile_status = _allowed_families(data_dir)
         result = champion.evaluate_batch(
             as_of=today, samples_by_lab=samples_by_lab, funds=champion.replay(batches),
             is_trading_day=trading_calendar.is_trading_day, families=families, allowed_families=allowed,
-            sample_floors=floors)
+            sample_floors=floors, overseas_tracking=overseas_tracking)
         # 同一组合的各份额各有各的净值、各判各的,但它们不是独立的证据:汇总里另报「去重后是多少个组合」。
         groups = _share_groups(data_dir)
         portfolio = {code: codes[0] for codes in groups.values() for code in codes}

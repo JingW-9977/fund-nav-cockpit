@@ -25,11 +25,12 @@ from datetime import date, timedelta
 
 from core.candidate_lab import contract, pairing, scoring
 from core.mutual_identity import is_mutual
-from core.valuation import registry
+from core.valuation import profile, registry
 
 BASELINE = ""                      # 现行算法在冠军状态里的名字
 ACTION_PROMOTE = "promote"
 ACTION_ROLLBACK = "rollback"
+_TRACKING_EXTENSION_FROM = date(2026, 12, 23)
 _FUND_KEYS = ("lab", "champion", "previous", "since", "cooldown_until", "retired", "tries")
 
 
@@ -175,7 +176,7 @@ def _challengers(state: dict, samples, order: dict) -> list[tuple[str, str, str]
 
 
 def _fund_tests(code: str, lab: str, state: dict, samples, *, as_of: date, protocol: dict, is_trading_day,
-                families, allowed_family, floor: str = "", swap_days=frozenset()
+                families, allowed_family, overseas_tracking=False, floor: str = "", swap_days=frozenset()
                 ) -> tuple[list[dict], list[dict]]:
     """一只基金这一批做了哪些检验、哪些没做及原因 → ``(tests, skipped)``。"""
     today = as_of.isoformat()
@@ -190,8 +191,12 @@ def _fund_tests(code: str, lab: str, state: dict, samples, *, as_of: date, proto
     # 建仓期(方案 4.1):建仓期内的样本不计入晋升资格——``floor`` 之前的净值日一律不用;还在建仓期内的基金不晋升。
     floor_after = (date.fromisoformat(floor) - timedelta(days=1)).isoformat() if floor else ""
     for name, kind, after in _challengers(state, samples, order):
+        extension = (kind == ACTION_PROMOTE and overseas_tracking
+                     and profile.tracking_extension(lab, name, family.get(name), allowed_family))
+        eligibility = {"tracking_extension_from": _TRACKING_EXTENSION_FROM.isoformat()} if extension else {}
+
         def skip(reason, **extra):
-            skipped.append({"code": code, "challenger": name, "kind": kind, "reason": reason, **extra})
+            skipped.append({"code": code, "challenger": name, "kind": kind, "reason": reason, **eligibility, **extra})
 
         if kind == ACTION_PROMOTE and floor and today < floor:
             skip("build_up", until=floor)
@@ -202,7 +207,9 @@ def _fund_tests(code: str, lab: str, state: dict, samples, *, as_of: date, proto
             if not allowed_family:
                 skip("profile_pending")
                 continue
-            if family.get(name) != allowed_family:
+            if extension:
+                after = max(after, (_TRACKING_EXTENSION_FROM - timedelta(days=1)).isoformat())
+            elif family.get(name) != allowed_family:
                 skip("family_not_allowed", allowed=allowed_family)
                 continue
         if kind == ACTION_PROMOTE and families is not None and family.get(name) not in families:
@@ -235,7 +242,7 @@ def _fund_tests(code: str, lab: str, state: dict, samples, *, as_of: date, proto
         tests.append({
             "code": code, "lab": lab, "challenger": name, "champion": state["champion"], "kind": kind,
             "window": [days[-stats["n"]], days[-1]], "attempt": attempt,
-            "stats": stats,
+            "stats": stats, **eligibility,
             "gates": scoring.promotion_gates(stats),
             "p_value": p_value, "adjusted_p": scoring.adjusted_p_value(p_value, attempt),
         })
@@ -265,7 +272,7 @@ def _winner(passing: list[dict], order: dict):
 
 def evaluate_batch(*, as_of: date, samples_by_lab: dict, funds: dict, is_trading_day, families=None,
                    allowed_families: dict | None = None, sample_floors: dict | None = None,
-                   protocol: dict | None = None, swap_days=frozenset()) -> dict:
+                   overseas_tracking=frozenset(), protocol: dict | None = None, swap_days=frozenset()) -> dict:
     """做一批 → ``{"tests", "skipped", "decisions", "funds_after", "duplicate_codes"}``。
 
     - ``samples_by_lab``:``{实例: {代码: [Sample]}}``;同一个代码出现在两个实例里,只认排在前面的实例并报告。
@@ -274,6 +281,7 @@ def evaluate_batch(*, as_of: date, samples_by_lab: dict, funds: dict, is_trading
     - ``allowed_families``:正式分类的结果(``{代码: 允许晋升的候选类别}``,空串 = 待核 / 不估)。给了它,
       不在里面的基金一律当作待核、不晋升;None 表示不按分类限制(只给测试与离线试验用)。回退检验不受它限制。
 
+    - ``overseas_tracking``:当前版本正式分类中的海外跟踪型代码。只在港、美实例额外允许扩展组合晋升。
     - ``sample_floors``:``{代码: 建仓期结束后的第一天}``(正式分类给的)。这一天之前的样本不计入任何检验;
       还没到这一天的基金不晋升(回退检验照做)。不在里面的基金不受限制。
 
@@ -301,6 +309,7 @@ def evaluate_batch(*, as_of: date, samples_by_lab: dict, funds: dict, is_trading
                 code, lab, state, samples_by_lab[lab][code], as_of=as_of, protocol=protocol,
                 is_trading_day=is_trading_day, families=families,
                 allowed_family=None if allowed_families is None else allowed_families.get(code, ""),
+                overseas_tracking=code in overseas_tracking,
                 floor=_valid_floor((sample_floors or {}).get(code)), swap_days=swap_days)
             skipped.extend(fund_skipped)
             if fund_tests:
