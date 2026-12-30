@@ -129,8 +129,8 @@ def test_closed_session_keeps_its_validated_fx_after_midnight(monkeypatch, captu
     prices = {"usINX": {"date": session_day, "change_pct": 2}}
     args = dict(prices=prices, bond_avg={}, max_price_date=session_day, is_overseas_keys=set())
     engine.estimate_one(code, "测试QDII", cache, **args,
-                        fx_rates={"USDCNH": {"ts": timestamp, "change_pct": 0.2}})
-    # 序列化往返等价于进程重启，不能只依赖内存缓存撑过美东午夜。
+                        fx_rates={"USDCNH": {"ts": timestamp - 300, "change_pct": 0.2}})
+    # 16:05 收到 16:00 发出的报价。序列化往返等价于进程重启，不能只依赖内存缓存撑过美东午夜。
     cache = json.loads(json.dumps(cache))
     captured = cache[code]["session_fx_quotes"]["usINX"]["captured_at"]
     timestamp = datetime.fromisoformat(later).replace(tzinfo=ZoneInfo("America/New_York")).timestamp()

@@ -158,14 +158,16 @@ class TestEvidenceLedgerGate:
         eng = LiveMonitorEngine()
         eng._cycle_replay_observations = []
         eng._cycle_known_official_dates = {}
-        eng._collect_replay_observations(
-            code=CODE, entry={}, strat={"anchor": "usIXIC"}, name=NAME, market_group="海外",
-            target_date=target, candidate_rates={"fit": 0.5},
-            shadow_rates={"usNDX": 0.4}, model_shadow_snap={}, selected_method="fit",
-            holding_candidate_rate=None,
-            prices={"usNDX": {"date": "20261007"}, "usIXIC": {"date": "20261007"}},
-            fx_rates={"USDCNH": {"change_pct": 0.1}},
-        )
+        day = "20261007" if target == "20261008" else target
+        with fx_at_session({"USDCNH": {"change_pct": 0.1}}, day) as fx:
+            eng._collect_replay_observations(
+                code=CODE, entry={}, strat={"anchor": "usIXIC"}, name=NAME, market_group="海外",
+                target_date=target, candidate_rates={"fit": 0.5},
+                shadow_rates={"usNDX": 0.4}, model_shadow_snap={}, selected_method="fit",
+                holding_candidate_rate=None,
+                prices={"usNDX": {"date": day}, "usIXIC": {"date": day}},
+                fx_rates=fx,
+            )
         return {row["candidate"]: row for _code, row in eng._cycle_replay_observations}
 
     def test_multi_session_target_is_ineligible_with_reason(self):

@@ -11,17 +11,14 @@ LiveMonitorEngine,因现有测试以 patch.object 校验其分支;M3 重写择�
 """
 from __future__ import annotations
 
-import logging
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from core.safe_num import safe_finite
 from core.valuation import nav_alignment, regions
-from core.valuation.constants import _ANCHOR_CURRENCY, _FX_CHANGE_PCT_CLAMP
+from core.valuation.constants import _ANCHOR_CURRENCY
 from core.valuation import fx_quality
 from core.valuation.fx_quality import fx_quote_is_current, fx_quote_matches_session
-
-logger = logging.getLogger(__name__)
 
 
 def quote_is_live(p):
@@ -136,12 +133,13 @@ def calc_fit_rate(strat, nav_date, prices):
     return safe_finite(p.get("change_pct"))
 
 
-def bind_session_fx(entry, prices, fx_rates, *, anchors=None):
+def bind_session_fx(entry, prices, fx_rates, *, anchors=None, now=None):
     """保存已验证的指数/FX 配对，供同一已收盘场次跨午夜后继续估值。"""
     rates = dict(fx_rates or {})
     saved = entry.get("session_fx_quotes")
     records = dict(saved) if isinstance(saved, dict) else {}
-    now = fx_quality.time.time()
+    if now is None:
+        now = fx_quality.time.time()
     for anchor in (prices if anchors is None else anchors):
         pair = _ANCHOR_CURRENCY.get(anchor)
         if pair is None:
@@ -152,18 +150,30 @@ def bind_session_fx(entry, prices, fx_rates, *, anchors=None):
         day = price.get("date")
         change = safe_finite(price.get("change_pct"))
         quote = rates.get(pair)
-        pct = safe_finite(quote.get("change_pct")) if isinstance(quote, dict) else None
-        if (change is not None and pct is not None and abs(pct) <= _FX_CHANGE_PCT_CLAMP
-                and fx_quote_is_current(quote, now=now) and fx_quote_matches_session(quote, anchor, day)):
-            records[anchor] = {
-                "session_date": day, "anchor_change_pct": change, "captured_at": now,
-                "quote": {"ts": quote["ts"], "change_pct": pct},
-            }
+        pct = fx_quality.fx_change(quote)
+        if (change is None or pct is None or not fx_quote_is_current(quote, now=now)
+                or not fx_quote_matches_session(quote, anchor, day)):
+            continue
+        saved_pair = records.get(anchor)
+        if (regions.is_real_us_anchor(anchor)
+                and fx_quality.session_pair_is_valid(saved_pair, anchor, day, change, now=now)
+                and safe_finite(saved_pair["quote"]["ts"]) >= safe_finite(quote["ts"])):
+            # 相同终值的重复或乱序刷新不能延长冻结期，也不按另一个源重算。
+            continue
+        bound = {"ts": quote["ts"], "change_pct": pct}
+        if regions.is_real_us_anchor(anchor):
+            bound["source"] = str(quote.get("source") or "")
+            bound["prev_close"] = safe_finite(quote.get("prev_close"))
+        records[anchor] = {
+            "session_date": day, "anchor_change_pct": change, "captured_at": now, "quote": bound,
+        }
     # 每锚只保留最近一份，写入与估值 entry 共用 CAS；无历史时不伪造闭市场次汇率。
     records = {anchor: record for anchor, record in records.items() if anchor in _ANCHOR_CURRENCY}
     if records:
         entry["session_fx_quotes"] = records
         rates["_session_fx_quotes"] = records
+    if rates:
+        rates["_fx_now"] = now  # 仅本轮局部副本，实时、冻结、留痕共用，不进缓存。
     return rates
 
 
@@ -220,7 +230,7 @@ def bind_last_fresh_fx(entry, fx_rates, anchors=None):
     与 `session_fx_quotes` 并列、语义独立:后者是「指数涨幅逐位相等才可延用」的冻结配对,
     `last_fresh_fx` 保留「最后一次见到的新鲜 FX」供节后整段补算；
     `session_fresh_fx` 同时按美东日保留有界历史，供 L2 找回属于目标 session 的收盘报价。
-    每轮凡 `fx_quote_is_current(quote)` 为真即更新(不限是否在 session 内)。同一笔报价(除
+    新鲜有效的价位不限场次，美元报价乱序到达只补历史、最新价不倒退。同一笔报价(除
     `captured_at` 外逐字段相同)沿用旧记录，`captured_at` 记首次采集时刻:读取方只用 ts / price /
     change_pct / et_date / source,每轮刷新采集时刻只会让报价没变的分片整片重写。
 
@@ -239,7 +249,9 @@ def bind_last_fresh_fx(entry, fx_rates, anchors=None):
     records = dict(saved) if isinstance(saved, dict) else {}
     saved_sessions = entry.get(SESSION_FRESH_FX_KEY)
     session_records = dict(saved_sessions) if isinstance(saved_sessions, dict) else {}
-    now = fx_quality.time.time()
+    now = fx_rates.get("_fx_now")
+    if now is None:
+        now = fx_quality.time.time()
     changed = False
     for pair in sorted(pairs):
         quote = fx_rates.get(pair)
@@ -249,6 +261,8 @@ def bind_last_fresh_fx(entry, fx_rates, anchors=None):
         price = safe_finite(quote.get("price"))
         pct = safe_finite(quote.get("change_pct"))
         if ts is None or price is None or pct is None or price <= 0:
+            continue
+        if pair == "USDCNH" and fx_quality.fx_change(quote) is None:
             continue
         et_date = _et_date_of(ts)
         if not et_date:
@@ -262,9 +276,14 @@ def bind_last_fresh_fx(entry, fx_rates, anchors=None):
             "et_date": et_date,
             "captured_at": now,
         }
-        if _same_fx_quote(records.get(pair), record):
-            record = records[pair]
-        records[pair] = record
+        latest = records.get(pair)
+        if _same_fx_quote(latest, record):
+            record = latest
+        previous_ts = safe_finite(latest.get("ts")) if isinstance(latest, dict) else None
+        # 晚到的收盘价仍可进场次历史，不把后续场次和整段补算用的最新价倒退。
+        if (pair != "USDCNH" or previous_ts is None or previous_ts <= ts
+                or previous_ts > now + fx_quality.FX_FUTURE_TOLERANCE_SECONDS):
+            records[pair] = record
         pair_sessions = session_records.get(pair)
         pair_sessions = dict(pair_sessions) if isinstance(pair_sessions, dict) else {}
         pair_sessions[et_date] = _bounded_session_fx_samples(
@@ -289,82 +308,52 @@ def close_recovery_fx(entry, anchor, session_date, *, now=None,
     """v1.10.23 L2「收盘 FX 回补」(设计稿 §4):返回该场可回补的 FX 记录或 None。
 
     命中条件(全部满足才返回,任一不满足返回 None):
-    - anchor 是真外盘锚(命中 `_ANCHOR_CURRENCY`)且 entry 有同 pair/session 的历史记录，
+    - anchor 是真美股锚且 entry 有同 pair/session 的历史记录，
       或旧缓存里有同 pair 的 `last_fresh_fx` 记录;
     - 该笔 FX 的美东日历日 == 该场 session_date(不跨美东日);
     - `0 <= close_ts - fx_ts <= max_lag`(默认 7500 秒,v1.12.9 前 3900;close_ts = 该场美东收盘时刻);
     - `fx_ts <= now`(报价非未来);
     - `|change_pct| <= _FX_CHANGE_PCT_CLAMP`(与主路径同一业务 clamp)。
 
-    `close_hhmm` 给定时用它作该场收盘时刻(半日盘,调用方传
-    `session_schedule.session_close_hhmm("us", session_date)`),缺省 "1600"。
-    **只读**:不改 entry、不改 fx_rates,也不走 `fx_pct_for_anchor` / 冻结记录那条路径
-    (设计稿 §3 非目标:不改它们的语义)。
+    收盘时刻按交易所日历取，调用方传入的时刻也必须一致。
     """
-    if not isinstance(entry, dict):
+    if not isinstance(entry, dict) or not regions.is_real_us_anchor(anchor):
         return None
-    pair = _ANCHOR_CURRENCY.get(anchor)
-    if pair is None:
+    pair = _ANCHOR_CURRENCY[anchor]
+    day = session_date
+    close = fx_quality.us_session_close(day)
+    if close is None or (close_hhmm is not None and close_hhmm != close.strftime("%H%M")):
         return None
-    day = session_date if (isinstance(session_date, str) and len(session_date) == 8
-                           and session_date.isdigit()) else ""
-    if not day:
-        return None
-    hhmm = close_hhmm if (isinstance(close_hhmm, str) and len(close_hhmm) == 4
-                          and close_hhmm.isdigit()) else "1600"
-    try:
-        close_dt = datetime.strptime(day + hhmm, "%Y%m%d%H%M").replace(
-            tzinfo=ZoneInfo("America/New_York"))
-        close_ts = close_dt.timestamp()
-    except (ValueError, OverflowError, OSError):
-        return None
+    close_ts = close.timestamp()
     clock = fx_quality.time.time() if now is None else now
-    # 新缓存按 session 精确取证，避免节后新报价覆盖假期前属于该 session 的收盘报价。
-    # 旧缓存没有 session_fresh_fx 时继续回退单值 last_fresh_fx，平滑升级。
+    if clock < close_ts:
+        return None
+    # 旧缓存仅有单值，新缓存按场次留痕。两者统一校验，取证据合格且最靠近收盘的一笔。
     saved_sessions = entry.get(SESSION_FRESH_FX_KEY)
     pair_sessions = saved_sessions.get(pair) if isinstance(saved_sessions, dict) else None
-    rec = pair_sessions.get(day) if isinstance(pair_sessions, dict) else None
-    session_candidates = rec if isinstance(rec, list) else [rec]
+    history = pair_sessions.get(day) if isinstance(pair_sessions, dict) else None
+    saved = entry.get(LAST_FRESH_FX_KEY)
+    latest = saved.get(pair) if isinstance(saved, dict) else None
+    samples = history if isinstance(history, list) else [history]
     eligible = []
-    for item in session_candidates:
-        if not isinstance(item, dict):
+    for item in [*samples, latest]:
+        if not isinstance(item, dict) or item.get("et_date") != day:
             continue
-        item_ts = safe_finite(item.get("ts"))
-        item_pct = safe_finite(item.get("change_pct"))
-        if (
-            item_ts is not None
-            and item_ts > 0
-            and item_ts <= close_ts
-            and item_ts <= clock
-            and item_pct is not None
-            and abs(item_pct) <= _FX_CHANGE_PCT_CLAMP
-            and item.get("et_date") == day
-            and _et_date_of(item_ts) == day
-        ):
-            eligible.append(item)
-    if session_candidates:
-        rec = max(eligible, key=lambda item: safe_finite(item.get("ts"))) if eligible else None
-    if not isinstance(rec, dict):
-        saved = entry.get(LAST_FRESH_FX_KEY)
-        rec = saved.get(pair) if isinstance(saved, dict) else None
-    if not isinstance(rec, dict):
+        ts = safe_finite(item.get("ts"))
+        pct = fx_quality.fx_change(item)
+        if (ts is None or pct is None or not 0 <= close_ts - ts <= max_lag
+                or not fx_quote_matches_session(item, anchor, day)):
+            continue
+        if "captured_at" in item:
+            captured = safe_finite(item["captured_at"])
+            if (captured is None or captured > clock + fx_quality.FX_FUTURE_TOLERANCE_SECONDS
+                    or not fx_quote_is_current(item, now=captured)):
+                continue
+        eligible.append((ts, pct, item))
+    if not eligible:
         return None
-    ts = safe_finite(rec.get("ts"))
-    pct = safe_finite(rec.get("change_pct"))
-    if ts is None or pct is None or ts <= 0 or abs(pct) > _FX_CHANGE_PCT_CLAMP:
-        return None
-    # 美东日必须是该场自己那天:等价于「不跨 session」,并顺带挡住「用周一汇率补周五场」。
-    et_date = rec.get("et_date")
-    if not isinstance(et_date, str) or et_date != day:
-        return None
-    if _et_date_of(ts) != day:
-        # 记录里的 et_date 与 ts 自相矛盾(脏 cache / 手改)→ 不采信。
-        return None
+    ts, pct, rec = max(eligible, key=lambda row: row[0])
     lag = close_ts - ts
-    if not 0 <= lag <= max_lag:
-        return None
-    if ts > clock:
-        return None
     return {
         "pair": pair,
         "change_pct": pct,
@@ -387,22 +376,28 @@ def fx_pct_for_anchor(idx_code, fx_rates, *, session_date=None, anchor_change_pc
     if not pair:
         return None, None
     info = fx_rates.get(pair)
-    if (not fx_quote_is_current(info)
-            or (session_date is not None and not fx_quote_matches_session(info, idx_code, session_date))):
-        records = fx_rates.get("_session_fx_quotes")
-        record = records.get(idx_code) if isinstance(records, dict) else None
-        if not fx_quality.frozen_fx_quote_is_usable(record, idx_code, session_date, anchor_change_pct):
+    now = fx_rates.get("_fx_now")
+    if now is None:
+        now = fx_quality.time.time()
+    live = (fx_quote_is_current(info, now=now)
+            and (session_date is None or fx_quote_matches_session(info, idx_code, session_date)))
+    if live and fx_quality.fx_change(info) is None:
+        if not regions.is_real_us_anchor(idx_code):
             return None, None
+        live = False
+    records = fx_rates.get("_session_fx_quotes")
+    record = records.get(idx_code) if isinstance(records, dict) else None
+    if live:
+        if (regions.is_real_us_anchor(idx_code)
+                and fx_quality.session_pair_is_valid(record, idx_code, session_date, anchor_change_pct, now=now)
+                and safe_finite(record["quote"]["ts"]) >= safe_finite(info["ts"])):
+            # 同一指数终值先前已取得更新的报价，乱序到达不覆盖，也不临时回退。
+            info = record["quote"]
+    elif fx_quality.frozen_fx_quote_is_usable(record, idx_code, session_date, anchor_change_pct, now=now):
         info = record["quote"]
-    # NaN / inf 守门:fx_rates 层已有 isfinite,这里再守一层防 cache 反序列化脏数据。
-    pct_f = safe_finite(info.get("change_pct"))
-    if pct_f is None:
+    else:
         return None, None
-    if abs(pct_f) > _FX_CHANGE_PCT_CLAMP:
-        # 业务侧 clamp:FX pct 超阈视为业务异常,降级到无 FX 调整(记 debug 便于排查 QDII 偏差)。
-        logger.debug("FX %s pct=%.2fpp 超业务侧 clamp(±%.1fpp),放弃调整", pair, pct_f, _FX_CHANGE_PCT_CLAMP)
-        return None, None
-    return pct_f, pair
+    return fx_quality.fx_change(info), pair
 
 
 def calc_fx_adjustment(strat, nav_date, prices, fx_rates):

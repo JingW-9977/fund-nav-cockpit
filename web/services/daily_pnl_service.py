@@ -493,7 +493,7 @@ def _overseas_display_estimate(cache_entry, row, today_ymd, *, name=None, code=N
         return osx.derive_target_accumulation(
             pending.get(target8), target=target8, mode=mode, cutoff_session=cutoff,
             include_inflight=include_inflight, inflight_session=inflight,
-            session_aware=session_aware, fallback_enabled=fallback_enabled,
+            session_aware=session_aware, fallback_enabled=fallback_enabled, entry=cache_entry,
         )
 
     # —— 1. 选定最终目标并取「候选值」(尚未裁决完整性) ——
@@ -549,6 +549,11 @@ def _overseas_display_estimate(cache_entry, row, today_ymd, *, name=None, code=N
         # 专门的拒收文案:不再借用「缺 N 场」(那个 N 是拼出来的,早返回时根本没数过场次)。
         complete = False
         incomplete_reason = f"{_today_dash(target)} 保底估值已关闭,该日不展示"
+    elif acc.completeness_reason == osx.REASON_FX_SESSION_MISMATCH:
+        # 旧版可能已把次日汇率写到槽顶层，不能再把该值当作已记录部分。
+        candidate = None
+        complete = False
+        incomplete_reason = f"{_today_dash(target)} 汇率报价与场次不符，估值待确认"
     elif not session_aware:
         complete = candidate is not None
         incomplete_reason = ""

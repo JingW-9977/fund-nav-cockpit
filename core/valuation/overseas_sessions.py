@@ -10,7 +10,7 @@ from core.money import D
 from core.safe_num import safe_finite
 from core.timeutil import parse_ymd
 from core.trading_calendar import is_trading_day
-from core.valuation import nav_alignment, regions, session_schedule
+from core.valuation import fx_quality, nav_alignment, regions, session_schedule
 from core.valuation.constants import _ANCHOR_CURRENCY
 
 logger = logging.getLogger(__name__)
@@ -34,6 +34,7 @@ _FX_MODES = frozenset({FX_MODE_FRESH, FX_MODE_CLOSE_RECOVERY, FX_MODE_NEUTRAL_RE
 # `TargetAccumulation.completeness_reason`(R6 起拒收发生在进入场次循环之前的整体早返回,
 # 故**不再**是逐场 issue 原因;`acc.issues` 不承担这个信号、此时恒空)。
 REASON_FALLBACK_DISABLED = "fx_fallback_disabled"
+REASON_FX_SESSION_MISMATCH = "fx_session_mismatch"
 
 PHASE_INFLIGHT = "inflight"
 PHASE_CLOSED = "closed"
@@ -202,12 +203,38 @@ def _malformed_fx_metadata(rec: dict) -> bool:
             or ("fx_known" in rec and not isinstance(rec["fx_known"], bool)))
 
 
+def session_fx_conflicts(rec, entry) -> bool:
+    """只拒绝有明确反证的美股拟合记录。旧版缺源时间时，用同场同涨跌的原配对核实。"""
+    if not isinstance(rec, dict) or rec.get("raw_method") != "fit":
+        return False
+    anchor, day = rec.get("anchor"), rec.get("session_date")
+    if not is_real_us_anchor(anchor) or record_fx_mode(rec) != FX_MODE_FRESH:
+        return False
+    if rec.get("fx_ts") is not None:
+        return not fx_quality.fx_quote_matches_session({"ts": rec["fx_ts"]}, anchor, day)
+    pairs = entry.get("session_fx_quotes") if isinstance(entry, dict) else None
+    bound = pairs.get(anchor) if isinstance(pairs, dict) else None
+    if not isinstance(bound, dict) or bound.get("session_date") != day:
+        return False
+    quote = bound.get("quote")
+    pct = fx_quality.fx_change(quote)
+    if pct is None or fx_quality.fx_quote_matches_session(quote, anchor, day):
+        return False
+    if rec.get("fx_pair"):
+        return pct == safe_finite(rec.get("fx_pp"))
+    # 旧版候选接管后清空了页面的汇率分量，也误清了场次分量。只在原始值确实
+    # 加过这笔非零涨跌、且策略未对冲时拒绝，不能单凭相同场次推断使用过。
+    strategy = entry.get("strategy")
+    index = safe_finite(bound.get("anchor_change_pct"))
+    return (isinstance(strategy, dict) and strategy.get("fx_hedged") is not True
+            and index is not None and pct != 0 and round(index + pct, 4) == safe_finite(rec.get("raw_rate")))
+
+
 def record_is_frozen_reference(rec) -> bool:
     """v1.12.8:该场是否已以「已收盘 + 最终报价 + FX 未知(L3)」入槽 —— 冻结判据(纯函数)。
 
-    monitor 在**多场目标**里据此拒绝后续轮次用 L1 新鲜汇率把该场改记 fresh(北京次日在岸
-    开市后、纽约日期翻页前的报价与该场同一美东日,`fx_quote_matches_session` 会放行),
-    整段汇率交给槽级 `fx_recovery` 补算;记录层重记 L3 时沿用首次 `fx_level_before`。
+    多场目标即使补到同场报价也保持参考状态，整段汇率交给槽级 fx_recovery 补算。
+    记录层重记 L3 时沿用首次 fx_level_before。
     FX 元数据显式损坏按未知 → 冻结(与 `record_fx_known` 同为 fail-closed);缺键的旧记录
     按已知 → 不冻结。`final_quote` 只认 True。
     """
@@ -594,7 +621,7 @@ class TargetAccumulation:
 
 def derive_target_accumulation(slot, *, target, mode, cutoff_session, include_inflight,
                                inflight_session=None, session_aware=True,
-                               fallback_enabled=True):
+                               fallback_enabled=True, entry=None):
     '对某净值日槽在给定截止场次内做累计派生(纯计算,不改槽)。'
     target = _ymd8(target)
     acc = TargetAccumulation(
@@ -616,6 +643,11 @@ def derive_target_accumulation(slot, *, target, mode, cutoff_session, include_in
         acc.completeness = PARTIAL
         acc.completeness_reason = REASON_FALLBACK_DISABLED
         return acc
+    records = session_records(slot)
+    if any(session_fx_conflicts(rec, entry) for day, rec in records.items()
+           if day <= (acc.cutoff_session or _FAR_FUTURE_SESSION)):
+        acc.completeness_reason = REASON_FX_SESSION_MISMATCH
+        return acc
     cands = session_candidates(target, mode)
     if cands is None:
         acc.completeness_reason = "calendar_uncovered:CN"
@@ -633,7 +665,6 @@ def derive_target_accumulation(slot, *, target, mode, cutoff_session, include_in
     cutoff = acc.cutoff_session or _FAR_FUTURE_SESSION
     acc.expected = [s for s in expected_total if s <= cutoff]
 
-    records = session_records(slot)
     acc.legacy_slot = isinstance(slot, dict) and not any(
         key in slot for key in (SESSIONS_KEY, SESSIONS_VERSION_KEY,
                                 SLOT_NAV_DAY_MODE_KEY, SLOT_SESSION_FAMILY_KEY)
@@ -784,7 +815,7 @@ def _used_anchor(acc):
     return anchors.pop()
 
 
-def _fx_recovery_growth(slot, anchor=None):
+def _fx_recovery_growth(slot, anchor=None, *, single_day=None):
     'v1.10.23 §5.5:槽级 `fx_recovery` → 整段 FX 因子 `level_after / level_before`。'
     rec = slot.get("fx_recovery") if isinstance(slot, dict) else None
     if not isinstance(rec, dict):
@@ -801,6 +832,9 @@ def _fx_recovery_growth(slot, anchor=None):
     if before is None or after is None or before <= 0 or after <= 0:
         return None
     if ts_before is None or ts_after is None or not ts_after > ts_before:
+        return None
+    if (single_day and is_real_us_anchor(anchor)
+            and not fx_quality.fx_quote_matches_session({"ts": ts_after}, anchor, single_day)):
         return None
     try:
         return D(after) / D(before)
@@ -823,7 +857,9 @@ def _finish_reference(acc, slot, anchor=None):
         return acc
     acc.index_growth = index_growth
     growth = index_growth
-    fx_growth = _fx_recovery_growth(slot, anchor)
+    # 多场目标即使只收了一场，也按整段恢复。真正的单场不能用次日价差变相换日。
+    single_day = None if acc.multi_session else acc.used[0]["session_date"]
+    fx_growth = _fx_recovery_growth(slot, anchor, single_day=single_day)
     if fx_growth is not None:
         acc.fx_growth = fx_growth
         acc.fx_recovered = True
@@ -913,8 +949,11 @@ def derive_base_chain(entry, *, target, mode, act_ymd, act_nav, session_aware=Tr
         acc = derive_target_accumulation(
             slot, target=day, mode=mode, cutoff_session=_FAR_FUTURE_SESSION,
             include_inflight=False, session_aware=session_aware,
-            fallback_enabled=fallback_enabled,
+            fallback_enabled=fallback_enabled, entry=entry,
         )
+        if acc.completeness_reason == REASON_FX_SESSION_MISMATCH:
+            return BaseChain(BASE_UNAVAILABLE, None, None, act, chain,
+                             reason=f"chain_{REASON_FX_SESSION_MISMATCH}:{day}")
         if acc.expected_total is None:
             return BaseChain(BASE_UNAVAILABLE, None, None, act, chain,
                              reason=f"chain_calendar_unknown:{day}")
