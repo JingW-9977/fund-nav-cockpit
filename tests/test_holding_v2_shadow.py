@@ -13,7 +13,7 @@ import pytest
 from core.engine import monitor as monitor_module
 from core.engine.monitor import LiveMonitorEngine
 from core.valuation import evaluation, holding_basket, nav_alignment, session_schedule
-from tests.valuation_fixtures import fx_at_session
+from tests.valuation_fixtures import fx_at_session, session_timestamp
 
 SAME = nav_alignment.NAV_DAY_MODE_US_SAME
 NEXT = nav_alignment.NAV_DAY_MODE_US_NEXT
@@ -34,9 +34,17 @@ def _leg(code, market, pct, chg, qdate, *, quote_code=None, fresh=True):
     return row
 
 
+def _aligned_fx(rows, fx=FX):
+    day = next((r["quote_date"] for r in rows if r.get("market") == "US"), None)
+    if not day or "USDCNH" not in fx:
+        return fx
+    ts = session_timestamp(day)
+    return {**fx, "USDCNH": {**fx["USDCNH"], "ts": ts}, "_fx_now": ts}
+
+
 def _v2(rows, target, mode=SAME, fx=FX):
     return holding_basket.build_holding_top10_v2_candidate(
-        rows, target_nav_date=target, fx_rates=fx, us_nav_day_mode=mode,
+        rows, target_nav_date=target, fx_rates=_aligned_fx(rows, fx), us_nav_day_mode=mode,
     )
 
 
@@ -68,9 +76,9 @@ class TestRawGolden:
         ]
         for mode in (SAME, NEXT):
             plain = holding_basket.build_holding_top10_candidate(
-                common + jpkr_default, fx_rates=FX, us_nav_day_mode=mode)
+                common + jpkr_default, fx_rates=_aligned_fx(common), us_nav_day_mode=mode)
             with_v2_rows = holding_basket.build_holding_top10_candidate(
-                common + jpkr_v2, fx_rates=FX, us_nav_day_mode=mode)
+                common + jpkr_v2, fx_rates=_aligned_fx(common), us_nav_day_mode=mode)
             assert with_v2_rows == plain
             assert _missing(plain) == {"285A": "unknown_market", "000660": "unknown_market"}
 
@@ -115,7 +123,7 @@ class TestV2Builder:
         assert snap["holiday_zero_markets"] == ["US"]
         assert "holiday_zero:US" in snap["diagnostics"]
         assert snap["sleeves"]["US"]["contribution_pp"] == 0.0
-        raw = holding_basket.build_holding_top10_candidate(rows, fx_rates=FX, us_nav_day_mode=mode)
+        raw = holding_basket.build_holding_top10_candidate(rows, fx_rates=_aligned_fx(rows), us_nav_day_mode=mode)
         assert raw["eligible"] is False and "mixed_nav_dates" in raw["diagnostics"]
 
     @pytest.mark.parametrize("mode,target", [(SAME, "20261019"), (NEXT, "20261020")])
@@ -163,7 +171,7 @@ class TestV2Builder:
 
     def test_single_accounting_date_but_stale_is_handled_per_leg(self):
         us_only = [_leg("AMD", "US", 40.0, 2.0, "20260904"), _leg("MU", "US", 40.0, 1.0, "20260904")]
-        raw = holding_basket.build_holding_top10_candidate(us_only, fx_rates=FX)
+        raw = holding_basket.build_holding_top10_candidate(us_only, fx_rates=_aligned_fx(us_only))
         assert raw["basket_nav_date"] == "20260904" and raw["eligible"] is True
         snap = _v2(us_only, "20260907")
         assert snap["basket_nav_date"] == "20260907" and snap["rate"] == 0.0

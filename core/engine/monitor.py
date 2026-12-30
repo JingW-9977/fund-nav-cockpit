@@ -4518,6 +4518,8 @@ class LiveMonitorEngine:
             for row in missing_quotes
         ):
             return None
+        if holding_basket.us_fx_issue(snap, fx_rates):
+            return None
         # holding rate 已烤入 FX；主候选入口复用基础候选的 ±1.5pp 业务异常闸，
         # 防上游汇率毛刺直接成为 headline。观测旁路仍保留原 v2 快照，不改公式版本。
         for market, pair in (("US", "USDCNH"), ("HK", "HKDCNH")):
@@ -4743,6 +4745,9 @@ class LiveMonitorEngine:
             for row in missing_quotes
         ):
             reasons.append("missing_fx")
+        us_issue = holding_basket.us_fx_issue(snap, fx_rates)
+        if us_issue and us_issue not in reasons:
+            reasons.append(us_issue)
         sleeves = snap.get("sleeves") if isinstance(snap.get("sleeves"), dict) else {}
         for market, pair in (("US", "USDCNH"), ("HK", "HKDCNH")):
             sleeve = sleeves.get(market)
@@ -5037,6 +5042,10 @@ class LiveMonitorEngine:
                 code, model_shadow_snap, compact_target, fx_rates,
             )
             reasons = list(reasons) + list(session_gate_reasons)
+            holding_fx_ok = not any(reason in {
+                "missing_fx", "usdcnh_missing", "usdcnh_out_of_range", "usdcnh_session_mismatch",
+                "hkdcnh_missing", "hkdcnh_out_of_range",
+            } for reason in reasons)
             missing_counts = {}
             for item in model_shadow_snap.get("missing_quotes") or []:
                 if not isinstance(item, dict):
@@ -5062,7 +5071,7 @@ class LiveMonitorEngine:
                 estimate=holding_estimate,
                 capture_phase=phase,
                 session_family=target_family,
-                eligible=(holding_candidate_rate is not None and not session_gate_reasons),
+                eligible=(holding_candidate_rate is not None and holding_fx_ok and not session_gate_reasons),
                 gate_reasons=reasons,
                 pipeline_health={
                     "quote_coverage_ratio": model_shadow_snap.get("quote_coverage_ratio"),
@@ -5077,11 +5086,7 @@ class LiveMonitorEngine:
                     "missing_reasons": missing_counts,
                     "freshness_gate_passed": _holding_snapshot_quotes_are_fresh(model_shadow_snap),
                     "session_aligned": model_shadow_snap.get("basket_nav_date") == compact_target,
-                    "fx_ok": not any(
-                        reason in {"missing_fx", "usdcnh_missing", "usdcnh_out_of_range",
-                                   "hkdcnh_missing", "hkdcnh_out_of_range"}
-                        for reason in reasons
-                    ),
+                    "fx_ok": holding_fx_ok,
                 },
                 selected=(selected_method == holding_basket.MODEL_NAME),
                 display_policy_version=_DISPLAY_POLICY_VERSION,
@@ -6475,6 +6480,7 @@ class LiveMonitorEngine:
                                 model_shadow_snap.get("eligible")
                                 and model_shadow_snap.get("basket_nav_date") == est_trading_date
                                 and _holding_snapshot_quotes_are_fresh(model_shadow_snap)
+                                and not holding_basket.us_fx_issue(model_shadow_snap, fx_rates)
                             ):
                                 fresh_model_shadow[holding_basket.MODEL_NAME] = {
                                     k: model_shadow_snap.get(k) for k in _HOLDING_PENDING_FIELDS
@@ -6484,6 +6490,7 @@ class LiveMonitorEngine:
                                 and holding_v2_snap.get("basket_nav_date") == est_trading_date
                                 and str(holding_v2_snap.get("basket_fingerprint") or "").strip()
                                 and _holding_snapshot_quotes_are_fresh(holding_v2_snap)
+                                and not holding_basket.us_fx_issue(holding_v2_snap, fx_rates)
                             ):
                                 fresh_model_shadow[holding_basket.V2_MODEL_NAME] = {
                                     k: holding_v2_snap.get(k) for k in _HOLDING_V2_PENDING_FIELDS
@@ -6551,6 +6558,13 @@ class LiveMonitorEngine:
                         # 同 nav_date 再估值就覆盖(同一交易日多次 monitor 取最新);
                         # 不同 nav_date 各占槽位,互不影响,等各自 official 公布。
                         # `key_shifted` 字段同时充当 schema 版本标记:存在即"v0.5.67+ 写入"。
+                        # 持仓穿透可以独立中选。参考拟合只供场次和诊断使用，不生成可配对的候选样本。
+                        learning_candidates = {
+                            k: round(v, 4) for k, v in candidate_rates.items()
+                            if v is not None and not (
+                                k == "fit" and candidate_fx.get("_fit_fx_mode") == self.FX_MODE_NEUTRAL_REFERENCE
+                            )
+                        }
                         pending[est_trading_date] = {
                             "rate": est_rate_raw,
                             "nav_date": est_trading_date,
@@ -6583,7 +6597,7 @@ class LiveMonitorEngine:
                             "display_status": _DISPLAY_STATUS_UNATTRIBUTED,
                             # M2:候选 raw 涨幅快照,盘后随主配对(record_error_history)逐候选入
                             # candidate_errors。只存非 None 候选,缩小 cache;老槽无此键向后兼容。
-                            "candidates": {k: round(v, 4) for k, v in candidate_rates.items() if v is not None},
+                            "candidates": learning_candidates,
                             # v1.8.0:影子锚候选 would-be fit 快照,同槽随主配对入 shadow_errors。
                             # 空(无候选 / 关闭 / 全不可用 / v1.8.16 写入闸全拦,**且**同 key 旧槽无可沿用值,
                             # v1.10.20 T77)则省略键,老槽无此键向后兼容。

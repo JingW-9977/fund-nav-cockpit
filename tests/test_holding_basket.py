@@ -1,4 +1,10 @@
 from core.valuation import holding_basket as hb
+from tests.valuation_fixtures import session_timestamp
+
+
+def _usd(pct, day="20260626"):
+    ts = session_timestamp(day)
+    return {"USDCNH": {"change_pct": pct, "ts": ts}, "_fx_now": ts}
 
 
 def test_markz_nav_contribution_formula_with_multiplicative_fx():
@@ -25,7 +31,7 @@ def test_explicit_next_mode_shifts_us_quote_date_to_next_china_workday():
         {"code": "NVDA", "position_pct": 12.0, "market": "US", "change_pct": 3.0, "quote_date": "20260626", "currency": "USD"},
     ]
     out = hb.build_holding_top10_candidate(
-        stocks, fx_rates={"USDCNH": {"change_pct": -0.2}},
+        stocks, fx_rates=_usd(-0.2),
         us_nav_day_mode=nav_alignment.NAV_DAY_MODE_US_NEXT,
     )
     assert out["basket_nav_date"] == "20260629"  # 2026-06-26 is Friday.
@@ -40,7 +46,7 @@ def test_us_quote_date_same_day_mode_keeps_session_calendar_day():
         {"code": "NVDA", "position_pct": 12.0, "market": "US", "change_pct": 3.0, "quote_date": "20260626", "currency": "USD"},
     ]
     out = hb.build_holding_top10_candidate(
-        stocks, fx_rates={"USDCNH": {"change_pct": -0.2}},
+        stocks, fx_rates=_usd(-0.2),
         us_nav_day_mode=nav_alignment.NAV_DAY_MODE_US_SAME)
     assert out["basket_nav_date"] == "20260626"
     assert out["eligible"] is True
@@ -57,7 +63,7 @@ def test_mixed_accounting_dates_are_diagnostics_only():
         {"code": "NVDA", "position_pct": 10.0, "market": "US", "change_pct": 1.0, "quote_date": "20260626", "currency": "USD"},
     ]
     out = hb.build_holding_top10_candidate(
-        stocks, fx_rates={"USDCNH": {"change_pct": 0.0}},
+        stocks, fx_rates=_usd(0.0),
         us_nav_day_mode=nav_alignment.NAV_DAY_MODE_US_NEXT,
     )
     assert out["basket_nav_date"] == "20260629"
@@ -69,7 +75,7 @@ def test_mixed_accounting_dates_are_diagnostics_only():
         {"code": "NVDA", "position_pct": 10.0, "market": "US", "change_pct": 1.0, "quote_date": "20260626", "currency": "USD"},
     ]
     out = hb.build_holding_top10_candidate(
-        stale, fx_rates={"USDCNH": {"change_pct": 0.0}},
+        stale, fx_rates=_usd(0.0),
         us_nav_day_mode=nav_alignment.NAV_DAY_MODE_US_NEXT,
     )
     assert out["rate"] is None
@@ -90,7 +96,7 @@ def test_missing_fx_and_low_coverage_block_mae_eligibility():
     assert out["quote_coverage_ratio"] == 0.0
     assert {m["reason"] for m in out["missing_quotes"]} == {"missing_fx", "missing_quote"}
 
-    with_fx = hb.build_holding_top10_candidate(stocks, fx_rates={"USDCNH": {"change_pct": 0.0}})
+    with_fx = hb.build_holding_top10_candidate(stocks, fx_rates=_usd(0.0))
     assert with_fx["rate"] == 0.4
     assert with_fx["quote_coverage_ratio"] == 0.5
     assert with_fx["eligible"] is False
@@ -129,9 +135,34 @@ def test_fresh_quote_coverage_is_separate_from_formula_coverage():
     ]
 
     out = hb.build_holding_top10_candidate(
-        stocks, fx_rates={"USDCNH": {"change_pct": 0.0}},
+        stocks, fx_rates=_usd(0.0, "20260710"),
     )
 
     assert out["quote_coverage_ratio"] == 1.0
     assert out["fresh_quote_coverage_ratio"] == 0.6
     assert out["quote_refresh_oldest_ts"] == 123.0
+
+
+def test_us_leg_requires_original_session_and_actual_close():
+    day = "20261224"
+    close = session_timestamp(day) + 3 * 3600  # 提前收盘日，美东 13:00
+    for ts, now, allowed in (
+        (close, close, True),
+        (close + 1, close + 1, False),
+        (None, close, False),
+        (close, close + 901, False),
+        (session_timestamp("20261223"), session_timestamp("20261223"), False),
+    ):
+        rates = {"USDCNH": {"ts": ts, "change_pct": .2}, "_fx_now": now}
+        rate, pair = hb.rmb_change_pct(1.0, currency="USD", fx_rates=rates, quote_date=day)
+        assert pair == "USDCNH" and (rate is not None) == allowed
+
+
+def test_us_component_dates_are_checked_individually():
+    rows = [{"code": "A", "market": "US", "position_pct": 8, "change_pct": 1, "quote_date": "20260626"},
+            {"code": "B", "market": "US", "position_pct": 2, "change_pct": 1, "quote_date": "20260625"}]
+    rates = _usd(0.2)
+    snap = hb.build_holding_top10_candidate(rows, fx_rates=rates)
+    assert snap["sleeves"]["US"]["quote_count"] == 1
+    assert snap["missing_quotes"][0]["code"] == "B"
+    assert hb.us_fx_issue(snap, rates) == "missing_fx"
