@@ -29,9 +29,13 @@ from core.safe_num import safe_finite, strict_finite
 # Decimal 算术不溢出(1e310 份额是合法有限值),但 float(Decimal) 会静默成 inf,再到
 # DecimalJSONResponse(allow_nan=False)炸成 500。非有限 → None(缺值留空,不按 0)。
 from core.timeutil import BJT, parse_ymd
-from core.valuation import display_evidence, holding_basket, nav_alignment, official_sanity, overnight_identity, regions, session_schedule
+from core.valuation import (
+    champion_model, display_evidence, holding_basket, nav_alignment, official_sanity,
+    overnight_identity, regions, session_schedule,
+)
 from core.valuation import overseas_sessions as osx
 from core.valuation import shadow as valuation_shadow
+from core.valuation.constants import _DISPLAY_POLICY_VERSION, _DISPLAY_STATUS_RECORDED
 from web.decimal_utils import D
 from web.fund_sanitizer import container_entries, history_rows, legacy_pending_sell_row, pending_sell_rows, rows_of
 from web.services.valuation_semantics import derive_data_status, is_lifecycle_source
@@ -466,6 +470,22 @@ def _legacy_closed_estimate(cache_entry, row, today_ymd, *, name, code, closed_s
     return rate, target, (src or "拟合(海外)")
 
 
+def _closed_us_champion(slot, candidate, acc):
+    """只认收盘单场已盖章的人民币预测，原拟合的汇率状态仍由场次记录留给学习闸。"""
+    if (candidate is None or acc.multi_session or acc.includes_inflight or len(acc.used) != 1
+            or not champion_model.current_takeover(slot, _DISPLAY_POLICY_VERSION)):
+        return False
+    model = slot["display_model"]
+    return (
+        model["lab"] == "us"
+        and slot.get("display_status") == _DISPLAY_STATUS_RECORDED
+        and regions.is_real_us_anchor(slot.get("display_anchor"))
+        and slot["display_anchor"] == acc.used[0].get("anchor")
+        and candidate[0] == strict_finite(slot.get("display_rate"))
+        and candidate[1] == slot.get("display_source") == champion_model.source_for_model(model, slot.get("source"))
+    )
+
+
 def _overseas_display_estimate(cache_entry, row, today_ymd, *, name=None, code=None,
                                closed_session=None, inflight_session=None, purpose):
     '海外隔夜基金「未确认净值日」的统一展示派生(估值列与当日收益共用,只差 purpose)。'
@@ -598,18 +618,20 @@ def _overseas_display_estimate(cache_entry, row, today_ymd, *, name=None, code=N
     # R6 P3 契约勘误:拒收信号是 **`acc.fallback_rejected` + `completeness_reason`**,
     # `acc.issues` **不承担**这个信号(拒收在进入场次循环之前整体早返回,issues 此时恒空);
     # incomplete_reason 走上面那条专门文案,不再借用「缺 N 场」。
-    is_reference = bool(fallback_enabled and getattr(acc, "reference", False))
-    if fallback_enabled and not is_reference and session_aware:
+    champion_shown = (complete and session_aware and not sel.include_inflight
+                      and _closed_us_champion(slot, candidate, acc))
+    show_fit_fx = fallback_enabled and not champion_shown
+    is_reference = bool(show_fit_fx and getattr(acc, "reference", False))
+    _rec = None
+    if show_fit_fx and not is_reference and session_aware:
         _rec = osx.session_records(pending.get(target) or {}).get(sel.cutoff_session)
         is_reference = isinstance(_rec, dict) and not osx.record_fx_known(_rec)
-    fx_recovered = bool(fallback_enabled and getattr(acc, "fx_recovered", False))
+    fx_recovered = bool(show_fit_fx and getattr(acc, "fx_recovered", False))
     fx_unknown_n = len(getattr(acc, "fx_unknown_sessions", ()) or ())
     # L2 单场:来源标签不变、confidence 保持 medium,只在 reason 追加「汇率取收盘前 N 分钟报价」。
     close_recovery_lag = None
-    if fallback_enabled and not is_reference and session_aware:
-        _rec = osx.session_records(pending.get(target) or {}).get(sel.cutoff_session)
-        if isinstance(_rec, dict) and osx.record_fx_mode(_rec) == osx.FX_MODE_CLOSE_RECOVERY:
-            close_recovery_lag = safe_finite(_rec.get("fx_lag_seconds"))
+    if not is_reference and isinstance(_rec, dict) and osx.record_fx_mode(_rec) == osx.FX_MODE_CLOSE_RECOVERY:
+        close_recovery_lag = safe_finite(_rec.get("fx_lag_seconds"))
 
     # —— 3. 主值 / 明细值 ——
     partial_rate = None
@@ -666,7 +688,7 @@ def _overseas_display_estimate(cache_entry, row, today_ymd, *, name=None, code=N
                 return None
             candidate = (None, _COMPOUND_EST_SOURCE, osx.VALUE_SINGLE, "")
         rate, source, kind, updated_hhmm = candidate
-        if complete and session_aware and acc.reference and acc.available:
+        if complete and session_aware and show_fit_fx and acc.reference and acc.available:
             # 已记录单场的参考值由纯指数及整段 FX 补算派生，不能沿用槽顶层原始值。
             rate = safe_finite(acc.rate)
         if is_reference:
@@ -744,6 +766,10 @@ def _overseas_display_estimate(cache_entry, row, today_ymd, *, name=None, code=N
             acc, base, estimated_nav_value=est.estimated_nav, amount_available=est.amount_available,
             partial_rate=partial_rate,
         )
+        if champion_shown:
+            # 保留场次与起点链，明细只解释实际展示的算法，不给已折成人民币的预测重复标注 FX。
+            est.detail.update(reference=False, fx_unknown_sessions=[], fx_modes={}, fx_recovered=False,
+                              fx_growth=None, formula_versions=[slot["display_model"]["formula_version"]])
         est.detail["state"] = sel.state
         est.detail["complete"] = bool(complete)
     return est
@@ -752,7 +778,6 @@ def _overseas_display_estimate(cache_entry, row, today_ymd, *, name=None, code=N
 def _mutual_close_echo(entry, row, today_ymd, code):
     """白天互认跨日只回看上一共同开市日的已展示值，不重算、不回填今日收益。"""
     from core.valuation import mutual_sessions
-    from core.valuation.constants import _DISPLAY_STATUS_RECORDED
 
     if (_no_estimate(row) or row.get("is_today_real") or row.get("est_source") != "官方"
             or daily_excluded(entry, code)):

@@ -1055,3 +1055,43 @@ def test_corrupt_early_official_marker_is_not_overwritten(tmp_path, monkeypatch)
             [_hk_row(0.2)], display_policy_version=_DISPLAY_POLICY_VERSION, scope="admin",
         )
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("damage", [
+    "multi_session_target", "fx_session_mismatch", "official_gap", "bad_label", "legacy", "inflight", "conflict",
+])
+def test_us_champion_fx_exception_preserves_other_display_guards(tmp_path, monkeypatch, damage):
+    """人民币单场展示只可解除原拟合的 L3 限制，旧样本和其他不可比原因仍须拦住。"""
+    path = tmp_path / "display_evidence.json"
+    monkeypatch.setattr(display_evidence, "DISPLAY_EVIDENCE_FILE", path)
+    code, day = "990928", "20261021"
+    identity = f"{_DISPLAY_POLICY_VERSION}+lab.us.lab_ov_combo_core@lab_ov_combo_core_w120_l30_v1#s1"
+    row = {
+        "code": code, "anchor_code": "usIXIC", "est_source": "记账台·组合(海外)",
+        "effective_date": "2026-10-21", "est_rate": .7, "_display_identity": identity,
+        "_display_revision": "quote:11:20", "actual": {"date": "2026-10-20"},
+        "est_accumulation": {"target_nav_date": "2026-10-21", "complete": True, "session_count": 1,
+                             "includes_inflight": damage == "inflight", "reference": False},
+    }
+    if damage == "legacy":
+        row.pop("est_accumulation")
+    record = display_evidence.record_display_batch
+    assert record([row], display_policy_version=_DISPLAY_POLICY_VERSION, scope="a")
+    if damage == "conflict":
+        assert record([dict(row, est_rate=.6)], display_policy_version=_DISPLAY_POLICY_VERSION, scope="b")
+    block = damage if damage in ("multi_session_target", "fx_session_mismatch") else "fx_neutral_reference"
+    actual = {"date": "2026-10-21", "rate": 1.2, "nav": 1.518, "base_nav": 1.5}
+    if damage == "official_gap":
+        actual["official_window"] = {"20261019": .1, day: 1.2}
+    if damage == "bad_label":
+        actual["rate"] = 99
+    blocked = {code: {day: {"reason": display_evidence.MULTI_SESSION_INCOMPARABLE, "block": block}}}
+    assert record([{"code": code, "est_source": "官方", "actual": actual}],
+                  display_policy_version=_DISPLAY_POLICY_VERSION, incomparable_dates=blocked)
+    ledger = display_evidence.load_display_evidence()
+    assert not ledger["history"].get(code)
+    diag = ledger["diagnostics"][code][-1]
+    if damage == "conflict":
+        assert diag["reason"] == "account_projection_conflict"
+    else:
+        assert diag["block"] == block
