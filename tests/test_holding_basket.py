@@ -143,19 +143,40 @@ def test_fresh_quote_coverage_is_separate_from_formula_coverage():
     assert out["quote_refresh_oldest_ts"] == 123.0
 
 
+def test_historical_changes_need_no_live_quote_metadata():
+    # 经核验的区间中间价可能涵盖多日，不适用实时场次、时效和日内涨幅上限。
+    for change, expected in ((.2, 1.202), (2.0, 3.02)):
+        rates = {"USDCNH": {"change_pct": change}}
+        rate, pair = hb.rmb_change_pct(1.0, currency="USD", fx_rates=rates)
+        assert pair == "USDCNH" and round(rate, 6) == expected
+    for missing in ({}, {"USDCNH": {"change_pct": None}}, {"USDCNH": {"change_pct": float("nan")}}):
+        assert hb.rmb_change_pct(1.0, currency="USD", fx_rates=missing) == (None, "USDCNH")
+
+
 def test_us_leg_requires_original_session_and_actual_close():
     day = "20261224"
     close = session_timestamp(day) + 3 * 3600  # 提前收盘日，美东 13:00
-    for ts, now, allowed in (
-        (close, close, True),
-        (close + 1, close + 1, False),
-        (None, close, False),
-        (close, close + 901, False),
-        (session_timestamp("20261223"), session_timestamp("20261223"), False),
+    for ts, now, change, allowed in (
+        (close, close, .2, True),
+        (close, close, 2.0, False),
+        (close + 1, close + 1, .2, False),
+        (None, close, .2, False),
+        (close, close + 901, .2, False),
+        (session_timestamp("20261223"), session_timestamp("20261223"), .2, False),
     ):
-        rates = {"USDCNH": {"ts": ts, "change_pct": .2}, "_fx_now": now}
-        rate, pair = hb.rmb_change_pct(1.0, currency="USD", fx_rates=rates, quote_date=day)
-        assert pair == "USDCNH" and (rate is not None) == allowed
+        rates = {"USDCNH": {"ts": ts, "change_pct": change}, "_fx_now": now}
+        rows = [{"code": "A", "market": "US", "position_pct": 20, "change_pct": 1, "quote_date": day}]
+        for snap in (
+            hb.build_holding_top10_candidate(rows, fx_rates=rates),
+            hb.build_holding_top10_v2_candidate(rows, fx_rates=rates, target_nav_date=day),
+        ):
+            if allowed:
+                assert snap["rate"] == .2404 and snap["nav_covered_pct"] == 20
+                assert snap["us_fx"]["ts"] == ts
+            else:
+                assert snap["rate"] is None and snap["nav_covered_pct"] == 0
+                assert snap["missing_quotes"][0]["fx_pair"] == "USDCNH"
+                assert hb.us_fx_issue(snap, rates) == "missing_fx"
 
 
 def test_us_component_dates_are_checked_individually():

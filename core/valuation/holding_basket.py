@@ -178,39 +178,35 @@ def us_fx_issue(snap, fx_rates):
     return None
 
 
-def rmb_change_pct(local_change_pct, *, currency: str | None, fx_rates: dict | None,
-                   quote_date=None) -> tuple[float | None, str | None]:
-    """Return RMB-denominated stock return in percentage points.
-
-    For CNY quotes the local return is already RMB. For USD/HKD quotes, compose
-    stock and FX returns multiplicatively: (1+r_stock)*(1+r_fx)-1.
-    """
-    rate, pair, _ = _rmb_leg(local_change_pct, currency, fx_rates, quote_date)
-    return rate, pair
+def rmb_change_pct(local_change_pct, *, currency: str | None, fx_rates: dict | None) -> tuple[float | None, str | None]:
+    """按调用方已核验的同区间涨跌幅做人民币复合折算，历史中间价无需实时报价时间。"""
+    local = _finite_float(local_change_pct)
+    if local is None:
+        return None, None
+    cur = (currency or "CNY").strip().upper()
+    if cur in ("", "CNY", "CNH"):
+        return local, None
+    pair = _CURRENCY_FX_PAIR.get(cur)
+    if not pair:
+        return None, None
+    info = fx_rates.get(pair) if isinstance(fx_rates, dict) else None
+    fx = _finite_float(info.get("change_pct") if isinstance(info, dict) else None)
+    if fx is None:
+        return None, pair
+    composed = ((1.0 + local / 100.0) * (1.0 + fx / 100.0) - 1.0) * 100.0
+    return composed, pair
 
 
 def _rmb_leg(local_change_pct, currency, fx_rates, quote_date):
-    """逐腿核对原始报价日，折算结果携带同一次校验得到的美元汇率证据。"""
-    local = _finite_float(local_change_pct)
-    if local is None:
-        return None, None, None
-    cur = (currency or "CNY").strip().upper()
-    if cur in ("", "CNY", "CNH"):
-        return local, None, None
-    pair = _CURRENCY_FX_PAIR.get(cur)
-    if not pair:
-        return None, None, None
+    """实时篮子逐腿核对原始报价日，只把本次核验过的美元汇率交给折算公式。"""
     evidence = None
-    if pair == "USDCNH":
+    if (currency or "").strip().upper() == "USD":
         evidence = _us_fx_evidence(fx_rates, quote_date)
-        fx = evidence["change_pct"] if evidence else None
-    else:
-        info = fx_rates.get(pair) if isinstance(fx_rates, dict) else None
-        fx = _finite_float(info.get("change_pct") if isinstance(info, dict) else None)
-    if fx is None:
-        return None, pair, None
-    composed = ((1.0 + local / 100.0) * (1.0 + fx / 100.0) - 1.0) * 100.0
-    return composed, pair, evidence
+        if evidence is None:
+            return None, "USDCNH", None
+        fx_rates = {"USDCNH": evidence}
+    rate, pair = rmb_change_pct(local_change_pct, currency=currency, fx_rates=fx_rates)
+    return rate, pair, evidence
 
 
 def build_holding_top10_candidate(
