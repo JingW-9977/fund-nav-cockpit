@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 from threading import RLock
@@ -368,6 +369,22 @@ def _remember_seen(plans, display_policy_version):
             _LAST_SEEN.pop(code, None)
 
 
+def us_display_label(code, actual):
+    """用内部官净核验美股单场展示的标签。向证据写者只传日期和结论，不传官净窗口。"""
+    day = official_window.compact_ymd(actual.get("date"))
+    rate = actual.get("rate")
+    mode = nav_alignment.us_nav_day_mode(code)
+    verdict = official_window.learning_block_for_date(actual, day, us_nav_day_mode=mode)
+    if not day or official_sanity.check_label(actual, day, rate):
+        verdict = "official_label_rejected"
+    elif official_window.OFFICIAL_WINDOW_KEY in actual:
+        # 有窗口时，目标日缺失、冲突或涨幅不符都不能退回使用顶层涨幅。
+        window = actual[official_window.OFFICIAL_WINDOW_KEY]
+        if not isinstance(window, Mapping) or official_window.window_from_actual(actual).get(day) != safe_finite(rate):
+            verdict = verdict or "official_label_rejected"
+    return {"day": day, "verdict": verdict or "ok"}
+
+
 def _plan_batch(rows, *, display_policy_version, scope, now, incomparable_dates):
     plans = []
     for row in rows:
@@ -391,6 +408,11 @@ def _plan_batch(rows, *, display_policy_version, scope, now, incomparable_dates)
                 block_detail = None
         else:
             block_reason = MULTI_SESSION_INCOMPARABLE if official_day in blocked else None
+        label = row.get("_us_display_label")
+        if (block_reason == MULTI_SESSION_INCOMPARABLE and block_detail == "fx_neutral_reference"
+                and isinstance(label, dict) and label.get("day") == official_day
+                and label.get("verdict") in ("official_nav_gap", "official_nav_gap_unknown")):
+            block_detail = label["verdict"]
         intent = _capture_intent(row, scope=scope, now=now, official_day=official_day)
         policy = _row_policy(row, display_policy_version)
         if intent is not None:
@@ -399,6 +421,7 @@ def _plan_batch(rows, *, display_policy_version, scope, now, incomparable_dates)
             "code": code, "policy": policy, "actual": actual, "official_day": official_day,
             "official_rate": safe_finite(actual.get("rate")), "block_reason": block_reason,
             "block_detail": block_detail, "intent": intent,
+            "us_label_ok": label == {"day": official_day, "verdict": "ok"},
             "window": _official_window(row), "blocked": blocked,
         })
     return plans
@@ -638,12 +661,9 @@ def _display_block(sample, plan, policy):
     if (not isinstance(latest, dict) or latest.get("independent_us_display") is not True
             or latest.get("after_close") is not True or not champion_model.is_champion_source(latest.get("source"))):
         return block
-    act, day = plan["actual"], plan["official_day"]
-    mode = nav_alignment.us_nav_day_mode(plan["code"])
-    if (isinstance(act.get("rate"), bool) or official_sanity.check_label(act, day, plan["official_rate"])
-            or official_window.learning_block_for_date(act, day, us_nav_day_mode=mode)):
-        return block
-    return None
+    # 这里的 actual 已供页面展示，不能用它推断内部窗口有无披露缺口。
+    # 缺少同日核验结论（含旧批次）时保留原拦截。
+    return None if plan.get("us_label_ok") is True else block
 
 
 def _settle_version(ledger, code, code_pending, plan, display_policy_version, now) -> bool:

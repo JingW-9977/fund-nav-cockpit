@@ -770,6 +770,60 @@ class TestFrozenOverseasCandidate:
             assert ledger["diagnostics"][CODE][-1]["display_policy_version"] == policy
             assert ledger["diagnostics"][CODE][-1]["block"] == "fx_neutral_reference"
 
+    @pytest.mark.parametrize("previous", ["20261030", "20261102"], ids=["disclosure-gap", "adjacent"])
+    def test_us_champion_display_pairing_checks_private_disclosure_window(self, lab, monkeypatch, previous):
+        """监控行对外剥离官净窗口，展示账本仍须区分单场预测和跨披露涨幅。"""
+        from core.timeutil import clock_override
+        from core.valuation import display_evidence
+        from web.services import api_service
+
+        now = datetime(2026, 11, 4, 0, 30, tzinfo=timezone.utc)
+        monkeypatch.setattr(monitor_module, "_bjt_now_aware", lambda: now)
+        monkeypatch.setenv("FC_FX_FALLBACK", "1")
+        monkeypatch.setattr(display_evidence, "DISPLAY_EVIDENCE_FILE", lab / "display_evidence.json")
+        monkeypatch.setattr(display_evidence, "_LAST_SEEN", {})
+        _pin(CODE, "lab_ov_combo_core", lab_name="us")
+        self._batch(lab, rate=.70, target="2026-11-03", anchor="usIXIC")
+        item = dict(code=CODE, name="合成纳斯达克指数(QDII)", shares="100", cost="150")
+        cache = _cache()
+        entry = cache[CODE]
+        entry["strategy"]["anchor"] = "usIXIC"
+        prior_day = datetime.strptime(previous, "%Y%m%d").date().isoformat()
+        entry["actual"] = {"date": prior_day, "nav": 1.5, "base_nav": 1.5, "rate": 0.0}
+        prices = {"usIXIC": _quote(1.0, date="20261103", time="1600")}
+        eng = LiveMonitorEngine()
+
+        def visit():
+            row = eng._estimate_fund(item, cache, prices, {}, "20261103", set(), fx_rates={})
+            assert "official_window" not in row["actual"]
+            funds, captures, blocked = api_service.project_valuation({"results": [row]}, cache, [item])
+            assert "official_window" not in funds[0]["actual"]
+            assert "_us_display_label" not in funds[0] and "official_window" not in captures[0]["actual"]
+            if entry["actual"]["date"] == "2026-11-03":
+                expected = "official_nav_gap" if previous == "20261030" else "ok"
+                assert captures[0]["_us_display_label"] == {"day": "20261103", "verdict": expected}
+            assert api_service.record_valuation_evidence(captures, blocked, scope="test")["persisted"]
+            return funds[0]
+
+        with clock_override(now):
+            assert visit()["est_rate"] == .70
+            pending = display_evidence.load_display_evidence()["pending"][CODE]["20261103"]
+            assert self.US_IDENTITY in pending
+            entry["actual"] = {"date": "2026-11-03", "nav": 1.518, "base_nav": 1.5, "rate": 1.2,
+                               "official_window": {previous: 0.0, "20261103": 1.2}}
+            assert visit()["actual"]["rate"] == 1.2
+            assert entry["actual"]["official_window"] == {previous: 0.0, "20261103": 1.2}
+
+        ledger = display_evidence.load_display_evidence()
+        history = ledger["history"].get(CODE, [])
+        if previous == "20261030":
+            assert not history
+            assert any(row["date"] == "20261103" and row["display_policy_version"] == self.US_IDENTITY
+                       and row["block"] == "official_nav_gap" for row in ledger["diagnostics"][CODE])
+        else:
+            assert [(r["date"], r["display_policy_version"], r["estimate"], r["official"], r["diff"])
+                    for r in history] == [("2026-11-03", self.US_IDENTITY, .70, 1.2, -.5)]
+
     def test_frozen_prediction_takes_over_after_the_capture(self, lab):
         _pin(CODE, "lab_ov_combo_core", lab_name="us")
         eng = LiveMonitorEngine()

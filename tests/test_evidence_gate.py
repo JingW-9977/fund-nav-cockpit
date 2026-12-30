@@ -204,6 +204,23 @@ class TestActualIdentity:
         assert info.value.reasons == {CODE: evidence_gate.REASON_ACTUAL_CHANGED}
         assert calls == []                                                 # 整份不记,000002 也不记
 
+    @pytest.mark.parametrize("stamps", [None, {CODE: ("earlier", 0)}])
+    def test_recheck_us_disclosure_when_only_internal_window_changes(self, ledger, disk, monkeypatch, stamps):
+        calls = _recorded(monkeypatch)
+        public = _actual(day="2026-11-03", nav=1.518, base=1.5, rate=1.2)
+        internal = dict(public, official_window={"20261102": .1, "20261103": 1.2})
+        row = _row(actual=public, source="官方", target="2026-11-03")
+        row["_us_display_label"] = display_evidence.us_display_label(CODE, internal)
+        assert row["_us_display_label"]["verdict"] == "ok"
+        disk["identity"][CODE] = ("current", 0)
+        disk["actual"][CODE] = dict(internal, official_window={"20261030": .1, "20261103": 1.2})
+        with pytest.raises(evidence_gate.EvidenceGateRejected) as info:
+            evidence_gate.record_display_batch([row], identities=stamps, display_policy_version=V)
+        assert info.value.reasons == {CODE: evidence_gate.REASON_ACTUAL_CHANGED}
+        assert not calls
+        disk["actual"][CODE] = internal
+        assert evidence_gate.record_display_batch([row], identities=stamps, display_policy_version=V) == "written"
+
     def test_without_identities_compares_body(self, ledger, disk, monkeypatch):
         calls = _recorded(monkeypatch)
         disk["actual"][CODE] = _actual(day="2026-10-30")
