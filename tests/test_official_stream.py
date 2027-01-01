@@ -3580,6 +3580,21 @@ class TestRestartContinuity:
 
 
 class TestDayLedger:
+    def test_retraction_keeps_original_and_final_after_eviction_and_restart(self, data_root, monkeypatch):
+        h = Harness({CODE: _records()})
+        day = osm._day_of(h.clock.w)
+        orig = dict(nav_date="2026-10-09", nav="2.0000", base_nav="2.0000", booked_date=day)
+        cancel = dict(nav_date=orig["nav_date"], revision_of=orig["nav_date"], replaces=orig, booked_date=day)
+        final = dict(nav_date=day, nav="2.1000", base_nav="2.0000", booked_date=day)
+        for events in ([orig], [cancel, final]):
+            h.stream._add_decision(dict(kind="ledger", code=CODE, date=events[-1]["nav_date"],
+                                        seen_at=h.clock.w, events=events))
+        monkeypatch.setattr(osm, "DECISIONS_MAX", 1)
+        h2 = _restart(h)
+        saved = h2.stream.days()[day]["retractions"]
+        assert len(h2.stream._decisions) == 1
+        assert [item["events"] for item in saved.values()] == [[orig], [cancel, final]]
+
     def test_each_fund_each_disclosure_day_survives_compaction_and_restart(self, data_root):
         """决定明细上限 3000 条只够两天多;逐披露日汇总在淘汰之前先把每只基金的结果记下来,保留 DAYS_MAX 天。"""
         _old_disk()

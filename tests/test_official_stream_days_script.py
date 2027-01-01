@@ -28,6 +28,42 @@ def _file(tmp_path, data=DATA):
     return path
 
 
+def test_retraction_report_preserves_raw_exceptions_and_distinguishes_missing(tmp_path, capsys):
+    day, booked, code = "2026-11-11", "2026-11-12", "990812"
+    orig = dict(nav_date=day, nav="2.0000", base_nav="2.0000", booked_date=day)
+    cancel = dict(nav_date=day, revision_of=day, replaces=orig, booked_date=booked)
+    final = dict(nav_date=booked, nav="2.1000", base_nav="2.0000", booked_date=booked)
+    decision = dict(kind="ledger", id=2, code=code, events=[cancel, final])
+    data = {"days": {booked: {"codes": {code: "mx-m"}, "retractions": {
+        "1": {"code": code, "events": [orig]}, "2": decision}}},
+        "decisions": [decision], "mismatches": [decision]}
+    path = _file(tmp_path, data)
+    ledger = tmp_path / "official.json"
+    ledger.write_text(json.dumps({"funds": {code: {"events": [{**final, "booked_date": "2026-11-13"}]}}}))
+    argv = ["--file", str(path)]
+    assert mod.main([*argv, "--json"]) == 0
+    before = json.loads(capsys.readouterr().out)
+    assert mod.main([*argv, "--ledger", str(ledger), "--json"]) == 0
+    after = json.loads(capsys.readouterr().out)
+    row, = after.pop("retractions")
+    assert before == after and before["exceptions_total"] == 1
+    assert row["comparison"] == {"original": "缺对应记录", "withdrawal": "缺对应记录", "final": "入账跨日"}
+    assert len(row["shadow"]["withdrawal"]) == 1
+    assert mod.main([*argv, "--ledger", str(ledger)]) == 0
+    assert "净值日 2026-11-11" in capsys.readouterr().out
+    assert mod.main([*argv, "--ledger", str(tmp_path / "missing.json")]) == 2
+
+
+def test_report_follows_a_second_withdrawal_to_the_final_day():
+    a, b, c = "2026-11-11", "2026-11-12", "2026-11-13"
+    events = [dict(nav_date=a, booked_date=a, nav="2", base_nav="2")]
+    for prior, day in ((a, b), (b, c)):
+        events.extend([dict(nav_date=prior, revision_of=prior, replaces=events[-1], booked_date=day),
+                       dict(nav_date=day, booked_date=day, nav="2", base_nav="2")])
+    row, = mod.retraction_details({"days": {}}, {"funds": {"990812": {"events": events}}}, {b})
+    assert [event["nav_date"] for event in row["official"]["final"]] == [c]
+
+
 def test_summary_counts_exceptions_and_streak(tmp_path, capsys):
     path = _file(tmp_path)
     before = hashlib.sha256(path.read_bytes()).hexdigest()

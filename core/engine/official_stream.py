@@ -2131,6 +2131,19 @@ class OfficialStream:
         decision.setdefault("day", _day_of(decision.get("seen_at")) or _day_of(self._wall()))
         self._next_id += 1
         self._decisions.append(decision)
+        if decision["kind"] == "ledger":
+            # 决定列表很快就会裁剪。仅在冲销时把相关入账决定摘进已有逐日档，不改变判定和计数。
+            days = {e["nav_date"] for e in decision.get("events", [])
+                    if "replaces" in e and "nav" not in e and e.get("nav_date")}
+            if days:
+                bucket = self._days.setdefault(decision["day"], {})
+                if not isinstance(bucket.get("retractions"), dict):
+                    bucket["retractions"] = {}
+                for prior in self._decisions:
+                    if (prior.get("kind") == "ledger" and prior.get("code") == decision["code"]
+                            and any(e.get("nav_date") in days for e in prior.get("events") or [])):
+                        bucket["retractions"][str(prior["id"])] = {
+                            "code": prior["code"], "events": prior["events"]}
         self._count(f"decisions_{decision['kind']}")
         self._dirty = True
 
