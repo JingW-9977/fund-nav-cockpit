@@ -454,6 +454,22 @@ class TestRateGrace:
 
 
 class TestSettlement:
+    def test_retracted_day_flags_completed_trade_without_any_pending_order(self, data_root, ledger_calls):
+        _seed(prev=_act(**PREV))
+        store = _store("sample", [_row(pending_buys=[
+            {"buy_date": "2026-10-12", "buy_amount": "50.00", "fee_rate": "0"}])])
+        writer = _writer(Clock(), [], stores=lambda: [store])
+        assert writer.handle(CODE, _act(nav="1.0000", rate=0), owners=["sample"])["status"] == "written"
+        before, = store.load_funds_table().rows
+        assert before["history"][-1]["date"] == "2026-10-12" and not before.get("pending_buys")
+        assert writer.handle(CODE, _act(day=TODAY), owners=["sample"])["status"] == "written"
+        after, = store.load_funds_table().rows
+        assert after["cost_review"] == {"retracted": ["2026-10-12"]}
+        assert after["history"] == before["history"] and after["shares"] == before["shares"]
+        ncl._reset_mem_cache()
+        writer.sweep_settlements(reason="startup")
+        assert store.load_funds_table().rows == [after]
+
     def test_two_same_day_same_amount_sells_both_settle(self, data_root, ledger_calls):
         _seed(prev=_act(**PREV))
         sell = {"sell_date": "2026-10-12", "sell_shares": "10", "old_cost": "1.0000", "fee_rate": "0"}

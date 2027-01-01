@@ -864,6 +864,39 @@ class SettleOutcome:
     writable: list
 
 
+def needs_nav_review(row, index):
+    return bool(cost_order.pending_retractions(row, index.get(row.get("code"), (None, {}))[1]))
+
+
+def settlement_inputs(rows, cache, exact, index, trace=None):
+    """只更新锁内持仓原件或影子副本。已结算流水不重写；撤回日不能再作精确取价。"""
+    allowed, dirty = [], False
+    for item in rows:
+        code = item["code"]
+        floor, withdrawn = index.get(code, (None, {}))
+        if cost_order.note_retractions(item, withdrawn):
+            dirty = True
+        act = _cache_actual(cache, code)
+        if (cost_order.retraction_open(item) or official_guard.behind(act, floor, today_bjt())
+                or (act and withdrawn and any(str(parse_ymd(act.get(k))) in withdrawn for k in ("date", "base_date")))):
+            if trace is not None:
+                for field in ("pending_buys", "pending_sells"):
+                    for order in fund_sanitizer.container_entries(item, field)[0]:
+                        trace[id(order)] = ORDER_HELD
+                if item.get("pending_sell"):
+                    trace[id(item["pending_sell"])] = ORDER_HELD
+            continue
+        allowed.append(item)
+    if exact:
+        safe = {}
+        for (code, day), value in exact.items():
+            landing = value[0] if isinstance(value, tuple) and len(value) == 2 else day
+            if str(parse_ymd(landing)) not in index.get(code, (None, {}))[1]:
+                safe[(code, day)] = value
+        exact = safe
+    return allowed, exact, dirty
+
+
 class LiveMonitorEngine:
     _cycle_nav_index = _cycle_attribute("nav_index", lambda: None)
     _cycle_holding_map = _cycle_attribute("holding")
@@ -3552,11 +3585,17 @@ class LiveMonitorEngine:
             options = {"skip_ids": skip_orders(settleable_fresh)} if skip_orders else {}
             if trace is not None:
                 options["trace"] = trace
+            try:
+                index = nav_confirm_log.settlement_index(strict=True)
+            except nav_confirm_log.LogUnreadable:
+                logger.error("净值账本无法复核，保留在途买卖")
+                return SettleOutcome(SETTLE_OK, [], False, False, frozenset(codes), writable)
+            settleable_fresh, exact_navs, flagged = settlement_inputs(settleable_fresh, cache, exact_navs, index, trace)
             settled_msgs, dirty = self._settle_pending_sells(settleable_fresh, cache, exact_navs, **options)
             # v1.8.5:同一 fresh 列表上接着结算 pending_buys(选价共用 exact_navs);msgs/dirty 合并。
             buy_msgs, buy_dirty = self._settle_pending_buys(settleable_fresh, cache, exact_navs, **options)
             settled_msgs = settled_msgs + buy_msgs
-            dirty = dirty or buy_dirty
+            dirty = dirty or buy_dirty or flagged
             # v0.5.53 hotfix:dirty 涵盖 retry_count / failed_pending / 旧字段迁移等
             # 不产生 settled_msgs 的 mutate。原版只在 settled_msgs 非空时 save,导致
             # retry_count 永远写不进磁盘 → PENDING_*_MAX_RETRY 永远到不了 → 归档失效。
@@ -3608,7 +3647,9 @@ class LiveMonitorEngine:
             for item in settleable
         )
         if not has_pending:
-            return []
+            index = nav_confirm_log.settlement_index()
+            if not any(needs_nav_review(item, index) for item in settleable):
+                return []
         # v1.6.16(deep-audit):多日 gap 的精确结算日净值在**锁外**预取,避免把网络 IO
         # 放进 FUNDS_LOCK(与 #4/#5 同口径)。用 caller 的 fund_list 预扫;若 fresh 里有新加的
         # pending 不在预取表内,该笔本轮保留、下轮再结算(与新加 pending 的既有行为一致)。
@@ -3663,8 +3704,11 @@ class LiveMonitorEngine:
                             item["cost"] = fresh["cost"]
                         if "total_cost" in fresh:
                             item["total_cost"] = fresh["total_cost"]
-                        if "cost_review" in fresh:
-                            item["cost_review"] = fresh["cost_review"]
+                        for field in ("cost_review", "nav_review", "nav_checked"):
+                            if field in fresh:
+                                item[field] = fresh[field]
+                            else:
+                                item.pop(field, None)
                         if "history" in fresh:
                             item["history"] = fresh["history"]
                         if "failed_pending" in fresh:

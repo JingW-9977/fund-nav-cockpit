@@ -1034,6 +1034,18 @@ describe('SetPositionModal 折算依据(v1.14.2)', () => {
 })
 
 
+it('撤回的净值展示成交日期并要求主动核对买卖', async () => {
+  const costReview = { deferred: [], late: [], retracted: ['2026-11-08'], revision: 'e'.repeat(64) }
+  await renderModal(vi.fn(), { position: HELD, officialNav: HELD_NAV, costReview })
+  expect(screen.getByText(/2026-11-08 的成交净值已撤回/)).toBeTruthy()
+  const save = screen.getByRole('button', { name: '保存' })
+  fireEvent.click(save)
+  expect(apiPut).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('checkbox', { name: /已逐日核对买卖流水/ }))
+  await act(async () => { fireEvent.click(save) })
+  expect(apiPut).toHaveBeenCalledWith('/api/funds/000001', { cost_review_revision: costReview.revision })
+})
+
 it('定投成本待核对需主动确认，原值未变只提交清单版本和持仓依据', async () => {
   const costReview = { deferred: ['2026-11-10'], late: ['2026-11-09'], revision: 'a'.repeat(64) }
   await renderModal(vi.fn(), { position: HELD, officialNav: HELD_NAV, costReview })

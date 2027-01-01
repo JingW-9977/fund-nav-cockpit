@@ -46,6 +46,7 @@ from core.data import FETCHER, NAV_HISTORY_SESSION
 from core.engine import official_events, official_fetch
 from core.engine import official_write_journal as owj
 from core.engine.monitor import (
+    needs_nav_review,
     ORDER_ARCHIVED, ORDER_BLOCKED, ORDER_CLOSED, ORDER_FAILED, ORDER_HELD, ORDER_WAITING,
     SETTLE_OK, SETTLE_SAVE_FAILED, SETTLE_TABLE_UNAVAILABLE, LiveMonitorEngine, _cache_actual, apply_official,
     settle_wait_reason,
@@ -985,8 +986,10 @@ class OfficialWriter:
         listed = partial(_listed, items=snapshot["settle"], prefix=prefix, unsaved=unsaved)
         orders = {order: day for order, _, day, _ in listed(rows)}
         if not orders:
-            self._close_items(owner, code, snapshot)
-            return False
+            index = nav_confirm_log.settlement_index()
+            if not any(needs_nav_review(row, index) for row in rows):
+                self._close_items(owner, code, snapshot)
+                return False
         departed = _departed_bases(snapshot["settle"], prefix, orders)
         due = {order for order in orders if _order_base(order) in departed or not self._waiting(
             snapshot["settle"].get(owj.settle_item_id(owner, code, order)), now, event_sig)}
@@ -1376,6 +1379,7 @@ class OfficialWriter:
         self._restore_rescans()
         by_code = {}
         scanned, present = set(), set()
+        index = nav_confirm_log.settlement_index()
         for store in self._stores():
             owner = store.username
             present.add(owner)
@@ -1390,7 +1394,8 @@ class OfficialWriter:
                 continue
             scanned.add(owner)
             for row in table.writable:
-                if isinstance(row, dict) and isinstance(row.get("code"), str) and _has_pending(row):
+                if (isinstance(row, dict) and isinstance(row.get("code"), str)
+                        and (_has_pending(row) or needs_nav_review(row, index))):
                     by_code.setdefault(row["code"], set()).add(owner)
             for code in self._rescan_owners.get(owner, {}).get("codes", {}):
                 by_code.setdefault(code, set()).add(owner)         # 没登记下来的也过一遍:订单已撤的当场了结

@@ -360,6 +360,7 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
       ) : meta.cost_review ? (
         <div key={code} className="form-error" role="status">
           <b>{meta.name || code} · 成本待核对</b>{' '}
+          {meta.cost_review.retracted?.length ? `${meta.cost_review.retracted.join('、')} 的成交净值已撤回。核对前暂缓这只基金的买卖记账和定投补记。` : null}
           {meta.cost_review.deferred.length ? `从 ${meta.cost_review.deferred[0]} 起定投补记与卖出冲突，这只基金暂缓自动记账，不影响渠道扣款。` : null}
           {meta.cost_review.late.length ? '买入份额已入账，相关卖出收益和剩余持仓成本待核对。' : null}
           {canWrite ? <button type="button" className="btn" onClick={() => setPosForm({

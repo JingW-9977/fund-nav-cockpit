@@ -243,6 +243,7 @@ export interface DcaPlan {
 }
 
 export interface CostReview {
+  retracted?: string[]
   deferred: string[]
   late: string[]
   revision: string

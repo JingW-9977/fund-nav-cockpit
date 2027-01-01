@@ -74,8 +74,11 @@ def affected_sale_ids(item):
     late = set(map(parse_ymd, item["cost_review"].get("late", [])))
     buys = [(parse_ymd(row.get("date")), sequence(row)) for row in history_rows(item)
             if row.get("type") == "buy" and parse_ymd(row.get("date")) in late]
+    withdrawn = set(map(parse_ymd, item["cost_review"].get("retracted", [])))
     affected = set()
     for sale in _all_sales(item):
+        if parse_ymd(sale.get("date")) in withdrawn:
+            affected.add(id(sale))
         sold = sale_day(sale)
         if sold and any(bought < sold and sequence(sale) < seq for bought, seq in buys):
             affected.add(id(sale))
@@ -91,7 +94,7 @@ def finish_backfill(item, day, *, late):
         review["deferred"] = [d for d in review["deferred"] if d != day]
         if not review["deferred"]:
             review.pop("deferred")
-        if not review.get("late") and not review.get("deferred"):
+        if not any(review.values()):
             item.pop("cost_review")
 
 
@@ -119,19 +122,60 @@ def may_reverse(item, history, settled, day):
     return True
 
 
+def pending_retractions(item, withdrawn):
+    """按实际成交日找流水，忽略期初与申请日。核对只认该次撤回和当时这组交易。"""
+    if not withdrawn or review_invalid(item):
+        return {}
+    trades = {}
+    for row in history_rows(item):
+        if row.get("type") not in ("buy", "sell") or row.get("src") == "opening":
+            continue
+        day = parse_ymd(row.get("date"))
+        if day and day.isoformat() in withdrawn:
+            trades.setdefault(day.isoformat(), []).append(
+                [str(row.get(k)) for k in ("type", "date", "nav", "shares", "cost_seq")])
+    result = {}
+    for day, rows in trades.items():
+        raw = json.dumps([day, withdrawn[day], rows]).encode()
+        key = hashlib.sha256(raw).hexdigest()
+        if item.get("nav_checked", {}).get(day) != key and item.get("nav_review", {}).get(day) != key:
+            result[day] = key
+    return result
+
+
+def note_retractions(item, withdrawn):
+    """与持仓一起落盘，重启、重复扫描和账本裁剪都不自动解除。"""
+    pending = pending_retractions(item, withdrawn)
+    if not pending:
+        return False
+    note_review(item, "retracted", pending)
+    item.setdefault("nav_review", {}).update(pending)
+    return True
+
+
+def retraction_open(item):
+    review = item.get("cost_review")
+    return isinstance(review, dict) and bool(review.get("retracted"))
+
+
 def review_invalid(item):
     """字段缺失表示无需核对。显式空值、非列表、未知键及无有效日期的记录都不能覆盖。"""
     if not isinstance(item, dict):
         return True
+    for field in ("nav_checked", "nav_review"):
+        if field in item and (not isinstance(item[field], dict) or any(
+                not parse_ymd(day) or not isinstance(key, str) or len(key) != 64
+                for day, key in item[field].items())):
+            return True
     if "cost_review" not in item:
-        return False
+        return "nav_review" in item
     review = item["cost_review"]
-    if not isinstance(review, dict) or set(review) - {"deferred", "late"}:
+    if not isinstance(review, dict) or set(review) - {"deferred", "late", "retracted"}:
         return True
     for days in review.values():
         if not isinstance(days, list) or any(not parse_ymd(day) for day in days):
             return True
-    return not any(review.values())
+    return not any(review.values()) or set(review.get("retracted", [])) != set(item.get("nav_review", {}))
 
 
 def note_review(item, kind, days):
@@ -148,7 +192,11 @@ def review_status(item):
         return None
     review = item["cost_review"]
     result = {kind: review.get(kind, []) for kind in ("deferred", "late")}
-    raw = json.dumps([item.get("code"), result, next_sequence(item)], sort_keys=True).encode()
+    basis = [item.get("code"), result, next_sequence(item)]
+    if review.get("retracted"):
+        result["retracted"] = review["retracted"]
+        basis.append(item["nav_review"])
+    raw = json.dumps(basis, sort_keys=True).encode()
     return {**result, "revision": hashlib.sha256(raw).hexdigest()}
 
 
@@ -159,5 +207,7 @@ def confirm_review(item):
     dates = item["cost_review"].get("deferred", [])
     if dates:
         item["dca_accounted"] = sorted(set(item.get("dca_accounted", ())).union(dates))
+    if "nav_review" in item:
+        item.setdefault("nav_checked", {}).update(item.pop("nav_review"))
     item["cost_checked_seq"] = next_sequence(item) - 1
     item.pop("cost_review")

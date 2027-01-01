@@ -1587,6 +1587,16 @@ def append_history(item, row):
     item["history"] = hist
 
 
+def _require_checked_nav(item, day=None):
+    """持仓待核对时只允许核对/调整，不能继续按存疑成本增加或扣减份额。"""
+    from core import nav_confirm_log
+    if cost_order.retraction_open(item):
+        raise HTTPException(status_code=409, detail="成交净值已撤回，请先核对持仓")
+    withdrawn = nav_confirm_log.settlement_index().get(item.get("code"), (None, {}))[1]
+    if cost_order.pending_retractions(item, withdrawn) or (day and str(parse_ymd(day)) in withdrawn):
+        raise HTTPException(status_code=409, detail="该日净值已撤回，请核对成交日和持仓")
+
+
 def buy_fund(item, shares, nav, fee_rate=None, buy_date=None, src=None, *, scheduled_dca=False):
     """买入并加权更新 shares/cost,追加 history 一笔。
 
@@ -1611,6 +1621,7 @@ def buy_fund(item, shares, nav, fee_rate=None, buy_date=None, src=None, *, sched
     require_usable_holding(item, "shares", "cost")  # R22:脏基数拒绝加权覆写
     buy_date = buy_date or str(today_bjt())
     # 专用入口只给境内定投补记。手工补录、仅带来源名的调用都不能绕过日期校验。
+    _require_checked_nav(item, buy_date)
     late = cost_order.crosses_cost(item, buy_date)
     if scheduled_dca and (src != "dca" or not ymd_dash(buy_date) or not cost_order.can_backfill_dca(item)):
         raise HTTPException(status_code=409, detail="定投日期或卖出成本记录不完整，无法自动补记")
@@ -1700,6 +1711,7 @@ def _enqueue_pending_buy(item, amount, fee_rate, buy_date, *, src=None,
     #   任一坏掉都会让结算拿到 ([], False) → 队列进得去、永远出不来(静默不结算)。
     #   实测漏检 history / failed_pending_buys 时请求被接受但结算恒 ([], False)。
     require_writable_containers(item, "pending_buys", "history", "failed_pending_buys")
+    _require_checked_nav(item)
     if cost_order.crosses_cost(item, entry["buy_date"]):
         raise HTTPException(status_code=409, detail="申购日期早于已分摊成本的卖出，无法按现有成本补录，请核对持仓")
     funds_schema.checked(funds_schema.PendingBuy, entry, what="pending_buys 条目")   # T11 §3.4 c
@@ -1909,6 +1921,7 @@ def sell_fund(item, payload, *, schedule=None, submitted=None):
     today = submitted.date() if submitted is not None else today_bjt()
     sell_date = (payload.date or str(today)) if hasattr(payload, 'date') else str(today)
     _validate_sell_date(payload, sell_date, today=today, mutual=hk_mutual.is_mutual(item.get("code")))
+    _require_checked_nav(item, sell_date if payload.nav is not None else None)
     if cost_order.crosses_cost(item, sell_date, selling=True):
         raise HTTPException(status_code=409, detail="这笔卖出早于已计入成本的买入，无法按当前均价补录，请核对持仓")
     cost_seq = cost_order.next_sequence(item)
