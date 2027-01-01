@@ -470,6 +470,24 @@ class TestSettlement:
         writer.sweep_settlements(reason="startup")
         assert store.load_funds_table().rows == [after]
 
+    def test_retraction_without_open_orders_retries_failed_review_save(self, data_root, ledger_calls, monkeypatch):
+        _seed(prev=_act(**PREV))
+        day = "2026-10-12"
+        store = _store("sample", [_row(history=[dict(type="sell", date=day, nav="1", shares="10", pnl="0")])])
+        clock = Clock()
+        writer = _writer(clock, [], stores=lambda: [store])
+        writer.handle(CODE, _act(nav="1.0000", rate=0), owners=["sample"])
+        with monkeypatch.context() as patch:
+            patch.setattr(UserStore, "save_funds", _fail)
+            writer.handle(CODE, _act(day=TODAY), owners=["sample"])
+        assert "cost_review" not in store.load_funds_table().rows[0]
+        retry, = [r for r in _journal()["settle"].values() if not r.get("done_at")]
+        assert retry["order"] == ow.RESCAN and retry["reason"] == ow.SETTLE_SAVE_FAILED
+        clock.now = retry["next_at"] + 1
+        writer._settle_due_items(clock.now)
+        assert store.load_funds_table().rows[0]["cost_review"]["retracted"] == [day]
+        assert all(r.get("done_at") for r in _journal()["settle"].values())
+
     def test_two_same_day_same_amount_sells_both_settle(self, data_root, ledger_calls):
         _seed(prev=_act(**PREV))
         sell = {"sell_date": "2026-10-12", "sell_shares": "10", "old_cost": "1.0000", "fee_rate": "0"}

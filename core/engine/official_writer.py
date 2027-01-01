@@ -1090,6 +1090,15 @@ class OfficialWriter:
             return (item.get("done_at") is None and item.get("attempted")) or unsaved.get(order, {}).get("attempted")
 
         listed = list(_listed(rows, items, prefix, unsaved))
+        if not listed and not run.orders and reason != NAV_MISSING:
+            # 冲销可能只命中已结算流水，没有在途订单来接过保存失败或待核实的状态。
+            key = owj.settle_item_id(owner, code, RESCAN)
+            item = items.get(key)
+            if not item or item.get("done_at") is not None:
+                item = items[key] = {"owner": owner, "code": code, "order": RESCAN, "trade_day": today8}
+            _note_reason(item, reason, now, account=account)
+            owj.settle_item_failed(item, now, code_event_sig=event_sig, error=reason)
+            return
         waiting = {}
         for order, entry, day, damaged in listed:
             # 引擎在检查结算窗之前就能发现撤销资料损坏，不能把 blocked 过滤成正常等待。
