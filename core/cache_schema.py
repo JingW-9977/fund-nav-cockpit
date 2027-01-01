@@ -469,9 +469,6 @@ def clean_expired_entry(entry: dict, now: float) -> None:
     """对单只基金的 entry 做 in-place 过期清理。"""
     for f in ALL_FIELDS:
         if field_expired(entry, f, now):
-            if f is ACTUAL and isinstance(actual := entry.get("actual"), Mapping) and actual.get("date"):
-                # 只给日期守卫保留依据；不能当作有效净值展示、续期或结算。
-                entry["expired_actual"] = {"date": actual["date"], "nav": actual.get("nav")}
             entry.pop(f.name, None)
             if f.ts_field:
                 entry.pop(f.ts_field, None)

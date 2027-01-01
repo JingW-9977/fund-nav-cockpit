@@ -164,20 +164,22 @@ class TestApplyOfficialCandidate:
         assert eng._apply_official_candidate(cache, "000001", newer, None, TODAY, latest)
         assert cache["000001"]["actual"] == newer and latest["000001"] == newer
 
-    def test_expiry_and_missing_cache_do_not_lose_date_floor(self):
-        from core import cache_schema
+    def test_expiry_and_missing_cache_do_not_lose_date_floor(self, tmp_path, monkeypatch):
+        from core import config
 
+        monkeypatch.setattr(config, "CACHE_FILE", tmp_path / "cache.json")
         engine, latest = self._engine(), {}
         code = "990801"
         old, new = _act("2026-10-29"), _act("2026-10-30")
-        entry = {"actual": new, "actual_ts": 1}
-        cache_schema.clean_expired_entry(entry, 99999)
-        assert "actual" not in entry
+        config.save_cache({code: {"actual": new, "actual_ts": 1}})
+        cache = config.load_cache_view((code,))
+        assert code not in cache
         apply = engine._apply_official_candidate
-        assert not apply({code: entry}, code, old, og.SOURCE_NETWORK, TODAY, latest, index={})
-        assert not latest and "actual" not in entry
-        assert apply({code: entry}, code, new, og.SOURCE_NETWORK, TODAY, latest, index={})
-        assert "expired_actual" not in entry
+        assert not apply(cache, code, old, og.SOURCE_NETWORK, TODAY, latest, index={})
+        assert not latest and code not in cache
+        assert config.load_cache_raw_view((code,))[code]["actual"]["date"] == new["date"]
+        assert apply(cache, code, new, og.SOURCE_NETWORK, TODAY, latest, index={})
+        assert cache[code]["actual"] == new
         stale = {"actual": old}
         latest.clear()
         index = {code: ("2026-10-30", {})}

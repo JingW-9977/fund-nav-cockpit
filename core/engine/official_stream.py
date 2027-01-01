@@ -1523,7 +1523,7 @@ class OfficialStream:
                     entry_ts = None
             # 剔的只是 entry 这个字典里的键;上面取出的 `actual` 是独立对象,不受影响。
             cache_schema.clean_expired_entry(entry, now_wall)
-            if not entry or entry.keys() == {"expired_actual"}:  # 仅日期下限，没有可干跑的估值输入
+            if not entry:
                 entry = None
         ledger_view = nav_confirm_log.load_log_view((code,))
         funds = ledger_view.get("funds") if isinstance(ledger_view, dict) else None

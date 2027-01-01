@@ -830,12 +830,7 @@ def apply_official(entry: dict, current, act, *, source, today, now: float, floo
     )
     if decision.accept and official_guard.behind(act, floor, today):
         return official_guard.GuardDecision(False, "older_than_ledger")
-    expired = entry.get("expired_actual")
-    if (decision.accept and official_guard.basic_valid(expired, today)
-            and official_guard.behind(act, expired["date"], today)):
-        return official_guard.GuardDecision(False, "older_than_expired")
     if decision.accept:
-        entry.pop("expired_actual", None)
         cache_schema.put_ttl_value(entry, cache_schema.ACTUAL, act, now)
     return decision
 
@@ -1376,7 +1371,7 @@ class LiveMonitorEngine:
 
     def _apply_official_candidate(self, cache, code, act, source, today, latest_acts, *, index=None) -> bool:
         '官净候选写回前的日期单调守卫。'
-        entry = cache.setdefault(code, {})
+        entry = cache.get(code, {})
         current = _cache_actual(cache, code)
         if index is None:
             index = nav_confirm_log.settlement_index()
@@ -1384,8 +1379,15 @@ class LiveMonitorEngine:
         if official_guard.behind(current, floor, today):
             cache_schema.invalidate(entry, cache_schema.ACTUAL)
             current = None
+        # 清过 TTL 的计算视图不能作日期下限。仅在有分片却没有有效值时读取原件，
+        # 只参与守卫，拒绝时不续期、不把过期价格塞回估值、入账或结算。
+        if current is None and isinstance(cache, _core_config.CacheSnapshot) and code in cache.versions:
+            raw = _cache_actual(_core_config.load_cache_raw_view((code,)), code)
+            if official_guard.basic_valid(raw, today):
+                current = raw
         decision = apply_official(entry, current, act, source=source, today=today, now=time.time(), floor=floor)
         if decision.accept:
+            cache[code] = entry
             latest_acts[code] = act
             return True
         key = (
