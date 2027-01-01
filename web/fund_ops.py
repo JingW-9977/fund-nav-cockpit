@@ -2365,8 +2365,10 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
             item=item, payload_now=payload_now_bjt,
         ))
         positions.append(pos)
-    total_market = sum((item["market_val"] for item in positions if item["market_val"] is not None), _D_ZERO)
-    total_cost_agg = sum((item["total_cost"] for item in positions), _D_ZERO)
+    # 无价行仍展示份额和单只成本；组合市值和成本合计只覆盖同一批已计价持仓。
+    priced = [item for item in positions if item["market_val"] is not None]
+    total_market = sum((item["market_val"] for item in priced), _D_ZERO)
+    total_cost_agg = sum((item["total_cost"] for item in priced), _D_ZERO)
     # v1.6.39:pending 赎回中市值估算 — v1.6.37 sell 立扣 shares 后,pending_sells 这块不再
     # 进 total_market,但用户从养基宝/招商证券 APP 对账时仍能看到那部分(基金公司
     # T+2 才正式扣减,前端口径未改)。这里加一个**汇总性副指标**让 cockpit UI 能展示
@@ -2423,7 +2425,8 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
     # 非 None 贡献求和(部分持仓缺估值时仍给出"已知部分"的小计,前端能识别 partial 状态)。
     # v1.6.56:fund_list 仍用于校验当前持仓覆盖完整性；卖出浮动已在上方逐行补齐。
     daily_positions = [p for p in positions if p.get("code") not in excluded_codes]
-    daily_cost = sum((p["total_cost"] for p in daily_positions), _D_ZERO)
+    # 无价行仍计入缺失只数，收益率分母只取已计价且参与今日收益的持仓。
+    daily_cost = sum((p["total_cost"] for p in daily_positions if p["market_val"] is not None), _D_ZERO)
     pnl_summary = _aggregate_summary_daily_pnl(
         daily_positions, daily_cost,
         fund_list=daily_funds, cache=cache, today_ymd=today_ymd, row_map=row_map,

@@ -31,7 +31,7 @@ for (const [status, label] of [
       nav: priced ? 2 : null, market_val: priced ? 200 : null, shares: 100, total_cost: 100,
       holding_pnl_amount: null, pnl_method: 'unavailable', est_rate: null, is_today_real: false,
     })
-    Object.assign(dashboard.portfolio.summary, { total_market: priced ? 200 : 0, total_cost: 100 })
+    Object.assign(dashboard.portfolio.summary, { total_market: priced ? 200 : 0, total_cost: priced ? 100 : 0 })
     await page.route('**/api/dashboard', route => route.fulfill({ json: dashboard }))
     await page.goto('/')
     const notice = page.getByRole('status').filter({ hasText: label })
@@ -41,6 +41,33 @@ for (const [status, label] of [
     await expect(page.locator('.returns-overview-total strong:visible,.asset-val-sm:visible').first()).toHaveText(priced ? '200.00' : '—')
   })
 }
+
+test('多只持仓的净值提示合为一条，展开可核对明细，不计纯自选', async ({ page }) => {
+  await mockApi(page)
+  const dashboard = structuredClone(dashboardPayload)
+  const [withdrawn, expired, watch] = dashboard.valuation.funds
+  Object.assign(withdrawn, { nav_reference_status: 'withdrawn' })
+  Object.assign(expired, { nav_reference_status: 'expired' })
+  Object.assign(watch, { nav_lag_ledger_date: '2026-05-29' })
+  dashboard.portfolio.positions.length = 2
+  dashboard.watchlist.funds[2].has_position = false
+  await page.route('**/api/dashboard', route => route.fulfill({ json: dashboard }))
+  await page.goto('/')
+  const notice = page.getByRole('status').filter({ hasText: /净值待核实|净值已过期|净值日期落后/ })
+  await expect(notice).toHaveCount(1)
+  const summary = notice.locator('summary')
+  await expect(summary).toContainText('2 只持仓')
+  await expect(summary).toContainText('1 只净值待核实')
+  const first = notice.getByText(`${withdrawn.name} · 净值待核实`)
+  await expect(first).toBeHidden()
+  await summary.click()
+  await expect(first).toBeVisible()
+  await expect(notice.getByText(`${expired.name} · 净值已过期`)).toBeVisible()
+  await expect(notice).toContainText('市值暂按 2026-05-27 的净值')
+  await expect(notice).not.toContainText(watch.name)
+  await summary.press('Enter')
+  await expect(first).toBeHidden()
+})
 
 test('撤回净值在持仓页提示成交日，核对前不自动确认', async ({ page }) => {
   await mockApi(page)

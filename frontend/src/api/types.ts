@@ -737,7 +737,7 @@ export interface NavHistoryPayload {
 /** /api/portfolio/history 组合每日资产快照（兼容接口，不作为收益曲线）。 */
 export interface PortfolioHistoryPoint {
   date: string
-  market_val: number
+  market_val: number | null  // 全部持仓缺价时保留日期，市值留空
   total_cost: number
   pnl_rate: number | null
   fund_count: number
@@ -747,8 +747,8 @@ export interface PortfolioHistoryPoint {
   // v1.8.3:按市场分桶的当日市值兼容字段(v1.8.12 起两桶 A股/海外;历史旧桶名后端 serve 时归并)。
   //   v1.9.46 起生产汇总页不再用它绘图；旧快照(backfill 前)仍可能没有该字段。
   by_market?: Record<string, number> | null
-  // v1.9.23 codex R20-P1#4:该日快照不完整(部分持仓估值失败/被丢弃,市值偏低)。
-  //   后端会在次日自动重算覆盖;前端曲线应跳过 partial 点,别把偏低市值画成真实下跌。
+  // 持仓缺价或使用参考价时，快照不完整。当天继续重算，次日尝试修复。
+  // 绘图应跳过 partial 点，避免把缺价画成实际下跌。
   partial?: boolean
   expected_fund_count?: number
 }
