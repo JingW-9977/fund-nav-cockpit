@@ -109,6 +109,38 @@ def test_fit_combination_adds_anchor_outside_the_pool_and_drops_gappy_factors():
     assert training.fit_combination(nav, {"b": f2}, ("b",), anchor="anchor", prior=1.0) is None
 
 
+def test_second_source_removes_only_the_affected_pool_days_and_preserves_replay():
+    from core.candidate_lab import second_source
+    from core.valuation.offline import _before
+
+    n = contract.TRAIN_WINDOW + 4
+    a, b = _factor(21, n), _factor(22, n)
+    days = sorted(a)
+    nav = _combine([(a, 0.5), (b, 0.5)])
+    source = {"a": a, "b": b, "local:b": b, "other": a}
+    excluded = {"b": {days[-3]: {}}, "other": {days[-4]: {}}}
+    masked = second_source.masked(source, {"excluded": excluded})
+
+    def fit(rows, previous=None):
+        return training.fit_combination(nav, rows, ("b",), anchor="a", prior=1.0, previous=previous)
+
+    params = fit(masked)
+    assert params["n"] == contract.TRAIN_WINDOW and params["first"] == days[3]
+    assert params["excluded_days"] == [days[-3]] and params["weights"]["b"] > 0.4
+    assert fit(masked, params) == params
+    assert fit(_before(masked, "2027-01-01")) == params
+    assert _before(masked, days[-3])["local:b"].excluded == set()
+    assert b[days[-3]] is not None and masked["local:b"][days[-3]] is None
+    # 相同边界内换了排除日，旧拒发不应锁住新窗口。
+    previous = {**params, "rejected": ["test"], "excluded_days": [days[-2]]}
+    previous.pop("weights")
+    assert fit(masked, previous) == params
+    assert fit({"a": a, "b": {**b, days[-3]: None}})["first"] == days[4]
+    fi = {d: rate / 100 for d, rate in a.items()}
+    fixed = training.fit_fixed_income(fi, masked, ("local:b",), intercept_mode="mean")
+    assert fixed["n"] == contract.TRAIN_WINDOW and fixed["first"] == days[3]
+
+
 def test_fit_combination_caps_single_weight():
     f1 = _factor(31, 200)
     params = training.fit_combination(_combine([(f1, 1.8)]), {"a": f1}, ("a",), anchor="a", prior=1.0)

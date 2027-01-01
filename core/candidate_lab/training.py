@@ -13,6 +13,13 @@ import numpy as np
 from scipy.optimize import nnls
 
 from core.candidate_lab import contract as c
+from core.candidate_lab.second_source import MaskedSeries
+
+
+def _excluded_days(factor_rates, codes):
+    """只从当前池（含池外锚）取异常日，先删训练行再向前补足窗口。"""
+    return {day for code in codes if isinstance(rows := factor_rates.get(code), MaskedSeries)
+            for day in rows.excluded}
 
 
 def _clean(series, limit):
@@ -150,23 +157,28 @@ def fit_combination(nav, factor_rates, pool_codes, *, anchor, prior, previous=No
     if anchor not in series:
         series[anchor] = _clean(factor_rates.get(anchor), c.OUTLIER_RATE_EQUITY)
     anchor_series = series[anchor]
-    days = sorted(set(y) & set(anchor_series))[-c.TRAIN_WINDOW:]
+    excluded = _excluded_days(factor_rates, series)
+    days = sorted((set(y) & set(anchor_series)) - excluded)[-c.TRAIN_WINDOW:]
     if len(days) < c.TRAIN_MIN_ROWS:
         return None
-    same_window = isinstance(previous, dict) and (
+    # 起止和行数相同也可能替换了中间的遮挡日，恢复训练时也要识别。
+    omitted = sorted(day for day in excluded if day in y and days[0] <= day <= max(y))
+    same_window = isinstance(previous, dict) and previous.get("excluded_days", []) == omitted and (
         previous.get("first"), previous.get("last"), previous.get("n")) == (days[0], days[-1], len(days))
     if isinstance(previous, dict) and isinstance(previous.get("rejected"), list) and "weights" not in previous:
         if same_window:
-            return {key: previous[key] for key in ("rejected", "n", "first", "last", "anchor") if key in previous}
+            return {key: previous[key] for key in ("rejected", "n", "first", "last", "anchor", "excluded_days") if key in previous}
         previous = None                                 # 拒发过的那个窗口已经过去:重新起步
     previous = previous if isinstance(previous, dict) and isinstance(previous.get("weights"), dict) else None
     if previous is not None and same_window:
-        return {key: previous[key] for key in ("weights", "n", "first", "last", "anchor", "stats") if key in previous}
-    # 窗口里有缺口的因子整列不用;锚所在的列在这些日子上必然齐全。
+        return {key: previous[key] for key in ("weights", "n", "first", "last", "anchor", "stats", "excluded_days") if key in previous}
+    # 去掉第二来源异常日后仍有普通缺口的因子整列不用;锚所在的列在这些日子上必然齐全。
     codes = [code for code in series if all(day in series[code] for day in days)]
     target = np.array([y[d] for d in days])
     matrix = np.array([[series[code][d] for code in codes] for d in days])
     window = {"n": len(days), "first": days[0], "last": days[-1], "anchor": anchor}
+    if omitted:
+        window["excluded_days"] = omitted
     goal, capped = _static_target(matrix, target, codes, anchor, prior)
     before = {str(code): float(w) for code, w in previous["weights"].items()} if previous is not None else None
 
@@ -224,7 +236,7 @@ def fit_fixed_income(nav, factor_rates, pool_codes, *, intercept_mode):
     if intercept_mode not in ("median", "mean"):
         raise ValueError("intercept_mode 只能是 median 或 mean")
     y = _clean(nav, c.OUTLIER_RATE_FI_NAV)
-    days = sorted(y)[-c.TRAIN_WINDOW:]
+    days = sorted(set(y) - _excluded_days(factor_rates, pool_codes))[-c.TRAIN_WINDOW:]
     if len(days) < c.TRAIN_MIN_ROWS:
         return None
     series = {code: _clean(factor_rates.get(code), c.OUTLIER_RATE_FI_FACTOR) for code in pool_codes}
