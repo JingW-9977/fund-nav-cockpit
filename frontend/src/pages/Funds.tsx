@@ -352,6 +352,14 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
         </div>
       ) : null}
 
+      {valuation?.funds.map(fund => fund.nav_lag_ledger_date && fund.actual?.date ? (
+        <div key={fund.code} className="form-error" role="status">
+          <b>{fund.name || fund.code} · 净值日期落后</b>{' '}
+          账本已到 {fund.nav_lag_ledger_date}，市值暂按 {fund.actual.date} 的净值 {fund.actual.nav} 显示。
+          这笔旧净值不用于记账或结算。
+        </div>
+      ) : null)}
+
       {Object.entries(watchMeta).map(([code, meta]) => meta.cost_review_invalid ? (
         <div key={code} className="form-error" role="alert">
           <b>{meta.name || code} · 成本核对记录异常</b>{' '}

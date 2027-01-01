@@ -95,6 +95,8 @@ export interface ValuationFund {
   model_confidence_reason?: string | null
   candidates: Candidate[] | null
   actual: FundActual | null
+  /** 有值时仅展示较早的官方净值和参考市值，日期为账本已见的净值日。 */
+  nav_lag_ledger_date?: string
   // v1.4.0:单基金误差健康度块;估值行恒带 5 字段(无样本时 null/0)。
   // 无估值行的自选没有这块 → 标 optional。
   accuracy?: FundAccuracy | null

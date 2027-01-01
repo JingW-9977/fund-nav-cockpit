@@ -454,6 +454,28 @@ class TestRateGrace:
 
 
 class TestSettlement:
+    def test_reissued_flat_day_auto_settles_once(self, data_root, ledger_calls):
+        _seed(prev=_act(**PREV))
+        day = "2026-10-12"
+        clock = Clock("2026-10-13 21:00")
+        stores = []
+        writer = _writer(clock, [], stores=lambda: stores)
+        assert writer.handle(CODE, _act(nav="1.0000", rate=0))["status"] == "written"
+        assert writer.handle(CODE, _act(day=TODAY))["status"] == "written"
+        assert day in ncl.settlement_index()[CODE][1]
+        store = _store("sample", [_row(pending_buys=[
+            {"buy_date": day, "buy_amount": "50.00", "fee_rate": "0"}])])
+        stores.append(store)
+        writer.sweep_settlements(reason="startup")
+        assert store.load_funds_table().rows[0]["pending_buys"]
+        restored = _act(day=TODAY, base_day=day, prev_rate=0)
+        assert writer.handle(CODE, restored, owners=["sample"])["status"] == "written"
+        after, = store.load_funds_table().rows
+        assert not after.get("pending_buys") and after["history"][-1]["date"] == day
+        assert after["shares"] == Decimal("150")
+        assert writer.handle(CODE, restored, owners=["sample"])["status"] == "unchanged"
+        assert store.load_funds_table().rows == [after]
+
     def test_retracted_day_flags_completed_trade_without_any_pending_order(self, data_root, ledger_calls):
         _seed(prev=_act(**PREV))
         store = _store("sample", [_row(pending_buys=[
@@ -469,6 +491,9 @@ class TestSettlement:
         ncl._reset_mem_cache()
         writer.sweep_settlements(reason="startup")
         assert store.load_funds_table().rows == [after]
+        restored = _act(day=TODAY, base_day="2026-10-12", prev_rate=0)
+        assert writer.handle(CODE, restored, owners=["sample"])["status"] == "written"
+        assert store.load_funds_table().rows == [after]  # 已经入账的仍须本人核对
 
     def test_retraction_without_open_orders_retries_failed_review_save(self, data_root, ledger_calls, monkeypatch):
         _seed(prev=_act(**PREV))

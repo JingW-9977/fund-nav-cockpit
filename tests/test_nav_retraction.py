@@ -7,11 +7,14 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from core import cost_order, nav_confirm_log as ncl
+from core import config, cost_order, nav_confirm_log as ncl
+from core.valuation import official_guard
+from core.engine import monitor
 from core.engine.monitor import LiveMonitorEngine
 from scripts.dca_reconcile import compute_planned
 from tests.store_helpers import FakeStore
-from web.fund_ops import buy_fund, sell_fund
+from web.fund_ops import _build_positions_from_cache, buy_fund, sell_fund
+from web.services.api_service import project_valuation
 from web.services.earnings_service import _unsettled_buy_starts
 
 CODE = "990812"
@@ -85,6 +88,128 @@ def test_withdrawn_price_stays_pending_but_verified_later_date_can_settle(ledger
     assert trade["date"] == NEW and trade["applied_date"] == OLD and trade["shares"] == 20
     assert not engine.settle_codes(store, {CODE}, cache, {}).saved
     assert "cost_review" not in store.funds[0]
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize("writer", [False, True])
+def test_reissued_flat_day_unlocks_pending_without_rebooking(ledger, side, writer):
+    withdraw()
+    item = row()
+    if side == "buy":
+        item["pending_buys"] = [dict(buy_date=OLD, buy_amount="40", fee_rate="0")]
+    else:
+        item["pending_sells"] = [dict(sell_date=OLD, sell_shares="5", old_cost="1", fee_rate="0")]
+    engine, store = LiveMonitorEngine(), FakeStore([item])
+    before = ncl.load_log()["funds"][CODE]["events"]
+    restored = {**LATEST, "base_date": OLD, "prev_rate": 0}
+    cache = {CODE: {"actual": restored}}
+    assert not engine.settle_codes(store, {CODE}, cache, {}).saved
+    with pytest.raises(HTTPException, match="撤回"):
+        buy_fund(row(), "1", "2", 0, OLD)
+    if writer:
+        ncl.observe_codes({CODE: restored}, today_iso=NEW, booked_days={CODE: NEW})
+    else:
+        assert ncl.observe_batch({CODE: restored}, NEW) == 0
+    ncl._reset_mem_cache()
+    assert OLD not in ncl.settlement_index()[CODE][1]
+    assert ncl.observe_batch({CODE: restored}, NEW) == 0
+    assert ncl.load_log()["funds"][CODE]["events"] == before
+    buy_fund(row(), "1", "2", 0, OLD)
+    assert engine.settle_codes(store, {CODE}, cache, {}).saved
+    trade = store.funds[0]["history"][-1]
+    assert trade["type"] == side and trade["date"] == OLD
+    assert not engine.settle_codes(store, {CODE}, cache, {}).saved
+    withdraw()
+
+
+def test_older_quote_cannot_release_a_withdrawal_but_republished_history_can(ledger):
+    withdraw()
+    stale = {**LATEST, "date": OLD}
+    ncl.observe_batch({CODE: stale}, NEW)
+    assert OLD in ncl.settlement_index()[CODE][1]
+    next_act = dict(date="2026-08-06", nav="2.2", base_date=NEW, base_nav="2.2", rate=0)
+    ncl.observe_batch({CODE: next_act}, next_act["date"])
+    assert OLD in ncl.settlement_index()[CODE][1]
+    ncl.observe_batch({CODE: {**next_act, "official_window": {"20260804": 0}}}, next_act["date"])
+    assert OLD not in ncl.settlement_index()[CODE][1]
+
+
+@pytest.mark.parametrize("source", ["writer", "cycle", "missing", "expired"])
+def test_lagging_nav_keeps_holding_and_value_without_settlement(ledger, source, tmp_path, monkeypatch):
+    withdraw()
+    item = {**row(), "shares": Decimal("100"), "total_cost": Decimal("100")}
+    item["pending_buys"] = [dict(buy_date=BASE, buy_amount="40", fee_rate="0")]
+    stale = dict(date=BASE, base_date="2026-07-31", nav="2", base_nav="1.9", rate=5.26)
+    engine, latest = LiveMonitorEngine(), {}
+    cache = {CODE: {"actual": stale}}
+    if source == "expired":
+        monkeypatch.setattr(config, "CACHE_FILE", tmp_path / "cache.json")
+        config.save_cache({CODE: {"actual": {**stale, "date": OLD}, "actual_ts": 1}})
+        cache = config.load_cache_view((CODE,))
+        assert CODE not in cache
+    elif source == "missing":
+        cache = {}
+    if source != "writer":
+        assert not engine._apply_official_candidate(
+            cache, CODE, stale, official_guard.SOURCE_NETWORK, date.fromisoformat(NEW), latest,
+        )
+        assert not latest
+    store = FakeStore([deepcopy(item)])
+    assert not engine.settle_codes(store, {CODE}, cache, {}).saved
+    result = engine._estimate_fund(item, cache, {}, {}, "20260805", set(), fx_rates={})
+    assert result and result["actual"]["date"] == BASE
+    assert result["nav_lag_ledger_date"] == NEW and not result["is_today_real"]
+    assert result["est_rate"] is None and result["daily_actual_pnl"] == 0
+    assert engine.compute_summary([result])["total_market_val"] == Decimal("200")
+    data = {"results": [result]}
+    projected, capture, _ = project_valuation(data, cache, [item])
+    assert not capture
+    assert projected[0]["nav_lag_ledger_date"] == NEW and projected[0]["est_rate"] is None
+    payload = _build_positions_from_cache(cache, [item], data)
+    assert payload["total_market"] == Decimal("200")
+    pos = payload["positions"][0]
+    assert pos["official_nav_date"] == BASE and pos["official_daily_pnl"] is None
+    if source in ("expired", "missing"):
+        assert "actual" not in cache.get(CODE, {})
+    assert engine._apply_official_candidate(
+        cache, CODE, LATEST, official_guard.SOURCE_NETWORK, date.fromisoformat(NEW), latest,
+    )
+    recovered = engine._estimate_fund(item, cache, {}, {}, "20260805", set(), fx_rates={})
+    assert not recovered.get("nav_lag_ledger_date") and recovered["market_val"] == Decimal("220")
+
+
+@pytest.mark.parametrize("mode", ["cycle", "writer", "expired_offline"])
+def test_refresh_keeps_reference_price_without_writing_old_quote(ledger, tmp_path, monkeypatch, mode):
+    withdraw()
+    monkeypatch.setattr(config, "CACHE_FILE", tmp_path / "cache.json")
+    monkeypatch.setattr(monitor.official_mode, "write_mode", lambda: mode == "writer")
+    monkeypatch.setattr(monitor.quote_stream, "acquire_partial", lambda *args: ({}, {}, set()))
+    monkeypatch.setattr(monitor.quote_stream, "note_usage", lambda *args: None)
+    engine = LiveMonitorEngine()
+    monkeypatch.setattr(engine, "_submit_holding_fetches", lambda *_: None)
+    monkeypatch.setattr(engine, "_collect_needed_qt_codes", lambda *_: [])
+    stale = dict(date=BASE, base_date="2026-07-31", nav="2", base_nav="2", rate=0)
+    now = monitor.time.time() if mode != "expired_offline" else 1
+    config.save_cache({CODE: {"actual": stale, "actual_ts": now}})
+    cache = config.load_cache_view((CODE,))
+    assert (CODE in cache) == (mode != "expired_offline")
+    calls = []
+
+    def fetch(code, _cache):
+        calls.append(code)
+        return code, stale if mode == "cycle" else None, official_guard.SOURCE_NETWORK
+
+    monkeypatch.setattr(engine, "_fetch_nav_worker", fetch)
+    booked = []
+    monkeypatch.setattr(ncl, "observe_batch", booked.append)
+    with engine.cycle_scope():
+        engine._fetch_all_data([row()], cache)
+        result, = engine._estimate_cycle_results([row()], cache, {}, {}, "20260805", set(), {})
+    assert result["market_val"] == Decimal("40") and result["nav_lag_ledger_date"] == NEW
+    assert calls == ([] if mode == "writer" else [CODE])
+    assert not booked
+    assert cache[CODE].get("actual_ts") == (now if mode != "expired_offline" else None)
+    assert config.load_cache_raw_view((CODE,))[CODE]["actual_ts"] == now
 
 
 def test_reinstated_or_revised_day_is_not_a_withdrawal():

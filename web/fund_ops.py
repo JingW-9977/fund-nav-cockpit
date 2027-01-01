@@ -2309,7 +2309,11 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
                 positions.append(virtual)
             continue
         code = item["code"]
-        act = hk_mutual.verified_actual(code, cache_schema.entry_of(cache, code).get("actual"))
+        # 净值落后时，跟估值行使用同一份展示价格。候选可能没有写进缓存，或缓存已过期。
+        monitor_row = row_map.get(code, {})
+        lagging = monitor_row.get("nav_lag_ledger_date")
+        source_entry = monitor_row if lagging else cache_schema.entry_of(cache, code)
+        act = hk_mutual.verified_actual(code, source_entry.get("actual"))
         if not act:
             continue
         nav = D(act["nav"])
@@ -2327,7 +2331,9 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
         # 否则「缺 rate」又被 0 顶回去。
         rate_fallback = _official_display_rate(act)
         est_rate_val = est_rate_map.get(item["code"], rate_fallback)
-        if hk_mutual.is_mutual(code):
+        if lagging:
+            est_rate_val = None
+        elif hk_mutual.is_mutual(code):
             # 持仓导出和估值列使用同一场次与截止时刻，休市占位不能盖住最新估算。
             if hk_mutual.daily_excluded(cache.get(code), code):
                 est_rate_val = rate_fallback

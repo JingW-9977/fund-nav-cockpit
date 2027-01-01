@@ -894,6 +894,7 @@ def settlement_inputs(rows, cache, exact, index, trace=None):
 
 class LiveMonitorEngine:
     _cycle_nav_index = _cycle_attribute("nav_index", lambda: None)
+    _cycle_lagging_nav = _cycle_attribute("lagging_nav")
     _cycle_holding_map = _cycle_attribute("holding")
     # 2026-10 holding_top10_v2 影子的篮子视图(raw 行 + 日韩覆盖身份报价,独立池产出;raw 仍只读
     # _cycle_holding_map)。
@@ -1369,6 +1370,16 @@ class LiveMonitorEngine:
         finally:
             _NAV_SOURCE.reset(token)
 
+    @staticmethod
+    def _lagging_price(code, index, today, *quotes):
+        """落后账本的官净只作市值参考，跳过未核实、已撤回和无效价格，取最近一天。"""
+        floor, withdrawn = index.get(code, (None, {}))
+        valid = (hk_mutual.verified_actual(code, act) for act in quotes)
+        return max((act for act in valid if official_guard.basic_valid(act, today)
+                    and official_guard.behind(act, floor, today)
+                    and str(parse_ymd(act["date"])) not in withdrawn),
+                   key=lambda act: parse_ymd(act["date"]), default=None)
+
     def _apply_official_candidate(self, cache, code, act, source, today, latest_acts, *, index=None) -> bool:
         '官净候选写回前的日期单调守卫。'
         entry = cache.get(code, {})
@@ -1376,11 +1387,8 @@ class LiveMonitorEngine:
         if index is None:
             index = nav_confirm_log.settlement_index()
         floor = index.get(code, (None, {}))[0]
-        if official_guard.behind(current, floor, today):
-            cache_schema.invalidate(entry, cache_schema.ACTUAL)
-            current = None
-        # 清过 TTL 的计算视图不能作日期下限。仅在有分片却没有有效值时读取原件，
-        # 只参与守卫，拒绝时不续期、不把过期价格塞回估值、入账或结算。
+        # 清过 TTL 的计算视图不能作日期下限。原件参与守卫；拒绝时不续期，
+        # 落后账本的价格仅在本轮单独保留供展示，不放回计算缓存。
         if current is None and isinstance(cache, _core_config.CacheSnapshot) and code in cache.versions:
             raw = _cache_actual(_core_config.load_cache_raw_view((code,)), code)
             if official_guard.basic_valid(raw, today):
@@ -1388,6 +1396,7 @@ class LiveMonitorEngine:
         decision = apply_official(entry, current, act, source=source, today=today, now=time.time(), floor=floor)
         if decision.accept:
             cache[code] = entry
+            self._cycle_lagging_nav.pop(code, None)
             latest_acts[code] = act
             return True
         key = (
@@ -1405,8 +1414,10 @@ class LiveMonitorEngine:
             self._nav_cache.discard(code)
             self._nav_cache_ts.discard(code)
         kept = _cache_actual(cache, code)
-        if official_guard.basic_valid(kept, today):
+        if official_guard.basic_valid(kept, today) and not official_guard.behind(kept, floor, today):
             latest_acts[code] = kept
+        elif display := self._lagging_price(code, index, today, current, act):
+            self._cycle_lagging_nav[code] = display
         return False
 
     @staticmethod
@@ -3500,10 +3511,7 @@ class LiveMonitorEngine:
         guard_today = today_bjt()
         index = nav_confirm_log.settlement_index()
         self._cycle_nav_index = index
-        if nav_futures:
-            for code in all_codes:
-                if official_guard.behind(_cache_actual(cache, code), index.get(code, (None, {}))[0], guard_today):
-                    cache_schema.invalidate(cache[code], cache_schema.ACTUAL)
+        self._cycle_lagging_nav = {}
         with stage_timing.stage("monitor_nav_wait"):
             for future in as_completed(nav_futures):
                 # worker 返回 (code, act, source);测试里 monkeypatch 成二元组的旧写法 source 视为不明。
@@ -3512,7 +3520,12 @@ class LiveMonitorEngine:
                     # v1.13.0 阶段 A:写回前过官净日期单调守卫(方案 4.7);放行路径仍是 v1.12.23 D17 的 put_ttl_value。
                     self._apply_official_candidate(cache, code, act, rest[0] if rest else None, guard_today, latest_acts,
                                                    index=index)
-
+                elif (isinstance(cache, _core_config.CacheSnapshot) and code in cache.versions
+                      and code in index and _cache_actual(cache, code) is None):
+                    # 上游没有返回候选，过期分片也只读一次，绝不回填有效期。
+                    raw = _cache_actual(_core_config.load_cache_raw_view((code,)), code)
+                    if display := self._lagging_price(code, index, guard_today, raw):
+                        self._cycle_lagging_nav[code] = display
 
         if latest_acts:
             with _current_nav_codes(cache, latest_acts) as current:
@@ -5841,11 +5854,16 @@ class LiveMonitorEngine:
         """
         entry = cache.setdefault(code, {})
         mutual = hk_mutual.is_mutual(code)
+        act = _cache_actual(cache, code)
+        index = self._cycle_nav_index
+        if index is None:
+            index = nav_confirm_log.settlement_index()
+        today = today_bjt()
+        if (not official_guard.basic_valid(act, today)
+                or official_guard.behind(act, index.get(code, (None, {}))[0], today)):
+            return None
         if mutual and mutual_identity.price_only(code, entry.get("actual")):
             # 只有单价（新份额只有一个净值日，或完整记录暂时取不到）：只展示官方净值。
-            act = _cache_actual(cache, code)
-            if act is None:
-                return None
             return ValuationResult(
                 fund_code=code, name=name, effective_date=act["date"].replace("-", ""),
                 est_rate=0.0, est_nav=None, est_source="官方", selected_method="仅展示官方净值",
@@ -5883,13 +5901,6 @@ class LiveMonitorEngine:
                     and not _holding_runtime_state_allowed(entry, state, code)
                 ):
                     entry.pop(field, None)
-        act = _cache_actual(cache, code) if mutual else entry.get("actual")
-        index = self._cycle_nav_index
-        if index is None:
-            index = nav_confirm_log.settlement_index()
-        if (not official_guard.basic_valid(act, today_bjt())
-                or official_guard.behind(act, index.get(code, (None, {}))[0], today_bjt())):
-            return None
         fx_rates = candidates.bind_session_fx(
             entry, prices, fx_rates,
             anchors={strat.get("anchor"), *(self._cycle_shadow_map.get(code) or [])},
@@ -7676,7 +7687,14 @@ class LiveMonitorEngine:
             market_group=item.get("market_group"),
         )
         if vr is None:
-            return None
+            index = self._cycle_nav_index
+            if index is None:
+                index = nav_confirm_log.settlement_index()
+            display = self._lagging_price(code, index, today_bjt(), _cache_actual(cache, code),
+                                          self._cycle_lagging_nav.get(code))
+            if display is None:
+                return None
+            return self._degraded_row(item, {"actual": display}, None, lag_floor=index[code][0])
         act = vr.actual
         act_nav = D(act["nav"])
         est_rate_d = D(vr.est_rate)
@@ -8007,8 +8025,8 @@ class LiveMonitorEngine:
                 return None
 
     @staticmethod
-    def _degraded_row(item, entry, exc):
-        """估值失败基金的持仓行:形状与正常 row 同键(下游白名单 / `.get` 零改动),估值字段全空。
+    def _degraded_row(item, entry, exc, *, lag_floor=None):
+        """估值失败或净值落后账本时的持仓行:形状与正常 row 同键(下游白名单 / `.get` 零改动),估值字段全空。
 
         市值按 entry 最新官方净值(`actual.nav`),官方当日盈亏按 `nav − base_nav`;缺 actual 时两者为 0
         (份额仍在,总市值会少这一只 —— 但 `success=False` + `confidence_reason` 明示,不是静默)。
@@ -8021,7 +8039,7 @@ class LiveMonitorEngine:
         act = hk_mutual.verified_actual(code, entry.get("actual")) if isinstance(entry, dict) else None
         act = act if isinstance(act, dict) else {}
         nav = D(act.get("nav")) if act.get("nav") is not None else None
-        delta = official_sanity.official_per_share_delta(act)
+        delta = None if lag_floor else official_sanity.official_per_share_delta(act)
         # Decimal 乘法在 Emax 之外抛 decimal.Overflow(ArithmeticError):份额本身极端(如 1e999999)时
         # 这里也算不出 —— 市值 / 盈亏按 0,行仍要出(success=False 明示),不把它再抛回隔离层。
         try:
@@ -8043,11 +8061,15 @@ class LiveMonitorEngine:
             "adapt_status": None,
             "cost": cost_total, "market_val": market_val,
             "daily_est_pnl": _D_ZERO, "daily_actual_pnl": daily_actual_pnl,
-            "est_source": _EST_SOURCE_ISOLATED, "pending": False, "pending_detail": [],
+            "est_source": None if lag_floor else _EST_SOURCE_ISOLATED,
+            **({"nav_lag_ledger_date": lag_floor} if lag_floor else {}),
+            "pending": False, "pending_detail": [],
             "region": "MRF" if hk_mutual.is_mutual(code) else regions.classify_region(name),
             "anomaly": None, "is_today_real": False,
             "market_closed_today": False, "est_time": None,
-            "confidence": "low", "confidence_reason": f"估值异常已隔离:{type(exc).__name__}",
+            "confidence": "low",
+            "confidence_reason": (f"净值日期落后，账本已到 {lag_floor}" if lag_floor
+                                  else f"估值异常已隔离:{type(exc).__name__}"),
             "effective_date": None, "candidates": [],
         }
 

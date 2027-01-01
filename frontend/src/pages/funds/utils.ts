@@ -205,7 +205,8 @@ export function dailyPnlTagClass(m: Pick<DailyPnlDisplay, 'kind' | 'echo' | 'lab
 }
 
 /** 页面数据里的最新官方单位净值(actual.nav / date),持仓表单按持有金额折算份额用;无效时 null。 */
-export function officialNavOf(f: { actual?: FundActual | null } | null | undefined): { nav: string; date: string } | null {
+export function officialNavOf(f: { actual?: FundActual | null; nav_lag_ledger_date?: string } | null | undefined): { nav: string; date: string } | null {
+  if (f?.nav_lag_ledger_date) return null
   const nav = toNum(f?.actual?.nav)
   const date = f?.actual?.date
   if (nav === null || !(nav > 0) || !date || !/^\d{4}-\d{2}-\d{2}/.test(date)) return null

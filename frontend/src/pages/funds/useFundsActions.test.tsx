@@ -31,6 +31,21 @@ describe('useFundsActions 演示建仓日期', () => {
     vi.restoreAllMocks()
   })
 
+  it('净值日期落后时只添加演示基金，不拿参考价模拟买入', async () => {
+    getMock.mockImplementation((path: string) => path.startsWith('/api/fund-search')
+      ? Promise.resolve({ results: [{ code: '990812', name: '示例基金' }] })
+      : Promise.resolve({ funds: [{
+          code: '990812', actual: { date: '2026-08-03', nav: 2 }, nav_lag_ledger_date: '2026-08-05',
+        }] }))
+    const { result } = renderHook(() => useFundsActions({
+      sorted: [], reload: vi.fn().mockResolvedValue(undefined), onToast: vi.fn(),
+      confirm: vi.fn().mockResolvedValue(false), prompt: vi.fn().mockResolvedValue(null),
+    }))
+    await act(async () => { await result.current.loadDemo() })
+    expect(postMock).toHaveBeenCalledWith('/api/funds', expect.objectContaining({ code: '990812' }))
+    expect(postMock).toHaveBeenCalledTimes(1)
+  })
+
   it('按北京时间回拨 120 天，不受浏览器本地日期影响', async () => {
     // UTC 2025-12-31 仍是 12 月 31 日，北京时间已是 2026-01-01；正确结果是 2025-09-03。
     vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2025, 11, 31, 16, 30))
