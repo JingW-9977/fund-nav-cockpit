@@ -14,6 +14,34 @@ test('净值落后时展示实际取价日和账本日期', async ({ page }) => 
   await expect(notice).toContainText('账本已到 2026-05-29，市值暂按 2026-05-27 的净值 1.5 显示')
 })
 
+for (const [status, label] of [
+  ['expired', '净值已过期'], ['withdrawn', '净值待核实'], ['missing', '暂无可用净值'],
+] as const) {
+  test(`${label}时保留持仓，区分参考市值和未计价`, async ({ page }) => {
+    await mockApi(page)
+    const dashboard = structuredClone(dashboardPayload)
+    dashboard.valuation.funds.length = dashboard.watchlist.funds.length = dashboard.portfolio.positions.length = 1
+    const priced = status !== 'missing'
+    const fund = dashboard.valuation.funds[0]
+    Object.assign(fund, {
+      nav_reference_status: status, actual: priced ? { date: '2026-05-27', nav: 2 } : null,
+      est_rate: null, est_nav: null, est_source: null, is_today_real: false,
+    })
+    Object.assign(dashboard.portfolio.positions[0], {
+      nav: priced ? 2 : null, market_val: priced ? 200 : null, shares: 100, total_cost: 100,
+      holding_pnl_amount: null, pnl_method: 'unavailable', est_rate: null, is_today_real: false,
+    })
+    Object.assign(dashboard.portfolio.summary, { total_market: priced ? 200 : 0, total_cost: 100 })
+    await page.route('**/api/dashboard', route => route.fulfill({ json: dashboard }))
+    await page.goto('/')
+    const notice = page.getByRole('status').filter({ hasText: label })
+    await expect(notice).toContainText(priced ? '市值暂按 2026-05-27 的净值 2 显示' : '份额已保留')
+    if (status === 'withdrawn') await expect(notice).toContainText('暂不计持有收益')
+    await expect(page.locator('.mrow-name:visible,.fc-name:visible,.cell-name-tx:visible').filter({ hasText: fund.name }).first()).toBeVisible()
+    await expect(page.locator('.returns-overview-total strong:visible,.asset-val-sm:visible').first()).toHaveText(priced ? '200.00' : '—')
+  })
+}
+
 test('撤回净值在持仓页提示成交日，核对前不自动确认', async ({ page }) => {
   await mockApi(page)
   const dashboard = structuredClone(dashboardPayload)

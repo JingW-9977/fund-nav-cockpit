@@ -9,7 +9,7 @@ import { isUncertainWriteError } from '../../components/tradeSubmit'
 import { useMask } from '../../components/MaskContext'
 import { DEMO_QUERIES } from './constants'
 import type { FundsRow } from './types'
-import { bulkPendingNote, pendingNoteFromInfo, type PendingDeleteInfo } from './utils'
+import { bulkPendingNote, navReferenceStatus, pendingNoteFromInfo, type PendingDeleteInfo } from './utils'
 
 const rowPendingText = (info: PendingDeleteInfo | null, mask: boolean): string => (info ? ` ${pendingNoteFromInfo(info, mask)}` : '')
 
@@ -153,7 +153,7 @@ export function useFundsActions({ sorted, fundsRevision, fetching = false, refre
           const val = await api.get<ValuationPayload>('/api/valuation')
           const navOf: Record<string, number> = {}
           for (const f of val.funds) {
-            if (f.nav_lag_ledger_date) continue
+            if (navReferenceStatus(f)) continue
             const nav = toNum(f.actual?.nav) ?? toNum(f.est_nav)
             if (nav && nav > 0) navOf[f.code] = nav
           }

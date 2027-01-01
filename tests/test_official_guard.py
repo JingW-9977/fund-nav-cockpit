@@ -185,7 +185,7 @@ class TestApplyOfficialCandidate:
         index = {code: ("2026-10-30", {})}
         assert not apply({code: stale}, code, old, og.SOURCE_DISK_FALLBACK, TODAY, latest, index=index)
         assert not latest and stale == {"actual": old}  # 留作展示，不能续期或送去入账
-        assert engine._cycle_lagging_nav[code] == old
+        assert engine._cycle_reference_nav[code] == old
         assert apply({code: stale}, code, new, og.SOURCE_NETWORK, TODAY, latest, index=index)
 
     def test_no_baseline_writes_through(self):

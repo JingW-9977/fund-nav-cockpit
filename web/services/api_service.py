@@ -292,6 +292,8 @@ def project_valuation(data, cache, fund_rows):
         shown = without_stale_quote(row, today_ymd, now_hhmmss, cache.get(row.get("code")), data.get("market_times"))
         projected = {k: shown.get(k) for k in _VALUATION_FIELDS}
         projected["actual"] = official_window.public_actual(projected["actual"])
+        if row.get("nav_reference_status"):
+            projected["nav_reference_status"] = row["nav_reference_status"]
         if row.get("nav_lag_ledger_date"):
             projected["nav_lag_ledger_date"] = row["nav_lag_ledger_date"]
         code = projected.get("code")
@@ -396,7 +398,7 @@ def project_valuation(data, cache, fund_rows):
     capture_rows = []
     for row, (engine_identity, overridden, closed) in zip(funds, capture_inputs, strict=True):
         code = row.get("code")
-        if row.get("nav_lag_ledger_date") or hk_mutual.daily_excluded(cache.get(code) if code else None, code):
+        if row.get("nav_reference_status") or hk_mutual.daily_excluded(cache.get(code) if code else None, code):
             continue
         target = cache_schema.normalized_date(row.get("effective_date"))
         entry = cache.get(code) if code else None

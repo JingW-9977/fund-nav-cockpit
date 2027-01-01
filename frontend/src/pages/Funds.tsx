@@ -35,7 +35,7 @@ import { applicableColumns, holdingColumnsApplicable } from './funds/columns'
 import { buildTrackedSearchRows, positionsForDisplay } from './funds/trackedSearch'
 import { bjtClock } from '../businessDate'
 import { toNum } from '../format'
-import { officialNavOf, pendingDeleteInfo } from './funds/utils'
+import { navReferenceStatus, officialNavOf, pendingDeleteInfo } from './funds/utils'
 import { ApiError, api } from '../api/client'
 import type { AddKind } from '../components/fundSearch'
 import type { FundSearchResult, ValuationPayload } from '../api/types'
@@ -352,13 +352,21 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
         </div>
       ) : null}
 
-      {valuation?.funds.map(fund => fund.nav_lag_ledger_date && fund.actual?.date ? (
-        <div key={fund.code} className="form-error" role="status">
-          <b>{fund.name || fund.code} · 净值日期落后</b>{' '}
-          账本已到 {fund.nav_lag_ledger_date}，市值暂按 {fund.actual.date} 的净值 {fund.actual.nav} 显示。
-          这笔旧净值不用于记账或结算。
-        </div>
-      ) : null)}
+      {valuation?.funds.map(fund => {
+        const status = navReferenceStatus(fund)
+        if (!status) return null
+        const label = { lagging: '净值日期落后', expired: '净值已过期', withdrawn: '净值待核实', missing: '暂无可用净值' }[status]
+        return (
+          <div key={fund.code} className="form-error" role="status">
+            <b>{fund.name || fund.code} · {label}</b>{' '}
+            {status === 'missing' || !fund.actual?.date ? '份额已保留，市值和持有收益暂未计入合计。' : <>
+              {status === 'lagging' && `账本已到 ${fund.nav_lag_ledger_date}，`}
+              {status === 'withdrawn' && '该日净值已撤回，暂不计持有收益。'}
+              市值暂按 {fund.actual.date} 的净值 {fund.actual.nav} 显示。这笔旧净值不用于记账或结算。
+            </>}
+          </div>
+        )
+      })}
 
       {Object.entries(watchMeta).map(([code, meta]) => meta.cost_review_invalid ? (
         <div key={code} className="form-error" role="alert">

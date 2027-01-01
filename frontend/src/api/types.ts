@@ -97,6 +97,8 @@ export interface ValuationFund {
   actual: FundActual | null
   /** 有值时仅展示较早的官方净值和参考市值，日期为账本已见的净值日。 */
   nav_lag_ledger_date?: string
+  /** 仅可展示的参考价或完全缺价，不能用于记账。 */
+  nav_reference_status?: 'lagging' | 'expired' | 'withdrawn' | 'missing'
   // v1.4.0:单基金误差健康度块;估值行恒带 5 字段(无样本时 null/0)。
   // 无估值行的自选没有这块 → 标 optional。
   accuracy?: FundAccuracy | null

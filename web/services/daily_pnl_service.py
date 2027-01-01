@@ -840,7 +840,7 @@ def echo_valuation_override(cache_entry, row, today_ymd, code=None, closed_sessi
                             inflight_session=None, payload_now=None):
     'v1.6.60:海外 echo 行的估值块覆盖,让「估值涨跌」列(valuation payload 的 est_rate)。'
     row = row or {}
-    if row.get("nav_lag_ledger_date"):
+    if row.get("nav_reference_status"):
         return None
     cache_entry = cache_entry or {}
     name = row.get("name")
@@ -1022,11 +1022,11 @@ def _compute_position_daily_pnl(code, cache, row, today_ymd, shares, nav, market
     'v1.5.0:为单只持仓算 11 个 daily pnl 字段。'
     cache_entry = cache.get(code) or {}
     act = actual_of(cache_entry, code)
-    lagging = (row or {}).get("nav_lag_ledger_date")
-    if lagging:
+    reference = (row or {}).get("nav_reference_status")
+    if reference:
         act = row.get("actual")
-    if lagging or daily_excluded(cache_entry, code):
-        # 净值落后、只有单价或参照指数未核实：不使用任何旧估值或卖出快照。
+    if reference or daily_excluded(cache_entry, code):
+        # 参考价、只有单价或参照指数未核实：不使用任何旧估值或卖出快照。
         return {
             "estimated_daily_pnl_status": "not_applicable", "official_daily_pnl_status": "not_applicable",
             "data_status": "not_applicable", "official_nav_date": (act or {}).get("date"),
@@ -2044,6 +2044,8 @@ def _compute_today_realized_sell_drift(fund_list, cache, today_ymd, row_map=None
         if daily_excluded(cache_entry, code):
             continue
         row = (row_map or {}).get(code) or {}
+        if row.get("nav_reference_status"):
+            continue  # 部分卖出补差也不能用参考价或旧盘中快照。
         act = actual_of(cache_entry, code)
         if _mutual_unverified_day(code, act, today_dash):
             continue

@@ -462,6 +462,17 @@ describe('v1.12.16 尚无官方净值的持仓:账户资产与组合级覆盖', 
     expect(s.unpricedCount).toBe(1)
   })
 
+  it('无价持仓保留份额，市值缺失时不以零计入已确认只数', () => {
+    const N = pos({ code: 'N', market_val: null, nav: null, holding_pnl_amount: null, pnl_method: 'unavailable' })
+    const group = computeStat('g', 'g', [fund({ code: 'N' })], { N }, false, undefined, ['N'])
+    expect(group.assets).toBeNull()
+    expect(group.unpricedCount).toBe(1)
+    expect(group.watchCount).toBe(0)
+    expect(holdingCoverage({ N }, { N: meta({}) })).toEqual({ unpriced: 1, priced: 0, pnlMissing: 1 })
+    const A = pos({ code: 'A', market_val: 200 })
+    expect(holdingCoverage({ A, N }, { A: meta({}), N: meta({}) })).toEqual({ unpriced: 1, priced: 1, pnlMissing: 1 })
+  })
+
   it('本卡持仓都没有持仓行 → 账户资产为 null(显示「—」),不冒充 0', () => {
     const s = computeStat('g', 'g', [], {}, false, undefined, ['N'])
     expect(s.assets).toBeNull()

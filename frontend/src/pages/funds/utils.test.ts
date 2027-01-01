@@ -47,6 +47,9 @@ describe('officialNavOf / pendingAddNote(加入持仓表单)', () => {
     expect(officialNavOf({ actual: { nav: 1.2, date: '' } })).toBeNull()
     expect(officialNavOf({ actual: { nav: 1e-7, date: '2026-10-09' } })).toBeNull()
     expect(officialNavOf({ actual: { nav: 2, date: '2026-08-03' }, nav_lag_ledger_date: '2026-08-05' })).toBeNull()
+    for (const status of ['expired', 'withdrawn', 'missing'] as const) {
+      expect(officialNavOf({ actual: { nav: 2, date: '2026-08-03' }, nav_reference_status: status })).toBeNull()
+    }
     expect(officialNavOf({ actual: null })).toBeNull()
     expect(officialNavOf(null)).toBeNull()
   })

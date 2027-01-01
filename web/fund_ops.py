@@ -2309,21 +2309,21 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
                 positions.append(virtual)
             continue
         code = item["code"]
-        # 净值落后时，跟估值行使用同一份展示价格。候选可能没有写进缓存，或缓存已过期。
+        # 参考价与估值行同源，不能从计算缓存里换回撤回价。无价时仍保留持仓和份额。
         monitor_row = row_map.get(code, {})
-        lagging = monitor_row.get("nav_lag_ledger_date")
-        source_entry = monitor_row if lagging else cache_schema.entry_of(cache, code)
+        reference = monitor_row.get("nav_reference_status")
+        source_entry = monitor_row if reference else cache_schema.entry_of(cache, code)
         act = hk_mutual.verified_actual(code, source_entry.get("actual"))
-        if not act:
+        if not act and not reference:
             continue
-        nav = D(act["nav"])
-        market_val = shares * nav
+        nav = D(act["nav"]) if act else None
+        market_val = shares * nav if nav is not None else None
         total_cost, _total_why = holding_total_cost(item)
         if total_cost is None:
             total_cost = _D_ZERO
         effective_cost = total_cost / shares if total_cost > 0 else _D_ZERO
         holding = _calc_holding_pnl(
-            nav, effective_cost, act, item, cache, nav_index.get(item["code"]),
+            None if reference == "withdrawn" else nav, effective_cost, act, item, cache, nav_index.get(item["code"]),
         )
         pnl_rate = holding.rate
         # 展示域口径同 normalize_fund:monitor 没给 est_rate 时回退 actual.rate,两者都缺
@@ -2331,7 +2331,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
         # 否则「缺 rate」又被 0 顶回去。
         rate_fallback = _official_display_rate(act)
         est_rate_val = est_rate_map.get(item["code"], rate_fallback)
-        if lagging:
+        if reference:
             est_rate_val = None
         elif hk_mutual.is_mutual(code):
             # 持仓导出和估值列使用同一场次与截止时刻，休市占位不能盖住最新估算。
@@ -2365,7 +2365,7 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
             item=item, payload_now=payload_now_bjt,
         ))
         positions.append(pos)
-    total_market = sum((item["market_val"] for item in positions), _D_ZERO)
+    total_market = sum((item["market_val"] for item in positions if item["market_val"] is not None), _D_ZERO)
     total_cost_agg = sum((item["total_cost"] for item in positions), _D_ZERO)
     # v1.6.39:pending 赎回中市值估算 — v1.6.37 sell 立扣 shares 后,pending_sells 这块不再
     # 进 total_market,但用户从养基宝/招商证券 APP 对账时仍能看到那部分(基金公司
@@ -2385,7 +2385,10 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
     failed_pending = _compute_failed_pending(fund_list, cache)
     for item in positions:
         # weight_pct 是派生展示字段，保持 float
-        item["weight_pct"] = (safe_finite(item["market_val"] / total_market * _D_HUNDRED) or 0.0) if total_market > 0 else 0.0
+        if item["market_val"] is None:
+            item["weight_pct"] = None
+        else:
+            item["weight_pct"] = (safe_finite(item["market_val"] / total_market * _D_HUNDRED) or 0.0) if total_market > 0 else 0.0
 
 
     # unavailable 的 0 是旧客户端兼容值。收益分子分母只用同一批可算的持仓，

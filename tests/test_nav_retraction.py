@@ -208,8 +208,134 @@ def test_refresh_keeps_reference_price_without_writing_old_quote(ledger, tmp_pat
     assert result["market_val"] == Decimal("40") and result["nav_lag_ledger_date"] == NEW
     assert calls == ([] if mode == "writer" else [CODE])
     assert not booked
-    assert cache[CODE].get("actual_ts") == (now if mode != "expired_offline" else None)
+    if mode == "expired_offline":
+        assert CODE not in cache  # 不建空条目，保存时不会抹掉盘上原价
+    else:
+        assert cache[CODE]["actual_ts"] == now
     assert config.load_cache_raw_view((CODE,))[CODE]["actual_ts"] == now
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("mutual", "expired"), ("no_ledger", "expired"), ("unreadable", "expired"),
+    ("older_ledger", "expired"), ("offline", "expired"), ("withdrawn", "withdrawn"),
+    ("withdrawn_offline", "withdrawn"), ("withdrawn_writer", "withdrawn"),
+    ("withdrawn_with_newer_cache", "expired"), ("no_price", "missing"),
+])
+def test_reference_price_keeps_holding_across_refresh_and_projection(ledger, tmp_path, monkeypatch, case, expected):
+    code = "968999" if case == "mutual" else CODE
+    monkeypatch.setattr(config, "CACHE_FILE", tmp_path / "cache.json")
+    monkeypatch.setattr(monitor.official_mode, "write_mode", lambda: case == "withdrawn_writer")
+    monkeypatch.setattr(monitor.quote_stream, "acquire_partial", lambda *_: ({}, {}, set()))
+    monkeypatch.setattr(monitor.quote_stream, "note_usage", lambda *_: None)
+    if case.startswith("withdrawn"):
+        withdraw()
+    elif case in ("no_ledger", "offline", "unreadable"):
+        monkeypatch.setattr(ncl, "_LOG_FILE", tmp_path / "other.json")
+        if case == "unreadable":
+            ncl._LOG_FILE.write_text("broken", encoding="utf-8")
+    item = {**row(), "code": code, "shares": Decimal("100"), "total_cost": Decimal("100"),
+            "pending_buys": [dict(buy_date=OLD, buy_amount="40", fee_rate="0")]}
+    engine = LiveMonitorEngine()
+    monkeypatch.setattr(engine, "_submit_holding_fetches", lambda *_: None)
+    monkeypatch.setattr(engine, "_collect_needed_qt_codes", lambda *_: [])
+    raw = dict(date=NEW, nav="2.2", base_date=OLD, base_nav="2", rate=10)
+    older = dict(date=OLD, nav="2", base_date=BASE, base_nav="2", rate=0)
+    if code != CODE:
+        raw = dict(date=NEW, nav="2.2", nav_only=True)
+        older = dict(date=OLD, nav="2", nav_only=True)
+    if expected == "withdrawn":
+        raw = older
+    stamp = monitor.time.time() if expected == "withdrawn" else 1
+    if case != "no_price":
+        config.save_cache({code: {"actual": raw, "actual_ts": stamp}})
+    cache = config.load_cache_view((code,))
+    if expected == "expired":
+        assert "actual" not in cache.get(code, {})
+    fetched = None if case in ("withdrawn_offline", "offline", "no_price") else older
+    monkeypatch.setattr(engine, "_fetch_nav_worker", lambda *_: (code, fetched, official_guard.SOURCE_NETWORK))
+    booked = []
+    monkeypatch.setattr(ncl, "observe_batch", booked.append)
+    with engine.cycle_scope():
+        engine._fetch_all_data([item], cache)
+        seed = engine.cycle_state_snapshot()
+        rows = engine._estimate_cycle_results([item], cache, {}, {}, "20260805", set(), {})
+    assert len(rows) == 1
+    result = rows[0]
+    assert not booked and result["shares"] == 100
+    assert result["nav_reference_status"] == expected and result["est_rate"] is None
+    assert result["daily_actual_pnl"] == 0 and not result["is_today_real"]
+    assert not engine.settle_codes(FakeStore([deepcopy(item)]), {code}, cache, {}).saved
+    data = {"results": rows}
+    projected, capture, _ = project_valuation(data, cache, [item])
+    assert projected[0]["nav_reference_status"] == expected and not capture
+    payload = _build_positions_from_cache(cache, [item], data)
+    pos, = payload["positions"]
+    assert pos["shares"] == 100 and pos["official_daily_pnl"] is None
+    assert pos["est_rate"] is None and pos["estimated_daily_pnl"] is None
+    if expected == "missing":
+        assert projected[0]["actual"] is None
+        assert pos["market_val"] is None and pos["nav"] is None
+        assert result["market_val"] is None
+    else:
+        assert result["actual"]["date"] == pos["official_nav_date"] == raw["date"]
+        value = Decimal(raw["nav"]) * 100
+        assert result["market_val"] == payload["total_market"] == engine.compute_summary(rows)["total_market_val"] == value
+        assert config.load_cache_raw_view((code,))[code]["actual_ts"] == stamp
+    if expected in ("missing", "withdrawn"):
+        assert pos["holding_pnl_amount"] is None and payload["holding_pnl_amount"] is None
+    if expected == "expired":
+        assert "actual" not in cache.get(code, {})
+        assert not result.get("nav_lag_ledger_date")
+    with engine.cycle_scope(seed):
+        again, = engine._estimate_cycle_results([item], cache, {}, {}, "20260805", set(), {})
+    assert again["market_val"] == result["market_val"] and again["nav_reference_status"] == expected
+
+
+@pytest.mark.parametrize("code", [CODE, "968999"])
+def test_expired_price_remains_display_only_on_second_offline_refresh(ledger, tmp_path, monkeypatch, code):
+    monkeypatch.setattr(config, "CACHE_FILE", tmp_path / "cache.json")
+    monkeypatch.setattr(monitor.official_mode, "write_mode", lambda: False)
+    monkeypatch.setattr(monitor.quote_stream, "acquire_partial", lambda *_: ({}, {}, set()))
+    monkeypatch.setattr(monitor.quote_stream, "note_usage", lambda *_: None)
+    monkeypatch.setattr(monitor.evidence_ledger, "flush_observations", lambda *_a, **_kw: None)
+    monkeypatch.setattr(monitor.anchor_overrides, "load_overrides", lambda: {})
+    monkeypatch.setattr(monitor, "peek_all_resolved", lambda: {})
+    price = {"date": NEW, "nav": "2.2", "nav_only": True} if code != CODE else LATEST
+    config.save_cache({code: {"actual": price, "actual_ts": 1}})
+    store = FakeStore([{**row(), "code": code}])
+    for _ in range(2):
+        engine = LiveMonitorEngine()
+        monkeypatch.setattr(engine, "_maybe_refresh_anchors", lambda *_: None)
+        monkeypatch.setattr(engine, "_submit_holding_fetches", lambda *_: None)
+        monkeypatch.setattr(engine, "_collect_needed_qt_codes", lambda *_: [])
+        monkeypatch.setattr(engine, "_fetch_nav_worker", lambda *_: (code, None, None))
+        monkeypatch.setattr(engine, "_compute_market_times", lambda *_: {})
+        monkeypatch.setattr(engine, "_compute_bond_averages", lambda *_: {})
+        monkeypatch.setattr(engine, "_portfolio_needs_fx", lambda *_: False)
+        results, _, _, summary = engine.run_monitor(store.load_funds(), store=store)
+        assert results[0]["nav_reference_status"] == "expired"
+        assert summary["total_market_val"] == Decimal("44")
+        assert "actual" not in config.load_cache_view((code,)).get(code, {})
+        disk = config.load_cache_raw_view((code,))[code]
+        assert disk["actual"] == price and disk["actual_ts"] == 1
+
+
+def test_expired_reference_cannot_overwrite_concurrent_recovery(ledger, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "CACHE_FILE", tmp_path / "cache.json")
+    config.save_cache({CODE: {"actual": LATEST, "actual_ts": 1}})
+    engine = LiveMonitorEngine()
+    cache = config.load_cache_view((CODE,))
+    cache[CODE] = {"strategy": {"algo_id": "BASIC"}}
+    older = dict(date=BASE, nav="2")
+    assert not engine._apply_official_candidate(
+        cache, CODE, older, official_guard.SOURCE_NETWORK, date.fromisoformat(NEW), {},
+    )
+    recovered = {**LATEST, "nav": "2.3"}
+    config.save_cache({CODE: {"actual": recovered, "actual_ts": monitor.time.time()}})
+    with pytest.raises(config.CacheConflictError):
+        engine._save_cache_scrubbed(cache, FakeStore([row()]))
+    assert "actual" not in cache[CODE]
+    assert config.load_cache_view((CODE,))[CODE]["actual"] == recovered
 
 
 def test_reinstated_or_revised_day_is_not_a_withdrawal():
