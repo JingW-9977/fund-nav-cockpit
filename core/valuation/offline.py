@@ -37,7 +37,7 @@ from __future__ import annotations
 import random
 from datetime import date, timedelta
 
-from core.candidate_lab import capture, contract, nightly, overseas, universe
+from core.candidate_lab import capture, contract, nightly, overseas, second_source, universe
 from core.valuation import champion, mutual_sessions
 
 BASELINE_MEAN_WINDOW = 20            # 没有锚的固收基金:现行均值法 = 此前 20 个净值日涨跌的均值
@@ -49,7 +49,12 @@ FREEZE_DATE = {"cn": "2026-11-12", "hk": "2026-11-12", "us": "2026-11-12"}
 
 
 def _before(series: dict, day: str) -> dict:
-    return {code: {d: value for d, value in rows.items() if d < day} for code, rows in series.items()}
+    result = {}
+    for code, rows in series.items():
+        past = {d: value for d, value in rows.items() if d < day}
+        result[code] = (second_source.MaskedSeries(past, rows.excluded)
+                        if isinstance(rows, second_source.MaskedSeries) else past)
+    return result
 
 
 def _pseudo_quote(rate: float) -> dict:

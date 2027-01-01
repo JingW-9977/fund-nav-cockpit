@@ -11,7 +11,7 @@ import time
 from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -21,7 +21,7 @@ from core.data import FETCHER, is_simple_fund_code
 from core.engine import official_fetch
 from core.engine.official_mode import (BUILD_ROLE_ENV, MODE_ENV, MODE_OFF, MODE_SHADOW, MODE_WRITE,  # noqa: F401
                                       is_builder, mode)
-from core.engine.monitor import LiveMonitorEngine, settle_wait_reason
+from core.engine.monitor import LiveMonitorEngine, settle_wait_reason, settlement_inputs
 from core.money import decimal_default
 from core.timeutil import BJT, today_bjt
 from core.valuation import evaluation, official_guard, official_window
@@ -1909,6 +1909,8 @@ class OfficialStream:
         exact, missing = navs.get(owner, ({}, ()))
         missing = set(missing or ())
         outcome["blind_pids"] = {pid for pid in counts if _pid_kind_day(pid)[1] in missing}   # 缺价的项保留重试,其余照常干跑
+        if isinstance(st.ledger_mirror, dict):
+            disk = replace(disk, ledger=st.ledger_mirror)
         remaining, by_pid, vanished = self._dry_run_settle(engine, code, act, disk, base, exact or {})
         for pid in [*by_pid, *(p for p in vanished if p not in by_pid)]:
             key = prefix + pid
@@ -1976,8 +1978,11 @@ class OfficialStream:
         failed_before = {c: len(row_copy.get(c)) if isinstance(row_copy.get(c), list) else 0
                          for c in ("failed_pending", "failed_pending_buys")}
         dropped = []
-        engine._settle_pending_sells([row_copy], cache_copy, exact)
-        engine._settle_pending_buys([row_copy], cache_copy, exact, dropped=dropped)
+        ledger = disk.ledger or {}
+        index = {code: (ledger.get("last_seen_date"), nav_confirm_log.withdrawn_days(ledger))}
+        rows, exact, _ = settlement_inputs([row_copy], cache_copy, exact, index)
+        engine._settle_pending_sells(rows, cache_copy, exact)
+        engine._settle_pending_buys(rows, cache_copy, exact, dropped=dropped)
         added = _jsonable(_history_list(row_copy)[before_hist:])
         remaining = _pending_ids(row_copy)
         # 「不落流水就离开在途队列」按条目本身认(结算把在途条目原件移进归档队列 / 撤掉的列表),不按归档内容重新算身份:
@@ -2126,6 +2131,19 @@ class OfficialStream:
         decision.setdefault("day", _day_of(decision.get("seen_at")) or _day_of(self._wall()))
         self._next_id += 1
         self._decisions.append(decision)
+        if decision["kind"] == "ledger":
+            # 决定列表很快就会裁剪。仅在冲销时把相关入账决定摘进已有逐日档，不改变判定和计数。
+            days = {e["nav_date"] for e in decision.get("events", [])
+                    if "replaces" in e and "nav" not in e and e.get("nav_date")}
+            if days:
+                bucket = self._days.setdefault(decision["day"], {})
+                if not isinstance(bucket.get("retractions"), dict):
+                    bucket["retractions"] = {}
+                for prior in self._decisions:
+                    if (prior.get("kind") == "ledger" and prior.get("code") == decision["code"]
+                            and any(e.get("nav_date") in days for e in prior.get("events") or [])):
+                        bucket["retractions"][str(prior["id"])] = {
+                            "code": prior["code"], "events": prior["events"]}
         self._count(f"decisions_{decision['kind']}")
         self._dirty = True
 

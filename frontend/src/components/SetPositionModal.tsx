@@ -669,10 +669,11 @@ export default function SetPositionModal({ code, name, position: livePosition, c
           : navState === 'loading' ? '正在获取最新净值…' : '暂取不到最新净值，可用份额填写'}
       </div>
       {review ? <div className="form-hint" role="status">
+        {review.retracted?.length ? <p>{review.retracted.join('、')} 的成交净值已撤回。请对照渠道流水核实成交日、净值、份额、卖出收益和剩余成本。保存后恢复记账，原交易流水保留。</p> : null}
         {review.deferred.length ? <p>以下定投暂未记账，保存后不再重复补记这些日期，其他到期日由下次对账继续处理。{review.deferred.join('、')}</p> : null}
         {review.late.length ? <p>{review.late.join('、')} 的买入已计入份额，无需重复添加。核对卖出收益和剩余持仓成本后再保存，历史卖出金额保持原样。</p> : null}
         <label><input type="checkbox" checked={checked} onChange={e => setChecked(e.target.checked)} />
-          已逐日核对扣款，保存后的份额和总成本与渠道一致
+          {review.retracted?.length ? '已逐日核对买卖流水' : '已逐日核对扣款'}，保存后的份额和总成本与渠道一致
         </label>
         {!hasPosition && !basisPending ? (
           <button type="button" className="btn" disabled={!checked || submitting} onClick={() => void confirmEmpty()}>

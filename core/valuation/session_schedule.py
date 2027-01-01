@@ -107,7 +107,7 @@ _US_FULL_CLOSE = {
 # The three tables below list weekday full-day closures only (weekends are always closed and
 # are left out even when the source lists them).  A year is either complete or absent: an absent
 # year makes is_session_day() return None.  Used by the live market
-# status (``monitor.market_times_from``) and by audit / shadow code; never by valuation or learning.
+# status (``monitor.market_times_from``), valuation session selection and audit / shadow code.
 # For 2026, weekdays up to 2026-10-16 were also checked against the days HSI / Nikkei 225 / KOSPI
 # actually traded (Yahoo Finance daily bars, fetched 2026-10-18): no difference in any table.
 #

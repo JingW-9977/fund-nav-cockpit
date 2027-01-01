@@ -1587,6 +1587,16 @@ def append_history(item, row):
     item["history"] = hist
 
 
+def _require_checked_nav(item, day=None):
+    """持仓待核对时只允许核对/调整，不能继续按存疑成本增加或扣减份额。"""
+    from core import nav_confirm_log
+    if cost_order.retraction_open(item):
+        raise HTTPException(status_code=409, detail="成交净值已撤回，请先核对持仓")
+    withdrawn = nav_confirm_log.settlement_index().get(item.get("code"), (None, {}))[1]
+    if cost_order.pending_retractions(item, withdrawn) or (day and str(parse_ymd(day)) in withdrawn):
+        raise HTTPException(status_code=409, detail="该日净值已撤回，请核对成交日和持仓")
+
+
 def buy_fund(item, shares, nav, fee_rate=None, buy_date=None, src=None, *, scheduled_dca=False):
     """买入并加权更新 shares/cost,追加 history 一笔。
 
@@ -1611,6 +1621,7 @@ def buy_fund(item, shares, nav, fee_rate=None, buy_date=None, src=None, *, sched
     require_usable_holding(item, "shares", "cost")  # R22:脏基数拒绝加权覆写
     buy_date = buy_date or str(today_bjt())
     # 专用入口只给境内定投补记。手工补录、仅带来源名的调用都不能绕过日期校验。
+    _require_checked_nav(item, buy_date)
     late = cost_order.crosses_cost(item, buy_date)
     if scheduled_dca and (src != "dca" or not ymd_dash(buy_date) or not cost_order.can_backfill_dca(item)):
         raise HTTPException(status_code=409, detail="定投日期或卖出成本记录不完整，无法自动补记")
@@ -1700,6 +1711,7 @@ def _enqueue_pending_buy(item, amount, fee_rate, buy_date, *, src=None,
     #   任一坏掉都会让结算拿到 ([], False) → 队列进得去、永远出不来(静默不结算)。
     #   实测漏检 history / failed_pending_buys 时请求被接受但结算恒 ([], False)。
     require_writable_containers(item, "pending_buys", "history", "failed_pending_buys")
+    _require_checked_nav(item)
     if cost_order.crosses_cost(item, entry["buy_date"]):
         raise HTTPException(status_code=409, detail="申购日期早于已分摊成本的卖出，无法按现有成本补录，请核对持仓")
     funds_schema.checked(funds_schema.PendingBuy, entry, what="pending_buys 条目")   # T11 §3.4 c
@@ -1909,6 +1921,7 @@ def sell_fund(item, payload, *, schedule=None, submitted=None):
     today = submitted.date() if submitted is not None else today_bjt()
     sell_date = (payload.date or str(today)) if hasattr(payload, 'date') else str(today)
     _validate_sell_date(payload, sell_date, today=today, mutual=hk_mutual.is_mutual(item.get("code")))
+    _require_checked_nav(item, sell_date if payload.nav is not None else None)
     if cost_order.crosses_cost(item, sell_date, selling=True):
         raise HTTPException(status_code=409, detail="这笔卖出早于已计入成本的买入，无法按当前均价补录，请核对持仓")
     cost_seq = cost_order.next_sequence(item)
@@ -2296,17 +2309,21 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
                 positions.append(virtual)
             continue
         code = item["code"]
-        act = hk_mutual.verified_actual(code, cache_schema.entry_of(cache, code).get("actual"))
-        if not act:
+        # 参考价与估值行同源，不能从计算缓存里换回撤回价。无价时仍保留持仓和份额。
+        monitor_row = row_map.get(code, {})
+        reference = monitor_row.get("nav_reference_status")
+        source_entry = monitor_row if reference else cache_schema.entry_of(cache, code)
+        act = hk_mutual.verified_actual(code, source_entry.get("actual"))
+        if not act and not reference:
             continue
-        nav = D(act["nav"])
-        market_val = shares * nav
+        nav = D(act["nav"]) if act else None
+        market_val = shares * nav if nav is not None else None
         total_cost, _total_why = holding_total_cost(item)
         if total_cost is None:
             total_cost = _D_ZERO
         effective_cost = total_cost / shares if total_cost > 0 else _D_ZERO
         holding = _calc_holding_pnl(
-            nav, effective_cost, act, item, cache, nav_index.get(item["code"]),
+            None if reference == "withdrawn" else nav, effective_cost, act, item, cache, nav_index.get(item["code"]),
         )
         pnl_rate = holding.rate
         # 展示域口径同 normalize_fund:monitor 没给 est_rate 时回退 actual.rate,两者都缺
@@ -2314,7 +2331,9 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
         # 否则「缺 rate」又被 0 顶回去。
         rate_fallback = _official_display_rate(act)
         est_rate_val = est_rate_map.get(item["code"], rate_fallback)
-        if hk_mutual.is_mutual(code):
+        if reference:
+            est_rate_val = None
+        elif hk_mutual.is_mutual(code):
             # 持仓导出和估值列使用同一场次与截止时刻，休市占位不能盖住最新估算。
             if hk_mutual.daily_excluded(cache.get(code), code):
                 est_rate_val = rate_fallback
@@ -2346,8 +2365,10 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
             item=item, payload_now=payload_now_bjt,
         ))
         positions.append(pos)
-    total_market = sum((item["market_val"] for item in positions), _D_ZERO)
-    total_cost_agg = sum((item["total_cost"] for item in positions), _D_ZERO)
+    # 无价行仍展示份额和单只成本；组合市值和成本合计只覆盖同一批已计价持仓。
+    priced = [item for item in positions if item["market_val"] is not None]
+    total_market = sum((item["market_val"] for item in priced), _D_ZERO)
+    total_cost_agg = sum((item["total_cost"] for item in priced), _D_ZERO)
     # v1.6.39:pending 赎回中市值估算 — v1.6.37 sell 立扣 shares 后,pending_sells 这块不再
     # 进 total_market,但用户从养基宝/招商证券 APP 对账时仍能看到那部分(基金公司
     # T+2 才正式扣减,前端口径未改)。这里加一个**汇总性副指标**让 cockpit UI 能展示
@@ -2366,7 +2387,10 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
     failed_pending = _compute_failed_pending(fund_list, cache)
     for item in positions:
         # weight_pct 是派生展示字段，保持 float
-        item["weight_pct"] = (safe_finite(item["market_val"] / total_market * _D_HUNDRED) or 0.0) if total_market > 0 else 0.0
+        if item["market_val"] is None:
+            item["weight_pct"] = None
+        else:
+            item["weight_pct"] = (safe_finite(item["market_val"] / total_market * _D_HUNDRED) or 0.0) if total_market > 0 else 0.0
 
 
     # unavailable 的 0 是旧客户端兼容值。收益分子分母只用同一批可算的持仓，
@@ -2401,7 +2425,8 @@ def _build_positions_from_cache(cache, fund_list, monitor_data):
     # 非 None 贡献求和(部分持仓缺估值时仍给出"已知部分"的小计,前端能识别 partial 状态)。
     # v1.6.56:fund_list 仍用于校验当前持仓覆盖完整性；卖出浮动已在上方逐行补齐。
     daily_positions = [p for p in positions if p.get("code") not in excluded_codes]
-    daily_cost = sum((p["total_cost"] for p in daily_positions), _D_ZERO)
+    # 无价行仍计入缺失只数，收益率分母只取已计价且参与今日收益的持仓。
+    daily_cost = sum((p["total_cost"] for p in daily_positions if p["market_val"] is not None), _D_ZERO)
     pnl_summary = _aggregate_summary_daily_pnl(
         daily_positions, daily_cost,
         fund_list=daily_funds, cache=cache, today_ymd=today_ymd, row_map=row_map,

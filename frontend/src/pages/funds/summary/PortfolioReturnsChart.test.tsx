@@ -514,6 +514,8 @@ describe('PortfolioReturnsChart', () => {
   })
 
   it('资金事实失效时月度收益也立即隐藏旧金额', async () => {
+    // 月历默认打开北京当年，固定在 monthlyPayload 的样例日，保留真实轮询计时器。
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-08-02T12:00:00+08:00'))
     cacheMocks.has.mockReturnValue(false)
     const get = mockPayloads()
     let monthlyPnl = 5

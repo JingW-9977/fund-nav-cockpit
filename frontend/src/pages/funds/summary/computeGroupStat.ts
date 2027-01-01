@@ -64,17 +64,18 @@ export function unpricedTitle(count: number, metric: string, allMissing: boolean
 }
 
 /** v1.12.16:首页头条与汇总卡同一判据的组合级持仓覆盖(后端汇总只合计持仓行)。
- *  unpriced:份额 > 0 却没有持仓行(尚无官方净值，后端持仓、估值与汇总都不含它)；
- *  priced:有持仓行的当前持仓只数；pnlMissing:unpriced 加上持仓行算不出持有收益的(缺值 / unavailable)。 */
+ *  unpriced:有份额但没有市值的持仓，兼容旧快照缺行；
+ *  priced:有市值的持仓只数；pnlMissing:unpriced 加上有市值却算不出持有收益的持仓。 */
 export function holdingCoverage(posMap: Record<string, Position>, watchMeta: Record<string, WatchMeta>): {
   unpriced: number
   priced: number
   pnlMissing: number
 } {
-  const unpriced = heldCodesOf(watchMeta, () => true).filter((code) => !posMap[code]).length
+  let unpriced = heldCodesOf(watchMeta, () => true).filter((code) => !posMap[code]).length
   let priced = 0, rowMissing = 0
   for (const p of Object.values(posMap)) {
     if (p.cleared_today) continue
+    if (p.market_val === null) { unpriced++; continue }
     priced++
     if (summableHoldingPnl(p) === null) rowMissing++
   }
@@ -142,7 +143,7 @@ export function computeStat(
   // 不传则只看持仓行(今日焦点只用当日预估，不显示持有收益)。
   heldCodes?: readonly string[],
 ): GroupStat {
-  let up = 0, down = 0, assets = 0, watchCount = 0, pricedCount = 0
+  let up = 0, down = 0, assets = 0, watchCount = 0, pricedCount = 0, missingPrices = 0
   let confirmedCents: bigint | null = null
   let ratesKnown = true
   let legacyPnl = 0, weightedRate = 0, pnlCost = 0, pnlCount = 0, pnlMissingCount = 0
@@ -182,10 +183,12 @@ export function computeStat(
     // cleared_today 是 shares=0 的今日清仓虚拟行:保留在分组涨跌家数/watchCount 中，
     // 但不是当前持仓，不能把 sell drift 混入账户资产/持有收益/当日收益。
     if (p && !p.cleared_today) {
-      const mv = toNum(p.market_val) ?? 0
       const positionCost = toNum(p.total_cost) ?? 0
-      assets += mv
-      pricedCount++
+      if (p.market_val === null) missingPrices++
+      else {
+        assets += toNum(p.market_val) ?? 0
+        pricedCount++
+      }
       // 官方持有收益逐只按分求和。收益率仍用未舍入的官方收益率加权。
       // v1.12.16 #12:算不出的(缺值 / unavailable 兼容 0)不按 0 计入，其成本也不进收益率分母。
       const holdingPnl = summableHoldingPnl(p)
@@ -242,8 +245,8 @@ export function computeStat(
     // 只数 = 本卡基金与「份额 > 0 却没有持仓行」的持仓取并集去重(后者常不在 funds 里，见 heldCodes 说明)，
     // 与「另有 N 只持仓尚无官方净值」的提示和组合持仓数一致。
     count: new Set([...funds.map((f) => f.code), ...heldWithoutRow]).size,
-    assets: heldWithoutRow.size > 0 && pricedCount === 0 ? null : assets,
-    unpricedCount: heldWithoutRow.size,
+    assets: heldWithoutRow.size + missingPrices > 0 && pricedCount === 0 ? null : assets,
+    unpricedCount: heldWithoutRow.size + missingPrices,
     pnlAmt,
     pnlPct: ratesKnown && pnlAmt !== null && pnlCost > 0 ? weightedRate / pnlCost : null,
     pnlMissingCount, mutualPendingCount, navOnlyCount,

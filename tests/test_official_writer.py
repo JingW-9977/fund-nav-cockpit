@@ -190,6 +190,17 @@ class TestPipeline:
         assert _entry_version() == before and published == [] and len(ledger_calls) == n_calls
         assert _journal()["tasks"] == {}
 
+    def test_takeover_with_lagging_disk_never_trusts_an_older_date(self, data_root, ledger_calls):
+        _seed(prev=_act(**PREV))
+        ncl.observe_codes({CODE: _act()}, today_iso=TODAY, booked_days={CODE: TODAY})
+        ncl._reset_mem_cache()
+        writer = _writer(Clock(), [])
+        result = writer.handle(CODE, _act(**PREV))
+        assert result == {"status": "rejected", "reason": "older_than_ledger"}
+        assert not _journal()["codes"].get(CODE, {}).get("trusted")
+        assert writer.handle(CODE, _act())["status"] == "written"
+        assert _disk_entry()["actual"]["date"] == _act()["date"]
+
     def test_older_nav_is_rejected_without_task(self, data_root, ledger_calls):
         _seed(prev=_act())
         clock, published = Clock(), []
@@ -443,6 +454,65 @@ class TestRateGrace:
 
 
 class TestSettlement:
+    def test_reissued_flat_day_auto_settles_once(self, data_root, ledger_calls):
+        _seed(prev=_act(**PREV))
+        day = "2026-10-12"
+        clock = Clock("2026-10-13 21:00")
+        stores = []
+        writer = _writer(clock, [], stores=lambda: stores)
+        assert writer.handle(CODE, _act(nav="1.0000", rate=0))["status"] == "written"
+        assert writer.handle(CODE, _act(day=TODAY))["status"] == "written"
+        assert day in ncl.settlement_index()[CODE][1]
+        store = _store("sample", [_row(pending_buys=[
+            {"buy_date": day, "buy_amount": "50.00", "fee_rate": "0"}])])
+        stores.append(store)
+        writer.sweep_settlements(reason="startup")
+        assert store.load_funds_table().rows[0]["pending_buys"]
+        restored = _act(day=TODAY, base_day=day, prev_rate=0)
+        assert writer.handle(CODE, restored, owners=["sample"])["status"] == "written"
+        after, = store.load_funds_table().rows
+        assert not after.get("pending_buys") and after["history"][-1]["date"] == day
+        assert after["shares"] == Decimal("150")
+        assert writer.handle(CODE, restored, owners=["sample"])["status"] == "unchanged"
+        assert store.load_funds_table().rows == [after]
+
+    def test_retracted_day_flags_completed_trade_without_any_pending_order(self, data_root, ledger_calls):
+        _seed(prev=_act(**PREV))
+        store = _store("sample", [_row(pending_buys=[
+            {"buy_date": "2026-10-12", "buy_amount": "50.00", "fee_rate": "0"}])])
+        writer = _writer(Clock(), [], stores=lambda: [store])
+        assert writer.handle(CODE, _act(nav="1.0000", rate=0), owners=["sample"])["status"] == "written"
+        before, = store.load_funds_table().rows
+        assert before["history"][-1]["date"] == "2026-10-12" and not before.get("pending_buys")
+        assert writer.handle(CODE, _act(day=TODAY), owners=["sample"])["status"] == "written"
+        after, = store.load_funds_table().rows
+        assert after["cost_review"] == {"retracted": ["2026-10-12"]}
+        assert after["history"] == before["history"] and after["shares"] == before["shares"]
+        ncl._reset_mem_cache()
+        writer.sweep_settlements(reason="startup")
+        assert store.load_funds_table().rows == [after]
+        restored = _act(day=TODAY, base_day="2026-10-12", prev_rate=0)
+        assert writer.handle(CODE, restored, owners=["sample"])["status"] == "written"
+        assert store.load_funds_table().rows == [after]  # 已经入账的仍须本人核对
+
+    def test_retraction_without_open_orders_retries_failed_review_save(self, data_root, ledger_calls, monkeypatch):
+        _seed(prev=_act(**PREV))
+        day = "2026-10-12"
+        store = _store("sample", [_row(history=[dict(type="sell", date=day, nav="1", shares="10", pnl="0")])])
+        clock = Clock()
+        writer = _writer(clock, [], stores=lambda: [store])
+        writer.handle(CODE, _act(nav="1.0000", rate=0), owners=["sample"])
+        with monkeypatch.context() as patch:
+            patch.setattr(UserStore, "save_funds", _fail)
+            writer.handle(CODE, _act(day=TODAY), owners=["sample"])
+        assert "cost_review" not in store.load_funds_table().rows[0]
+        retry, = [r for r in _journal()["settle"].values() if not r.get("done_at")]
+        assert retry["order"] == ow.RESCAN and retry["reason"] == ow.SETTLE_SAVE_FAILED
+        clock.now = retry["next_at"] + 1
+        writer._settle_due_items(clock.now)
+        assert store.load_funds_table().rows[0]["cost_review"]["retracted"] == [day]
+        assert all(r.get("done_at") for r in _journal()["settle"].values())
+
     def test_two_same_day_same_amount_sells_both_settle(self, data_root, ledger_calls):
         _seed(prev=_act(**PREV))
         sell = {"sell_date": "2026-10-12", "sell_shares": "10", "old_cost": "1.0000", "fee_rate": "0"}

@@ -139,9 +139,10 @@ def _unsettled_buy_starts(funds: FundViews) -> dict[str, date]:
         # 与在途申购走同一条「次日起未完整」路径，并让它参加缓存指纹。
         if "cost_review" in fund:
             review = cost_order.review_status(fund)
-            if not review or not (review["late"] or review["deferred"]):
+            if not review:
                 raise _IncompleteHistory
-            starts[fund["code"]] = min(parse_ymd(d) for d in review["late"] + review["deferred"])
+            days = review["late"] + review["deferred"] + review.get("retracted", [])
+            starts[fund["code"]] = min(parse_ymd(d) for d in days)
         # 结算超限归档后钱仍已扣，未人工处理前不能把缺份额的日收益永久固化。
         for entry, _field in active_buy_entries(fund) + failed_buy_entries(fund):
             # 缺香港编号或锁定费率的旧互认记录从未参与结算，不作为待补份额冻结此后的日历。

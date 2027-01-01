@@ -204,8 +204,16 @@ export function dailyPnlTagClass(m: Pick<DailyPnlDisplay, 'kind' | 'echo' | 'lab
   return `tag-pnl-estimated tag-pnl-is-${tone}`
 }
 
-/** 页面数据里的最新官方单位净值(actual.nav / date),持仓表单按持有金额折算份额用;无效时 null。 */
-export function officialNavOf(f: { actual?: FundActual | null } | null | undefined): { nav: string; date: string } | null {
+type NavReference = Pick<ValuationFund, 'nav_reference_status' | 'nav_lag_ledger_date'>
+
+/** 兼容只带账本日期的首页快照。 */
+export function navReferenceStatus(f: NavReference | null | undefined) {
+  return f?.nav_reference_status ?? (f?.nav_lag_ledger_date ? 'lagging' : undefined)
+}
+
+/** 持仓表单按持有金额折算份额用，参考价与无效值均不可用。 */
+export function officialNavOf(f: (NavReference & { actual?: FundActual | null }) | null | undefined): { nav: string; date: string } | null {
+  if (navReferenceStatus(f)) return null
   const nav = toNum(f?.actual?.nav)
   const date = f?.actual?.date
   if (nav === null || !(nav > 0) || !date || !/^\d{4}-\d{2}-\d{2}/.test(date)) return null

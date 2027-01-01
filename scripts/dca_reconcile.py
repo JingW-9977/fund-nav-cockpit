@@ -512,6 +512,8 @@ def compute_planned(item, nav_records, fee_rate=_FEE, today_str=None, anchor=Non
         return _invalid("互认旧定投缺少人民币份额和渠道费率依据，保留计划与进度")
     if cost_order.review_invalid(item):
         return _invalid("成本核对记录异常，保留原记录和定投进度")
+    if cost_order.retraction_open(item):
+        return _invalid("成交净值已撤回，核对持仓前保留定投进度")
     prev, prev_bad = _prev_segments(item)
     if prev_bad:
         return _invalid(prev_bad)

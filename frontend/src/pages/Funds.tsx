@@ -35,7 +35,7 @@ import { applicableColumns, holdingColumnsApplicable } from './funds/columns'
 import { buildTrackedSearchRows, positionsForDisplay } from './funds/trackedSearch'
 import { bjtClock } from '../businessDate'
 import { toNum } from '../format'
-import { officialNavOf, pendingDeleteInfo } from './funds/utils'
+import { navReferenceStatus, officialNavOf, pendingDeleteInfo } from './funds/utils'
 import { ApiError, api } from '../api/client'
 import type { AddKind } from '../components/fundSearch'
 import type { FundSearchResult, ValuationPayload } from '../api/types'
@@ -315,6 +315,25 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
   ) : null
   const marketAlert = formatMarketAlert(valuation?.snapshot, marketStatusAt(valuation?.market_times), relevantQuotesLive(valuation?.market_times, relevantMarkets))
     ?? staleMarketAlert(valuation?.market_times, relevantMarkets)
+  const references = (valuation?.funds ?? []).flatMap(fund => {
+    const status = navReferenceStatus(fund)
+    const pos = posMap[fund.code]
+    return status && pos && !pos.cleared_today && !pending.removedCodes.has(fund.code) ? [{ fund, status }] : []
+  })
+  const withdrawnCount = references.filter(({ status }) => status === 'withdrawn').length
+  const referenceDetails = references.map(({ fund, status }) => {
+    const label = { lagging: '净值日期落后', expired: '净值已过期', withdrawn: '净值待核实', missing: '暂无可用净值' }[status]
+    return (
+      <div key={fund.code}>
+        <b>{fund.name || fund.code} · {label}</b>{' '}
+        {status === 'missing' || !fund.actual?.date ? '份额已保留，市值和持有收益暂未计入合计。' : <>
+          {status === 'lagging' && `账本已到 ${fund.nav_lag_ledger_date}，`}
+          {status === 'withdrawn' && '该日净值已撤回，暂不计持有收益。'}
+          市值暂按 {fund.actual.date} 的净值 {fund.actual.nav} 显示。
+        </>}
+      </div>
+    )
+  })
   return (
     // v1.9.4 #2 → codex R2-P2:MaskProvider 已提升到 App 壳层(useFundsPreferences.mask 同源),
     // 本页不再自挂 Provider;深层金额消费方 useMask() / 浅层 prop 链两条路照旧。
@@ -352,6 +371,20 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
         </div>
       ) : null}
 
+      {references.length > 0 && (
+        <div className="form-error" role="status">
+          {references.length === 1 ? referenceDetails : (
+            <details>
+              <summary>
+                {references.length} 只持仓缺少有效净值{withdrawnCount > 0 && `，其中 ${withdrawnCount} 只净值待核实`}
+              </summary>
+              {referenceDetails}
+            </details>
+          )}
+          {references.some(({ status }) => status !== 'missing') && '参考净值不用于记账或结算。'}
+        </div>
+      )}
+
       {Object.entries(watchMeta).map(([code, meta]) => meta.cost_review_invalid ? (
         <div key={code} className="form-error" role="alert">
           <b>{meta.name || code} · 成本核对记录异常</b>{' '}
@@ -360,6 +393,7 @@ export default function Funds({ initialTab = 'all' }: { initialTab?: 'all' | 'ho
       ) : meta.cost_review ? (
         <div key={code} className="form-error" role="status">
           <b>{meta.name || code} · 成本待核对</b>{' '}
+          {meta.cost_review.retracted?.length ? `${meta.cost_review.retracted.join('、')} 的成交净值已撤回。核对前暂缓这只基金的买卖记账和定投补记。` : null}
           {meta.cost_review.deferred.length ? `从 ${meta.cost_review.deferred[0]} 起定投补记与卖出冲突，这只基金暂缓自动记账，不影响渠道扣款。` : null}
           {meta.cost_review.late.length ? '买入份额已入账，相关卖出收益和剩余持仓成本待核对。' : null}
           {canWrite ? <button type="button" className="btn" onClick={() => setPosForm({

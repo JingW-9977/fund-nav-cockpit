@@ -46,6 +46,7 @@ from core.data import FETCHER, NAV_HISTORY_SESSION
 from core.engine import official_events, official_fetch
 from core.engine import official_write_journal as owj
 from core.engine.monitor import (
+    needs_nav_review,
     ORDER_ARCHIVED, ORDER_BLOCKED, ORDER_CLOSED, ORDER_FAILED, ORDER_HELD, ORDER_WAITING,
     SETTLE_OK, SETTLE_SAVE_FAILED, SETTLE_TABLE_UNAVAILABLE, LiveMonitorEngine, _cache_actual, apply_official,
     settle_wait_reason,
@@ -450,6 +451,10 @@ class OfficialWriter:
         if trusted and _ymd(act["date"]) < _ymd(trusted["date"]):
             self._count("guard_rejected")
             return {"status": "rejected", "reason": "older_than_trusted"}
+        floor = nav_confirm_log.settlement_index().get(code, (None, {}))[0]
+        if official_guard.behind(act, floor, parse_ymd(today)):
+            self._count("guard_rejected")
+            return {"status": "rejected", "reason": "older_than_ledger"}
         if canon(act) == canon(disk_raw):
             # 与盘上相同(重复到达):同一变化的最新事件还没做完就续做;上游又回到盘上这份(最新事件是别的值、还没写成)
             # 就作废那个事件,不再续写。之后核一次入账与配对是否已跟上(首次接管等),并记下最后可信官净。
@@ -761,6 +766,9 @@ class OfficialWriter:
             trusted = data["codes"][code].get("trusted")
             if trusted and task["nav_date"] < _ymd(trusted["date"]):
                 raise _Superseded("older_than_trusted")
+            floor = nav_confirm_log.settlement_index().get(code, (None, {}))[0]
+            if official_guard.behind(act, floor, parse_ymd(self._today())):
+                raise _Superseded("older_than_ledger")
             view = config.load_cache_view((code,))
             entry = view.setdefault(code, {})
             on_disk = canon(entry.get("actual")) if isinstance(entry.get("actual"), Mapping) else None
@@ -978,8 +986,10 @@ class OfficialWriter:
         listed = partial(_listed, items=snapshot["settle"], prefix=prefix, unsaved=unsaved)
         orders = {order: day for order, _, day, _ in listed(rows)}
         if not orders:
-            self._close_items(owner, code, snapshot)
-            return False
+            index = nav_confirm_log.settlement_index()
+            if not any(needs_nav_review(row, index) for row in rows):
+                self._close_items(owner, code, snapshot)
+                return False
         departed = _departed_bases(snapshot["settle"], prefix, orders)
         due = {order for order in orders if _order_base(order) in departed or not self._waiting(
             snapshot["settle"].get(owj.settle_item_id(owner, code, order)), now, event_sig)}
@@ -1080,6 +1090,15 @@ class OfficialWriter:
             return (item.get("done_at") is None and item.get("attempted")) or unsaved.get(order, {}).get("attempted")
 
         listed = list(_listed(rows, items, prefix, unsaved))
+        if not listed and not run.orders and reason != NAV_MISSING:
+            # 冲销可能只命中已结算流水，没有在途订单来接过保存失败或待核实的状态。
+            key = owj.settle_item_id(owner, code, RESCAN)
+            item = items.get(key)
+            if not item or item.get("done_at") is not None:
+                item = items[key] = {"owner": owner, "code": code, "order": RESCAN, "trade_day": today8}
+            _note_reason(item, reason, now, account=account)
+            owj.settle_item_failed(item, now, code_event_sig=event_sig, error=reason)
+            return
         waiting = {}
         for order, entry, day, damaged in listed:
             # 引擎在检查结算窗之前就能发现撤销资料损坏，不能把 blocked 过滤成正常等待。
@@ -1369,6 +1388,7 @@ class OfficialWriter:
         self._restore_rescans()
         by_code = {}
         scanned, present = set(), set()
+        index = nav_confirm_log.settlement_index()
         for store in self._stores():
             owner = store.username
             present.add(owner)
@@ -1383,7 +1403,8 @@ class OfficialWriter:
                 continue
             scanned.add(owner)
             for row in table.writable:
-                if isinstance(row, dict) and isinstance(row.get("code"), str) and _has_pending(row):
+                if (isinstance(row, dict) and isinstance(row.get("code"), str)
+                        and (_has_pending(row) or needs_nav_review(row, index))):
                     by_code.setdefault(row["code"], set()).add(owner)
             for code in self._rescan_owners.get(owner, {}).get("codes", {}):
                 by_code.setdefault(code, set()).add(owner)         # 没登记下来的也过一遍:订单已撤的当场了结

@@ -21,7 +21,8 @@
 模式切换边界(`mode_boundaries`):写权模式运行过之后影子重新取了基线,连续天数(原始与扣除后)都不跨边界累计,
 从最近一次边界的 `from_day` 起算。
 
-只读契约:只打开影子文件读一次;不 import 应用模块、不写任何文件;输出只有基金代码、日期与结果,不含用户名与金额。
+只读契约:默认只读影子文件。指定 --ledger 时另读正式净值账本，增加冲销明细，不改变验收统计。
+不 import 应用模块、不写文件；不输出账户和持仓。
 退出码:0 = 已输出;2 = 文件读不了,或文件里没有逐日汇总(v1.15.5 之前写的)。
 """
 from __future__ import annotations
@@ -30,6 +31,7 @@ import argparse
 import json
 import sys
 from collections import Counter
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -190,11 +192,112 @@ def render(rows: list[dict], data: dict) -> str:
     return "\n".join(lines)
 
 
+def _withdrawal(event):
+    return (event.get("revision_of") == event.get("nav_date") and isinstance(event.get("replaces"), dict)
+            and "nav" not in event and "base_nav" not in event)
+
+
+def _shadow_events(data):
+    """同一决定可同时出现在明细、长期例外和冲销摘录，按决定编号只算一次。"""
+    records = {}
+    for bucket in data["days"].values():
+        if isinstance(bucket, dict) and isinstance(bucket.get("retractions"), dict):
+            records.update(bucket["retractions"])
+    for group in ("decisions", "mismatches"):
+        for d in data.get(group) or []:
+            if isinstance(d, dict) and d.get("kind") == "ledger" and d.get("events"):
+                records[str(d["id"])] = d
+    by_code = {}
+    for key in sorted(records, key=int):
+        d = records[key]
+        by_code.setdefault(d["code"], []).extend(d["events"])
+    return by_code
+
+
+def _event_fields(event):
+    source = event["replaces"] if _withdrawal(event) else event
+    return {"nav_date": event["nav_date"], "booked_date": event.get("booked_date"),
+            "gap_from": event.get("gap_from"), "revision_of": event.get("revision_of"),
+            **{key: source.get(key) for key in ("nav", "base_nav", "rate", "rate_basis")}}
+
+
+def _outcome(left, right):
+    if not left or not right or len(left) != len(right):
+        return "缺对应记录"
+    cross_day = False
+    for a, b in zip(left, right):
+        for field in a:
+            if field == "booked_date":
+                if not a[field] or not b[field]:
+                    return "缺入账日"
+                cross_day |= a[field] != b[field]
+            elif field in ("nav", "base_nav", "rate") and a[field] is not None and b[field] is not None:
+                if Decimal(str(a[field])) != Decimal(str(b[field])):
+                    return "内容不同"
+            elif a[field] != b[field]:
+                return "内容不同"
+    return "入账跨日" if cross_day else "一致"
+
+
+def retraction_details(data, ledger, days):
+    """分列各笔事实。最终净值日取冲销后同批的下一笔，另一侧无同日记录就留缺。"""
+    shadow = _shadow_events(data)
+    funds = ledger["funds"]
+    rows = []
+    for code in sorted(set(funds) | set(shadow)):
+        streams = {"shadow": shadow.get(code, []), "official": funds.get(code, {}).get("events", [])}
+        targets = {e["nav_date"] for events in streams.values() for e in events
+                   if _withdrawal(e) and e.get("booked_date") in days}
+        for day in sorted(targets):
+            # 后续净值也可能再被冲销。沿两侧已见到的关联继续找，不能把撤回的中间价当最终值。
+            following = {day}
+            for current in sorted({e["nav_date"] for events in streams.values() for e in events
+                                   if _withdrawal(e)}):
+                if current not in following:
+                    continue
+                following.remove(current)
+                for events in streams.values():
+                    for i, e in enumerate(events):
+                        if e["nav_date"] != current or not _withdrawal(e):
+                            continue
+                        for after in events[i + 1:]:
+                            if after.get("booked_date") != e.get("booked_date"):
+                                break
+                            if after["nav_date"] > current and after.get("nav") is not None:
+                                following.add(after["nav_date"])
+                                break
+            row = {"code": code, "nav_date": day}
+            for name, events in streams.items():
+                same = [e for e in events if e["nav_date"] == day]
+                row[name] = {
+                    "original": [_event_fields(e) for e in same if not _withdrawal(e)],
+                    "withdrawal": [_event_fields(e) for e in same if _withdrawal(e)],
+                    "final": [_event_fields(e) for e in events if e["nav_date"] in following
+                              and not _withdrawal(e)],
+                }
+            row["comparison"] = {k: _outcome(row["shadow"][k], row["official"][k]) for k in row["shadow"]}
+            rows.append(row)
+    return rows
+
+
+def render_retractions(details):
+    def describe(events):
+        return "、".join(f"{e['nav_date']} 净值 {e['nav']} 入账 {e['booked_date']}" for e in events) or "缺记录"
+    lines = ["冲销明细（仅供复核，不改变例外统计；缺记录也可能是明细已裁剪）"]
+    for row in details:
+        lines.append(f"{row['code']} 净值日 {row['nav_date']}")
+        for key, label in (("original", "原笔"), ("withdrawal", "冲销"), ("final", "最终入账")):
+            lines.append(f"  {label} | 影子 {describe(row['shadow'][key])} | 正式 {describe(row['official'][key])}"
+                         f" | {row['comparison'][key]}")
+    return "\n".join(lines)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="只读:按披露日汇总官净流影子的对账结果")
     parser.add_argument("--file", default=str(ROOT / "data" / "official_stream_shadow.json"), help="影子文件路径")
     parser.add_argument("--last", type=int, default=14, help="只看最近多少个披露日(0 = 全部,默认 14)")
     parser.add_argument("--json", action="store_true", help="输出 JSON")
+    parser.add_argument("--ledger", type=Path, help="只读正式净值账本，按基金和净值日列出冲销对账明细")
     args = parser.parse_args(argv)
     try:
         data = json.loads(Path(args.file).read_text(encoding="utf-8"))
@@ -205,9 +308,18 @@ def main(argv=None) -> int:
         print("文件里没有逐披露日汇总(v1.15.5 之前写的影子文件)", file=sys.stderr)
         return 2
     rows = summarize(data, args.last)
+    details = None
+    if args.ledger is not None:
+        try:
+            ledger = json.loads(args.ledger.read_text(encoding="utf-8"))
+            details = retraction_details(data, ledger, {row["day"] for row in rows})
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, InvalidOperation) as exc:
+            print(f"冲销明细无法核对 ({type(exc).__name__})", file=sys.stderr)
+            return 2
     if args.json:
         since = streak_since(data)
         print(json.dumps({
+            **({"retractions": details} if details is not None else {}),
             "days": rows, "clean_streak": clean_streak(rows, since=since),
             "clean_streak_adjusted": clean_streak(rows, adjusted=True, since=since),
             "exceptions_total": sum(row["exceptions"] for row in rows),
@@ -217,6 +329,8 @@ def main(argv=None) -> int:
         }, ensure_ascii=False))
     else:
         print(render(rows, data))
+        if details is not None:
+            print(render_retractions(details))
     return 0
 
 

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -503,8 +504,8 @@ def record_daily_snapshot(monitor_data: dict, store):
     results = monitor_data.get("results", [])
     # 监控结果里的 shares / market_val / cost 是 Decimal（后端 Decimal 改造后）；
     # 金额在汇总和量化后才投影为 JSON 数字。
-    held = [r for r in results if _to_float(r.get("shares")) > 0]
-    if not held:
+    holdings = [r for r in results if _to_float(r.get("shares")) > 0]
+    if not holdings:
         # ★ R24-P1#3:此前直接 return —— 「今天先有持仓、后全清仓 / 删光」时旧的
         # 今日点(market_val=100)永远留在历史里冒充当前资产(以后再也没有持仓能
         # 覆盖它)。区分两种空:funds 确实空仓 → 今日点改写成明确的零值点;funds
@@ -514,14 +515,20 @@ def record_daily_snapshot(monitor_data: dict, store):
         except RuntimeError:
             logger.warning("组合历史损坏，零持仓快照拒绝写入且不置完成标记", exc_info=True)
         return
-    amounts = [(usable_decimal(r.get("market_val")), usable_decimal(r.get("cost"))) for r in held]
+    # 无价行只保留份额，不计入市值、成本、市场桶或已计价只数。其余行仍严格校验金额。
+    priced = [r for r in holdings if r.get("nav_reference_status") != "missing"]
+    # R19-P1#4：估值结果可能少行。即使只数齐全，用了参考价的当天也要留作 partial，
+    # 不设完成标记，后续拿到有效净值时就能重算覆盖。
+    expected_held = max(len(holdings), _expected_held_count(monitor_data, store))
+    complete = len(priced) == expected_held and not any(r.get("nav_reference_status") for r in priced)
+    amounts = [(usable_decimal(r.get("market_val")), usable_decimal(r.get("cost"))) for r in priced]
     if any(mv is None or cost is None or safe_finite(mv) is None or safe_finite(cost) is None
            for mv, cost in amounts):
         logger.warning("今日快照数值非有限或缺失(%s)，本轮不写入历史", scope)
         return
-    total_market = sum(mv for mv, _ in amounts)
-    total_cost = sum(cost for _, cost in amounts)
-    if total_market <= 0:
+    total_market = sum((mv for mv, _ in amounts), Decimal(0))
+    total_cost = sum((cost for _, cost in amounts), Decimal(0))
+    if priced and total_market <= 0:
         return
     # v1.8.3:按市场(A股/美股/海外其他)分桶今日市值 —— 供汇总页市场卡走势线(by_market 每日序列)。
     #   monitor result 自带 name(line "code"/"name")。v1.8.12 #11:手动覆盖优先
@@ -535,7 +542,7 @@ def record_daily_snapshot(monitor_data: dict, store):
     # 写入前锁内再按此刻的资料现算一份指纹核对:资料在这期间变了(或刚才没读出来)→ 本轮不写、不置标记。
     market_evidence = market_facts.table()
     by_market: dict = {}
-    for r, (mv, _) in zip(held, amounts):
+    for r, (mv, _) in zip(priced, amounts):
         mg = resolve_market_group(r.get("name"), mg_overrides.get(r.get("code")), r.get("code"),
                                   evidence=market_evidence)
         by_market[mg] = by_market.get(mg, Decimal(0)) + mv
@@ -550,13 +557,13 @@ def record_daily_snapshot(monitor_data: dict, store):
     # v1.12.12 起收益日历不再读这个字段(由 earnings_service 按官方净值日计算)，API 投影也会剥离。
     pos_list_all = positions.get("positions") or []
     # v1.6.57 codex round-1 P2-2:positions 含 cleared_today 虚拟行(后端给"今日清仓+今日有 sell"
-    # 的 fund 加),但 held 是 shares>0 真持仓集合,虚拟行不在 held 里。length 校验前要分离。
+    # 的 fund 加)，核对已计价持仓数前先分离虚拟行。
     # 今日清仓虚拟行的 sell drift 仍属于当日实际收益，但也必须等 official 后才记账。
     pos_list = [r for r in pos_list_all if not r.get("cleared_today")]
     virtual_list = [r for r in pos_list_all if r.get("cleared_today")]
     today_daily = None
     real_total = None
-    if pos_list and len(pos_list) == len(held):  # 每只 share>0 持仓都进了 positions(都有 act)
+    if complete and pos_list and len(pos_list) == len(priced):
         contribs = []
         for r in pos_list:
             if r.get("official_daily_pnl") is not None:
@@ -578,15 +585,9 @@ def record_daily_snapshot(monitor_data: dict, store):
             virtual_complete = False
     if real_total is not None and virtual_complete:
         today_daily = real_total + virtual_total
-    # ★ v1.9.23 codex R19-P1#4:今日点**完整性**。此前只要有一只算得出就按剩下的
-    # 写市值 / fund_count / by_market,并把当天标记为已完成 —— 一只基金的瞬时抓取
-    # 失败(或一行被 sanitizer 丢弃)就永久变成当天曲线少算一笔,当天后续数据恢复
-    # 也会在函数开头早退、无法纠正。现在:不完整仍写(有数据的曲线胜过断点),但
-    # **不设完成标记**,当天后续每次 monitor 都会重算并覆盖同日点,直到齐了为止;
-    # 快照自带 partial 标记,让下游与运维看得见这天是残的。
-    expected_held = _expected_held_count(monitor_data, store)
-    complete = len(held) >= expected_held
     monitor_fingerprint = _funds_fingerprint(monitor_data.get("fund_list"), market_evidence)
+    # 仅在完整点内保存持仓指纹的摘要，重启后仍能辨认同一天的同一份持仓。
+    funds_digest = hashlib.sha256(json.dumps(monitor_fingerprint).encode("ascii")).hexdigest()
     with _SNAP_LOCK:
         mk = _LAST_SNAP_DATE.get(scope)
         if isinstance(mk, tuple) and mk[0] == today:
@@ -623,26 +624,32 @@ def record_daily_snapshot(monitor_data: dict, store):
                 return
             snap = {
                 "date": today,
-                "market_val": finite_market,
+                # 全部持仓都缺价时保留可修复的日期，不能在资产曲线上画成清仓归零。
+                "market_val": finite_market if priced else None,
                 "total_cost": finite_cost,
-                "fund_count": len(held),
+                "fund_count": len(priced),
                 "pnl_rate": _round_finite(pnl_rate, 4),
                 # 收益率只覆盖有可靠持有收益的持仓，分母可能小于全账户总成本。
                 "holding_pnl_cost": _round_finite(pnl_cost, 2),
                 "actual_daily_pnl": _round_finite(today_daily, 2),
                 "by_market": finite_by_market,
             }
-            if not complete:
-                # 只在残缺时挂,完整的历史点保持原样(前端不认识的字段会忽略,
-                # 但运维 / 回填脚本据此知道这天要重算)
+            previous = history[-1] if history and history[-1].get("date") == today else None
+            if complete:
+                snap["_funds_digest"] = funds_digest
+            else:
+                # 缺价或参考价不能冲掉同一持仓已写好的完整点。旧版无摘要、持仓已变
+                # 或应有只数变化时照常写 partial。不设完成标记，后续正常取价仍可更新。
+                if (previous and not previous.get("partial") and previous.get("fund_count") == expected_held
+                        and previous.get("_funds_digest") == funds_digest):
+                    return
                 snap["partial"] = True
                 snap["expected_fund_count"] = expected_held
                 logger.warning(
-                    "今日快照不完整(%s):写入 %d 只,应有 %d 只 —— 不标记完成,当天后续会重算覆盖",
-                    scope, len(held), expected_held,
+                    "今日快照不完整(%s):已计价 %d 只,持仓 %d 只，存在缺口或参考价，当天继续重算",
+                    scope, len(priced), expected_held,
                 )
-            if history and history[-1].get("date") == today:
-                previous = history[-1]
+            if previous is not None:
                 history[-1] = _inherit_persisted_earnings_fact(previous, snap)
             else:
                 history.append(snap)
@@ -694,6 +701,9 @@ def _sanitize_history_point(point: dict) -> dict:
     if not isinstance(point, dict):
         return point
     out = point
+    if "_funds_digest" in point:
+        out = dict(point)
+        out.pop("_funds_digest")
     for key in _POINT_NUMERIC_FIELDS:
         v = point.get(key)
         if v is not None and safe_finite(v) is None:

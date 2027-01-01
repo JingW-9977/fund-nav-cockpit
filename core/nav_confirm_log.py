@@ -19,7 +19,7 @@ from core.mutual_identity import (
 from core.config import DATA_DIR, load_json_file, save_json_file
 from core.timeutil import today_bjt
 from core.valuation.official_sanity import official_per_share_delta, pnl_rate_basis
-from core.valuation.official_window import PREV_EVENT_KEY
+from core.valuation.official_window import OFFICIAL_WINDOW_KEY, PREV_EVENT_KEY, pairable_rates
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +190,87 @@ def load_log_view(codes, *, strict: bool = False) -> dict:
     return view
 
 
+_SETTLEMENT_MEMO: dict = {"identity": None, "index": {}}
+
+
+def _canceled_days(entry):
+    """保留期内已纯冲销且没有有效入账的日期。"""
+    events = entry.get("events")
+    if not isinstance(events, list):
+        return {}
+    canceled = {}
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        day = event.get("nav_date")
+        old = event.get("replaces")
+        if (_canonical_day(day) and event.get("revision_of") == day and isinstance(old, dict)
+                and "nav" not in event and "base_nav" not in event and _positive_decimal(old.get("nav"))):
+            canceled[day] = (event.get("booked_date"), str(old["nav"]))
+    if canceled:
+        valid_events = [e for e in events if isinstance(e, dict) and
+                        (not e.get("gap_from") or _canonical_day(e["gap_from"]))]
+        for day, _gap in _booked_states(valid_events):
+            canceled.pop(day, None)
+    return canceled
+
+
+def withdrawn_days(entry):
+    """重新披露的平盘日也能恢复结算，即使没有金额变动、无需补记收益。"""
+    canceled = _canceled_days(entry)
+    restored = entry.get("reissued_days")
+    if isinstance(restored, list):
+        for day in restored:
+            if _canonical_day(day):
+                canceled.pop(day, None)
+    return canceled
+
+
+def _update_reissued_days(ent, act):
+    """仅针对尚无有效入账的冲销日，单独留存重新披露证据。旧响应、缺值不能解除保护。"""
+    date, base = act["date"], act.get("base_date")
+    if (date != ent.get("last_seen_date") or not _canonical_day(base) or base >= date
+            or not _positive_decimal(act.get("nav")) or not _positive_decimal(act.get("base_nav"))):
+        return False
+    canceled = _canceled_days(ent)
+    prior = ent.get("reissued_days", [])
+    if not canceled and not prior:
+        return False
+    # 明确列作前值，或出现在更早的可核实历史里，都能证明重新披露。
+    # 若最新两条之间再次跳过该日，撤回保护重新生效。窗口滚动移出不算再次撤回。
+    history = pairable_rates(act)
+    restored = sorted(day for day in canceled if day == base or (
+        day < base and (day.replace("-", "") in history or (isinstance(prior, list) and day in prior))
+    ))
+    if restored == prior:
+        return False
+    if restored:
+        ent["reissued_days"] = restored
+    else:
+        ent.pop("reissued_days", None)
+    return True
+
+
+def settlement_index(*, strict=False):
+    """按账本身份缓存只读的日期下限与撤回证据，避免每个账户反复扫描整份事件。"""
+    data, identity = _load_log_snapshot(strict=strict)
+    if identity is None:
+        return {}
+    with _LOG_MEMO_GUARD:
+        if _SETTLEMENT_MEMO["identity"] == identity:
+            return _SETTLEMENT_MEMO["index"]
+    index = {}
+    for code, entry in data.get("funds", {}).items():
+        if _entry_problem(code, entry):
+            continue
+        day = entry.get("last_seen_date")
+        floor = day if _canonical_day(day) and _positive_decimal(entry.get("last_seen_nav")) else None
+        index[code] = (floor, withdrawn_days(entry))
+    with _LOG_MEMO_GUARD:
+        _SETTLEMENT_MEMO.update(identity=identity, index=index)
+    return index
+
+
 _PAIRS_MEMO: dict = {"key": None, "pairs": {}}
 
 
@@ -332,6 +413,7 @@ def _reset_mem_cache() -> None:
     with _LOG_MEMO_GUARD:
         _LOG_MEMO.clear()
         _PAIRS_MEMO.update(key=None, pairs={})
+        _SETTLEMENT_MEMO.update(identity=None, index={})
 
 
 @dataclass(frozen=True)
@@ -409,6 +491,8 @@ def plan_events(funds: dict, acts: dict, today: str, *,
         if isinstance(events, list):
             ent["events"] = list(events)
         added, dirty = _plan_existing(ent, act, today)
+        if _update_reissued_days(ent, act):
+            dirty = True
         appended += added
         if not dirty:
             continue
@@ -1129,9 +1213,11 @@ def _mem_key(act: dict) -> tuple:
     days = act.get(MUTUAL_DAYS_KEY)
     # 互认份额：窗口里任何一天的事实或核实状态变了都要走慢路径，哪怕最新两天没变（迟到的分红证据）。
     evidence = json.dumps(days, sort_keys=True, default=str) if isinstance(days, dict) else None
+    # 历史窗口补回旧日期也要重新核对撤回状态，即使最近两日未变。
+    history = tuple(pairable_rates(act)) if isinstance(act.get(OFFICIAL_WINDOW_KEY), Mapping) else ()
     return (act.get("date"), _positive_decimal(act.get("nav")), _finite_decimal(act.get("rate")),
             _positive_decimal(act.get("base_nav")), pnl_rate_basis(act), act.get("base_date"),
-            _finite_decimal(act.get("prev_rate")), act.get(PREV_EVENT_KEY), evidence)
+            _finite_decimal(act.get("prev_rate")), act.get(PREV_EVENT_KEY), evidence, history)
 
 
 def _prune(funds: dict, today: str) -> bool:
@@ -1163,5 +1249,10 @@ def _prune(funds: dict, today: str) -> bool:
             kept = kept[-_EVENTS_PER_FUND_MAX:]
         if len(kept) != len(events):
             ent["events"] = kept
+            if "reissued_days" in ent:
+                canceled = _canceled_days(ent)
+                prior = ent.pop("reissued_days")
+                if isinstance(prior, list) and (live_days := [day for day in canceled if day in prior]):
+                    ent["reissued_days"] = sorted(live_days)
             changed = True
     return changed

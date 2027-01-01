@@ -142,6 +142,14 @@ def record(state: dict, code: str, result: dict, today: str) -> None:
         state["excluded"].pop(code, None)
 
 
+class MaskedSeries(dict):
+    """只在训练输入携带第二来源排除日。普通缺数、坏值仍走原有缺列规则。"""
+
+    def __init__(self, rows, days):
+        self.excluded = frozenset(days).intersection(rows)
+        super().__init__((day, None if day in self.excluded else rate) for day, rate in rows.items())
+
+
 def masked(history: dict, state: dict) -> dict:
     """训练用的因子历史:把第二来源对不上的那些天标成空(不进训练)。不改传入的历史。"""
     excluded = state.get("excluded") if isinstance(state, dict) else None
@@ -152,7 +160,7 @@ def masked(history: dict, state: dict) -> dict:
         for series in (code, "local:" + code):
             rows = history.get(series)
             if isinstance(rows, dict) and any(day in rows for day in days):
-                out[series] = {day: (None if day in days else rate) for day, rate in rows.items()}
+                out[series] = MaskedSeries(rows, days)
     return out
 
 
