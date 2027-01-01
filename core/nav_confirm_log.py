@@ -190,6 +190,51 @@ def load_log_view(codes, *, strict: bool = False) -> dict:
     return view
 
 
+_SETTLEMENT_MEMO: dict = {"identity": None, "index": {}}
+
+
+def withdrawn_days(entry):
+    """以保留期内的纯冲销为准。修订、仍有有效入账或重发的日子不当作撤回。"""
+    events = entry.get("events")
+    if not isinstance(events, list):
+        return {}
+    canceled = {}
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        day = event.get("nav_date")
+        old = event.get("replaces")
+        if (_canonical_day(day) and event.get("revision_of") == day and isinstance(old, dict)
+                and "nav" not in event and "base_nav" not in event and _positive_decimal(old.get("nav"))):
+            canceled[day] = (event.get("booked_date"), str(old["nav"]))
+    if canceled:
+        valid_events = [e for e in events if isinstance(e, dict) and
+                        (not e.get("gap_from") or _canonical_day(e["gap_from"]))]
+        for day, _gap in _booked_states(valid_events):
+            canceled.pop(day, None)
+    return canceled
+
+
+def settlement_index(*, strict=False):
+    """按账本身份缓存只读的日期下限与撤回证据，避免每个账户反复扫描整份事件。"""
+    data, identity = _load_log_snapshot(strict=strict)
+    if identity is None:
+        return {}
+    with _LOG_MEMO_GUARD:
+        if _SETTLEMENT_MEMO["identity"] == identity:
+            return _SETTLEMENT_MEMO["index"]
+    index = {}
+    for code, entry in data.get("funds", {}).items():
+        if _entry_problem(code, entry):
+            continue
+        day = entry.get("last_seen_date")
+        floor = day if _canonical_day(day) and _positive_decimal(entry.get("last_seen_nav")) else None
+        index[code] = (floor, withdrawn_days(entry))
+    with _LOG_MEMO_GUARD:
+        _SETTLEMENT_MEMO.update(identity=identity, index=index)
+    return index
+
+
 _PAIRS_MEMO: dict = {"key": None, "pairs": {}}
 
 
@@ -332,6 +377,7 @@ def _reset_mem_cache() -> None:
     with _LOG_MEMO_GUARD:
         _LOG_MEMO.clear()
         _PAIRS_MEMO.update(key=None, pairs={})
+        _SETTLEMENT_MEMO.update(identity=None, index={})
 
 
 @dataclass(frozen=True)

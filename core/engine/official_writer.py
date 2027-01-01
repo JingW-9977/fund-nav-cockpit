@@ -450,6 +450,10 @@ class OfficialWriter:
         if trusted and _ymd(act["date"]) < _ymd(trusted["date"]):
             self._count("guard_rejected")
             return {"status": "rejected", "reason": "older_than_trusted"}
+        floor = nav_confirm_log.settlement_index().get(code, (None, {}))[0]
+        if official_guard.behind(act, floor, parse_ymd(today)):
+            self._count("guard_rejected")
+            return {"status": "rejected", "reason": "older_than_ledger"}
         if canon(act) == canon(disk_raw):
             # 与盘上相同(重复到达):同一变化的最新事件还没做完就续做;上游又回到盘上这份(最新事件是别的值、还没写成)
             # 就作废那个事件,不再续写。之后核一次入账与配对是否已跟上(首次接管等),并记下最后可信官净。
@@ -761,6 +765,9 @@ class OfficialWriter:
             trusted = data["codes"][code].get("trusted")
             if trusted and task["nav_date"] < _ymd(trusted["date"]):
                 raise _Superseded("older_than_trusted")
+            floor = nav_confirm_log.settlement_index().get(code, (None, {}))[0]
+            if official_guard.behind(act, floor, parse_ymd(self._today())):
+                raise _Superseded("older_than_ledger")
             view = config.load_cache_view((code,))
             entry = view.setdefault(code, {})
             on_disk = canon(entry.get("actual")) if isinstance(entry.get("actual"), Mapping) else None

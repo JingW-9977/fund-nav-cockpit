@@ -377,7 +377,7 @@ _FIT_AMP_CODES = frozenset({"160422", "011608", "160119", "009860"})
 _HOLDING_CANDIDATE_FULL_CONFIDENCE_SAMPLES = 8
 _HOLDING_CANDIDATE_QUOTE_MAX_AGE = 20 * 60
 # v1.12.6:港股真外盘锚 A 股连休后首个净值日的可信度说明(判据见 hk_multi_session_gate)。
-# 判据有意不读 session_schedule 的港股全日休市表(该表用于市场状态、审计与影子，不参与估值),
+# 此判据有意不读港股全日休市表；市场状态和估值场次选择仍用该表。
 # 港股同休的日子也会命中,所以措辞只说「可能」。
 _HK_MULTI_SESSION_REASON = "A股休市期间港股可能另有交易日，官方净值可能含多场累计；本估值只含最新一场"
 # 前十持仓拉取失败冷却(秒):get_fund_holdings 失败返回空且**不缓存空值**,不冷却会在上游
@@ -816,7 +816,7 @@ def _archive_mutual_gap(side, code, disp, act, trade_day, entry, exact_navs):
     return missing
 
 
-def apply_official(entry: dict, current, act, *, source, today, now: float):
+def apply_official(entry: dict, current, act, *, source, today, now: float, floor=None):
     """官净候选过日期单调守卫,放行则写进 `entry` 的 `actual`(周期与写权官净流共用;W2)。
 
     `current` 是盘上现有官净(互认份额取核实视图)。只改内存里的 `entry`,落盘由调用方经缓存版本核对提交。
@@ -828,7 +828,14 @@ def apply_official(entry: dict, current, act, *, source, today, now: float):
     decision = official_guard.decide(
         current, act, from_network=source == official_guard.SOURCE_NETWORK or merged_disk, today=today,
     )
+    if decision.accept and official_guard.behind(act, floor, today):
+        return official_guard.GuardDecision(False, "older_than_ledger")
+    expired = entry.get("expired_actual")
+    if (decision.accept and official_guard.basic_valid(expired, today)
+            and official_guard.behind(act, expired["date"], today)):
+        return official_guard.GuardDecision(False, "older_than_expired")
     if decision.accept:
+        entry.pop("expired_actual", None)
         cache_schema.put_ttl_value(entry, cache_schema.ACTUAL, act, now)
     return decision
 
@@ -858,6 +865,7 @@ class SettleOutcome:
 
 
 class LiveMonitorEngine:
+    _cycle_nav_index = _cycle_attribute("nav_index", lambda: None)
     _cycle_holding_map = _cycle_attribute("holding")
     # 2026-10 holding_top10_v2 影子的篮子视图(raw 行 + 日韩覆盖身份报价,独立池产出;raw 仍只读
     # _cycle_holding_map)。
@@ -1333,11 +1341,17 @@ class LiveMonitorEngine:
         finally:
             _NAV_SOURCE.reset(token)
 
-    def _apply_official_candidate(self, cache, code, act, source, today, latest_acts) -> bool:
+    def _apply_official_candidate(self, cache, code, act, source, today, latest_acts, *, index=None) -> bool:
         '官净候选写回前的日期单调守卫。'
         entry = cache.setdefault(code, {})
         current = _cache_actual(cache, code)
-        decision = apply_official(entry, current, act, source=source, today=today, now=time.time())
+        if index is None:
+            index = nav_confirm_log.settlement_index()
+        floor = index.get(code, (None, {}))[0]
+        if official_guard.behind(current, floor, today):
+            cache_schema.invalidate(entry, cache_schema.ACTUAL)
+            current = None
+        decision = apply_official(entry, current, act, source=source, today=today, now=time.time(), floor=floor)
         if decision.accept:
             latest_acts[code] = act
             return True
@@ -3449,13 +3463,20 @@ class LiveMonitorEngine:
         # (见 docs/API.md 的 Server-Timing 契约)。
         # 阶段名恒为字面量:池内 worker 各自的耗时不单独记(那会变成 per-code 动态名)。
         guard_today = today_bjt()
+        index = nav_confirm_log.settlement_index()
+        self._cycle_nav_index = index
+        if nav_futures:
+            for code in all_codes:
+                if official_guard.behind(_cache_actual(cache, code), index.get(code, (None, {}))[0], guard_today):
+                    cache_schema.invalidate(cache[code], cache_schema.ACTUAL)
         with stage_timing.stage("monitor_nav_wait"):
             for future in as_completed(nav_futures):
                 # worker 返回 (code, act, source);测试里 monkeypatch 成二元组的旧写法 source 视为不明。
                 code, act, *rest = future.result()
                 if act:
                     # v1.13.0 阶段 A:写回前过官净日期单调守卫(方案 4.7);放行路径仍是 v1.12.23 D17 的 put_ttl_value。
-                    self._apply_official_candidate(cache, code, act, rest[0] if rest else None, guard_today, latest_acts)
+                    self._apply_official_candidate(cache, code, act, rest[0] if rest else None, guard_today, latest_acts,
+                                                   index=index)
 
 
         if latest_acts:
@@ -5817,7 +5838,11 @@ class LiveMonitorEngine:
                 ):
                     entry.pop(field, None)
         act = _cache_actual(cache, code) if mutual else entry.get("actual")
-        if not official_guard.basic_valid(act, today_bjt()):
+        index = self._cycle_nav_index
+        if index is None:
+            index = nav_confirm_log.settlement_index()
+        if (not official_guard.basic_valid(act, today_bjt())
+                or official_guard.behind(act, index.get(code, (None, {}))[0], today_bjt())):
             return None
         fx_rates = candidates.bind_session_fx(
             entry, prices, fx_rates,

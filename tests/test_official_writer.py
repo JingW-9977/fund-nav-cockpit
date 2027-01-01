@@ -190,6 +190,17 @@ class TestPipeline:
         assert _entry_version() == before and published == [] and len(ledger_calls) == n_calls
         assert _journal()["tasks"] == {}
 
+    def test_takeover_with_lagging_disk_never_trusts_an_older_date(self, data_root, ledger_calls):
+        _seed(prev=_act(**PREV))
+        ncl.observe_codes({CODE: _act()}, today_iso=TODAY, booked_days={CODE: TODAY})
+        ncl._reset_mem_cache()
+        writer = _writer(Clock(), [])
+        result = writer.handle(CODE, _act(**PREV))
+        assert result == {"status": "rejected", "reason": "older_than_ledger"}
+        assert not _journal()["codes"].get(CODE, {}).get("trusted")
+        assert writer.handle(CODE, _act())["status"] == "written"
+        assert _disk_entry()["actual"]["date"] == _act()["date"]
+
     def test_older_nav_is_rejected_without_task(self, data_root, ledger_calls):
         _seed(prev=_act())
         clock, published = Clock(), []

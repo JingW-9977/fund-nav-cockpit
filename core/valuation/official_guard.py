@@ -38,6 +38,13 @@ def basic_valid(actual, today: date) -> bool:
     return _finite_positive_nav(actual.get("nav"))
 
 
+def behind(actual, floor, today):
+    """账本只提供日期下限，不从账本拼装缺失的官净字段。"""
+    day = parse_ymd(actual.get("date")) if isinstance(actual, Mapping) else None
+    minimum = parse_ymd(floor)
+    return bool(day and minimum and day < minimum <= today)
+
+
 def decide(current, candidate, *, from_network: bool, today: date) -> GuardDecision:
     """盘上 `current` 与候选 `candidate` → 是否允许写回。"""
     # 首次抓取、进程命中也要验证，不能等下一份正确净值来纠错。
